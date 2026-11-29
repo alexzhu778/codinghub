@@ -1,0 +1,1403 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>项目配置面板 · CodingHub v3.9</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --card:#12151c; --line:#2a2f3a; --fg:#d7dce4; --dim:#8b93a1; --acc:#5b9dff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.6 "SF Mono",Menlo,Consolas,monospace; }
+  header { padding:14px 22px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; } header .v { color:var(--dim); font-size:12px; }
+  main { display:block; max-width:820px; margin:0 auto; padding:18px 16px 48px; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-bottom:14px; }
+  section h2 { font-size:13px; margin:0 0 10px; color:var(--acc); font-weight:600; }
+  input[type=text], select { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:9px; font:inherit; width:100%; }
+  button { background:var(--acc); color:#08111f; border:0; border-radius:6px; padding:8px 14px; min-height:36px; font:inherit; font-weight:700; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--acc); border:1px solid var(--line); font-weight:600; }
+  button.ghost:hover { border-color:var(--acc); }
+  button.danger { background:transparent; color:var(--err); border:1px solid #5c2a2a; font-weight:600; }
+  button.sm { min-height:26px; padding:2px 9px; font-size:12px; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px; align-items:center; } .row > * { flex:1; min-width:100px; }
+  .row > button.fit { flex:0 0 auto; min-width:auto; }
+  .topbar { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px; }
+  .modes { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  @media (max-width:560px){ .modes{grid-template-columns:1fr} .gate{grid-template-columns:1fr !important} }
+  .mode { border:1px solid var(--line); border-radius:8px; padding:10px 12px; cursor:pointer; }
+  .mode.on { border-color:var(--acc); background:#14203a; }
+  .mode b { display:block; } .mode span { color:var(--dim); font-size:12px; }
+  .slot { border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:10px; background:var(--card); }
+  .slot .tag { color:var(--warn); font-size:12px; display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:6px; }
+  .slot .cur { color:var(--dim); }
+  .sess-note { color:var(--dim); font-size:12px; margin:4px 0 10px; }
+  pre { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:10px; overflow:auto; max-height:320px; font-size:12px; white-space:pre-wrap; margin:8px 0 0; }
+  .ok { color:var(--ok); } .err { color:var(--err); }
+  #browse, #obrowse { max-height:220px; overflow:auto; margin-top:8px; }
+  #browse div, #obrowse div { padding:4px 8px; cursor:pointer; border-radius:4px; }
+  #browse div:hover, #obrowse div:hover { background:#1d2330; }
+  #log { max-height:220px; overflow:auto; }
+  #log div { color:var(--dim); font-size:12px; word-break:break-all; }
+  .errline { color:var(--err) !important; }
+  label.chk { color:var(--dim); font-size:12px; display:inline-flex; align-items:center; gap:6px; margin:6px 0; cursor:pointer; }
+  .gate { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .gate > div { border:1px solid var(--line); border-radius:10px; padding:18px; cursor:pointer; text-align:center; }
+  .gate > div:hover { border-color:var(--acc); }
+  .gate b { display:block; font-size:15px; margin-bottom:6px; } .gate span { color:var(--dim); font-size:12px; }
+  .badge { display:inline-block; border:1px solid var(--acc); color:var(--acc); border-radius:5px; padding:1px 7px; font-size:11px; font-weight:700; }
+  .badge.s { border-color:#3fb950; color:#3fb950; }
+  .badge.m { border-color:#5b9dff; color:#5b9dff; }
+  .badge.warn { border-color:var(--warn); color:var(--warn); }
+  .badge.err { border-color:var(--err); color:var(--err); }
+
+  /* 看门狗项目卡片与会话行 */
+  .wd-card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:10px; }
+  .wd-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px; }
+  .wd-path { color:var(--fg); font-weight:700; word-break:break-all; font-size:13px; }
+  .wd-meta { color:var(--dim); font-size:11px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .wd-actions { display:flex; gap:6px; flex-shrink:0; }
+  .wd-sess-list { border-top:1px solid #222733; padding-top:7px; margin-top:6px; display:flex; flex-direction:column; gap:6px; }
+  .wd-sess-row {
+    display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px;
+    background:#151922; border:1px solid #232836; border-radius:6px; padding:5px 8px;
+  }
+  .wd-role { color:var(--warn); font-weight:700; min-width:78px; }
+  .id-chip {
+    display:inline-flex; align-items:center; gap:4px; background:#0e1117; border:1px solid #262c38;
+    border-radius:4px; padding:1px 6px; font-size:11px; color:var(--fg); max-width:100%; word-break:break-all;
+  }
+  .id-chip .k { color:var(--dim); }
+  .copy-btn {
+    background:transparent; border:0; color:var(--acc); padding:0 3px; min-height:auto; font-size:11px; cursor:pointer; font-weight:600;
+  }
+  .copy-btn:hover { text-decoration:underline; }
+  .dot-live { color:var(--ok); font-weight:700; }
+  .dot-off { color:var(--dim); }
+
+  /* 会话新生（阶段 021 · D-014）：状态灯 / 待发徽标 / 全局阈值设置卡片 */
+  .wd-light {
+    display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px;
+    border-radius:5px; flex-shrink:0; color:#fff;
+  }
+  .wd-light-wrap { display:inline-flex; align-items:center; gap:4px; font-size:11px; font-weight:700; }
+  .rot-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(215px, 1fr)); gap:8px; margin:8px 0; }
+  .rot-field { display:flex; flex-direction:column; gap:2px; font-size:12px; color:var(--dim); }
+  .rot-field input[type=number] { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; width:100%; }
+  .rot-field b { color:var(--fg); font-weight:600; }
+
+  /* 换 Agent 重生三级联动弹窗（阶段 042 · I-029） */
+  .rot-pick-grid { display:flex; flex-direction:column; gap:10px; margin-top:6px; }
+  .rot-pick-field { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--dim); }
+  .rot-pick-field b { color:var(--fg); font-weight:600; }
+  .rot-pick-field select { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:8px; font:inherit; width:100%; }
+
+  /* 自定义带图标下拉选择器（用于打开项目菜单 + 角色会话选择） */
+  .cselect { position:relative; width:100%; }
+  .cselect-btn {
+    width:100%; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px;
+    padding:8px 10px; min-height:38px; font:inherit; font-weight:500; text-align:left;
+    display:flex; align-items:center; justify-content:space-between; gap:8px; cursor:pointer;
+  }
+  .cselect-btn:hover { border-color:var(--acc); }
+  .cselect-val { display:inline-flex; align-items:center; gap:8px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cselect-caret { color:var(--dim); font-size:11px; flex-shrink:0; }
+  .cselect-menu {
+    display:none; position:absolute; left:0; right:0; top:calc(100% + 4px); z-index:50;
+    background:#141821; border:1px solid var(--acc); border-radius:8px; padding:4px;
+    max-height:280px; overflow-y:auto; box-shadow:0 12px 30px rgba(0,0,0,0.55);
+  }
+  .cselect.open .cselect-menu { display:block; }
+  .cselect-opt {
+    padding:7px 9px; border-radius:6px; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px;
+    font-size:13px; color:var(--fg);
+  }
+  .cselect-opt:hover { background:#202737; }
+  .cselect-opt.active { background:#182745; color:#fff; }
+  .cselect-opt.sep { border-top:1px solid var(--line); margin-top:4px; padding-top:8px; color:var(--acc); }
+  .cselect-left { display:inline-flex; align-items:center; gap:8px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cselect-sub { color:var(--dim); font-size:11px; flex-shrink:0; }
+</style>
+</head>
+<body>
+<header>
+  <h1 data-i18n="项目配置面板">项目配置面板</h1>
+  <span class="v" data-i18n="v3.9 · S/M 统一总台看门狗 · 独立白名单鉴权 · 全套 Agent 图标">v3.9 · S/M 统一总台看门狗 · 独立白名单鉴权 · 全套 Agent 图标</span>
+  <span class="v" id="hinfo"></span>
+</header>
+<main>
+
+<section id="authBanner" style="display:none;border-color:var(--warn);background:#261d11">
+  <h2 style="color:var(--warn)" data-i18n="🔒 需要先完成门户设备白名单认证">🔒 需要先完成门户设备白名单认证</h2>
+  <div class="sess-note" style="color:var(--fg)" data-i18n="当前设备尚未完成「账号密码 + 一次性 Token」白名单认证。请在顶层门户完成认证后点击下方刷新（认证后永久免密免 Token）。">
+    当前设备尚未完成「账号密码 + 一次性 Token」白名单认证。请在顶层门户完成认证后点击下方刷新（认证后永久免密免 Token）。
+  </div>
+  <div class="row" style="margin-top:10px">
+    <button data-i18n="→ 前往门户认证" onclick="if(window.parent&&window.parent.openSecurityModal){window.parent.openSecurityModal();}else{window.location.href='/';}">→ 前往门户认证</button>
+    <button data-i18n="我已认证，刷新状态" class="ghost" onclick="checkAuthAndReload()">我已认证，刷新状态</button>
+  </div>
+</section>
+
+<!-- 首页门控：初始化 / 打开 -->
+<section id="gate">
+  <h2 data-i18n="选择动作">选择动作</h2>
+  <div class="gate">
+    <div onclick="showWizard()"><b data-i18n="✚ 初始化新项目">✚ 初始化新项目</b><span data-i18n="铺设 ledger / work / repo 骨架并锁定会话（S/M 均自动入总台看门狗表）">铺设 ledger / work / repo 骨架并锁定会话（S/M 均自动入总台看门狗表）</span></div>
+    <div onclick="showOpen()"><b data-i18n="📂 打开已有项目">📂 打开已有项目</b><span data-i18n="从进行中项目列表快速选择或手填目录，改角色绑定、切模式、保存">从进行中项目列表快速选择或手填目录，改角色绑定、切模式、保存</span></div>
+  </div>
+</section>
+
+<!-- 总台看门狗进行中项目与会话清单 -->
+<section id="wdRegistrySection">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+    <h2 style="margin:0" data-i18n="🐕 进行中的项目与会话列表（S / M 统一看门狗总台）">🐕 进行中的项目与会话列表（S / M 统一看门狗总台）</h2>
+    <div style="display:flex;gap:6px">
+      <button class="ghost sm" onclick="toggleRotateSettings()"><span data-i18n="⚙ 全局会话新生阈值设置">⚙ 全局会话新生阈值设置</span> <span id="rotSetCaret">▾</span></button>
+      <button data-i18n="↻ 刷新总表" class="ghost sm" onclick="loadWatchdogRegistry()">↻ 刷新总表</button>
+    </div>
+  </div>
+  <div id="wdRegistryList" class="sess-note">加载中…</div>
+</section>
+
+<!-- 可折叠：全局会话新生阈值设置（宿主机全局 ~/.config/codinghub/rotate-settings.json） -->
+<section id="rotateSettingsSection" style="display:none">
+  <h2 data-i18n="⚙ 全局会话新生阈值设置">⚙ 全局会话新生阈值设置</h2>
+  <div class="sess-note"><span data-i18n="watchdog 体积警示与新生超时统一阈值（宿主机全局配置，落盘 ">watchdog 体积警示与新生超时统一阈值（宿主机全局配置，落盘 </span><span id="rotSetPath">~/.config/codinghub/rotate-settings.json</span><span data-i18n="，对所有项目生效）。">，对所有项目生效）。</span></div>
+  <div id="rotateSettingsForm"></div>
+  <label class="chk"><input type="checkbox" id="rotWarnEnabled" checked> <span data-i18n="启用会话体积警示（warnEnabled：超标且过冷却期才提醒，不强杀）">启用会话体积警示（warnEnabled：超标且过冷却期才提醒，不强杀）</span></label>
+  <div class="row" style="margin-top:8px">
+    <button data-i18n="保存全局设置" class="fit" onclick="saveRotateSettings()">保存全局设置</button>
+    <button data-i18n="恢复默认" class="ghost fit" onclick="resetRotateSettingsUi()">恢复默认</button>
+    <button data-i18n="收起" class="ghost fit" onclick="toggleRotateSettings()">收起</button>
+  </div>
+  <div class="sess-note" id="rotSetMsg"></div>
+</section>
+
+<!-- ===== 打开已有项目 ===== -->
+<div id="openView" style="display:none">
+  <div class="topbar">
+    <button data-i18n="← 返回首页" class="ghost" onclick="goHome()">← 返回首页</button>
+    <span class="v" data-i18n="打开已有项目 · 修改角色映射">打开已有项目 · 修改角色映射</span>
+  </div>
+  <section>
+    <h2 data-i18n="打开：项目目录">打开：项目目录</h2>
+    <div class="row" style="align-items:stretch">
+      <div style="flex:1;min-width:220px" id="openProjDropdownWrap"></div>
+      <button data-i18n="浏览" class="ghost fit" onclick="openBrowseO()">浏览</button>
+      <button data-i18n="打开" class="fit" onclick="loadProject()">打开</button>
+    </div>
+    <div id="odirManualRow" class="row" style="display:none;margin-top:6px">
+      <input type="text" id="odir" placeholder="手动填写项目目录，例如 ~/project/某项目" data-i18n-placeholder="手动填写项目目录，例如 ~/project/某项目" onchange="refreshOpenView()" onkeydown="if(event.key==='Enter')loadProject()">
+    </div>
+    <div id="obrowse" style="display:none"></div>
+  </section>
+  <section id="projView" style="display:none">
+    <h2 data-i18n="项目现状">项目现状 <span class="badge" id="pmode">?</span></h2>
+    <div class="sess-note" id="pfiles"></div>
+    <h2 style="margin-top:14px" data-i18n="成员角色绑定（hc 终端 → 后端自动补齐原生 id / space）">成员角色绑定（hc 终端 → 后端自动补齐原生 id / space）</h2>
+    <div class="sess-note" id="osessInfo">加载中…</div>
+    <div id="pmembers"></div>
+    <label class="chk"><input type="checkbox" id="pFullAccess" onchange="state.projFullAccess=this.checked"> <span data-i18n="watchdog 复活时授予全权限（">watchdog 复活时授予全权限（</span><code>full_access</code><span data-i18n="：--dangerously-*，默认开启）">：--dangerously-*，默认开启）</span></label>
+    <div class="row" style="margin-top:8px">
+      <button data-i18n="刷新会话列表" class="ghost" onclick="loadSessions()">刷新会话列表</button>
+      <button data-i18n="同步模板/脚本/skills" class="ghost" onclick="syncProject()">同步模板/脚本/skills</button>
+      <select id="pswitch" onchange="switchMode(this.value)"><option value="" data-i18n="— 切换模式 —">— 切换模式 —</option><option value="S" data-i18n="→ S（单 agent）">→ S（单 agent）</option><option value="M" data-i18n="→ M（多 agent）">→ M（多 agent）</option></select>
+      <button data-i18n="保存修改" onclick="saveProject()">保存修改</button>
+    </div>
+    <div class="sess-note" data-i18n="模式切换自下一个立项的阶段生效（work/stages 与 repo/ 零搬迁）。保存自动备份 roster 至 ~/.cache/codinghub/backups/。">模式切换自下一个立项的阶段生效（work/stages 与 repo/ 零搬迁）。保存自动备份 roster 至 ~/.cache/codinghub/backups/。</div>
+    <pre id="presult" style="display:none"></pre>
+  </section>
+</div>
+
+<!-- ===== 初始化向导 ===== -->
+<div id="wizard" style="display:none">
+  <div class="topbar">
+    <button data-i18n="← 返回首页" class="ghost" onclick="goHome()">← 返回首页</button>
+    <span class="v" data-i18n="初始化新项目">初始化新项目</span>
+  </div>
+  <section>
+    <h2 data-i18n="① 目标目录">① 目标目录</h2>
+    <div class="row"><input type="text" id="dir" placeholder="~/project/新项目" data-i18n-placeholder="~/project/新项目" onchange="refreshWizardSess()"><button data-i18n="浏览" class="ghost fit" onclick="openBrowse()">浏览</button></div>
+    <div id="browse" style="display:none"></div>
+    <div class="sess-note"><span data-i18n="白名单内才可铺设；自动建好纯净业务仓目录 ">白名单内才可铺设；自动建好纯净业务仓目录 </span><code>repo/</code><span data-i18n="；目标已有 ledger/ 会转入「打开」模式。">；目标已有 ledger/ 会转入「打开」模式。</span></div>
+  </section>
+  <section>
+    <h2 data-i18n="② 模式">② 模式</h2>
+    <div class="modes">
+      <div class="mode on" id="mS" onclick="setMode('S')"><b data-i18n="S · 单 agent">S · 单 agent</b><span data-i18n="AGENTS.md + ledger + work + repo + 纪律 skill（自动接入总台轻看门狗）">AGENTS.md + ledger + work + repo + 纪律 skill（自动接入总台轻看门狗）</span></div>
+      <div class="mode" id="mM" onclick="setMode('M')"><b data-i18n="M · 多 agent">M · 多 agent</b><span data-i18n="另加根 scripts · 三角色 skills · 共享面与完整多角色看门狗">另加根 scripts · 三角色 skills · 共享面与完整多角色看门狗</span></div>
+    </div>
+    <label class="chk" style="margin-top:10px"><input type="checkbox" id="wFullAccess" checked onchange="state.fullAccess=this.checked"> <span data-i18n="watchdog 复活时授予全权限（">watchdog 复活时授予全权限（</span><code>full_access</code><span data-i18n="：--dangerously-*，默认开启）">：--dangerously-*，默认开启）</span></label>
+  </section>
+  <section>
+    <h2 data-i18n="③ 会话锁定（hc 终端 → roster 映射）">③ 会话锁定（hc 终端 → roster 映射）</h2>
+    <div class="sess-note" id="sessInfo">加载中…</div>
+    <div id="slots"></div>
+    <button data-i18n="刷新会话列表" class="ghost" onclick="loadSessions()">刷新会话列表</button>
+  </section>
+  <section>
+    <h2 data-i18n="④ 预览">④ 预览</h2>
+    <div class="row"><button onclick="doPreview()" data-i18n="生成铺设计划（干跑）">生成铺设计划（干跑）</button></div>
+    <pre id="plan" style="display:none"></pre>
+  </section>
+  <section>
+    <h2 data-i18n="⑤ 执行">⑤ 执行</h2>
+    <div class="row"><button id="applyBtn" onclick="doApply()" disabled data-i18n="执行铺设">执行铺设</button></div>
+    <pre id="result" style="display:none"></pre>
+  </section>
+</div>
+
+<section><h2 data-i18n="日志">日志</h2><div id="log"></div></section>
+</main>
+
+<!-- 换 Agent 重生三级联动弹窗（阶段 042 · I-029）：Agent → 模型 → 思考等级；纯只读消费 GET api/rotate/capabilities，严禁刷新鉴权/拉上游模型 -->
+<div id="rotPickModalBg" style="display:none;position:fixed;inset:0;background:rgba(8,10,14,.78);z-index:90;align-items:center;justify-content:center;padding:16px">
+  <div style="background:var(--panel);border:1px solid var(--line);border-radius:10px;max-width:560px;width:100%;max-height:88vh;overflow-y:auto;padding:16px 18px">
+    <h2 style="margin:0 0 4px" data-i18n="🔄 换 Agent 重生…">🔄 换 Agent 重生…</h2>
+    <div class="sess-note" id="rotPickTarget"></div>
+    <div class="sess-note" id="rotPickMsg"></div>
+    <div id="rotPickForm"></div>
+    <div class="row" style="margin-top:10px">
+      <button id="rotPickGo" onclick="confirmRotatePicker()">确认并开始新生（按目标 Agent 当前生效默认拉起）</button>
+      <button data-i18n="取消" class="ghost fit" onclick="closeRotatePicker()">取消</button>
+    </div>
+  </div>
+</div>
+<script src="/_init/i18n.js"></script>
+<script src="agent-icons.js"></script>
+<script>
+const $ = (s) => document.querySelector(s);
+const iconHtml = (engine, size = 16) => (typeof window.agentIconSvg === 'function' ? window.agentIconSvg(engine, size) : '');
+
+const state = {
+  homeDir: '',
+  mode: 'S',
+  fullAccess: true,
+  sessions: [],
+  hcErr: '',
+  verifier: false,
+  wBindings: {},
+  verified: false,
+  proj: null,
+  projMode: null,
+  projFullAccess: true,
+  members: [],
+  wdProjects: [],
+  openManualMode: false,
+  rotateBusy: new Set(), // 触发中的 `<dir>::<role>`（防双击重复触发；请求返回后销账）
+  rotSettingsOpen: false, // 全局阈值设置卡展开态
+};
+
+/* ---------- 会话新生（阶段 021 · D-014）---------- */
+
+// 全局阈值表单的数值键（契约 9 项中除 warnEnabled 外的 8 项；空输入框不得提交）
+const ROT_NUMERIC_FIELDS = [
+  { key: 'agyDbMb', label: 'agy .db 警示阈值 (MB)' },
+  { key: 'agyJsonlMb', label: 'agy jsonl 警示阈值 (MB)' },
+  { key: 'jsonlMb', label: 'claude/codex/pi jsonl 阈值 (MB)' },
+  { key: 'zcodeRssMb', label: 'zcode RSS 阈值 (MB)' },
+  { key: 'warnCooldownMin', label: '警示冷却间隔 (分钟)' },
+  { key: 'prepareTimeoutMin', label: '交接写作限时 (分钟)' },
+  { key: 'maxPrepareRetries', label: 'preparing 重试上限 (次)' },
+  { key: 'switchDeadlockMin', label: '切换死锁判定 (分钟)' },
+];
+
+// 会话新生状态灯：与 agent-panel LifecycleStatusLight 同款（圆角小方块 + 白色循环双箭头 SVG；
+// rotating 蓝底 #2563eb「新生中」 / rotating_blocked 红底 #dc2626「新生阻塞」）
+function lifecycleLightHtml(lifecycle) {
+  if (lifecycle !== 'rotating' && lifecycle !== 'rotating_blocked') return '';
+  const blocked = lifecycle === 'rotating_blocked';
+  const title = blocked
+    ? t('会话新生阻塞（rotating_blocked）：自动重试已暂停，等待 human/leader 介入（强制重生 / 取消新生 / 重启会话）')
+    : t('会话新生进行中（rotating）：交接写作与原壳切换全程，完成后自动解标');
+  return `<span class="wd-light-wrap" title="${esc(title)}">` +
+    `<span class="wd-light" style="background:${blocked ? '#dc2626' : '#2563eb'}">` +
+      `<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+        `<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/>` +
+        `<path d="M21 3v5h-5"/>` +
+        `<path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/>` +
+        `<path d="M8 16H3v5"/>` +
+      `</svg>` +
+    `</span>` +
+    `<span style="color:${blocked ? 'var(--err)' : 'var(--acc)'}">${blocked ? t('新生阻塞') : t('新生中')}</span>` +
+  `</span>`;
+}
+
+// 成员行操作按钮（正常态：按原 Agent 重生 / 换 Agent 重生… / 强制重生…；rotating·rotating_blocked：强制重生… / 取消新生）。
+// 「强制重生…」复用换 Agent 三级联动弹窗（I-079 force 模式：默认预选当前引擎，可改选目标 Agent → 模型 → 思考），
+// 按钮栏零膨胀；「取消新生」仍在 triggerRotate 里带 confirm 防误触。
+function rotateActionButtonsHtml(dir, m) {
+  if (!m.hcTerm || m.hcTerm === '—') return '';
+  const busy = state.rotateBusy.has(`${dir}::${m.role}`) ? 'disabled' : '';
+  const btn = (mode, cls, label) =>
+    `<button class="${cls} sm" ${busy} title="${esc(t(label))}（${m.role}）" onclick="triggerRotate('${escJs(dir)}','${escJs(m.role)}','${mode}')">${t(label)}</button>`;
+  const pickBtn =
+    `<button class="ghost sm" ${busy} title="${esc(t('换 Agent 重生…（{role}，选目标 Agent → 模型 → 思考等级）', { role: m.role }))}" onclick="openRotatePicker('${escJs(dir)}','${escJs(m.role)}')">${t('换 Agent 重生…')}</button>`;
+  const forceBtn =
+    `<button class="danger sm" ${busy} title="${esc(t('强制重生…（{role}，默认当前 Agent 立即硬切，可改选目标 Agent → 模型 → 思考）', { role: m.role }))}" onclick="openRotatePicker('${escJs(dir)}','${escJs(m.role)}',{force:true,currentEngine:'${escJs(m.engine)}'})">强制重生…</button>`;
+  if (m.lifecycle === 'rotating' || m.lifecycle === 'rotating_blocked') {
+    return forceBtn + btn('cancel', 'ghost', '取消新生');
+  }
+  return btn('auto', 'ghost', '按原 Agent 重生') + pickBtn + forceBtn;
+}
+
+async function triggerRotate(dir, role, mode, target = null, opts = {}) {
+  const key = `${dir}::${role}`;
+  if (state.rotateBusy.has(key)) return;
+  if (mode === 'auto' && !opts.confirmed && !confirm(t('确认对 {role} 执行「按原 Agent 重生」？\n将给该席位挂 rotating 并通知其择机写交接，期间来信自动入信箱，可用「取消新生」撤回。', { role }))) return;
+  if (mode === 'force' && !confirm(t('确认对 {role} 执行「强制重生」？\n将立即中断当前任务（hc interrupt），仅给一次限时交接写作机会，超时由脚本硬切新会话。', { role }))) return;
+  if (mode === 'cancel' && !confirm(t('确认取消 {role} 的新生？\n将清除新生标签、删除锁与草稿，并把 .inbox 信件按 FIFO 回投原会话。', { role }))) return;
+  state.rotateBusy.add(key);
+  renderWdProjects();
+  // 阶段 056 · I-090：通知顶层门户（portal.html）0 秒上/解锁；hcTerm 从总台注册表快照中查得（target 仅含引擎/模型/思考档）
+  const postParentRotateMsg = (type) => {
+    try {
+      const proj = state.wdProjects.find((p) => normDir(p.dir) === normDir(dir));
+      const m = Array.isArray(proj?.members) ? proj.members.find((x) => x.role === role) : null;
+      const hcTerm = m?.hcTerm && m.hcTerm !== '—' ? m.hcTerm : null;
+      window.parent?.postMessage({ type, hcTerm, role, dir, mode }, window.location.origin);
+    } catch { /* 顶层通知失败绝不阻塞重生本身 */ }
+  };
+  if (mode === 'auto' || mode === 'force') postParentRotateMsg('codinghub:rotate-started');
+  else if (mode === 'cancel') postParentRotateMsg('codinghub:rotate-refresh');
+  try {
+    const r = await fetch('api/rotate/trigger', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, role, mode, ...(target && typeof target === 'object' ? target : {}) }),
+    });
+    const j = await r.json();
+    if (r.status === 200 && j.ok) {
+      if (j.started) log(t('强制重生已启动：{role}（pid={pid}{extra}）', { role, pid: j.pid, extra: j.skipWait ? t('，跳过写作等待立即硬切') : '' }));
+      else if (mode === 'auto') log(t('按原 Agent 重生已启动：{role}{extra}', { role, extra: j.shoutSent === false ? t('（写作喊话投递失败，watchdog 会跟进重发）') : t('（已挂 rotating 并发送写作喊话）') }));
+      else log(t('新生已取消：{role}', { role }));
+      if (j.output) log(t('rotate：{out}', { out: String(j.output).slice(0, 200) }));
+    } else {
+      const detail = j.error || `exit ${j.exitCode ?? '?'}：${String(j.output || '').slice(0, 160)}`;
+      log(t('会话新生 {mode} 失败（{role}）：{detail}', { mode, role, detail }), 1);
+      if (mode === 'auto' || mode === 'force') postParentRotateMsg('codinghub:rotate-refresh'); // 失败：立即解除乐观锁并刷新
+    }
+  } catch (e) {
+    log(t('会话新生 {mode} 请求异常：{msg}', { mode, role, msg: e.message }), 1);
+    if (mode === 'auto' || mode === 'force') postParentRotateMsg('codinghub:rotate-refresh'); // 异常：立即解除乐观锁并刷新
+  } finally {
+    state.rotateBusy.delete(key);
+    loadWatchdogRegistry();
+  }
+}
+
+/* ---------- 换 Agent 重生三级联动弹窗（阶段 042 · I-029；纯只读消费 GET api/rotate/capabilities，零鉴权/拉模按钮） ---------- */
+
+const ROT_PICKER = { dir: null, role: null, agents: [], agent: '', model: '', modelFollow: false, effort: '', force: false, currentEngine: '', skipWait: true };
+
+/** 弹窗提示行（textContent 拼 span，避免 innerHTML 拼接） */
+function setRotPickNote(el, text, isErr) {
+  el.textContent = '';
+  const span = document.createElement('span');
+  if (isErr) span.className = 'err';
+  span.textContent = text;
+  el.appendChild(span);
+}
+
+/** 下拉构造器：options = [{ value, label, selected }]，统一走 DOM API 与 onchange 回调 */
+function rotPickSelect(options, onchange, disabled = false) {
+  const sel = document.createElement('select');
+  if (disabled) sel.disabled = true;
+  for (const o of options) {
+    const opt = document.createElement('option');
+    opt.value = o.value;
+    opt.textContent = o.label;
+    if (o.selected) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  if (onchange && !disabled) sel.onchange = () => onchange(sel.value);
+  return sel;
+}
+
+function rotPickField(titleText, control) {
+  const label = document.createElement('label');
+  label.className = 'rot-pick-field';
+  const b = document.createElement('b');
+  b.textContent = titleText;
+  label.appendChild(b);
+  label.appendChild(control);
+  return label;
+}
+
+async function openRotatePicker(dir, role, opts = {}) {
+  ROT_PICKER.dir = dir;
+  ROT_PICKER.role = role;
+  ROT_PICKER.agents = [];
+  ROT_PICKER.agent = '';
+  ROT_PICKER.model = '';
+  ROT_PICKER.modelFollow = false;
+  ROT_PICKER.effort = '';
+  // I-079 强制重生模式：默认预选当前引擎（renderRotatePickerForm），勾选框默认跳过写作等待立即硬切
+  ROT_PICKER.force = opts?.force === true;
+  ROT_PICKER.currentEngine = String(opts?.currentEngine || '');
+  ROT_PICKER.skipWait = true;
+  const tgt = $('#rotPickTarget');
+  tgt.textContent = t('目标：{dir} · 角色 {role}（保留当前终端壳；跨 Agent 重生将清理旧隔离标签并按目标 Agent 当前生效默认配置拉起）', { dir, role });
+  $('#rotPickMsg').textContent = '';
+  setRotPickNote($('#rotPickForm'), t('读取 Agent 能力清单中…'), false);
+  $('#rotPickForm').firstChild.className = 'sess-note';
+  $('#rotPickGo').disabled = true;
+  $('#rotPickModalBg').style.display = 'flex';
+  try {
+    const r = await fetch('api/rotate/capabilities');
+    const j = await r.json();
+    if (r.status === 200 && j.ok && Array.isArray(j.agents)) {
+      ROT_PICKER.agents = j.agents.filter((a) => a && a.agent && a.installed !== false);
+    } else {
+      setRotPickNote($('#rotPickMsg'), j.error || t('读取失败（HTTP {code}）', { code: r.status }), true);
+    }
+  } catch (e) {
+    setRotPickNote($('#rotPickMsg'), t('读取异常：{msg}', { msg: e.message }), true);
+  }
+  renderRotatePickerForm();
+}
+
+function closeRotatePicker() {
+  $('#rotPickModalBg').style.display = 'none';
+}
+
+function onRotPickAgent(v) { ROT_PICKER.agent = v; ROT_PICKER.model = ''; ROT_PICKER.modelFollow = false; ROT_PICKER.effort = ''; renderRotatePickerForm(); }
+function onRotPickModel(v) { ROT_PICKER.model = v; ROT_PICKER.modelFollow = v === ''; ROT_PICKER.effort = ''; renderRotatePickerForm(); }
+function onRotPickEffort(v) { ROT_PICKER.effort = v; }
+
+function rotPickSelectedAgent() {
+  return ROT_PICKER.agents.find((a) => a.agent === ROT_PICKER.agent) || null;
+}
+
+// 级联 2 生效模型：显式所选模型 → 该 Agent 默认模型 → 首项（「跟随该 Agent 默认」即按默认配置拉起）
+function rotPickEffectiveModel(agent) {
+  const models = Array.isArray(agent?.models) ? agent.models : [];
+  if (!ROT_PICKER.modelFollow && ROT_PICKER.model) return models.find((mm) => mm?.id === ROT_PICKER.model) || null;
+  return models.find((mm) => mm?.id === agent.defaultModel) || models[0] || null;
+}
+
+function renderRotatePickerForm() {
+  const form = $('#rotPickForm');
+  const go = $('#rotPickGo');
+  if (!form) return;
+  form.textContent = '';
+  const agents = ROT_PICKER.agents;
+  if (agents.length === 0) {
+    const note = document.createElement('div');
+    note.className = 'sess-note';
+    note.textContent = t('暂无可用 Agent：本机未检测到「已安装且已启用默认鉴权 / API」的 Agent。请先在 Agent 面板完成对应 CLI 安装并激活默认档案，再回来重试。');
+    form.appendChild(note);
+    go.disabled = true;
+    return;
+  }
+  if (!rotPickSelectedAgent()) {
+    // I-079 强制重生：默认预选成员当前引擎（100% 兼容不换 Agent）；清单缺该引擎时回落首项
+    const cur = (ROT_PICKER.force && ROT_PICKER.currentEngine)
+      ? agents.find((a) => a.engine === ROT_PICKER.currentEngine || a.agent === ROT_PICKER.currentEngine)
+      : null;
+    ROT_PICKER.agent = cur ? cur.agent : agents[0].agent;
+  }
+  const agent = rotPickSelectedAgent();
+  // 级联 1（Agent）：仅展示已安装且已启用默认鉴权/API 的 Agent，附当前生效档案名
+  const agentSel = rotPickSelect(agents.map((a) => ({
+    value: a.agent,
+    label: t('{agent}（当前档案：{profile}）', { agent: a.label || a.agent, profile: a.profileName || t('未命名档案') }),
+    selected: a.agent === ROT_PICKER.agent,
+  })), onRotPickAgent);
+  // 级联 2（模型）：随所选 Agent 联动；展示选中 = 用户显式所选（含「跟随该 Agent 默认」）→ 否则默认 defaultModel（或首项）
+  const models = Array.isArray(agent.models) ? agent.models : [];
+  const selModel = ROT_PICKER.model || agent.defaultModel || (models[0] ? models[0].id : '');
+  const followSelected = ROT_PICKER.modelFollow || !selModel;
+  const modelSel = rotPickSelect(
+    [
+      { value: '', label: agent.defaultModel ? t('跟随该 Agent 默认（{model}）', { model: agent.defaultModel }) : t('跟随该 Agent 默认'), selected: followSelected },
+      ...models.map((mm) => ({ value: mm.id, label: mm.label || mm.id, selected: !followSelected && mm.id === selModel })),
+    ],
+    onRotPickModel,
+  );
+  // 级联 3（思考等级）：随所选模型联动；supportsEffortCli=false 或空 efforts 时禁用并给固定文案
+  let effortCtl;
+  if (!agent.supportsEffortCli) {
+    effortCtl = rotPickSelect([{ value: '', label: t('跟随配置默认（该 CLI 无思考参数）'), selected: true }], null, true);
+    ROT_PICKER.effort = '';
+  } else {
+    const model = rotPickEffectiveModel(agent);
+    if (!model || !Array.isArray(model.efforts) || model.efforts.length === 0) {
+      effortCtl = rotPickSelect([{ value: '', label: t('该模型无可用思考档位'), selected: true }], null, true);
+      ROT_PICKER.effort = '';
+    } else {
+      if (!ROT_PICKER.effort) ROT_PICKER.effort = model.defaultEffort || agent.defaultEffort || '';
+      effortCtl = rotPickSelect(
+        [
+          { value: '', label: t('跟随该 Agent 默认'), selected: !ROT_PICKER.effort },
+          ...model.efforts.map((ef) => ({ value: ef, label: ef, selected: ef === ROT_PICKER.effort })),
+        ],
+        onRotPickEffort,
+      );
+    }
+  }
+  const grid = document.createElement('div');
+  grid.className = 'rot-pick-grid';
+  grid.appendChild(rotPickField(t('① Agent'), agentSel));
+  grid.appendChild(rotPickField(t('② 模型'), modelSel));
+  grid.appendChild(rotPickField(t('③ 思考等级'), effortCtl));
+  form.appendChild(grid);
+  // I-079 强制重生：醒目红色提示 + 「跳过写作等待立即硬切」勾选框（默认开启）；提交带 mode:'force' 与 skipWait
+  if (ROT_PICKER.force) {
+    const warn = document.createElement('div');
+    warn.style.cssText = 'color:var(--err);border:1px solid #5c2a2a;background:#2b1512;border-radius:6px;padding:6px 10px;margin:8px 0';
+    warn.textContent = t('🚨 强制重生：将立即中断当前任务（hc interrupt）并硬切新会话；默认按当前 Agent 拉起（100% 兼容），如需换目标在上方改选。');
+    form.appendChild(warn);
+    const skipLabel = document.createElement('label');
+    skipLabel.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer';
+    const skipCb = document.createElement('input');
+    skipCb.type = 'checkbox';
+    skipCb.checked = ROT_PICKER.skipWait !== false;
+    skipCb.onchange = () => { ROT_PICKER.skipWait = skipCb.checked; };
+    skipLabel.appendChild(skipCb);
+    skipLabel.appendChild(document.createTextNode(t('跳过写作等待立即硬切（原会话故障/卡死时勾选，默认开启）')));
+    form.appendChild(skipLabel);
+    go.textContent = t('确认并立即硬切（强制重生）');
+  } else {
+    go.textContent = t('确认并开始新生（按目标 Agent 当前生效默认拉起）');
+  }
+  go.disabled = false;
+}
+
+async function confirmRotatePicker() {
+  const { dir, role } = ROT_PICKER;
+  const agent = rotPickSelectedAgent();
+  if (!dir || !role || !agent) return;
+  if (ROT_PICKER.force) {
+    // I-079 强制重生：弹窗确认即显式确认（opts.confirmed 免二次 confirm）；skipWait 透传
+    // server.mjs → 固定注入 ROTATE_FORCE_WAIT_MS='1000'（1s 写作限时）实现立即硬切。
+    const payload = { targetEngine: agent.engine || agent.agent, skipWait: ROT_PICKER.skipWait !== false };
+    if (!ROT_PICKER.modelFollow && ROT_PICKER.model) payload.targetModel = ROT_PICKER.model;
+    if (ROT_PICKER.effort) payload.targetEffort = ROT_PICKER.effort;
+    closeRotatePicker();
+    await triggerRotate(dir, role, 'force', payload, { confirmed: true });
+    return;
+  }
+  const payload = { dir, role, mode: 'auto' };
+  if (agent.engine || agent.agent) payload.targetEngine = agent.engine || agent.agent;
+  if (!ROT_PICKER.modelFollow && ROT_PICKER.model) payload.targetModel = ROT_PICKER.model;
+  if (ROT_PICKER.effort) payload.targetEffort = ROT_PICKER.effort;
+  closeRotatePicker();
+  await triggerRotate(dir, role, 'auto', { targetEngine: payload.targetEngine, targetModel: payload.targetModel, targetEffort: payload.targetEffort }, { confirmed: true });
+}
+
+/* ---------- 全局会话新生阈值设置（可折叠卡片） ---------- */
+
+function toggleRotateSettings() {
+  state.rotSettingsOpen = !state.rotSettingsOpen;
+  $('#rotateSettingsSection').style.display = state.rotSettingsOpen ? 'block' : 'none';
+  $('#rotSetCaret').textContent = state.rotSettingsOpen ? '▴' : '▾';
+  if (state.rotSettingsOpen) loadRotateSettings();
+}
+
+function rotSetMsg(text, isErr) {
+  const el = $('#rotSetMsg');
+  if (!el) return;
+  el.textContent = '';
+  const span = document.createElement('span');
+  span.className = isErr ? 'err' : 'ok';
+  span.textContent = text; // textContent 免注入（原 esc 仅为 innerHTML 转义，现不再需要）
+  el.appendChild(span);
+}
+
+async function loadRotateSettings() {
+  try {
+    const r = await fetch('api/rotate/settings');
+    const j = await r.json();
+    if (!r.ok || !j.ok) { rotSetMsg(t('读取失败：{err}', { err: j.error || r.status }), 1); return; }
+    $('#rotSetPath').textContent = j.path || '~/.config/codinghub/rotate-settings.json';
+    $('#rotWarnEnabled').checked = j.settings.warnEnabled === true;
+    // 阶段 069 · S1：改用 DOM API 构建阈值表单（零 innerHTML；数值经 .value 赋值天然免注入）
+    const rotForm = $('#rotateSettingsForm');
+    rotForm.textContent = '';
+    const grid = document.createElement('div');
+    grid.className = 'rot-grid';
+    for (const f of ROT_NUMERIC_FIELDS) {
+      const fieldLabel = document.createElement('label');
+      fieldLabel.className = 'rot-field';
+      const fieldTitle = document.createElement('b');
+      fieldTitle.textContent = t(f.label);
+      const fieldInput = document.createElement('input');
+      fieldInput.type = 'number';
+      fieldInput.step = 'any';
+      fieldInput.id = `rot_${f.key}`;
+      fieldInput.value = j.settings[f.key] ?? '';
+      fieldLabel.appendChild(fieldTitle);
+      fieldLabel.appendChild(fieldInput);
+      grid.appendChild(fieldLabel);
+    }
+    rotForm.appendChild(grid);
+  } catch (e) {
+    rotSetMsg(t('读取异常：{msg}', { msg: e.message }), 1);
+  }
+}
+
+// 前端先校验再发：空数字输入框绝不当 null / '' 提交（后端 writeRotateSettings 会拒绝非 number）
+function collectRotateSettingsPayload() {
+  const payload = { warnEnabled: $('#rotWarnEnabled').checked };
+  for (const f of ROT_NUMERIC_FIELDS) {
+    const el = $(`#rot_${f.key}`);
+    const raw = String(el?.value ?? '').trim();
+    if (!raw) throw new Error(t('「{label}」不能为空（留空请先恢复默认或填入数值）', { label: f.label }));
+    const n = Number(raw);
+    if (!Number.isFinite(n)) throw new Error(t('「{label}」不是有效数字：{raw}', { label: f.label, raw }));
+    payload[f.key] = n;
+  }
+  return payload;
+}
+
+async function saveRotateSettings() {
+  let payload;
+  try { payload = collectRotateSettingsPayload(); } catch (e) { rotSetMsg(e.message, 1); return; }
+  try {
+    const r = await fetch('api/rotate/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ settings: payload }),
+    });
+    const j = await r.json();
+    if (r.status === 200 && j.ok) {
+      rotSetMsg(t('✓ 已保存（越界数值已按上下限钳制）：{settings}', { settings: JSON.stringify(j.settings) }));
+      log(t('全局会话新生阈值已保存'));
+    } else {
+      rotSetMsg(t('保存失败：{err}', { err: j.error || r.status }), 1);
+      log(t('全局会话新生阈值保存失败：{err}', { err: j.error || '' }), 1);
+    }
+  } catch (e) {
+    rotSetMsg(t('保存异常：{msg}', { msg: e.message }), 1);
+  }
+}
+
+async function resetRotateSettingsUi() {
+  if (!confirm(t('确认恢复全局会话新生阈值为默认值？（宿主机全局生效）'))) return;
+  try {
+    const r = await fetch('api/rotate/settings/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json();
+    if (r.status === 200 && j.ok) {
+      rotSetMsg(t('✓ 已恢复默认阈值'));
+      log(t('全局会话新生阈值已恢复默认'));
+      loadRotateSettings();
+    } else {
+      rotSetMsg(t('恢复失败：{err}', { err: j.error || r.status }), 1);
+    }
+  } catch (e) {
+    rotSetMsg(t('恢复异常：{msg}', { msg: e.message }), 1);
+  }
+}
+
+const ROLE_DEFS = {
+  agent: 'agent · S 模式唯一执行者',
+  leader: 'leader · 台账单写 / contract设计 / 终验',
+  supervisor: 'supervisor · 依表调度 / 亲测 / submission',
+  verifier: 'verifier · 可选（human 启用才上岗）',
+};
+
+const expandHome = (p) => {
+  const s = String(p || '').trim();
+  if (!state.homeDir) return s;
+  if (s === '~') return state.homeDir;
+  if (s.startsWith('~/')) return state.homeDir + s.slice(1);
+  return s;
+};
+const normDir = (p) => expandHome(p).replace(/\/+$/, '');
+const sessIn = (dirVal) => {
+  const d = normDir(dirVal);
+  if (!d) return [];
+  return state.sessions.filter((s) => normDir(s.cwd) === d);
+};
+const filteredSessions = () => sessIn($('#dir')?.value || '');
+const filteredO = () => sessIn($('#odir')?.value || '');
+const log = (m, err) => { const d = document.createElement('div'); if (err) d.className = 'errline'; d.textContent = `${new Date().toTimeString().slice(0, 8)} ${m}`; $('#log').prepend(d); };
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+const escJs = (s) => String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+
+/** 安全写入 <span class="err"> 错误提示（textContent 赋值，零 innerHTML；阶段 069 · S1）。 */
+function setErrSpan(el, text) {
+  el.textContent = '';
+  const span = document.createElement('span');
+  span.className = 'err';
+  span.textContent = text;
+  el.appendChild(span);
+}
+
+/** 受信内部模板安全插入（createContextualFragment，零 innerHTML 赋值；阶段 069 · S1 统一路径）。 */
+function appendHtml(el, html) {
+  el.textContent = '';
+  el.appendChild(document.createRange().createContextualFragment(html));
+}
+
+function copyText(txt, label = 'ID') {
+  if (!txt) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => log(t('已复制 {label}：{txt}', { label, txt }))).catch(() => {});
+  } else {
+    const ta = document.createElement('textarea');
+    ta.value = txt;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    log(t('已复制 {label}：{txt}', { label, txt }));
+  }
+}
+
+/* ---------- 通用下拉开关关闭 ---------- */
+function closeAllDropdowns(exceptId = null) {
+  document.querySelectorAll('.cselect.open').forEach((el) => {
+    if (exceptId && el.id === exceptId) return;
+    el.classList.remove('open');
+  });
+}
+function toggleDropdown(id, ev) {
+  if (ev) ev.stopPropagation();
+  const el = document.getElementById(id);
+  if (!el) return;
+  const wasOpen = el.classList.contains('open');
+  closeAllDropdowns(id);
+  el.classList.toggle('open', !wasOpen);
+}
+document.addEventListener('click', () => closeAllDropdowns());
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAllDropdowns(); });
+
+const goHome = () => { $('#wizard').style.display = 'none'; $('#openView').style.display = 'none'; $('#gate').style.display = 'block'; };
+const showWizard = () => { $('#gate').style.display = 'none'; $('#openView').style.display = 'none'; $('#wizard').style.display = 'block'; refreshWizardSess(); log(t('进入：初始化新项目')); };
+const showOpen = () => {
+  $('#gate').style.display = 'none';
+  $('#wizard').style.display = 'none';
+  $('#openView').style.display = 'block';
+  renderOpenProjectDropdown();
+  loadSessions();
+  loadWatchdogRegistry();
+  log(t('进入：打开已有项目'));
+};
+
+/* ---------- 「打开已有项目」下拉菜单（列出进行中项目 + 空白手填项） ---------- */
+function renderOpenProjectDropdown() {
+  const wrap = $('#openProjDropdownWrap');
+  if (!wrap) return;
+  const curDir = ($('#odir')?.value || '').trim();
+  const matchedProj = state.wdProjects.find((p) => normDir(p.dir) === normDir(curDir));
+
+  // 阶段 069 · S1：改用 DOM API 组装下拉（零 innerHTML；唯一例外是 agent-icons.js 的受信静态 SVG 经 insertAdjacentHTML 注入）
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'cselect-btn';
+  btn.addEventListener('click', (ev) => toggleDropdown('ddOpenProj', ev));
+  const val = document.createElement('span');
+  val.className = 'cselect-val';
+  const mkSpan = (cls, cssColor, text) => {
+    const s = document.createElement('span');
+    if (cls) s.className = cls;
+    if (cssColor) s.style.color = cssColor;
+    s.textContent = text;
+    return s;
+  };
+  if (state.openManualMode) {
+    val.appendChild(curDir ? mkSpan('', '', t('✏️ 手动填写：{dir}', { dir: curDir })) : mkSpan('', 'var(--acc)', t('✏️ 手动填写项目目录（空白项）')));
+  } else if (matchedProj) {
+    val.appendChild(mkSpan(`badge ${matchedProj.mode === 'M' ? 'm' : 's'}`, '', matchedProj.mode || '?'));
+    val.appendChild(mkSpan('', '', matchedProj.dir));
+  } else if (curDir) {
+    val.appendChild(mkSpan('', '', `📁 ${curDir}`));
+  } else {
+    val.appendChild(mkSpan('', 'var(--dim)', t('— 点击选择进行中的项目，或手填目录 —')));
+  }
+  const caret = document.createElement('span');
+  caret.className = 'cselect-caret';
+  caret.textContent = '▼';
+  btn.appendChild(val);
+  btn.appendChild(caret);
+
+  const menu = document.createElement('div');
+  menu.className = 'cselect-menu';
+  menu.addEventListener('click', (ev) => ev.stopPropagation());
+  for (const p of state.wdProjects) {
+    const active = !state.openManualMode && normDir(p.dir) === normDir(curDir);
+    const opt = document.createElement('div');
+    opt.className = `cselect-opt ${active ? 'active' : ''}`;
+    opt.addEventListener('click', () => selectOpenProject(p.dir));
+    const left = document.createElement('span');
+    left.className = 'cselect-left';
+    left.appendChild(mkSpan(`badge ${p.mode === 'M' ? 'm' : 's'}`, '', p.mode || '?'));
+    const dirSpan = mkSpan('', '', p.dir);
+    dirSpan.title = p.dir;
+    left.appendChild(dirSpan);
+    const sub = document.createElement('span');
+    sub.className = 'cselect-sub';
+    sub.style.display = 'inline-flex';
+    sub.style.alignItems = 'center';
+    sub.style.gap = '3px';
+    // 受信静态 SVG（agent-icons.js）：经 DOMParser 逐个注入（零 innerHTML，解析结果非单根 svg 则跳过）
+    for (const m of (p.members || []).slice(0, 4)) {
+      const svg = iconHtml(m.engine, 14);
+      if (!svg) continue;
+      try {
+        const svgDoc = new DOMParser().parseFromString(svg, 'image/svg+xml');
+        if (svgDoc.documentElement && String(svgDoc.documentElement.tagName).toLowerCase() === 'svg') {
+          sub.appendChild(document.importNode(svgDoc.documentElement, true));
+        }
+      } catch { /* 单个图标解析失败不阻塞列表 */ }
+    }
+    if (!sub.childNodes.length) sub.textContent = t('无会话');
+    opt.appendChild(left);
+    opt.appendChild(sub);
+    menu.appendChild(opt);
+  }
+  if (state.wdProjects.length === 0) {
+    const note = document.createElement('div');
+    note.style.cssText = 'padding:7px 9px;color:var(--dim);font-size:12px';
+    note.textContent = t('（当前总台无进行中项目）');
+    menu.appendChild(note);
+  }
+  const manual = document.createElement('div');
+  manual.className = `cselect-opt sep ${state.openManualMode ? 'active' : ''}`;
+  manual.addEventListener('click', () => selectOpenManual());
+  const manualLeft = document.createElement('span');
+  manualLeft.className = 'cselect-left';
+  manualLeft.textContent = t('✏️ 空白项：手动填写项目目录…');
+  const manualSub = document.createElement('span');
+  manualSub.className = 'cselect-sub';
+  manualSub.textContent = t('自定义路径');
+  manual.appendChild(manualLeft);
+  manual.appendChild(manualSub);
+  menu.appendChild(manual);
+
+  const dd = document.createElement('div');
+  dd.className = 'cselect';
+  dd.id = 'ddOpenProj';
+  dd.appendChild(btn);
+  dd.appendChild(menu);
+  wrap.textContent = '';
+  wrap.appendChild(dd);
+
+  $('#odirManualRow').style.display = state.openManualMode ? 'flex' : 'none';
+}
+
+function selectOpenProject(dir) {
+  state.openManualMode = false;
+  $('#odir').value = dir;
+  closeAllDropdowns();
+  renderOpenProjectDropdown();
+  loadProject();
+}
+
+function selectOpenManual() {
+  state.openManualMode = true;
+  $('#odir').value = '';
+  closeAllDropdowns();
+  renderOpenProjectDropdown();
+  setTimeout(() => $('#odir')?.focus(), 20);
+}
+
+/* ---------- 浏览导航（共用渲染） ---------- */
+const navRow = (j, tgt) => `<div style="color:var(--acc);padding:2px 0 6px">📍 ${esc(j.path)}</div>` +
+  `<div class="row" style="margin-bottom:6px"><button class="ghost" onclick="browse('${escJs(j.parent)}','${tgt}')">${t('↑ 上级')}</button><button class="ghost" onclick="browse('~','${tgt}')">${t('🏠 主目录')}</button><button class="ghost" onclick="closeBrowse()">${t('✕ 关闭')}</button></div>` +
+  (j.dirs.length ? j.dirs.map((d) => `<div onclick="browse('${escJs(j.path + '/' + d)}','${tgt}')">📁 ${esc(d)}</div>`).join('') : `<div style="color:#8b93a1">${t('（无子目录）')}</div>`);
+async function openBrowse() { $('#browse').style.display = 'block'; await browse($('#dir').value.trim() || '~', 'w'); }
+async function openBrowseO() {
+  state.openManualMode = true;
+  renderOpenProjectDropdown();
+  $('#obrowse').style.display = 'block';
+  await browse($('#odir').value.trim() || '~', 'o');
+}
+async function browse(path, tgt) {
+  const j = await fetch('api/browse?path=' + encodeURIComponent(path)).then((x) => x.json());
+  if (j.error) { setErrSpan(tgt === 'o' ? $('#obrowse') : $('#browse'), j.error); return; }
+  if (tgt === 'o') {
+    $('#odir').value = j.path;
+    renderOpenProjectDropdown();
+    refreshOpenView();
+    appendHtml($('#obrowse'), navRow(j, tgt));
+  } else {
+    $('#dir').value = j.path;
+    refreshWizardSess();
+    appendHtml($('#browse'), navRow(j, tgt));
+  }
+}
+function closeBrowse() { $('#browse').style.display = 'none'; $('#obrowse').style.display = 'none'; }
+
+/* ---------- 共用带 Agent 图标角色槽位组件（向导 & 打开视图统一） ---------- */
+function renderSessBanner(infoEl, sess) {
+  // 阶段 069 · S1：改用 DOM API 组装（零 innerHTML；hcErr 经 textContent 天然免注入，无需 esc）
+  infoEl.textContent = '';
+  infoEl.appendChild(document.createTextNode(t('hc 终端已按目标目录过滤：本目录 {n} 个（全机 {total} 个）。', { n: sess.length, total: state.sessions.length })));
+  if (sess.length === 0) infoEl.appendChild(document.createTextNode(' ' + t('本目录暂无 hc 终端——先在 Ovis 里于该目录开会话，或切到「手动输入终端名…」。')));
+  if (state.hcErr) {
+    infoEl.appendChild(document.createTextNode(' '));
+    const errSpan = document.createElement('span');
+    errSpan.className = 'err';
+    errSpan.textContent = t('hc：{err}', { err: state.hcErr.slice(0, 80) });
+    infoEl.appendChild(errSpan);
+  }
+}
+
+function renderRoleSlots(cfg) {
+  const roles = cfg.mode === 'S' ? ['agent'] : ['leader', 'supervisor', ...(cfg.hasVerifier ? ['verifier'] : [])];
+  const html = roles.map((k) => {
+    const cur = cfg.getBinding(k);
+    const matchedSess = cfg.sess.find((s) => s.hcTerm === cur.hcTerm);
+    const matched = Boolean(matchedSess);
+    const useManual = Boolean(cur.manual || (cur.hcTerm && !matched));
+    const ddId = `dd-${cfg.prefix}-${k}`;
+    const displayEngine = matchedSess?.engine || cur.engine || '';
+
+    let btnContent = `<span style="color:var(--dim)">${t('— 选择本目录 hc 终端 —')}</span>`;
+    if (useManual) {
+      btnContent = `${displayEngine ? iconHtml(displayEngine, 16) : ''}<span>${t('手动输入：{term}', { term: esc(cur.hcTerm || t('（待填）')) })}</span>`;
+    } else if (matchedSess) {
+      btnContent = `${iconHtml(matchedSess.engine, 16)}<span><b>${esc(matchedSess.hcTerm)}</b> · ${esc(matchedSess.engine)} <span class="${matchedSess.state === 'live' ? 'dot-live' : 'dot-off'}">${matchedSess.state === 'live' ? '●' : '✕'}</span></span>`;
+    } else if (cur.hcTerm) {
+      btnContent = `${iconHtml(displayEngine, 16)}<span>${esc(cur.hcTerm)}</span>`;
+    }
+
+    const optRows = cfg.sess.map((s) => {
+      const isAct = !useManual && s.hcTerm === cur.hcTerm;
+      return `<div class="cselect-opt ${isAct ? 'active' : ''}" onclick="${cfg.onSelect}('${escJs(k)}','${escJs(s.hcTerm)}');closeAllDropdowns()">` +
+        `<span class="cselect-left">${iconHtml(s.engine, 16)}<b>${esc(s.hcTerm)}</b><span style="color:var(--dim)">· ${esc(s.engine)}</span></span>` +
+        `<span class="cselect-sub ${s.state === 'live' ? 'dot-live' : 'dot-off'}">${s.state === 'live' ? t('● 在线') : t('✕ 离线')}</span>` +
+      `</div>`;
+    }).join('');
+
+    const badge = cur.hcTerm
+      ? (matched ? t('已选：{term}', { term: esc(cur.hcTerm) }) : t('当前：{term}（未在本目录活列表）', { term: esc(cur.hcTerm) }))
+      : t('未绑定');
+
+    let metaLine = '';
+    if (cfg.showMeta && cur.hcTerm) {
+      if (cur.savedTerm && cur.savedTerm === cur.hcTerm) {
+        const nid = cur.nativeId && cur.nativeId !== '?' && cur.nativeId !== '—' ? cur.nativeId : t('待对账');
+        const sp = cur.space && cur.space !== '—' ? cur.space.slice(0, 13) + '…' : t('无');
+        const engineDrifted = Boolean(matchedSess?.engine && cur.engine && matchedSess.engine !== cur.engine); // I-055：台账引擎与实时引擎漂移检测（matchedSess 缺失时视为无漂移）
+        const metaEngine = engineDrifted ? matchedSess.engine : (cur.engine || matchedSess?.engine || '?');
+        metaLine = `<div class="sess-note" style="margin:6px 0 0;word-break:break-all;display:flex;align-items:center;gap:6px;flex-wrap:wrap">` +
+          `${iconHtml(metaEngine, 14)}<span>${esc(metaEngine)}</span>` +
+          `<span class="id-chip"><span class="k">${t('原生ID:')}</span> ${esc(nid)}</span>` +
+          `<span class="id-chip"><span class="k">space:</span> ${esc(sp)}</span>` +
+          (engineDrifted ? `<span class="id-chip" style="border-color:#6b4f1b;color:#f2cc60;background:#2b2111">⚠ 实时引擎已变为 ${esc(matchedSess.engine)}（台账旧值 ${esc(cur.engine)}），点「保存」同步修正</span>` : '') +
+        `</div>`;
+      } else {
+        metaLine = `<div class="sess-note" style="margin:6px 0 0">${t('只读映射：')}${esc(matchedSess?.engine || t('待识别'))} · ${t('保存时自动反查原生 id 与 space')}</div>`;
+      }
+    }
+
+    return `<div class="slot"><div class="tag"><span>${esc(t(ROLE_DEFS[k] || k))}</span><span class="cur">${badge}</span></div>` +
+      `<div class="cselect" id="${ddId}">` +
+        `<button type="button" class="cselect-btn" onclick="toggleDropdown('${ddId}', event)">` +
+          `<span class="cselect-val">${btnContent}</span>` +
+          `<span class="cselect-caret">▼</span>` +
+        `</button>` +
+        `<div class="cselect-menu" onclick="event.stopPropagation()">` +
+          `<div class="cselect-opt ${!cur.hcTerm && !useManual ? 'active' : ''}" onclick="${cfg.onSelect}('${escJs(k)}','');closeAllDropdowns()"><span class="cselect-left" style="color:var(--dim)">${t('— 清空 / 未选择 —')}</span></div>` +
+          optRows +
+          `<div class="cselect-opt sep ${useManual ? 'active' : ''}" onclick="${cfg.onSelect}('${escJs(k)}','__manual');closeAllDropdowns()"><span class="cselect-left">${t('✏️ 手动输入终端名…')}</span></div>` +
+        `</div>` +
+      `</div>` +
+      `<div style="display:${useManual ? 'flex' : 'none'};gap:8px;margin-top:8px">` +
+        `<input type="text" value="${esc(cur.hcTerm)}" placeholder="${t('hc 终端名（engine / space 等由后端自动识别）')}" oninput="${cfg.onManual}('${escJs(k)}',this.value)">` +
+      `</div>` +
+      `${metaLine}` +
+    `</div>`;
+  }).join('');
+
+  const verToggle = cfg.mode === 'M'
+    ? `<label class="chk"><input type="checkbox" ${cfg.hasVerifier ? 'checked' : ''} onchange="${cfg.onToggleVerifier}(this.checked)"> ${t('启用 verifier（可选角色）')}</label>`
+    : '';
+  $(cfg.container).textContent = '';
+  $(cfg.container).appendChild(document.createRange().createContextualFragment(html + verToggle));
+  if (CHI) CHI.swapTextIn($(cfg.container));
+}
+
+/* ---------- 向导 ---------- */
+function wGet(k) { return (state.wBindings[k] ??= { hcTerm: '', manual: false }); }
+function wSelect(k, v) {
+  const b = wGet(k);
+  if (v === '__manual') { b.manual = true; }
+  else { b.manual = false; b.hcTerm = v; }
+  renderSlots();
+}
+function wManual(k, v) { wGet(k).hcTerm = v.trim(); }
+function wToggleVerifier(on) { state.verifier = on; renderSlots(); }
+
+const body = () => {
+  const b = { dir: $('#dir').value.trim(), mode: state.mode, fullAccess: state.fullAccess };
+  const slots = state.mode === 'S' ? ['agent'] : ['leader', 'supervisor', ...(state.verifier ? ['verifier'] : [])];
+  for (const k of slots) {
+    const term = (wGet(k).hcTerm || '').trim();
+    if (!term) throw new Error(t('槽位 {role}：未选择 hc 终端', { role: k }));
+    b[k] = term;
+  }
+  return b;
+};
+function setMode(m) { state.mode = m; $('#mS').classList.toggle('on', m === 'S'); $('#mM').classList.toggle('on', m === 'M'); renderSlots(); log(t('模式 → {mode}', { mode: m })); }
+function refreshWizardSess() { renderSessBanner($('#sessInfo'), filteredSessions()); renderSlots(); }
+function renderSlots() {
+  renderRoleSlots({
+    prefix: 'w',
+    container: '#slots',
+    mode: state.mode,
+    sess: filteredSessions(),
+    hasVerifier: state.verifier,
+    getBinding: (k) => wGet(k),
+    onSelect: 'wSelect',
+    onManual: 'wManual',
+    onToggleVerifier: 'wToggleVerifier',
+  });
+}
+
+async function loadSessions() {
+  $('#sessInfo').textContent = t('加载中…');
+  if ($('#osessInfo')) $('#osessInfo').textContent = t('加载中…');
+  const r = await fetch('api/sessions').then((x) => x.json());
+  state.sessions = r.terminals || [];
+  state.hcErr = (r.errors || [])[0] || '';
+  refreshWizardSess();
+  refreshOpenView();
+  log(t('hc 终端发现：向导目录 {n} / 全机 {total}', { n: filteredSessions().length, total: state.sessions.length }));
+}
+
+async function doPreview() {
+  try {
+    const b = body();
+    const r = await fetch('api/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) });
+    const j = await r.json();
+    const pre = $('#plan'); pre.style.display = 'block';
+    if (r.status === 409 && j.alreadyInitialized) {
+      // 阶段 069 · S1：改用 DOM API（零 innerHTML）
+      pre.textContent = '';
+      const errSpan = document.createElement('span');
+      errSpan.className = 'err';
+      errSpan.textContent = t('已初始化：{err}', { err: j.error });
+      pre.appendChild(errSpan);
+      pre.appendChild(document.createTextNode('\n'));
+      const goOpenBtn = document.createElement('button');
+      goOpenBtn.className = 'ghost';
+      goOpenBtn.textContent = t('→ 转打开该项目');
+      goOpenBtn.addEventListener('click', () => gotoOpen(b.dir));
+      pre.appendChild(goOpenBtn);
+      state.verified = false;
+    }
+    else if (r.status !== 200) { setErrSpan(pre, `✗ ${j.error}`); state.verified = false; }
+    else { pre.textContent = `mode ${j.mode} · ${t('{n} 项', { n: j.files.length })}（${j.members.map((m) => `${m.role}:${m.engine}`).join(', ')}）\n\n` + j.files.map((f) => `  ${f.path}${f.note ? '   # ' + f.note : ''}`).join('\n'); state.verified = true; log(t('预览 OK：{n} 项', { n: j.files.length })); }
+    $('#applyBtn').disabled = !state.verified;
+  } catch (e) { log(t('预览失败：{msg}', { msg: e.message }), 1); }
+}
+
+async function doApply() {
+  if (!state.verified) { log(t('先通过预览再执行'), 1); return; }
+  try {
+    const b = body();
+    const r = await fetch('api/scaffold', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) });
+    const j = await r.json(); const pre = $('#result'); pre.style.display = 'block';
+    if (r.status === 200 && j.validate.ok) {
+      const wdMsg = j.watchdogRegistered ? `\n${t('已写入总台看门狗表（mode={mode}）并启动首检：{dir}', { mode: j.watchdogRegistered.mode || b.mode, dir: j.watchdogRegistered.dir })}` : '';
+      // 阶段 069 · S1：改用 DOM API（零 innerHTML）
+      pre.textContent = '';
+      const okSpan = document.createElement('span');
+      okSpan.className = 'ok';
+      okSpan.textContent = t('✓ 落盘 {n} 项（含纯净业务仓 repo/），回读校验全过。{wd}', { n: j.made, wd: wdMsg });
+      pre.appendChild(okSpan);
+      pre.appendChild(document.createTextNode('\n'));
+      pre.appendChild(document.createTextNode(t('目标项目可开工：先读 AGENTS.md，再立第一个阶段（复制 work/stages/_template/）。')));
+      log(t('铺设完成：{dir}', { dir: b.dir }));
+      loadWatchdogRegistry();
+    }
+    else if (r.status === 409 && j.alreadyInitialized) {
+      pre.textContent = '';
+      const errSpan = document.createElement('span');
+      errSpan.className = 'err';
+      errSpan.textContent = t('已初始化。');
+      pre.appendChild(errSpan);
+      pre.appendChild(document.createTextNode(' '));
+      const goBtn = document.createElement('button');
+      goBtn.className = 'ghost';
+      goBtn.textContent = t('→ 转打开');
+      goBtn.addEventListener('click', () => gotoOpen(b.dir));
+      pre.appendChild(goBtn);
+    }
+    else { setErrSpan(pre, `✗ ${JSON.stringify(j)}`); log(t('铺设失败'), 1); }
+  } catch (e) { log(t('执行失败：{msg}', { msg: e.message }), 1); }
+}
+
+const gotoOpen = (d) => {
+  state.openManualMode = false;
+  showOpen();
+  $('#odir').value = d;
+  renderOpenProjectDropdown();
+  loadProject();
+};
+
+/* ---------- 打开已有项目 ---------- */
+async function loadProject() {
+  const dir = $('#odir').value.trim(); if (!dir) { log(t('请先从下拉菜单选择项目或手动填写目录'), 1); return; }
+  const r = await fetch('api/project?dir=' + encodeURIComponent(dir)).then((x) => x.json());
+  if (r.error) { log(`打开失败：${r.error}`, 1); $('#projView').style.display = 'none'; return; }
+  if (!r.initialized) { $('#projView').style.display = 'none'; log('未初始化项目（无 ledger/roster.md）——请走「初始化新项目」', 1); return; }
+  if (r.dir) $('#odir').value = r.dir;
+  renderOpenProjectDropdown();
+  state.proj = r;
+  state.projMode = r.mode;
+  state.projFullAccess = r.fullAccess !== false;
+  $('#pFullAccess').checked = state.projFullAccess;
+  state.members = r.members.map((m) => ({ ...m, savedTerm: m.hcTerm, manual: false }));
+  $('#projView').style.display = 'block';
+  $('#pmode').textContent = `mode: ${r.mode}`;
+  $('#pfiles').textContent = `AGENTS.md ${r.files.agentsMd ? '✓' : '✗'} · CLAUDE.md ${r.files.claudeMd ? '✓' : '✗'} · ${t('阶段模板')} ${r.files.stagesTemplate ? '✓' : '✗'} · ${t('角色定义（roster 内）')}${(r.roleDefs && r.roleDefs.length) ? t('✓ {n} 角色', { n: r.roleDefs.length }) : '—'}`;
+  $('#presult').style.display = 'none';
+  await loadSessions();
+  log(t('已打开：{dir}（mode {mode}，{n} 成员）', { dir: r.dir || dir, mode: r.mode, n: r.members.length }));
+}
+
+function refreshOpenView() {
+  if (!$('#osessInfo')) return;
+  renderSessBanner($('#osessInfo'), filteredO());
+  if (state.projMode) renderMembers();
+}
+function oGet(k) {
+  let m = state.members.find((x) => x.role === k);
+  if (!m) { m = { role: k, hcTerm: '', manual: false }; state.members.push(m); }
+  return m;
+}
+function oSelect(k, v) {
+  const m = oGet(k);
+  if (v === '__manual') { m.manual = true; }
+  else { m.manual = false; m.hcTerm = v; }
+  renderMembers();
+}
+function oManual(k, v) { oGet(k).hcTerm = v.trim(); }
+function oToggleVerifier(on) {
+  if (on) { if (!state.members.find((m) => m.role === 'verifier')) state.members.push({ role: 'verifier', hcTerm: '', manual: false }); }
+  else { state.members = state.members.filter((m) => m.role !== 'verifier'); }
+  renderMembers();
+}
+function renderMembers() {
+  const hasVer = Boolean(state.members.find((m) => m.role === 'verifier'));
+  renderRoleSlots({
+    prefix: 'o',
+    container: '#pmembers',
+    mode: state.projMode,
+    sess: filteredO(),
+    hasVerifier: hasVer,
+    showMeta: true,
+    getBinding: (k) => oGet(k),
+    onSelect: 'oSelect',
+    onManual: 'oManual',
+    onToggleVerifier: 'oToggleVerifier',
+  });
+}
+
+function switchMode(to) {
+  if (!to || to === state.projMode) { $('#pswitch').value = ''; return; }
+  state.projMode = to;
+  if (to === 'S') {
+    const keep = state.members.find((m) => m.role === 'agent') || state.members.find((m) => m.role === 'leader') || state.members[0] || { hcTerm: '' };
+    state.members = [{ ...keep, role: 'agent', manual: false }];
+  } else {
+    const lead = state.members.find((m) => m.role === 'leader') || state.members.find((m) => m.role === 'agent') || { hcTerm: '' };
+    const sup = state.members.find((m) => m.role === 'supervisor') || { hcTerm: '' };
+    const ver = state.members.find((m) => m.role === 'verifier');
+    state.members = [{ ...lead, role: 'leader', manual: false }, { ...sup, role: 'supervisor', manual: false }, ...(ver ? [{ ...ver, manual: false }] : [])];
+  }
+  $('#pmode').textContent = t('mode: {mode}（未保存）', { mode: to });
+  $('#pswitch').value = '';
+  renderMembers();
+  log(t('模式切换 → {mode}（保存后生效于下一阶段）', { mode: to }));
+}
+
+async function saveProject() {
+  const dir = $('#odir').value.trim();
+  const activeRoles = state.projMode === 'S' ? ['agent'] : ['leader', 'supervisor', ...(state.members.some((m) => m.role === 'verifier') ? ['verifier'] : [])];
+  const payload = activeRoles.map((role) => ({ role, hcTerm: (oGet(role).hcTerm || '').trim() }));
+  const r = await fetch('api/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dir, mode: state.projMode, fullAccess: state.projFullAccess, members: payload }),
+  });
+  const j = await r.json(); const pre = $('#presult'); pre.style.display = 'block';
+  if (r.status === 200) {
+    const extra = j.watchdogStopped ? `\n${esc(j.watchdogStopped)}` : (j.watchdogRegistered ? `\n${t('总台看门狗表在册（mode={mode}）：{dir}', { mode: esc(j.watchdogRegistered.mode || state.projMode), dir: esc(j.watchdogRegistered.dir) })}` : '');
+    const bakNote = j.backedUpTo ? t('已备份至 {path}', { path: esc(j.backedUpTo) }) : t('roster 已写入缓存备份');
+    const msg = `<span class="ok">${t('✓ 已保存（{note}；原生会话 id 与 space 已自动同步）', { note: bakNote })}${extra}</span>`;
+    appendHtml(pre, msg);
+    log(t('保存成功：{dir}', { dir }));
+    loadWatchdogRegistry();
+    await loadProject();
+    $('#presult').style.display = 'block';
+    appendHtml($('#presult'), msg);
+  } else {
+    setErrSpan(pre, `✗ ${j.error || JSON.stringify(j)}`);
+    log(t('保存失败：{err}', { err: j.error || '' }), 1);
+  }
+}
+
+async function syncProject() {
+  const dir = $('#odir').value.trim();
+  if (!dir) return;
+  const r = await fetch('api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir }) });
+  const j = await r.json(); const pre = $('#presult'); pre.style.display = 'block';
+  if (r.status === 200) {
+    appendHtml(pre, `<span class="ok">${t('✓ 已同步（mode {mode}）：{list}（ledger/ 与已开展阶段未动）', { mode: esc(j.mode), list: esc((j.updated || []).join(', ')) })}</span>`);
+    log(t('同步 AGENTS.md、模板、.gitignore 与脚本/skills 成功：{dir}', { dir }));
+  } else {
+    setErrSpan(pre, `✗ ${j.error || JSON.stringify(j)}`);
+    log(t('同步失败：{err}', { err: j.error || '' }), 1);
+  }
+}
+
+/* ---------- 看门狗进行中项目与会话明细列表 ---------- */
+async function loadWatchdogRegistry() {
+  const el = $('#wdRegistryList');
+  if (!el) return;
+  try {
+    const r = await fetch('api/watchdogs');
+    if (!r.ok) return;
+    const j = await r.json();
+    state.wdProjects = j.projects || [];
+    renderOpenProjectDropdown();
+    renderWdProjects();
+  } catch { /* ignore */ }
+}
+
+function renderWdProjects() {
+  const el = $('#wdRegistryList');
+  if (!el) return;
+  const list = state.wdProjects || [];
+  if (list.length === 0) {
+    appendHtml(el, `<div class="sess-note">${t('当前无进行中的在管项目（初始化新项目或运行 ')}<code>watchdog-start.mjs</code>${t('时自动入表，完结时点击「完结删表」销账）。')}</div>`);
+    return;
+  }
+
+  appendHtml(el, list.map((p) => {
+    const modeCls = p.mode === 'M' ? 'm' : 's';
+    const healthBadge = p.health === 'missing'
+      ? `<span class="badge err">${t('目录缺失')}</span>`
+      : (p.health === 'paused' ? `<span class="badge warn">${t('已暂停')}</span>` : `<span class="badge s">${t('监控中')}</span>`);
+
+    const members = Array.isArray(p.members) ? p.members : [];
+    const sessHtml = members.length
+      ? `<div class="wd-sess-list">` + members.map((m) => {
+          const liveCls = m.live === true ? 'dot-live' : 'dot-off';
+          const liveTxt = m.live === true ? t('● 在线') : (m.live === false ? t('○ 离线') : t('· 未探测'));
+          const nid = m.nativeId && m.nativeId !== '?' && m.nativeId !== '—' ? m.nativeId : '—';
+          const copyNidBtn = nid !== '—'
+            ? `<button type="button" class="copy-btn" onclick="copyText('${escJs(nid)}','${escJs(t('原生会话ID'))})" title="${esc(t('复制完整原生会话ID'))}">${t('复制')}</button>`
+            : '';
+          const storageChip = m.storageLabel
+            ? `<span class="id-chip" title="${esc(t('measureSessionStorage 实测的当前会话存储体积'))}"><span class="k">${t('存储:')}</span> ${esc(m.storageLabel)}</span>`
+            : '';
+          const inboxChip = Number(m.inboxCount) > 0
+            ? `<span class="badge warn" title="${esc(t('work/handoffs/{role}/.inbox 待发信件（新生完成后按 FIFO 自动投递）', { role: esc(m.role) }))}">📨 ${t('📨 待发 {n}', { n: Number(m.inboxCount) })}</span>`
+            : '';
+          return `<div class="wd-sess-row">` +
+            `${iconHtml(m.engine, 16)}` +
+            `<span class="wd-role">${esc(m.role)}</span>` +
+            `<span class="id-chip"><span class="k">herdr:</span> <b>${esc(m.hcTerm || '—')}</b></span>` +
+            `<span class="id-chip"><span class="k">${t('原生:')}</span> <code>${esc(nid)}</code>${copyNidBtn}</span>` +
+            storageChip +
+            inboxChip +
+            lifecycleLightHtml(m.lifecycle) +
+            `<span class="${liveCls}" style="margin-left:auto">${liveTxt}</span>` +
+            `<span style="display:inline-flex;gap:4px;flex-shrink:0">${rotateActionButtonsHtml(p.dir, m)}</span>` +
+          `</div>`;
+        }).join('') + `</div>`
+      : `<div class="sess-note" style="margin:4px 0 0">${t('暂无已绑定成员会话')}</div>`;
+
+    return `<div class="wd-card">` +
+      `<div class="wd-head">` +
+        `<div>` +
+          `<div class="wd-path">${esc(p.dir)}</div>` +
+          `<div class="wd-meta"><span class="badge ${modeCls}">mode: ${esc(p.mode || '?')}</span>${healthBadge}<span>${t('入表 {time}', { time: esc(p.time || '—') })}</span>${p.warning ? `<span class="err">${esc(p.warning)}</span>` : ''}</div>` +
+        `</div>` +
+        `<div class="wd-actions">` +
+          `<button class="ghost sm" onclick="gotoOpen('${escJs(p.dir)}')">${t('打开配置')}</button>` +
+          `<button class="danger sm" onclick="removeWatchdogEntry('${escJs(p.dir)}')">${t('完结删表')}</button>` +
+        `</div>` +
+      `</div>` +
+      sessHtml +
+    `</div>`;
+  }).join(''));
+  // 阶段 069 · S1：rotateActionButtonsHtml 因静态测试锚点保留「强制重生…」中文原字，英文态由精确匹配替换兜底
+  if (CHI) CHI.swapTextIn(el);
+}
+
+async function removeWatchdogEntry(dir) {
+  try {
+    const r = await fetch('api/watchdogs/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir }),
+    });
+    const j = await r.json();
+    if (r.ok) {
+      log(t('已从总台看门狗表删除：{dir}', { dir }));
+      loadWatchdogRegistry();
+    } else {
+      log(t('删除失败：{err}', { err: j.error || '' }), 1);
+    }
+  } catch (e) {
+    log(t('删除异常：{msg}', { msg: e.message }), 1);
+  }
+}
+
+async function checkAuthAndReload() {
+  try {
+    const r = await fetch('api/health');
+    if (r.status === 401) {
+      $('#authBanner').style.display = 'block';
+      log(t('尚未完成设备白名单认证——请先在门户登录'), 1);
+      return;
+    }
+    $('#authBanner').style.display = 'none';
+    const h = await r.json();
+    state.homeDir = h.homeDir || '';
+    $('#hinfo').textContent = `:${h.port}`;
+    log(t('项目配置面板 v{v} 就绪', { v: h.v || '3.9' }));
+    loadSessions();
+    loadWatchdogRegistry();
+  } catch (e) {
+    log(t('健康检查失败：{msg}', { msg: e.message }), 1);
+  }
+}
+
+// ---------- 全局中英双语切换（阶段 069 · S1 / T242）：统一语言真源 localStorage['codinghub:lang'] ----------
+const CHI = (typeof CodingHubI18n !== 'undefined' && CodingHubI18n) ? CodingHubI18n : null;
+const t = (zh, vars) => (CHI ? CHI.t(zh, vars) : zh);
+
+/** 按语言重绘项目配置面板全部静态与动态文案（幂等；动态区按中文原文重渲染后再按需翻译）。 */
+function applyPanelLanguage(lang) {
+  if (!CHI) return;
+  const next = lang === 'en' ? 'en' : 'zh';
+  CHI.setLang(next);
+  document.documentElement.lang = next === 'en' ? 'en' : 'zh-CN';
+  document.title = t('项目配置面板 · CodingHub v3.9');
+  CHI.applyDomI18n(document, next);
+  renderOpenProjectDropdown();
+  refreshWizardSess();
+  refreshOpenView();
+  renderWdProjects();
+  if (state.rotSettingsOpen) loadRotateSettings();
+}
+
+// 双通道即时切换：顶层门户 postMessage({ type: 'codinghub:lang', lang }) 与同源 storage 事件（独立访问 /_init/ 时）
+window.addEventListener('message', (ev) => {
+  try {
+    if (ev.origin !== window.location.origin) return;
+    const d = ev.data;
+    if (d && d.type === 'codinghub:lang' && (d.lang === 'zh' || d.lang === 'en')) applyPanelLanguage(d.lang);
+  } catch { /* ignore */ }
+});
+window.addEventListener('storage', (ev) => {
+  try {
+    if (ev.key === 'codinghub:lang' || ev.key === null) applyPanelLanguage(CHI ? CHI.getLang() : 'zh');
+  } catch { /* ignore */ }
+});
+if (CHI) applyPanelLanguage(CHI.getLang()); // 首次启动：按持久化/浏览器语言全套双语渲染（先于首个数据加载）
+window.checkAuthAndReload = checkAuthAndReload;
+checkAuthAndReload();
+</script>
+</body>
+</html>

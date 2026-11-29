@@ -1,0 +1,538 @@
+use crate::models::{AgentKind, CliStatus};
+use crate::net_access::{IpAllowlist, DEFAULT_ALLOWED_CIDRS};
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub data_dir: PathBuf,
+    pub user_home: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub token: Option<String>,
+    pub allowlist: IpAllowlist,
+}
+
+impl AppConfig {
+    pub fn resolve(
+        data_dir: Option<PathBuf>,
+        user_home: Option<PathBuf>,
+        host: String,
+        port: u16,
+        token: Option<String>,
+        allow_cidrs: Vec<String>,
+    ) -> Result<Self> {
+        let resolved_home = match user_home {
+            Some(home) => home,
+            None => resolve_user_home()?,
+        };
+
+        let resolved_data_dir = match data_dir {
+            Some(dir) => dir,
+            None => std::env::var_os("AGENT_PANEL_DATA_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| resolved_home.join(".agent-panel")),
+        };
+
+        let resolved_token = token
+            .or_else(|| std::env::var("AGENT_PANEL_TOKEN").ok())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+
+        let cli_cidrs: Vec<String> = allow_cidrs
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let resolved_cidrs = if !cli_cidrs.is_empty() {
+            cli_cidrs
+        } else {
+            let env_cidrs: Vec<String> = std::env::var("AGENT_PANEL_ALLOW_CIDRS")
+                .ok()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !env_cidrs.is_empty() {
+                env_cidrs
+            } else {
+                DEFAULT_ALLOWED_CIDRS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            }
+        };
+
+        let allowlist = IpAllowlist::parse(&resolved_cidrs)?;
+
+        Ok(Self {
+            data_dir: resolved_data_dir,
+            user_home: resolved_home,
+            host,
+            port,
+            token: resolved_token,
+            allowlist,
+        })
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("agent_panel.db")
+    }
+
+    pub fn instances_dir(&self) -> PathBuf {
+        self.data_dir.join("instances")
+    }
+
+    /// D-015 方案 A1：Antigravity 独立副号账号目录根（零拷贝；副号 target_home
+    /// 必须严格位于此目录下才允许删除）。
+    pub fn antigravity_accounts_dir(&self) -> PathBuf {
+        self.data_dir.join("antigravity-accounts")
+    }
+
+    /// Antigravity 当前默认账号指针文件（内容为 target_home 路径 + `\n`）。
+    pub fn antigravity_default_home_file(&self) -> PathBuf {
+        self.data_dir.join("antigravity-default-home")
+    }
+
+    /// D-017：五平台统一声明式账号目录根（`accounts/`）。
+    // S3（api/profiles 激活与建号接线）将调用；接线前以 allow(dead_code)
+    // 保持零新增 warning，范式同 `agy_quota_daemon.rs`。
+    #[allow(dead_code)]
+    pub fn accounts_root_dir(&self) -> PathBuf {
+        self.data_dir.join("accounts")
+    }
+
+    /// D-017：单平台账号目录根。`Antigravity` 沿用既有 `antigravity-accounts/`
+    /// 100% 兼容存量；其余平台为 `accounts/<agent>`。
+    #[allow(dead_code)]
+    pub fn agent_accounts_dir(&self, agent: AgentKind) -> PathBuf {
+        match agent {
+            AgentKind::Antigravity => self.antigravity_accounts_dir(),
+            other => self.accounts_root_dir().join(other.as_str()),
+        }
+    }
+
+    /// D-017：每平台一份落盘可热更新清单 JSON 目录（`account-manifests/`）。
+    #[allow(dead_code)]
+    pub fn account_manifests_dir(&self) -> PathBuf {
+        self.data_dir.join("account-manifests")
+    }
+
+    /// D-017：非 Antigravity 平台的当前默认账号指针文件
+    /// （`accounts/<agent>-default-dir`）；`Antigravity` 沿用既有
+    /// `antigravity-default-home` 指针 100% 兼容存量。
+    #[allow(dead_code)]
+    pub fn account_default_pointer_file(&self, agent: AgentKind) -> PathBuf {
+        match agent {
+            AgentKind::Antigravity => self.antigravity_default_home_file(),
+            other => self
+                .accounts_root_dir()
+                .join(format!("{}-default-dir", other.as_str())),
+        }
+    }
+
+    /// Clear any configured access token when `--no-auth` / `AGENT_PANEL_NO_AUTH=1` is set.
+    /// By default (`token: None`), token authentication is disabled and the panel relies on
+    /// the LAN IP CIDR allowlist (designed for seamless embedding into `multi_cli` / `initializer`).
+    pub fn apply_no_auth(&mut self, no_auth: bool) {
+        if no_auth {
+            self.token = None;
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.data_dir)
+            .with_context(|| format!("failed to create data dir {}", self.data_dir.display()))?;
+        std::fs::create_dir_all(self.data_dir.join("backups"))
+            .context("failed to create backups dir")?;
+        std::fs::create_dir_all(self.instances_dir()).context("failed to create instances dir")?;
+        std::fs::create_dir_all(self.antigravity_accounts_dir())
+            .context("failed to create antigravity accounts dir")?;
+        Ok(())
+    }
+}
+
+pub fn resolve_user_home() -> Result<PathBuf> {
+    if let Some(override_home) = std::env::var_os("AGENT_PANEL_USER_HOME") {
+        if !override_home.is_empty() {
+            return Ok(PathBuf::from(override_home));
+        }
+    }
+    dirs::home_dir().context("could not determine user home directory")
+}
+
+/// Probe locally installed agent & herdr CLIs via `which` (with the Kimi Code
+/// v2 bundled-binary fallback).
+pub fn detect_clis() -> Vec<CliStatus> {
+    let targets = [
+        ("Claude Code", "claude"),
+        ("Codex CLI", "codex"),
+        ("Antigravity", "agy"),
+        ("Gemini CLI", "gemini"),
+        ("Grok CLI", "grok"),
+        ("GitHub Copilot", "copilot"),
+        ("Kimi CLI", "kimi"),
+        ("Pi", "pi"),
+        ("Oh My Pi", "omp"),
+        ("OpenCode", "opencode"),
+        ("Devin CLI", "devin"),
+        ("Muse", "muse"),
+        ("herdr-core", "herdr-core"),
+        ("hc", "hc"),
+    ];
+
+    // I-044: probe every CLI concurrently with scoped threads, then join the
+    // handles strictly in the original `targets` order so the returned Vec
+    // order never changes (`detect_clis_returns_expected_entries` relies on
+    // it). A probe thread that panics degrades gracefully to an
+    // `installed: false` entry instead of unwinding the whole process.
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|&(name, binary)| {
+                scope.spawn(move || {
+                    let found = resolve_cli_binary(binary);
+                    let path = found.as_ref().map(|p| p.display().to_string());
+                    let version = found.as_deref().and_then(probe_version);
+                    CliStatus {
+                        name: name.to_string(),
+                        binary: binary.to_string(),
+                        installed: found.is_some(),
+                        path,
+                        version,
+                    }
+                })
+            })
+            .collect();
+
+        targets
+            .iter()
+            .zip(handles)
+            .map(|(&(name, binary), handle)| match handle.join() {
+                Ok(status) => status,
+                Err(_) => CliStatus {
+                    name: name.to_string(),
+                    binary: binary.to_string(),
+                    installed: false,
+                    path: None,
+                    version: None,
+                },
+            })
+            .collect()
+    })
+}
+
+/// I-041: whether `agent`'s CLI binary is locally installed. Uses the same
+/// binary-name mapping as `detect_clis()` (`AgentKind::default_binary()`),
+/// so the activation guard and the CLI status panel never disagree.
+pub fn is_agent_cli_installed(agent: AgentKind) -> bool {
+    resolve_cli_binary(agent.default_binary()).is_some()
+}
+
+/// Shared CLI resolution for `detect_clis()` / `is_agent_cli_installed()`:
+/// `PATH` lookup first, then — for Kimi Code CLI v2 only — the bundled
+/// binary at `<user_home>/.kimi-code/bin/kimi` when the launcher is not on
+/// `PATH`. The global `PATH` is never modified.
+pub fn resolve_cli_binary(binary: &str) -> Option<PathBuf> {
+    match which::which(binary) {
+        Ok(path) => Some(path),
+        Err(_) => kimi_bundled_binary(binary, &resolve_user_home().ok()?),
+    }
+}
+
+/// Kimi Code v2 fallback: `<home>/.kimi-code/bin/kimi` when it exists as a
+/// non-directory file with an executable bit. Non-kimi binaries never use a
+/// fallback (keeps the other 14 entries PATH-only).
+fn kimi_bundled_binary(binary: &str, home: &Path) -> Option<PathBuf> {
+    if binary != "kimi" {
+        return None;
+    }
+    let candidate = home.join(".kimi-code/bin/kimi");
+    path_is_executable(&candidate).then_some(candidate)
+}
+
+fn path_is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Version probes spawn host CLIs; the Kimi Code v2 binary (a ~190MB
+/// self-extracting bundle) starts noticeably slower than plain launchers, so
+/// the deadline is 3500ms (I-047).
+const PROBE_VERSION_TIMEOUT_MS: u64 = 3500;
+
+fn probe_version(bin: &Path) -> Option<String> {
+    let mut child = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let deadline = Instant::now() + Duration::from_millis(PROBE_VERSION_TIMEOUT_MS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let output = child.wait_with_output().ok()?;
+                let text = String::from_utf8_lossy(&output.stdout);
+                let line = text.lines().next()?.trim();
+                if line.is_empty() {
+                    return None;
+                }
+                return Some(line.chars().take(64).collect());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolve_with_explicit_paths_uses_isolated_dirs() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("fake-home");
+        let data = tmp.path().join("fake-data");
+        let cfg = AppConfig::resolve(
+            Some(data.clone()),
+            Some(home.clone()),
+            "127.0.0.1".into(),
+            7890,
+            Some("secret".into()),
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(cfg.user_home, home);
+        assert_eq!(cfg.data_dir, data);
+        assert_eq!(cfg.token.as_deref(), Some("secret"));
+        assert!(cfg.allowlist.is_allowed("192.168.10.11".parse().unwrap()));
+        assert!(!cfg.allowlist.is_allowed("8.8.8.8".parse().unwrap()));
+
+        cfg.ensure_dirs().unwrap();
+        assert!(cfg.data_dir.join("backups").is_dir());
+        assert!(cfg.instances_dir().is_dir());
+        assert_eq!(
+            cfg.antigravity_accounts_dir(),
+            cfg.data_dir.join("antigravity-accounts")
+        );
+        assert_eq!(
+            cfg.antigravity_default_home_file(),
+            cfg.data_dir.join("antigravity-default-home")
+        );
+        assert!(cfg.antigravity_accounts_dir().is_dir());
+    }
+
+    #[test]
+    fn resolve_with_custom_allow_cidrs_overrides_default() {
+        let tmp = tempdir().unwrap();
+        let cfg = AppConfig::resolve(
+            Some(tmp.path().join("data")),
+            Some(tmp.path().join("home")),
+            "0.0.0.0".into(),
+            7890,
+            None,
+            vec!["192.168.10.0/24".to_string()],
+        )
+        .unwrap();
+
+        assert!(cfg.allowlist.is_allowed("192.168.10.5".parse().unwrap()));
+        assert!(!cfg.allowlist.is_allowed("192.168.50.5".parse().unwrap()));
+        assert!(!cfg.allowlist.is_allowed("127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn detect_clis_returns_expected_entries() {
+        let clis = detect_clis();
+        let binaries: Vec<&str> = clis.iter().map(|c| c.binary.as_str()).collect();
+        assert_eq!(
+            binaries,
+            vec![
+                "claude",
+                "codex",
+                "agy",
+                "gemini",
+                "grok",
+                "copilot",
+                "kimi",
+                "pi",
+                "omp",
+                "opencode",
+                "devin",
+                "muse",
+                "herdr-core",
+                "hc"
+            ]
+        );
+    }
+
+    // I-047: the Kimi Code v2 bundled binary is only accepted when it exists
+    // as a non-directory file with an executable bit; non-kimi binaries and
+    // missing/non-executable/plain-directory candidates must all fall through
+    // to None (pure path logic, no process spawn, no PATH mutation).
+    #[test]
+    fn kimi_bundled_binary_fallback_checks_existence_and_exec_bit() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+
+        // Missing binary -> None.
+        assert_eq!(kimi_bundled_binary("kimi", home), None);
+        // Other binaries never use the fallback.
+        assert_eq!(kimi_bundled_binary("claude", home), None);
+
+        let bin_dir = home.join(".kimi-code/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("kimi");
+
+        // Non-executable file -> None (unix only checks the exec bit).
+        fs::write(&bin, "#!/bin/sh\necho kimi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(kimi_bundled_binary("kimi", home), None);
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        assert_eq!(kimi_bundled_binary("kimi", home), Some(bin.clone()));
+
+        // Executable file -> resolved path.
+        assert_eq!(kimi_bundled_binary("kimi", home), Some(bin.clone()));
+
+        // A directory at the candidate path is not a binary.
+        fs::remove_file(&bin).unwrap();
+        fs::create_dir(&bin).unwrap();
+        assert_eq!(kimi_bundled_binary("kimi", home), None);
+    }
+
+    // I-047: the probe deadline is relaxed to 3500ms for the Kimi Code v2
+    // bundled binary (contract-fixed constant).
+    #[test]
+    fn probe_version_timeout_is_3500ms() {
+        assert_eq!(PROBE_VERSION_TIMEOUT_MS, 3500);
+    }
+
+    #[test]
+    fn default_mode_has_no_token_and_apply_no_auth_clears_explicit_token() {
+        let tmp = tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+
+        let cfg_default = AppConfig::resolve(
+            Some(data.clone()),
+            Some(home.clone()),
+            "127.0.0.1".into(),
+            7890,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(cfg_default.token.is_none());
+
+        let mut cfg_no_auth = AppConfig::resolve(
+            Some(data.clone()),
+            Some(home.clone()),
+            "127.0.0.1".into(),
+            7890,
+            Some("ignored-secret".into()),
+            Vec::new(),
+        )
+        .unwrap();
+        cfg_no_auth.apply_no_auth(true);
+        assert!(cfg_no_auth.token.is_none());
+
+        let mut cfg_explicit = AppConfig::resolve(
+            Some(data),
+            Some(home),
+            "127.0.0.1".into(),
+            7890,
+            Some("explicit-tok".into()),
+            Vec::new(),
+        )
+        .unwrap();
+        cfg_explicit.apply_no_auth(false);
+        assert_eq!(cfg_explicit.token.as_deref(), Some("explicit-tok"));
+    }
+
+    // D-017 (stage 060 S1): declarative account-dir helpers keep the existing
+    // antigravity layout 100% compatible while routing the other four
+    // zero-copy platforms under `accounts/<agent>`.
+    #[test]
+    fn d017_account_dir_helpers_keep_antigravity_compat() {
+        let tmp = tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let cfg = AppConfig::resolve(
+            Some(data.clone()),
+            Some(home),
+            "127.0.0.1".into(),
+            7890,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(cfg.accounts_root_dir(), data.join("accounts"));
+        assert_eq!(cfg.account_manifests_dir(), data.join("account-manifests"));
+
+        // Antigravity keeps the pre-D-017 layout untouched (100% compat).
+        assert_eq!(
+            cfg.agent_accounts_dir(AgentKind::Antigravity),
+            data.join("antigravity-accounts")
+        );
+        assert_eq!(
+            cfg.account_default_pointer_file(AgentKind::Antigravity),
+            data.join("antigravity-default-home")
+        );
+
+        // The other four zero-copy platforms live under accounts/<agent>
+        // with per-agent `-default-dir` pointer files.
+        for agent in crate::account_dirs::ZERO_COPY_AGENTS {
+            if *agent == AgentKind::Antigravity {
+                continue;
+            }
+            assert_eq!(
+                cfg.agent_accounts_dir(*agent),
+                data.join("accounts").join(agent.as_str())
+            );
+            assert_eq!(
+                cfg.account_default_pointer_file(*agent),
+                data
+                    .join("accounts")
+                    .join(format!("{}-default-dir", agent.as_str()))
+            );
+        }
+    }
+}

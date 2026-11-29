@@ -1,0 +1,20 @@
+[Unit]
+Description=Agent Panel - Multi-Agent Auth Vault & herdr-core Web Control Plane
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+Environment=XDG_RUNTIME_DIR=%t
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# 默认关闭 Token 鉴权（依赖局域网 IP CIDR 白名单，便于后续与 multi_cli / initializer 并轨）；
+# 如需启用可选令牌保护可取消下一行注释并替换为强随机令牌：
+# Environment=AGENT_PANEL_TOKEN=CHANGE_ME
+ExecStart=%h/.local/bin/agent-panel --host 0.0.0.0 --port 7890
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

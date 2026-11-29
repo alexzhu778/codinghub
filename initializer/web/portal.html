@@ -1,0 +1,1522 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CodingHub · 统一 AI 工作台</title>
+<script>
+// D-013 iOS Ovis 原生 App 信号源分流：同步检测 Capacitor 原生桥，种下 1 年 Cookie 并直切顶层原生 Ovis
+(function () {
+  try {
+    var q = new URLSearchParams(window.location.search);
+    if (
+      window.location.pathname === '/' &&
+      q.get('embed') !== '1' &&
+      window.Capacitor &&
+      typeof window.Capacitor.isNativePlatform === 'function' &&
+      window.Capacitor.isNativePlatform()
+    ) {
+      document.cookie = 'ch_native_app=1; Path=/; Max-Age=31536000; SameSite=Lax';
+      window.location.replace('/' + window.location.search + window.location.hash);
+    }
+  } catch (_) {}
+})();
+</script>
+<script src="/_portal/i18n.js"></script>
+<style>
+  :root { --bg:#16181d; --bar:#1d2027; --line:#2c313c; --fg:#dce1ea; --dim:#8c95a6; --acc:#5b9dff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; padding:0; height:100%; background:var(--bg); color:var(--fg); font:13px/1.45 "SF Mono",Menlo,Consolas,sans-serif; overflow:hidden; }
+  .shell { display:flex; flex-direction:column; height:100%; width:100%; }
+  nav {
+    height:40px; flex:0 0 40px; background:var(--bar); border-bottom:1px solid var(--line);
+    display:flex; align-items:center; justify-content:space-between; padding:0 10px; gap:8px;
+  }
+  .tabs { display:flex; align-items:center; gap:6px; overflow-x:auto; }
+  .brand { color:var(--acc); font-weight:800; margin-right:6px; font-size:13px; letter-spacing:.4px; white-space:nowrap; }
+  .tab {
+    background:transparent; color:var(--dim); border:1px solid transparent; border-radius:6px;
+    padding:4px 12px; font:inherit; cursor:pointer; font-weight:600; white-space:nowrap;
+  }
+  .tab:hover { color:var(--fg); background:#252a34; }
+  .tab.on { color:#09111e; background:var(--acc); border-color:var(--acc); }
+  .actions { display:flex; align-items:center; gap:6px; flex-shrink:0; }
+  .btn {
+    background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:6px;
+    padding:4px 9px; font:inherit; font-size:12px; cursor:pointer; white-space:nowrap;
+  }
+  .btn:hover { color:var(--fg); border-color:var(--dim); }
+  .btn.primary { background:var(--acc); color:#09111e; border-color:var(--acc); font-weight:700; }
+  .btn.danger { color:var(--err); border-color:#5b2b2b; }
+  .btn.warn-dot { border-color:var(--warn); color:#f2cc60; }
+  .btn.steer-btn { border-color:#3a5f94; color:#8ec2ff; background:#192334; font-weight:600; }
+  .btn.steer-btn:hover { background:#22314a; color:#d7e9ff; border-color:var(--acc); }
+  .key-group { position:relative; display:inline-flex; align-items:center; gap:2px; }
+  .key-group.hidden { display:none; }
+  .pane-tag {
+    display:inline-block; margin-left:4px; padding:0 4px; border-radius:4px;
+    background:#11161f; border:1px solid #32435e; color:#9ec8ff; font-size:11px; font-weight:500;
+  }
+  .key-menu {
+    display:none; position:absolute; top:calc(100% + 4px); right:0; z-index:80;
+    min-width:190px; background:var(--bar); border:1px solid var(--line); border-radius:8px;
+    padding:4px; box-shadow:0 12px 32px rgba(0,0,0,0.55);
+  }
+  .key-menu.on { display:block; }
+  .key-item {
+    display:flex; justify-content:space-between; align-items:center; width:100%;
+    background:transparent; border:0; border-radius:5px; color:var(--fg);
+    padding:6px 8px; font:inherit; font-size:12px; cursor:pointer; text-align:left;
+  }
+  .key-item:hover { background:#283040; }
+  .key-item kbd { color:var(--acc); font-size:11px; font-weight:700; }
+  .key-toast {
+    position:fixed; top:46px; right:12px; z-index:90; display:none;
+    background:#1b2230; color:var(--fg); border:1px solid var(--line); border-radius:7px;
+    padding:6px 10px; font-size:12px; box-shadow:0 8px 24px rgba(0,0,0,0.45);
+  }
+  .key-toast.on { display:block; }
+  .key-toast.ok { border-color:var(--ok); color:#7ee787; }
+  .key-toast.err { border-color:var(--err); color:#ff938a; }
+
+  /* 顶栏常驻会话新生徽标（阶段 042 · I-031）：呼吸动效，rotating 蓝 / rotating_blocked 红双态配色 */
+  #rotateLiveBadge {
+    display:none; align-items:center; gap:4px; flex-shrink:0; white-space:nowrap;
+    background:transparent; border:1px solid; border-radius:6px; padding:3px 9px;
+    font:inherit; font-size:12px; font-weight:700; cursor:pointer;
+    animation:rotBreath 2.2s ease-in-out infinite;
+  }
+  #rotateLiveBadge.rotating { color:#9ec8ff; border-color:#2c4a77; background:#16233a; }
+  #rotateLiveBadge.rotating_blocked { color:#ffb4a8; border-color:#6b2b26; background:#3a1a17; animation-duration:1.4s; }
+  @keyframes rotBreath { 0%, 100% { opacity:.6; } 50% { opacity:1; } }
+  .alert-bar {
+    display:none; background:#2b1d12; color:#f2cc60; border-bottom:1px solid #5c4018;
+    padding:4px 12px; font-size:12px; align-items:center; justify-content:space-between; gap:8px;
+  }
+  .alert-bar.on { display:flex; }
+  .stage { position:relative; flex:1 1 auto; width:100%; height:calc(100% - 40px); }
+  iframe { position:absolute; inset:0; width:100%; height:100%; border:0; background:var(--bg); display:none; }
+  iframe.on { display:block; }
+
+  /* 顶部中央大号悬浮重生提示牌（阶段 043 · I-050）：位于 .stage 顶部居中（nav 与 alertBar 之下），
+     z-index:30 低于既有弹层 80/90/99，pointer-events:none 不拦截终端操作，绝不遮挡顶栏与告警条 */
+  #rotateStageOverlay {
+    position:absolute; top:14px; left:50%; transform:translateX(-50%); z-index:30; pointer-events:none;
+    width:min(440px, calc(100% - 32px)); min-height:136px; padding:20px 24px; border-radius:14px;
+    display:none; flex-direction:column; align-items:center; justify-content:center; gap:10px; text-align:center;
+    backdrop-filter:blur(10px); box-shadow:0 14px 40px rgba(0,0,0,0.52);
+  }
+  #rotateStageOverlay.rotating { background:rgba(18, 35, 62, 0.90); border:2px solid #3fa0ff; color:#eaf3ff; animation:rotStageGlow 2.6s ease-in-out infinite; }
+  #rotateStageOverlay.rotating_blocked { background:rgba(62, 22, 20, 0.92); border:2px solid #f85149; color:#ffb4a8; }
+  #rotateStageOverlay .rot-stage-icon { font-size:32px; line-height:1.2; }
+  #rotateStageOverlay.rotating .rot-stage-icon { animation:rotBreath 2.2s ease-in-out infinite; }
+  #rotateStageOverlay .rot-stage-main { font-size:17px; font-weight:700; }
+  #rotateStageOverlay .rot-stage-sub { font-size:12px; color:#a8b6cd; }
+  @keyframes rotStageGlow {
+    0%, 100% { box-shadow:0 14px 40px rgba(0,0,0,0.52), 0 0 10px rgba(63,160,255,0.26); }
+    50% { box-shadow:0 14px 40px rgba(0,0,0,0.52), 0 0 26px rgba(63,160,255,0.62); }
+  }
+
+  /* 登录遮罩与弹窗 */
+  .modal-bg {
+    display:none; position:fixed; inset:0; background:rgba(10,12,16,0.82); z-index:99;
+    align-items:center; justify-content:center; padding:16px;
+  }
+  .modal-bg.on { display:flex; }
+  .modal {
+    background:var(--bar); border:1px solid var(--line); border-radius:12px;
+    padding:18px 20px; max-width:520px; width:100%; max-height:90vh; overflow-y:auto; color:var(--fg);
+    box-shadow:0 18px 48px rgba(0,0,0,0.55);
+  }
+  .modal h3 { margin:0 0 10px; font-size:15px; color:var(--acc); display:flex; align-items:center; justify-content:space-between; }
+  .sec-card { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin-bottom:12px; }
+  .sec-card h4 { margin:0 0 8px; font-size:12px; color:var(--fg); text-transform:uppercase; letter-spacing:.3px; }
+  .field { margin-bottom:10px; }
+  .field label { display:block; font-size:12px; color:var(--dim); margin-bottom:4px; }
+  .field input {
+    width:100%; background:#12141a; color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:8px 10px; font:inherit;
+  }
+  .field input:focus { outline:none; border-color:var(--acc); }
+  .code-box {
+    background:#101319; border:1px solid var(--line); border-radius:8px;
+    padding:12px; text-align:center; font-size:20px; font-weight:700; letter-spacing:2px; color:var(--ok); margin:10px 0;
+    user-select:all;
+  }
+  .hint { font-size:12px; color:var(--dim); line-height:1.5; }
+  .msg-err { color:var(--err); font-size:12px; margin-top:6px; }
+  .msg-ok { color:var(--ok); font-size:12px; margin-top:6px; }
+  .msg-warn { background:#2b2111; border:1px solid #6b4f1b; color:#f2cc60; padding:8px 10px; border-radius:6px; font-size:12px; margin-bottom:10px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .dev-row {
+    display:flex; justify-content:space-between; align-items:center; gap:8px;
+    padding:6px 0; border-bottom:1px solid var(--line); font-size:12px;
+  }
+  .dev-row:last-child { border-bottom:0; }
+  .pill { display:inline-block; padding:1px 6px; border-radius:4px; font-size:11px; border:1px solid var(--line); color:var(--dim); }
+  .pill.open { border-color:var(--ok); color:var(--ok); }
+  .pill.closed { border-color:var(--line); color:var(--dim); }
+  @media (max-width:560px) { .brand { display:none; } .tab { padding:4px 9px; } }
+
+  /* 左上角全局中英双语切换钮（阶段 069 · S1）：桌面紧邻 CodingHub 品牌；手机端极紧凑显示短标签，绝不侵入右半区 */
+  .lang-btn {
+    display:inline-flex; align-items:center; gap:3px; flex-shrink:0;
+    background:#161d2c; color:#9ec8ff; border:1px solid #2c4a77; font-weight:700;
+  }
+  .lang-btn:hover { color:#d7e4ff; border-color:var(--acc); background:#1d2740; }
+  .lang-short { display:none; }
+
+  /* 手机端顶栏左右两半区（阶段 068 · C054）：桌面 >768px 视觉文案 100% 原样，左半区胶囊下拉默认隐藏，仅 <=768px 显示 */
+  .mobile-panel-picker { display:none; }
+  .sec-short { display:none; }
+  @media (max-width:768px) {
+    nav { justify-content:space-between; gap:6px; padding:0 8px; }
+    .tabs { overflow:visible; }
+    .brand, .tabs .tab { display:none; }
+    .lang-btn { padding:3px 7px; font-size:11px; margin-right:2px; }
+    #langToggleLabel { display:none; }
+    .lang-short { display:inline; }
+    .mobile-panel-picker { display:block; position:relative; flex:0 1 auto; min-width:0; }
+    .mobile-pick-btn {
+      display:inline-flex; align-items:center; gap:5px; max-width:100%;
+      background:#161d2c; color:#d7e4ff; border:1px solid #2c4a77; border-radius:999px;
+      padding:4px 12px; font:inherit; font-size:12px; font-weight:600; cursor:pointer; white-space:nowrap;
+      box-shadow:0 0 0 1px rgba(91,157,255,0.16), inset 0 1px 0 rgba(143,196,255,0.20);
+    }
+    .mobile-pick-btn:active { background:#1d2740; }
+    .pick-glyph { color:var(--acc); font-size:11px; }
+    .pick-brand { letter-spacing:.3px; }
+    .pick-sep { color:var(--dim); }
+    .pick-cur { color:#8ec2ff; font-weight:700; }
+    .pick-arrow { color:var(--dim); font-size:10px; }
+    .mobile-pick-menu {
+      display:none; position:absolute; top:calc(100% + 6px); left:0; z-index:90; min-width:212px;
+      background:rgba(24,29,40,0.92); backdrop-filter:blur(12px); border:1px solid #2c4a77; border-radius:12px;
+      padding:6px; box-shadow:0 16px 40px rgba(0,0,0,0.60);
+    }
+    .mobile-pick-menu.on { display:block; }
+    .mobile-pick-title {
+      padding:6px 10px 8px; margin-bottom:4px; font-size:11px; font-weight:700; letter-spacing:.4px;
+      color:#8ec2ff; border-bottom:1px solid rgba(44,74,119,0.55); white-space:nowrap;
+    }
+    .mobile-pick-item {
+      display:flex; align-items:center; gap:7px; width:100%;
+      background:transparent; border:0; border-radius:8px; color:var(--fg);
+      padding:8px 10px; font:inherit; font-size:12px; cursor:pointer; text-align:left; white-space:nowrap;
+    }
+    .mobile-pick-item:hover { background:rgba(40,48,64,0.85); }
+    .mobile-pick-item.active { color:#eaf3ff; background:rgba(91,157,255,0.16); }
+    .mobile-pick-item.active::after { content:'✓'; margin-left:auto; color:var(--acc); font-weight:700; }
+    .pick-dot { width:6px; height:6px; border-radius:50%; flex-shrink:0; background:transparent; border:1px solid #3a4560; }
+    .mobile-pick-item.active .pick-dot { background:var(--acc); border-color:var(--acc); box-shadow:0 0 7px rgba(91,157,255,0.80); }
+    .pick-icon { font-size:13px; flex-shrink:0; }
+    .actions { flex-shrink:0; gap:4px; }
+    .btn { padding:4px 7px; }
+    #steerBtn .pane-tag { display:none; }
+    .sec-full { display:none; }
+    .sec-short { display:inline; }
+    .reload-btn { display:none; }
+  }
+  @media (max-width:370px) {
+    .mobile-pick-btn { gap:4px; padding:3px 9px; font-size:11px; }
+    .lang-btn { padding:2px 6px; font-size:10px; }
+    .actions { gap:3px; }
+    .btn { padding:3px 6px; font-size:11px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <nav>
+    <div class="tabs">
+      <button class="btn lang-btn" id="langToggleBtn" onclick="togglePortalLanguage()" title="Switch Language / 切换语言">🌐 <span id="langToggleLabel">EN</span><span class="lang-short" id="langToggleShort">中</span></button>
+      <span class="brand" id="portalBrand">CodingHub</span>
+      <button data-i18n="Ovis 面板" class="tab on" id="tabOvis" onclick="switchTab('ovis')">Ovis 面板</button>
+      <button data-i18n="项目配置面板" class="tab" id="tabInit" onclick="switchTab('init')">项目配置面板</button>
+      <button data-i18n="Agent 面板" class="tab" id="tabPanel" onclick="switchTab('panel')">Agent 面板</button>
+      <!-- 手机端左半区胶囊「CodingHub 面板选择」下拉（阶段 068 · C054/C055）：桌面端由 CSS 默认隐藏，仅 <=768px 显示 -->
+      <div class="mobile-panel-picker">
+        <button class="mobile-pick-btn" id="mobilePanelBtn" onclick="toggleMobilePanelMenu(event)" title="CodingHub 面板选择" data-i18n-title="CodingHub 面板选择"><span class="pick-glyph">◈</span><span class="pick-brand">CodingHub</span><span class="pick-sep">·</span><span class="pick-cur" id="mobilePanelCur">Ovis</span><span class="pick-arrow">▾</span></button>
+        <div class="mobile-pick-menu" id="mobilePanelMenu">
+          <div class="mobile-pick-title" data-i18n="CodingHub 面板选择">CodingHub 面板选择</div>
+          <button class="mobile-pick-item active" id="mobilePickOvis" data-i18n="Ovis 面板" onclick="selectMobileTab('ovis')"><span class="pick-dot" aria-hidden="true"></span><span class="pick-icon">🖥️</span>Ovis 面板</button>
+          <button class="mobile-pick-item" id="mobilePickInit" data-i18n="项目配置面板" onclick="selectMobileTab('init')"><span class="pick-dot" aria-hidden="true"></span><span class="pick-icon">⚙️</span>项目配置面板</button>
+          <button class="mobile-pick-item" id="mobilePickPanel" data-i18n="Agent 面板" onclick="selectMobileTab('panel')"><span class="pick-dot" aria-hidden="true"></span><span class="pick-icon">🤖</span>Agent 面板</button>
+        </div>
+      </div>
+    </div>
+    <div class="actions">
+      <button data-i18n-title="点击打开项目配置面板查看会话新生详情" id="rotateLiveBadge" style="display:none" onclick="switchTab('init')" title="点击打开项目配置面板查看会话新生详情"></button>
+      <div class="key-group" id="ovisKeyControls">
+        <button data-i18n="⚡ 立即插话" data-i18n-title="向当前选中的终端发送插话快捷键（agy→Alt+M / codex→Esc），绕过浏览器快捷键拦截" class="btn steer-btn" id="steerBtn" onclick="sendSteerKey()" title="向当前选中的终端发送插话快捷键（agy→Alt+M / codex→Esc），绕过浏览器快捷键拦截">⚡ 立即插话<span class="pane-tag" id="activePaneTag">检测中</span></button>
+        <button data-i18n-title="透传常用 TUI 快捷键到当前终端" class="btn" id="keyMenuBtn" onclick="toggleKeyMenu(event)" title="透传常用 TUI 快捷键到当前终端">▾</button>
+        <div class="key-menu" id="keyMenu">
+          <button class="key-item" onclick="sendCustomKey('alt+m')"><span data-i18n="agy 插话">agy 插话</span><kbd>Alt+M</kbd></button>
+          <button class="key-item" onclick="sendCustomKey('esc')"><span data-i18n="中断 / codex 插话">中断 / codex 插话</span><kbd>Esc</kbd></button>
+          <button class="key-item" onclick="sendCustomKey('ctrl+c')"><span data-i18n="终止当前操作">终止当前操作</span><kbd>Ctrl+C</kbd></button>
+          <button class="key-item" onclick="sendCustomKey('ctrl+o')"><span data-i18n="展开工具详情">展开工具详情</span><kbd>Ctrl+O</kbd></button>
+          <button class="key-item" onclick="sendCustomKey('shift+tab')"><span data-i18n="切换模式">切换模式</span><kbd>Shift+Tab</kbd></button>
+          <button class="key-item" onclick="sendCustomKey('ctrl+u')"><span data-i18n="清空输入行">清空输入行</span><kbd>Ctrl+U</kbd></button>
+        </div>
+      </div>
+      <button data-i18n-title="账号密码、10 分钟一次性配对 Token 与白名单设备管理" class="btn" id="secBtn" onclick="openSecurityModal()" title="账号密码、10 分钟一次性配对 Token 与白名单设备管理">🔐 <span class="sec-full">安全与配对</span><span class="sec-short">安全</span></button>
+      <button data-i18n="↻ 刷新" data-i18n-title="刷新当前标签页" class="btn reload-btn" onclick="reloadActive()" title="刷新当前标签页">↻ 刷新</button>
+    </div>
+  </nav>
+  <div class="key-toast" id="keyToast"></div>
+  <div class="alert-bar" id="alertBar">
+    <span id="alertText"></span>
+    <button class="btn" onclick="document.getElementById('alertBar').classList.remove('on')">✕</button>
+  </div>
+  <div class="stage">
+    <iframe id="frameOvis" class="on" title="Ovis 工作台" data-i18n-title="Ovis 工作台"></iframe>
+    <iframe id="frameInit" data-src="/_init/" title="项目配置面板" data-i18n-title="项目配置面板"></iframe>
+    <iframe id="framePanel" data-src="/_panel/" title="Agent 面板" data-i18n-title="Agent 面板"></iframe>
+    <div id="rotateStageOverlay">
+      <div class="rot-stage-icon"></div>
+      <div class="rot-stage-main"></div>
+      <div class="rot-stage-sub"></div>
+    </div>
+  </div>
+</div>
+
+<!-- 非白名单两步登录遮罩（第一步账号密码 -> 第二步 10 分钟一次性 Token） -->
+<div class="modal-bg" id="loginGate">
+  <div class="modal" style="max-width:430px">
+    <h3 data-i18n="🔒 门户设备认证">🔒 门户设备认证 <span class="pill" id="loginStepBadge">步骤 1 / 2</span></h3>
+    <div class="hint" id="loginHint" style="margin-bottom:12px">
+      当前设备尚未加入永久白名单。完成「账号密码 + 一次性 Token」两步校验后，本设备将自动写入白名单并永久生效，后续访问免密免 Token。
+    </div>
+
+    <div id="step1Box">
+      <div class="field">
+        <label data-i18n="管理员账号">管理员账号</label>
+        <input id="loginUser" type="text" value="admin" autocomplete="username">
+      </div>
+      <div class="field">
+        <label data-i18n="管理密码">管理密码</label>
+        <input id="loginPass" type="password" placeholder="请输入管理密码（新安装初始为 111111）" data-i18n-placeholder="请输入管理密码（新安装初始为 111111）" autocomplete="current-password" onkeydown="if(event.key==='Enter')submitPasswordStep()">
+      </div>
+      <div class="row">
+        <button id="step1Btn" class="btn primary" style="flex:1;padding:8px" onclick="submitPasswordStep()">下一步：输入一次性 Token</button>
+      </div>
+      <div id="step1Msg" class="msg-err"></div>
+    </div>
+
+    <div id="step2Box" style="display:none">
+      <div class="msg-warn" id="tokenWindowHint"></div>
+      <div class="field">
+        <label data-i18n="一次性配对 Token（10 分钟有效，使用一次后自动销毁并关闭通道）">一次性配对 Token（10 分钟有效，使用一次后自动销毁并关闭通道）</label>
+        <input id="loginToken" type="text" placeholder="XXXX-XXXX-XXXX-XXXX" onkeydown="if(event.key==='Enter')submitTokenStep()">
+      </div>
+      <div class="field">
+        <label data-i18n="设备名称（可选，便于白名单管理识别）">设备名称（可选，便于白名单管理识别）</label>
+        <input id="loginLabel" type="text" placeholder="例如：办公室 Chrome / iPad" data-i18n-placeholder="例如：办公室 Chrome / iPad">
+      </div>
+      <div class="row">
+        <button data-i18n="验证并加入永久白名单" class="btn primary" style="flex:1;padding:8px" onclick="submitTokenStep()">验证并加入永久白名单</button>
+        <button data-i18n="返回上一步" class="btn" onclick="backToStep1()">返回上一步</button>
+      </div>
+      <div class="hint" style="margin-top:10px">
+        <span data-i18n="已有白名单设备可直接在顶栏「🔐 安全与配对」点击「生成 10 分钟一次性 Token」；首次无白名单设备时请 SSH 登录宿主机运行：">已有白名单设备可直接在顶栏「🔐 安全与配对」点击「生成 10 分钟一次性 Token」；首次无白名单设备时请 SSH 登录宿主机运行：</span><code>codinghub-auth token</code><span data-i18n="，复制粘贴到上方。">，复制粘贴到上方。</span>
+      </div>
+      <div id="step2Msg" class="msg-err"></div>
+    </div>
+  </div>
+</div>
+
+<!-- 白名单设备专用：安全与配对管理弹窗 -->
+<div class="modal-bg" id="secModal" onclick="if(event.target===this)closeSecurityModal()">
+  <div class="modal">
+    <h3>
+      <span data-i18n="🔐 安全与白名单配对管理">🔐 安全与白名单配对管理</span>
+      <button class="btn" onclick="closeSecurityModal()">✕</button>
+    </h3>
+    <div id="defaultPwWarn" class="msg-warn" style="display:none" data-i18n="⚠ 当前仍在使用新安装初始默认密码（111111），建议立即在下方修改为个人管理密码（改密仅存本机 ~/.config/codinghub/auth.json，绝不随发布产物外泄）。">
+      ⚠ 当前仍在使用新安装初始默认密码（111111），建议立即在下方修改为个人管理密码（改密仅存本机 ~/.config/codinghub/auth.json，绝不随发布产物外泄）。
+    </div>
+
+    <div class="sec-card">
+      <h4 data-i18n="1. 新设备一次性 Token（10 分钟有效 · 用完即关闭）">1. 新设备一次性 Token（10 分钟有效 · 用完即关闭）</h4>
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <span class="hint" data-i18n="当前通道状态：">当前通道状态：<span id="tokStatePill" class="pill closed" data-i18n="已关闭">已关闭</span> <span id="tokCountdown"></span></span>
+      </div>
+      <div id="webTokenDisplay" style="display:none" class="code-box"></div>
+      <div class="row">
+        <button data-i18n="生成 10 分钟一次性 Token" class="btn primary" onclick="generateWebToken()">生成 10 分钟一次性 Token</button>
+        <button data-i18n="立即关闭通道" class="btn danger" id="closeTokBtn" onclick="closeWebToken()" style="display:none">立即关闭通道</button>
+        <button data-i18n="📱 Ovis 手机配对码" data-i18n-title="用于 Ovis 手机 App 专属配对，配对后自动双向同步进白名单" class="btn" onclick="openOvisPairCode()" title="用于 Ovis 手机 App 专属配对，配对后自动双向同步进白名单">📱 Ovis 手机配对码</button>
+      </div>
+      <div id="ovisPairBox" style="margin-top:8px;font-size:12px"></div>
+      <div id="tokMsg" class="hint" style="margin-top:6px"></div>
+    </div>
+
+    <div class="sec-card">
+      <h4 data-i18n="2. 修改管理密码（scrypt 非明文哈希）">2. 修改管理密码（scrypt 非明文哈希）</h4>
+      <div class="field"><label data-i18n="当前密码">当前密码</label><input id="curPw" type="password" autocomplete="current-password"></div>
+      <div class="row">
+        <div class="field" style="flex:1"><label data-i18n="新密码（至少 6 位）">新密码（至少 6 位）</label><input id="newPw1" type="password" autocomplete="new-password"></div>
+        <div class="field" style="flex:1"><label data-i18n="确认新密码">确认新密码</label><input id="newPw2" type="password" autocomplete="new-password"></div>
+      </div>
+      <button data-i18n="保存新密码" class="btn primary" onclick="submitChangePassword()">保存新密码</button>
+      <div id="pwMsg" style="margin-top:6px"></div>
+    </div>
+
+    <div class="sec-card">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <h4 style="margin:0" data-i18n="3. 永久白名单设备（CodingHub ↔ Ovis 独立文件双向同步）">3. 永久白名单设备（CodingHub ↔ Ovis 独立文件双向同步）</h4>
+        <button data-i18n="↻ 双向同步" class="btn" onclick="syncWhitelistsNow()">↻ 双向同步</button>
+      </div>
+      <div id="devList" class="hint" data-i18n="加载中…">加载中…</div>
+    </div>
+  </div>
+</div>
+
+<script>
+// ---------- 全局中英双语切换（阶段 069 · S1 / T242）：统一语言真源 localStorage['codinghub:lang'] ----------
+const CHI = (typeof CodingHubI18n !== 'undefined' && CodingHubI18n) ? CodingHubI18n : null;
+const t = (zh, vars) => (CHI ? CHI.t(zh, vars) : zh);
+let lastAlerts = null; // 最近一次告警列表（语言切换时按当前语言重绘）
+let lastDevices = null; // 最近一次白名单设备列表（语言切换时重绘）
+let lastTokenBanner = { open: false, expiresAt: null }; // 最近一次配对通道状态（语言切换时重绘倒计时文案）
+let loginStepState = { step: 0, tokenOpen: false, remainingSec: 0 }; // 最近一次登录门步骤（语言切换时重绘）
+
+/** 三面板语言广播：postMessage({ type: 'codinghub:lang', lang }) → #frameInit / #framePanel（index.html 与 Agent 面板监听）。 */
+function broadcastPortalLanguage(lang) {
+  const origin = window.location.origin;
+  for (const id of ['frameInit', 'framePanel']) {
+    try {
+      document.getElementById(id)?.contentWindow?.postMessage({ type: 'codinghub:lang', lang }, origin);
+    } catch { /* 未加载/跨域静默 */ }
+  }
+}
+
+/** 零侵入联动 Ovis 原生语言：安全合并 ovis:settings 并向 frameOvis 派发 StorageEvent（i18n.js::syncOvisLanguage）。 */
+function syncOvisLanguageNow() {
+  if (!CHI) return;
+  try {
+    CHI.syncOvisLanguage(CHI.getLang(), document.getElementById('frameOvis')?.contentWindow || null);
+  } catch { /* ignore */ }
+}
+
+/** 按语言重绘门户全部静态与动态文案（幂等；登录门仅在其可见时重绘当前步骤）。 */
+function applyPortalLanguage(lang) {
+  if (!CHI) return;
+  const next = lang === 'en' ? 'en' : 'zh';
+  CHI.setLang(next);
+  document.documentElement.lang = next === 'en' ? 'en' : 'zh-CN';
+  document.title = t('CodingHub · 统一 AI 工作台');
+  CHI.applyDomI18n(document, next);
+  const secFull = document.querySelector('.sec-full');
+  const secShort = document.querySelector('.sec-short');
+  if (secFull) secFull.textContent = t('安全与配对');
+  if (secShort) secShort.textContent = t('安全');
+  const full = document.getElementById('langToggleLabel');
+  const short = document.getElementById('langToggleShort');
+  if (full) full.textContent = next === 'en' ? '中文' : 'EN';
+  if (short) short.textContent = next === 'en' ? '中' : 'EN';
+  syncMobilePanelCur(active);
+  refreshActivePaneTag();
+  renderRotateLiveBadge();
+  renderAlerts(lastAlerts);
+  updateTokenBanner(lastTokenBanner.open, lastTokenBanner.expiresAt);
+  if (Array.isArray(lastDevices)) renderDevices(lastDevices);
+  if (document.getElementById('loginGate')?.classList.contains('on') && loginStepState.step) {
+    applyBootstrapMode(firstBootstrapAvailable);
+    showStep(loginStepState.step, loginStepState.tokenOpen, loginStepState.remainingSec);
+  }
+}
+
+/** 左上角 Language 一键切换：写语言真源 → 重绘门户 → 同步 Ovis → 广播三面板。 */
+function togglePortalLanguage() {
+  if (!CHI) return;
+  const next = CHI.getLang() === 'en' ? 'zh' : 'en';
+  applyPortalLanguage(next);
+  syncOvisLanguageNow();
+  broadcastPortalLanguage(next);
+}
+
+let active = 'ovis';
+let authState = { authenticated: false };
+let firstBootstrapAvailable = false; // D-020：全新安装首设备免 SSH 直通白名单（由 /_portal/api/auth/status 的 firstBootstrapAvailable 驱动）
+
+/** 依据 firstBootstrapAvailable 切换首次引导与标准两步文案/按钮。 */
+function applyBootstrapMode(avail) {
+  firstBootstrapAvailable = Boolean(avail);
+  const badge = document.getElementById('loginStepBadge');
+  const hint = document.getElementById('loginHint');
+  const btn = document.getElementById('step1Btn');
+  if (firstBootstrapAvailable) {
+    badge.textContent = t('首次登录');
+    hint.textContent = t('全新安装首次登录免配对码：输入默认账号 admin 与初始密码 111111 即可直接加入永久白名单（后续新设备须经已授权设备在顶栏「🔐 安全与配对」或宿主机 SSH 生成一次性配对码）。');
+    btn.textContent = t('登录并直接加入白名单');
+  } else {
+    badge.textContent = t('步骤 1 / 2');
+    hint.textContent = t('当前设备尚未加入永久白名单。完成「账号密码 + 一次性 Token」两步校验后，本设备将自动写入白名单并永久生效，后续访问免密免 Token。');
+    btn.textContent = t('下一步：输入一次性 Token');
+  }
+}
+let countdownTimer = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+}
+
+/** 安全写入带样式的提示 span（textContent 赋值，零 innerHTML；阶段 069 · S1 起 t() 文案统一走此路径）。 */
+function setMsgSpan(el, cls, text) {
+  el.textContent = '';
+  const span = document.createElement('span');
+  span.className = cls;
+  span.textContent = text;
+  el.appendChild(span);
+}
+
+function loadOvisFrameOnce() {
+  const f = document.getElementById('frameOvis');
+  if (f.src) return;
+  const qs = new URLSearchParams(window.location.search);
+  qs.set('embed', '1');
+  f.src = '/?' + qs.toString();
+}
+
+function switchTab(name) {
+  active = name;
+  const frames = {
+    ovis: document.getElementById('frameOvis'),
+    init: document.getElementById('frameInit'),
+    panel: document.getElementById('framePanel'),
+  };
+  document.getElementById('tabOvis').classList.toggle('on', name === 'ovis');
+  document.getElementById('tabInit').classList.toggle('on', name === 'init');
+  document.getElementById('tabPanel').classList.toggle('on', name === 'panel');
+  if (name === 'init' && !frames.init.src) frames.init.src = frames.init.dataset.src;
+  else if (name === 'init' && frames.init.contentWindow && frames.init.contentWindow.checkAuthAndReload) {
+    frames.init.contentWindow.checkAuthAndReload();
+  }
+  if (name === 'panel' && !frames.panel.src) frames.panel.src = frames.panel.dataset.src;
+  for (const [k, el] of Object.entries(frames)) {
+    el.classList.toggle('on', k === name);
+  }
+  renderRotateStageOverlay(name === 'ovis' ? findRotatingMineForPane() : null); // 大号悬浮牌随顶部 Tab 切换即时显隐（Ovis 之外的 Tab 强制隐藏）
+  const kc = document.getElementById('ovisKeyControls');
+  if (kc) kc.classList.toggle('hidden', name !== 'ovis');
+  closeKeyMenu();
+  closeMobilePanelMenu(); // C054：切换 tab 时自动收起手机端胶囊下拉
+  syncMobilePanelCur(name); // C054/C055：同步胶囊当前面板短名（ovis→Ovis / init→项目 / panel→Agent）与下拉菜单激活项
+  if (name === 'ovis') refreshActivePaneTag();
+}
+window.switchPortalTab = switchTab;
+
+let keyToastTimer = null;
+function showKeyToast(text, kind = 'ok') {
+  const el = document.getElementById('keyToast');
+  if (!el) return;
+  el.textContent = text;
+  el.className = `key-toast on ${kind}`;
+  if (keyToastTimer) clearTimeout(keyToastTimer);
+  keyToastTimer = setTimeout(() => { el.classList.remove('on'); }, 2600);
+}
+
+function closeKeyMenu() {
+  const m = document.getElementById('keyMenu');
+  if (m) m.classList.remove('on');
+}
+
+function toggleKeyMenu(ev) {
+  ev?.stopPropagation?.();
+  const m = document.getElementById('keyMenu');
+  if (!m) return;
+  closeMobilePanelMenu(); // C054：与手机端胶囊下拉互斥收起
+  refreshActivePaneTag();
+  m.classList.toggle('on');
+}
+
+document.addEventListener('click', (ev) => {
+  const grp = document.getElementById('ovisKeyControls');
+  if (grp && !grp.contains(ev.target)) closeKeyMenu();
+  const picker = document.querySelector('.mobile-panel-picker');
+  if (picker && !picker.contains(ev.target)) closeMobilePanelMenu(); // C054：点外部空白区自动收起
+});
+
+// ---------- 手机端顶栏胶囊「CodingHub 面板选择」下拉（阶段 068 · C054/C055） ----------
+
+const MOBILE_PANEL_SHORT = { ovis: 'Ovis', init: '项目', panel: 'Agent' }; // 胶囊当前面板短名映射（C055）
+const MOBILE_PANEL_ITEM_ID = { ovis: 'mobilePickOvis', init: 'mobilePickInit', panel: 'mobilePickPanel' };
+
+/** 同步胶囊当前面板短名与下拉菜单 .active 激活项（随 switchTab 实时更新）。 */
+function syncMobilePanelCur(name) {
+  const cur = document.getElementById('mobilePanelCur');
+  if (cur && MOBILE_PANEL_SHORT[name]) cur.textContent = t(MOBILE_PANEL_SHORT[name]);
+  for (const [k, id] of Object.entries(MOBILE_PANEL_ITEM_ID)) {
+    document.getElementById(id)?.classList.toggle('active', k === name);
+  }
+}
+
+function closeMobilePanelMenu() {
+  document.getElementById('mobilePanelMenu')?.classList.remove('on');
+}
+
+function toggleMobilePanelMenu(ev) {
+  ev?.stopPropagation?.();
+  const m = document.getElementById('mobilePanelMenu');
+  if (!m) return;
+  closeKeyMenu(); // 与既有快捷键下拉互斥收起
+  m.classList.toggle('on');
+}
+
+/** 手机端胶囊下拉选项点选：收起菜单并切到目标面板（高亮与胶囊短名由 switchTab 统一同步）。 */
+function selectMobileTab(name) {
+  closeMobilePanelMenu();
+  switchTab(name);
+}
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') closeMobilePanelMenu(); // C054：Esc 自动收起胶囊下拉
+});
+
+/** 从同源 Ovis iframe DOM 提取当前选中的 pane_id（优先画布激活面板 → Inbox 选中项 → 侧栏选中项 → 可见终端 owner）。 */
+function detectActiveOvisPaneId() {
+  try {
+    const f = document.getElementById('frameOvis');
+    const doc = f?.contentDocument;
+    if (!doc) return null;
+    const layoutPane = doc.querySelector('.pane-frame.is-current[data-layout-pane]')?.getAttribute('data-layout-pane');
+    if (layoutPane) return layoutPane.trim();
+    const inboxPane = doc.querySelector('.inbox-item.is-current[data-pane]')?.getAttribute('data-pane');
+    if (inboxPane) return inboxPane.trim();
+    const sidebarPane = doc.querySelector('[data-pane][aria-current="true"]')?.getAttribute('data-pane');
+    if (sidebarPane) return sidebarPane.trim();
+    const owner = doc.querySelector('.pane-frame:not(.is-hidden) .terminal-stack[data-pane-owner]')?.getAttribute('data-pane-owner');
+    if (owner) {
+      const last = owner.includes(':') ? owner.slice(owner.lastIndexOf(':') + 1) : owner;
+      if (last.trim()) return last.trim();
+    }
+    const singlePane = doc.querySelector('.pane-frame:not(.is-hidden)[data-layout-pane]')?.getAttribute('data-layout-pane');
+    if (singlePane) return singlePane.trim();
+  } catch { /* cross-origin or loading */ }
+  return null;
+}
+
+function refreshActivePaneTag() {
+  const tag = document.getElementById('activePaneTag');
+  if (!tag) return null;
+  const pid = detectActiveOvisPaneId();
+  tag.textContent = pid || t('未选中');
+  renderRotateLiveBadge(); // 切终端时本地即时重算新生徽标高亮（用上次轮询结果，不额外发请求）
+  return pid;
+}
+
+/**
+ * I-102 治标兑底：Agy 聊天页冷切入自动落底（幂等钩子，挂在 doc.__chAgyScrollHooked 上仅注册一次）。
+ * 仅作用于经 agy-proxy.mjs 服务的 Agy 聊天容器（[data-conversation-source="agy-transcript"] 及其外层
+ * 可滚容器 .chat-view / .chat-view-virtual）：检测到容器节点新建（addedNode 双向 closest||querySelector
+ * 定位）或消息行数量首次跳变为 >0（!prev 覆盖 undefined/0 两种首跳）或 data-conversation-source 属性
+ * 后置写入（ChatTimeline useLayoutEffect）时标记 2.5s 观察窗；窗内用户未手动滚动（wheel/touchstart/pointerdown 或 keydown PageUp/ArrowUp/Home 一律
+ * 立即 userScrolled=true 彻底让位）且滚动条顶滞（scrollTop <= 24 且 scrollHeight > clientHeight + 80）
+ * 时自动落底（优先触发 Ovis 原生「滚到底部」钮，否则置 scrollTop = scrollHeight），并经 MutationObserver
+ * + 受控 requestAnimationFrame（最多 4 次补偿，窗口满 2.5s 自动停止）抵消 LegendList 异步测高撑开造成的
+ * 顶滞；绝不建长驻 setInterval，绝不影响非 Agy 聊天面板、Ovis 顶栏切视图与 syncOvisPaneLocks 锁屏遮罩。
+ */
+function setupAgyColdAutoScrollBottom(doc) {
+  if (!doc || doc.__chAgyScrollHooked) return;
+  doc.__chAgyScrollHooked = true;
+  try {
+    const AGY_SEL = '[data-conversation-source="agy-transcript"]';
+    const WINDOW_MS = 2500;
+    const MAX_COMPENSATIONS = 4;
+    const state = {
+      scroller: null, windowUntil: 0, userScrolled: false, rowsSeen: false,
+      compensations: 0, initialFix: false, raf: 0, timer: 0,
+      scrollerObserver: null, guards: null,
+    };
+    const rowMemo = new WeakMap(); // 各滚动容器最近观察到的消息行数（判定 0→>0 首跳，跨观察窗保留）
+
+    const rowCount = (scroller) => {
+      try { return scroller.querySelectorAll('[data-chat-row]').length; } catch { return 0; }
+    };
+    const isTopStuck = (scroller) =>
+      scroller.scrollTop <= 24 && scroller.scrollHeight > scroller.clientHeight + 80;
+
+    const scrollToChatBottom = (scroller) => {
+      try {
+        const jump = scroller.closest('.chat-frame')?.querySelector('.chat-new-messages.chat-virtual-jump');
+        if (jump) { jump.click(); return; } // 优先 Ovis 原生「滚到底部」钮
+      } catch { /* 落回直接置底 */ }
+      scroller.scrollTop = scroller.scrollHeight;
+    };
+
+    const stopWindow = () => {
+      if (state.raf) { cancelAnimationFrame(state.raf); state.raf = 0; }
+      if (state.timer) { clearTimeout(state.timer); state.timer = 0; }
+      if (state.scrollerObserver) { state.scrollerObserver.disconnect(); state.scrollerObserver = null; }
+      if (state.guards && state.scroller) {
+        for (const [type, handler] of state.guards) {
+          try { state.scroller.removeEventListener(type, handler, true); } catch { /* ignore */ }
+        }
+      }
+      state.guards = null;
+      state.scroller = null;
+      state.windowUntil = 0;
+      state.userScrolled = false;
+      state.rowsSeen = false;
+      state.compensations = 0;
+      state.initialFix = false;
+    };
+
+    const scheduleFix = () => {
+      if (state.raf || !state.scroller || state.userScrolled) return;
+      if (state.initialFix && state.compensations >= MAX_COMPENSATIONS) return; // 最多 4 次补偿
+      state.raf = requestAnimationFrame(() => {
+        state.raf = 0;
+        const scroller = state.scroller;
+        if (!scroller || state.userScrolled) return;
+        if (Date.now() >= state.windowUntil || !scroller.isConnected) { stopWindow(); return; }
+        if (isTopStuck(scroller)) {
+          scrollToChatBottom(scroller);
+          if (state.initialFix) state.compensations += 1;
+          state.initialFix = true;
+        }
+      });
+    };
+
+    const arm = (scroller) => {
+      stopWindow(); // 换容器即收旧观察窗（guards/observer/定时全部清理）
+      state.scroller = scroller;
+      state.windowUntil = Date.now() + WINDOW_MS; // 2.5s 观察窗
+      state.rowsSeen = rowCount(scroller) > 0;
+      const onUserScrollIntent = (ev) => {
+        if (ev.type === 'keydown' && ev.key !== 'PageUp' && ev.key !== 'ArrowUp' && ev.key !== 'Home') return;
+        state.userScrolled = true; // 用户手动滚动：立即彻底让位，绝不跟用户抢滚动条
+        stopWindow();
+      };
+      const guards = [
+        ['wheel', onUserScrollIntent],
+        ['touchstart', onUserScrollIntent],
+        ['pointerdown', onUserScrollIntent],
+        ['keydown', onUserScrollIntent],
+      ];
+      for (const [type, handler] of guards) {
+        try { scroller.addEventListener(type, handler, true); } catch { /* ignore */ }
+      }
+      state.guards = guards;
+      state.scrollerObserver = new MutationObserver(scheduleFix);
+      state.scrollerObserver.observe(scroller, { childList: true, subtree: true, attributes: true });
+      state.timer = setTimeout(stopWindow, WINDOW_MS); // 受控 setTimeout：观察窗硬上限（非 setInterval）
+      scheduleFix();
+    };
+
+    const docObserver = new MutationObserver((muts) => {
+      try {
+        for (const m of muts) {
+          if (m.type === 'attributes') {
+            // C051③：ChatTimeline useLayoutEffect 在已挂载 .chat-transcript 上后置写入
+            // data-conversation-source（ChatTimeline.tsx:382-388）——属性写入时定位/arm 其滚动容器
+            const target = m.target;
+            if (!target || typeof target.getAttribute !== 'function') continue;
+            if (target.getAttribute('data-conversation-source') !== 'agy-transcript') continue;
+            const attrScroller = target.closest('.chat-view') || target;
+            rowMemo.set(attrScroller, rowCount(attrScroller));
+            if (attrScroller !== state.scroller) arm(attrScroller); // 与当前观察窗不同（或尚未观察过）→ 标记观察窗
+            continue;
+          }
+          if (m.type !== 'childList' || m.addedNodes.length === 0) continue;
+          for (const node of m.addedNodes) {
+            if (node.nodeType !== 1 || typeof node.closest !== 'function') continue;
+            // C051①：双向查找——真实冷切入时 addedNode 通常是外层 .chat-frame / .terminal-surface 子树
+            // （[data-conversation-source="agy-transcript"] 在其内部），closest 会漏，须 fallback querySelector
+            const container = node.closest(AGY_SEL) || (typeof node.querySelector === 'function' ? node.querySelector(AGY_SEL) : null);
+            if (!container) continue;
+            const scroller = container.closest('.chat-view') || container;
+            const rows = rowCount(scroller);
+            const prev = rowMemo.get(scroller);
+            rowMemo.set(scroller, rows);
+            if (scroller === state.scroller) {
+              // 消息行数量首次跳变为 >0：立即进入落底检测（观察窗已在容器新建时标记）
+              if (!state.rowsSeen && rows > 0) { state.rowsSeen = true; scheduleFix(); }
+              continue;
+            }
+            // C051②：新切入/冷加载的 Agy 聊天容器：容器节点新建，或首次消息行跳变（!prev 覆盖
+            // prev === undefined 与 prev === 0 两种首跳）→ 标记观察窗
+            const containerMounted = node === container || node.contains(container);
+            if (containerMounted || (!prev && rows > 0)) arm(scroller);
+          }
+        }
+      } catch { /* fail-safe：绝不影响 Ovis */ }
+    });
+    docObserver.observe(doc.documentElement || doc, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-conversation-source'], // C051③：仅监听该属性，非 Agy 面板零额外开销
+    });
+  } catch { /* fail-safe：绝不影响 Ovis */ }
+}
+
+function attachOvisPaneObservers() {
+  try {
+    const f = document.getElementById('frameOvis');
+    const doc = f?.contentDocument;
+    if (!doc || doc.__chPaneHooked) return;
+    doc.__chPaneHooked = true;
+    const kick = () => setTimeout(refreshActivePaneTag, 60);
+    doc.addEventListener('pointerup', kick, true);
+    doc.addEventListener('keyup', kick, true);
+    doc.addEventListener('focusin', kick, true);
+    setupAgyColdAutoScrollBottom(doc); // I-102：Agy 聊天冷切入 2.5s 防抢滚自动落底（幂等钩子）
+    syncOvisPaneLocks(); // I-090：Ovis 文档就绪/重载后立即同步一次 pane 锁屏遮罩
+    refreshActivePaneTag();
+  } catch { /* ignore */ }
+}
+
+document.getElementById('frameOvis')?.addEventListener('load', () => {
+  attachOvisPaneObservers();
+  syncOvisLanguageNow(); // 阶段 069 · S1：Ovis 冷加载后立即对齐当前语言（零刷新同步原生词典）
+  setTimeout(refreshActivePaneTag, 300);
+  setTimeout(refreshActivePaneTag, 1200);
+});
+
+async function postPortalPaneKey(payload) {
+  const paneId = refreshActivePaneTag();
+  if (!paneId) {
+    showKeyToast(t('⚠ 未检测到当前选中的 Ovis 终端，请先点击目标会话'), 'err');
+    return;
+  }
+  closeKeyMenu();
+  try {
+    const r = await fetch('/_portal/api/pane/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pane_id: paneId, ...payload }),
+    });
+    const j = await r.json();
+    if (!r.ok) {
+      showKeyToast(t('✗ [{pane}] {err}', { pane: paneId, err: j.error || t('发送失败') }), 'err');
+      return;
+    }
+    if (j.skipped) {
+      showKeyToast(t('ℹ [{pane}] {msg}', { pane: paneId, msg: j.message || t('无需发送快捷键') }), 'ok');
+    } else {
+      const eng = j.engine ? ` (${j.engine})` : '';
+      showKeyToast(t('✓ 已向 {pane} 发送 {key}', { pane: `${paneId}${eng}`, key: j.key }), 'ok');
+    }
+    try { document.getElementById('frameOvis')?.contentWindow?.focus?.(); } catch { /* ignore */ }
+  } catch (e) {
+    showKeyToast(t('✗ 发送失败：{msg}', { msg: e.message }), 'err');
+  }
+}
+
+function sendSteerKey() {
+  return postPortalPaneKey({ action: 'steer' });
+}
+
+function sendCustomKey(key) {
+  return postPortalPaneKey({ action: 'key', key });
+}
+
+function reloadActive() {
+  const id = active === 'ovis' ? 'frameOvis' : (active === 'panel' ? 'framePanel' : 'frameInit');
+  const f = document.getElementById(id);
+  if (f && f.contentWindow) f.contentWindow.location.reload();
+}
+
+function showStep(step, tokenOpen, remainingSec) {
+  loginStepState = { step, tokenOpen: Boolean(tokenOpen), remainingSec: remainingSec || 0 };
+  document.getElementById('loginStepBadge').textContent = firstBootstrapAvailable ? t('首次登录') : t('步骤 {step} / 2', { step });
+  document.getElementById('step1Box').style.display = step === 1 ? 'block' : 'none';
+  document.getElementById('step2Box').style.display = step === 2 ? 'block' : 'none';
+  if (step === 2) {
+    const hint = document.getElementById('tokenWindowHint');
+    if (tokenOpen) {
+      hint.textContent = t('✓ 配对窗口已开启（剩余约 {min} 分钟），请粘贴一次性 Token 完成白名单录入。', { min: Math.ceil((remainingSec || 600) / 60) });
+    } else {
+      hint.textContent = t('⏸ 当前白名单配对通道处于关闭状态。请先在 SSH 执行 codinghub-auth token（或在已信任设备网页点击「生成一次性 Token」）后再提交。');
+    }
+    document.getElementById('loginToken').focus();
+  }
+}
+
+function backToStep1() {
+  document.getElementById('step2Msg').textContent = '';
+  showStep(1);
+}
+
+async function bootstrapAuth() {
+  // 若带 Ovis 快捷配对参数 ?pair=xxx，透传给 Ovis 完成原生配对
+  const qs = new URLSearchParams(window.location.search);
+  if (qs.has('pair')) {
+    loadOvisFrameOnce();
+    return;
+  }
+  try {
+    const r = await fetch('/_portal/api/auth/status');
+    const j = await r.json();
+    authState = j;
+    if (j.authenticated) {
+      document.getElementById('loginGate').classList.remove('on');
+      document.getElementById('secBtn').classList.toggle('warn-dot', Boolean(j.isDefaultPassword));
+      loadOvisFrameOnce();
+      pollAlerts();
+      pollActiveRotates(); // 登录成功后立即首调（阶段 042 · I-031）
+    } else {
+      document.getElementById('loginGate').classList.add('on');
+      applyBootstrapMode(j.firstBootstrapAvailable);
+      showStep(j.passwordStepPassed ? 2 : 1, j.tokenWindowOpen, j.tokenRemainingSeconds);
+    }
+  } catch {
+    loadOvisFrameOnce();
+  }
+}
+
+async function submitPasswordStep() {
+  const errEl = document.getElementById('step1Msg');
+  errEl.textContent = '';
+  const username = document.getElementById('loginUser').value.trim();
+  const password = document.getElementById('loginPass').value;
+  try {
+    const r = await fetch('/_portal/api/auth/login-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    const j = await r.json();
+    if (!r.ok) {
+      errEl.textContent = `✗ ${j.error || '验证失败'}`;
+      return;
+    }
+    // D-020 首设备免 SSH 直通：服务端已一步完成入白名单并签发 ch_device Cookie，直接收尾登入
+    if (j.step === 'done' && j.whitelisted) {
+      document.getElementById('loginGate').classList.remove('on');
+      document.getElementById('loginPass').value = '';
+      document.getElementById('loginToken').value = '';
+      loadOvisFrameOnce();
+      const init = document.getElementById('frameInit');
+      if (init.src && init.contentWindow?.checkAuthAndReload) init.contentWindow.checkAuthAndReload();
+      await bootstrapAuth();
+      return;
+    }
+    showStep(2, j.tokenWindowOpen, j.tokenRemainingSeconds);
+  } catch (e) {
+    errEl.textContent = `✗ 请求失败：${e.message}`;
+  }
+}
+
+async function submitTokenStep() {
+  const errEl = document.getElementById('step2Msg');
+  errEl.textContent = '';
+  const token = document.getElementById('loginToken').value.trim();
+  const label = document.getElementById('loginLabel').value.trim();
+  try {
+    const r = await fetch('/_portal/api/auth/verify-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, label }),
+    });
+    const j = await r.json();
+    if (!r.ok) {
+      errEl.textContent = `✗ ${j.error || 'Token 校验失败'}`;
+      if (j.code === 'password_step_required') showStep(1);
+      return;
+    }
+    document.getElementById('loginGate').classList.remove('on');
+    document.getElementById('loginPass').value = '';
+    document.getElementById('loginToken').value = '';
+    loadOvisFrameOnce();
+    const init = document.getElementById('frameInit');
+    if (init.src && init.contentWindow?.checkAuthAndReload) init.contentWindow.checkAuthAndReload();
+    await bootstrapAuth();
+  } catch (e) {
+    errEl.textContent = `✗ 请求失败：${e.message}`;
+  }
+}
+
+function closeSecurityModal() {
+  document.getElementById('secModal').classList.remove('on');
+  if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+}
+
+function updateTokenBanner(open, expiresAt) {
+  lastTokenBanner = { open: Boolean(open), expiresAt: expiresAt || null };
+  const pill = document.getElementById('tokStatePill');
+  const cd = document.getElementById('tokCountdown');
+  const closeBtn = document.getElementById('closeTokBtn');
+  if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+  if (!open || !expiresAt) {
+    pill.textContent = t('已关闭');
+    pill.className = 'pill closed';
+    cd.textContent = '';
+    closeBtn.style.display = 'none';
+    document.getElementById('webTokenDisplay').style.display = 'none';
+    return;
+  }
+  pill.textContent = t('开启中（限 1 次）');
+  pill.className = 'pill open';
+  closeBtn.style.display = 'inline-block';
+  const tick = () => {
+    const sec = Math.max(0, Math.ceil((Date.parse(expiresAt) - Date.now()) / 1000));
+    if (sec <= 0) {
+      updateTokenBanner(false, null);
+      return;
+    }
+    const mm = Math.floor(sec / 60);
+    const ss = String(sec % 60).padStart(2, '0');
+    cd.textContent = t('剩余 {time}', { time: `${mm}:${ss}` });
+  };
+  tick();
+  countdownTimer = setInterval(tick, 1000);
+}
+
+function renderDevices(devices) {
+  if (Array.isArray(devices)) lastDevices = devices;
+  const el = document.getElementById('devList');
+  if (!devices || devices.length === 0) {
+    el.textContent = t('暂无已登记设备。');
+    return;
+  }
+  el.textContent = '';
+  for (const d of devices) {
+    const row = document.createElement('div');
+    row.className = 'dev-row';
+    const left = document.createElement('div');
+    const name = document.createElement('b');
+    name.textContent = d.label;
+    left.appendChild(name);
+    const source = document.createElement('span');
+    source.className = 'pill';
+    source.textContent = d.source;
+    left.appendChild(source);
+    const idSpan = document.createElement('span');
+    idSpan.style.color = 'var(--dim)';
+    idSpan.textContent = `id:${String(d.id).slice(0, 8)}`;
+    left.appendChild(idSpan);
+    row.appendChild(left);
+    const btn = document.createElement('button');
+    btn.className = 'btn danger';
+    btn.style.padding = '2px 7px';
+    btn.textContent = t('撤销');
+    btn.addEventListener('click', () => revokeDevice(String(d.id)));
+    row.appendChild(btn);
+    el.appendChild(row);
+  }
+}
+
+async function openSecurityModal() {
+  if (!authState.authenticated) {
+    document.getElementById('loginGate').classList.add('on');
+    return;
+  }
+  document.getElementById('secModal').classList.add('on');
+  document.getElementById('pwMsg').textContent = '';
+  document.getElementById('tokMsg').textContent = '';
+  document.getElementById('ovisPairBox').textContent = '';
+  try {
+    const r = await fetch('/_portal/api/auth/status');
+    const j = await r.json();
+    authState = j;
+    document.getElementById('defaultPwWarn').style.display = j.isDefaultPassword ? 'block' : 'none';
+    updateTokenBanner(j.tokenWindowOpen, j.tokenExpiresAt);
+    renderDevices(j.devices || []);
+  } catch { /* ignore */ }
+}
+
+async function generateWebToken() {
+  const msg = document.getElementById('tokMsg');
+  msg.textContent = t('生成中…');
+  try {
+    const r = await fetch('/_portal/api/auth/token/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const j = await r.json();
+    if (!r.ok) { setMsgSpan(msg, 'msg-err', `✗ ${j.error}`); return; }
+    const box = document.getElementById('webTokenDisplay');
+    box.textContent = j.token;
+    box.style.display = 'block';
+    updateTokenBanner(true, j.expiresAt);
+    setMsgSpan(msg, 'msg-ok', t('✓ 已生成 10 分钟一次性配对 Token。新设备通过账号密码后粘贴此 Token 即可永久入白名单，用完立即自动销毁并关闭通道。'));
+  } catch (e) {
+    setMsgSpan(msg, 'msg-err', `✗ ${e.message}`);
+  }
+}
+
+async function closeWebToken() {
+  const msg = document.getElementById('tokMsg');
+  try {
+    const r = await fetch('/_portal/api/auth/token/close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (r.ok) {
+      updateTokenBanner(false, null);
+      msg.textContent = t('✓ 配对通道已手动关闭，未使用的 Token 已销毁。');
+    }
+  } catch { /* ignore */ }
+}
+
+async function openOvisPairCode() {
+  const box = document.getElementById('ovisPairBox');
+  box.textContent = t('正在向 Ovis 请求手机配对码…');
+  try {
+    const r = await fetch('/_init/api/pair/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const j = await r.json();
+    if (!r.ok || !j.code) {
+      setMsgSpan(box, 'msg-err', `✗ ${j.error || t('生成失败')}`);
+      return;
+    }
+    const raw = String(j.code);
+    const fmt = raw.length === 6 ? raw.slice(0, 3) + ' ' + raw.slice(3) : raw;
+    const codeDiv = document.createElement('div');
+    codeDiv.className = 'code-box';
+    codeDiv.style.cssText = 'font-size:18px;margin:6px 0';
+    codeDiv.textContent = fmt;
+    const hintDiv = document.createElement('div');
+    hintDiv.className = 'hint';
+    hintDiv.textContent = t('Ovis 10 分钟一次性手机配对码，配对后自动双向同步进本门户白名单。');
+    box.textContent = '';
+    box.appendChild(codeDiv);
+    box.appendChild(hintDiv);
+  } catch (e) {
+    setMsgSpan(box, 'msg-err', `✗ ${e.message}`);
+  }
+}
+
+async function submitChangePassword() {
+  const msg = document.getElementById('pwMsg');
+  const cur = document.getElementById('curPw').value;
+  const n1 = document.getElementById('newPw1').value;
+  const n2 = document.getElementById('newPw2').value;
+  if (n1 !== n2) { setMsgSpan(msg, 'msg-err', t('✗ 两次输入的新密码不一致')); return; }
+  try {
+    const r = await fetch('/_portal/api/auth/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPassword: cur, newPassword: n1 }),
+    });
+    const j = await r.json();
+    if (!r.ok) { setMsgSpan(msg, 'msg-err', `✗ ${j.error}`); return; }
+    document.getElementById('curPw').value = '';
+    document.getElementById('newPw1').value = '';
+    document.getElementById('newPw2').value = '';
+    document.getElementById('defaultPwWarn').style.display = j.isDefaultPassword ? 'block' : 'none';
+    document.getElementById('secBtn').classList.toggle('warn-dot', Boolean(j.isDefaultPassword));
+    setMsgSpan(msg, 'msg-ok', t('✓ 密码已更新（非明文 scrypt 哈希落盘）'));
+  } catch (e) {
+    setMsgSpan(msg, 'msg-err', `✗ ${e.message}`);
+  }
+}
+
+async function syncWhitelistsNow() {
+  try {
+    const r = await fetch('/_portal/api/auth/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const j = await r.json();
+    if (r.ok) renderDevices(j.devices || []);
+  } catch { /* ignore */ }
+}
+
+async function revokeDevice(id) {
+  try {
+    const r = await fetch('/_portal/api/auth/devices/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    const j = await r.json();
+    if (r.ok) renderDevices(j.devices || []);
+  } catch { /* ignore */ }
+}
+
+/** 按当前语言重绘告警条（pollAlerts 拉取与语言切换共用同一渲染路径；lastAlerts 见顶部 i18n 区声明）。 */
+function renderAlerts(list) {
+  const bar = document.getElementById('alertBar');
+  const txt = document.getElementById('alertText');
+  if (!bar || !txt) return;
+  if (Array.isArray(list) && list.length > 0) {
+    const a = list[0];
+    const head = `${a.project}${a.mode ? '·' + a.mode : ''}${a.state === 'paused' ? ' · ' + t('已暂停') : ''}`;
+    const body = `${a.time} ${a.event}${a.detail ? ' — ' + a.detail.slice(0, 90) : ''}`;
+    txt.textContent = t('⚠ 看门狗告警 [{head}] {body}', { head, body });
+    bar.classList.add('on');
+  } else {
+    bar.classList.remove('on');
+  }
+}
+
+async function pollAlerts() {
+  if (!authState.authenticated) return;
+  try {
+    const r = await fetch('/_init/api/alerts');
+    if (!r.ok) return;
+    const j = await r.json();
+    lastAlerts = j.alerts || [];
+    renderAlerts(lastAlerts);
+  } catch { /* ignore */ }
+}
+
+// ---------- 顶栏常驻会话新生徽标（阶段 042 · I-031）：2 秒轻量轮询 + 切终端本地重算 ----------
+
+let activeRotates = []; // 最近一次 /_portal/api/rotate/active 轮询结果（refreshActivePaneTag 切终端时复用，不额外发请求）
+let activePtyLocks = []; // 最近一次轮询的通用 PTY 锁屏活终端（阶段 056 · I-090 的 locks 字段）
+const OPTIMISTIC_LOCK_TTL_MS = 15000; // 本地乐观锁有效期：点击重生后后端尚未写盘前的空窗兜底
+const optimisticLocks = new Map(); // hcTerm -> 过期时间戳 ms（codinghub:rotate-started 写入 / rotate-refresh 清除）
+const rescuedDraftSigByTerm = new Map(); // term -> 已抢救 PTY 草稿签名（防 2 秒轮询重复追加同一份草稿）
+
+function hideRotateBadge() {
+  const el = document.getElementById('rotateLiveBadge');
+  if (!el) return;
+  el.style.display = 'none';
+  el.textContent = '';
+  el.className = '';
+}
+
+/** 按契约文案重算徽标：当前终端命中 → 精准双态文案；未命中但有他处新生 → 紧凑汇总。 */
+function renderRotateLiveBadge() {
+  const el = document.getElementById('rotateLiveBadge');
+  if (!el) return;
+  const list = Array.isArray(activeRotates) ? activeRotates : [];
+  if (list.length === 0) {
+    hideRotateBadge();
+    renderRotateStageOverlay(null); // 无任何会话新生：悬浮牌与徽标同步隐藏
+    syncOvisPaneLocks(); // I-090：同步解除残留 pane 全覆盖锁屏遮罩
+    return;
+  }
+  const paneId = detectActiveOvisPaneId();
+  const mine = paneId ? list.find((a) => (a.hcTerm || a.address) === paneId) : null;
+  if (mine && mine.lifecycle === 'rotating_blocked') {
+    el.className = 'rotating_blocked';
+    el.textContent = t('⚠ 当前会话新生阻塞（{role}）', { role: mine.role });
+  } else if (mine) {
+    el.className = 'rotating';
+    el.textContent = t('🔄 当前会话新生中（{role} · {phase}）', { role: mine.role, phase: mine.phase || '?' });
+  } else {
+    const first = list[0];
+    el.className = first.lifecycle === 'rotating_blocked' ? 'rotating_blocked' : 'rotating';
+    el.textContent = t('🔄 {count} 个会话新生中（{target}）', { count: list.length, target: `${first.project}/${first.role}` });
+  }
+  el.style.display = 'inline-flex';
+  renderRotateStageOverlay(mine); // 顶部中央大号悬浮牌与徽标同帧同步显隐
+  syncOvisPaneLocks(); // I-090：pane 全覆盖锁屏遮罩随徽标同帧同步上/解锁
+}
+
+/** 当前选中 Ovis 终端命中的新生条目（顶栏徽标与门户大号悬浮牌共用同一命中口径）。 */
+function findRotatingMineForPane() {
+  const list = Array.isArray(activeRotates) ? activeRotates : [];
+  const paneId = detectActiveOvisPaneId();
+  return paneId ? list.find((a) => (a.hcTerm || a.address) === paneId) : null;
+}
+
+// ---------- 通用 PTY 全覆盖锁屏（阶段 056 · I-090）：rotating/pty_lock 命中 pane 强制切回聊天页 + 撑满遮罩 ----------
+
+/** 汇总当前需全屏锁定的终端 Map：正常 rotating（排除 rotating_blocked）+ 通用 pty_lock + 未过期乐观锁。 */
+function collectLockedTerms() {
+  const map = new Map(); // term -> { reason, message, project, role, engine, phase }
+  for (const a of Array.isArray(activeRotates) ? activeRotates : []) {
+    if (a?.lifecycle !== 'rotating') continue; // rotating_blocked 必须解锁，方便进终端排障
+    const term = a.hcTerm || a.address;
+    if (!term || map.has(term)) continue;
+    map.set(term, { reason: 'rotating', message: '', project: a.project || '', role: a.role || '', engine: a.engine || '', phase: a.phase || '' });
+  }
+  for (const l of Array.isArray(activePtyLocks) ? activePtyLocks : []) {
+    const term = l?.hcTerm || l?.address;
+    if (!term || map.has(term)) continue;
+    map.set(term, { reason: l.reason || 'pty_lock', message: l.message || '', project: '', role: '', engine: '', phase: '' });
+  }
+  const nowMs = Date.now();
+  for (const [term, exp] of optimisticLocks) {
+    if (exp <= nowMs) { optimisticLocks.delete(term); continue; }
+    if (!map.has(term)) map.set(term, { reason: 'optimistic', message: '', project: '', role: '', engine: '', phase: '' });
+  }
+  return map;
+}
+
+const CH_PTY_LOCK_EVENTS = ['click', 'pointerdown', 'mousedown', 'keydown', 'keypress', 'beforeinput', 'input', 'paste'];
+
+/** 幂等注入锁屏样式与一次性捕获阶段拦截器（严格仅拦 data-ch-pty-locked="1" pane 内部事件，绝不拦侧栏/顶栏/Inbox/其他 pane）。 */
+function ensureOvisLockHook(doc, win) {
+  try {
+    if (!doc.getElementById('chPtyLockStyle')) {
+      const style = doc.createElement('style');
+      style.id = 'chPtyLockStyle';
+      style.textContent = [
+        '.pane-frame[data-ch-pty-locked="1"] { cursor: not-allowed; }',
+        '.ch-pty-lock-overlay { position: absolute; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center; background: rgba(8, 11, 18, 0.74); backdrop-filter: blur(6px); cursor: not-allowed; }',
+        '.ch-pty-lock-overlay .ch-pty-card { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: min(480px, 86%); padding: 22px 26px; border-radius: 14px; text-align: center; background: rgba(16, 24, 40, 0.92); border: 2px solid #3fa0ff; color: #eaf3ff; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55); }',
+        '.ch-pty-lock-overlay .ch-pty-icon { font-size: 44px; line-height: 1.2; }',
+        '.ch-pty-lock-overlay .ch-pty-main { font-size: 17px; font-weight: 700; }',
+        '.ch-pty-lock-overlay .ch-pty-sub { font-size: 12px; color: #a8b6cd; max-width: 100%; }',
+        '.ch-pty-lock-overlay .ch-pty-hint { font-size: 12px; color: #8ec2ff; background: rgba(28, 45, 74, 0.6); border: 1px solid #2c4a77; border-radius: 8px; padding: 5px 12px; }',
+        '.ch-pty-lock-overlay .ch-pty-meta { font-size: 11px; color: #8c95a6; }',
+      ].join('\n');
+      (doc.head || doc.documentElement).appendChild(style);
+    }
+    if (!doc.__chPtyLockHooked) {
+      doc.__chPtyLockHooked = true;
+      const guard = (ev) => {
+        const pane = ev.target?.closest?.('.pane-frame[data-ch-pty-locked="1"]');
+        if (!pane) return;
+        ev.stopPropagation();
+        ev.preventDefault();
+      };
+      for (const type of CH_PTY_LOCK_EVENTS) doc.addEventListener(type, guard, true);
+    }
+  } catch { /* cross-origin 或文档未就绪 */ }
+}
+
+/** 扫描单个存储区中某终端的 PTY 未发草稿键：ovis:terminal-line:<scope>:<term>（纯文本）/ ovis:terminal-draft:<scope>:<term>（JSON { text }）。 */
+function collectPtyDraftKeys(store, term) {
+  const hits = [];
+  try {
+    for (let i = 0; i < store.length; i++) {
+      const k = store.key(i);
+      if (typeof k !== 'string' || !k.endsWith(`:${term}`)) continue;
+      if (k.startsWith('ovis:terminal-line:')) hits.push({ key: k, prefix: 'ovis:terminal-line:', kind: 'line', store });
+      else if (k.startsWith('ovis:terminal-draft:')) hits.push({ key: k, prefix: 'ovis:terminal-draft:', kind: 'draft', store });
+    }
+  } catch { /* storage 不可用 */ }
+  return hits;
+}
+
+/**
+ * 抢救 PTY 未发草稿搬入聊天输入框并清空 PTY（阶段 056 · I-090 human 增补，仅同源 #frameOvis 存储上操作）。
+ * 返回本轮是否真的搬出非空草稿（决定遮罩副标题追加句与单次 ctrl+u 清 PTY）。全程静默容错，绝不阻塞锁屏。
+ */
+function rescueTerminalDraftToComposer(win, doc, paneEl, term) {
+  try {
+    const touched = [];
+    for (const store of [win.localStorage, win.sessionStorage]) {
+      if (!store) continue;
+      for (const hit of collectPtyDraftKeys(store, term)) {
+        let text = '';
+        try {
+          const raw = hit.store.getItem(hit.key);
+          if (typeof raw !== 'string' || raw.trim() === '') continue;
+          if (hit.kind === 'draft') {
+            const j = JSON.parse(raw);
+            text = typeof j?.text === 'string' ? j.text : '';
+          } else {
+            text = raw;
+          }
+        } catch { text = ''; }
+        if (!text || !text.trim()) continue;
+        touched.push({ ...hit, text });
+      }
+    }
+    if (touched.length === 0) return false;
+    const draftText = [...new Set(touched.map((h) => h.text))].join('\n\n').trim();
+    if (!draftText) return false;
+    if (rescuedDraftSigByTerm.get(term) === draftText) return false; // 防重：同一份草稿只搬一次
+    rescuedDraftSigByTerm.set(term, draftText);
+    for (const hit of touched) {
+      const scope = hit.key.slice(hit.prefix.length, hit.key.length - term.length - 1);
+      const composerKey = `ovis:composer-draft:${scope}:${term}`;
+      try {
+        const existing = hit.store.getItem(composerKey) || '';
+        const merged = existing ? (existing.includes(draftText) ? existing : `${existing}\n\n${draftText}`) : draftText;
+        hit.store.setItem(composerKey, merged); // 追加合并，绝不覆盖原聊天草稿
+        win.dispatchEvent?.(new win.StorageEvent('storage', { key: composerKey, newValue: merged, storageArea: hit.store }));
+      } catch { /* ignore */ }
+      try { hit.store.removeItem(hit.key); } catch { /* ignore */ }
+    }
+    // 切回聊天页后若聊天输入框已在 DOM 且未含该草稿，经原生 value setter 写入合并文本并派发 input（兼容 React 受控组件）
+    const writeDraftToComposer = () => {
+      try {
+        const ta = paneEl.querySelector('textarea.composer-text');
+        if (ta && !(ta.value || '').includes(draftText)) {
+          const desc = win.HTMLTextAreaElement?.prototype ? Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value') : null;
+          const merged = (ta.value || '').trim() ? `${ta.value}\n\n${draftText}` : draftText;
+          if (desc?.set) desc.set.call(ta, merged); else ta.value = merged;
+          ta.dispatchEvent(new win.Event('input', { bubbles: true }));
+        }
+      } catch { /* ignore */ }
+    };
+    writeDraftToComposer(); // 聊天框已挂载则立即写入
+    try {
+      setTimeout(writeDraftToComposer, 80); // toggle.click() 切回聊天页后 <textarea> 才挂载：≈80ms 延迟复查补写一次（仍原生 setter、未含才写、静默容错）
+    } catch { /* ignore */ }
+    // 单次触发清 PTY 输入框（与后端 clearTerminalDraft 双保险），失败静默吞错不阻塞锁屏
+    try {
+      fetch('/_portal/api/pane/keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pane_id: term, action: 'key', key: 'ctrl+u' }),
+      }).catch(() => {});
+    } catch { /* ignore */ }
+    return true;
+  } catch { return false; }
+}
+
+/** 挂载/更新撑满整个 .pane-frame 的全覆盖锁屏遮罩（大图标 + 主标题 + 副标题 + 提示条 + 元信息胶囊）。 */
+function mountPtyLockOverlay(doc, win, paneEl, info, rescued) {
+  try {
+    const term = (paneEl.getAttribute('data-layout-pane') || '').trim(); // 供暂存提示持续显示判定（去重轮 rescued=false 时不丢提示）
+    let ov = paneEl.querySelector('.ch-pty-lock-overlay');
+    if (!ov) {
+      // 确保遮罩定位锚点：仅 pane 为 static 时补 relative（Ovis .pane-frame 原生 position:absolute 已是含块，绝不改写既有定位）
+      try {
+        const pos = win.getComputedStyle ? win.getComputedStyle(paneEl).position : paneEl.style.position;
+        if (pos === 'static' || pos === '') paneEl.style.position = 'relative';
+      } catch { /* ignore */ }
+      ov = doc.createElement('div');
+      ov.className = 'ch-pty-lock-overlay';
+      paneEl.appendChild(ov);
+    }
+    const isRotate = info.reason === 'rotating';
+    const metaParts = [info.project, info.role, info.engine, info.phase].filter(Boolean).join(' · ');
+    const card = doc.createElement('div');
+    card.className = 'ch-pty-card';
+    const parts = { icon: 'ch-pty-icon', main: 'ch-pty-main', sub: 'ch-pty-sub', hint: 'ch-pty-hint' };
+    const els = {};
+    for (const [slot, cls] of Object.entries(parts)) {
+      const el = doc.createElement('div');
+      el.className = cls;
+      card.appendChild(el);
+      els[slot] = el;
+    }
+    if (metaParts) {
+      const meta = doc.createElement('div');
+      meta.className = 'ch-pty-meta';
+      card.appendChild(meta);
+      els.meta = meta;
+    }
+    ov.replaceChildren(card);
+    els.icon.textContent = isRotate ? '🔄' : '🔒';
+    // 阶段 069 · S1：本函数位于 test-stage056 harness 提取区段（外部 CodingHubI18n 不可用时 tt 原样返回中文，零回归）
+    const tt = (zh, vars) => (typeof CodingHubI18n !== 'undefined' && CodingHubI18n && typeof CodingHubI18n.t === 'function' ? CodingHubI18n.t(zh, vars) : zh);
+    els.main.textContent = isRotate ? tt('当前会话正在重生中') : tt(info.message || '当前会话已锁定');
+    const rescuedHint = rescued || rescuedDraftSigByTerm.has(term); // 去重轮 rescued=false 时提示持续显示，直至解锁清理（同步清 sig）
+    els.sub.textContent = rescuedHint
+      ? tt('已锁定本会话界面（禁输入），完成后自动恢复（终端未发草稿将在解锁后自动还回输入框）。已将终端未发草稿暂存至聊天输入框')
+      : tt('已锁定本会话界面（禁输入），完成后自动恢复（终端未发草稿将在解锁后自动还回输入框）');
+    els.hint.textContent = tt('可随时点击左侧栏切换到其他会话继续工作');
+    if (els.meta) els.meta.textContent = metaParts;
+  } catch { /* ignore */ }
+}
+
+/**
+ * pane 锁屏同步总入口（由 renderRotateLiveBadge / attachOvisPaneObservers / message 事件驱动）：
+ * 命中 lockedByTerm → 抢救草稿 → 失焦 → data-ch-pty-locked + 撑满全覆盖遮罩（绝不强制切视图）；
+ * 未命中 → 清标记、移除遮罩并清理该 term 草稿去重记录；同时处理 #rotateStageOverlay 防重影。
+ */
+function syncOvisPaneLocks() {
+  let doc = null;
+  let win = null;
+  try {
+    const f = document.getElementById('frameOvis');
+    doc = f?.contentDocument || null;
+    win = f?.contentWindow || null;
+  } catch { doc = null; win = null; }
+  if (!doc || !win) return;
+  const lockedByTerm = collectLockedTerms();
+  ensureOvisLockHook(doc, win);
+  let panes = [];
+  try { panes = [...doc.querySelectorAll('.pane-frame[data-layout-pane]')]; } catch { panes = []; }
+  const activePaneId = detectActiveOvisPaneId();
+  let activePaneLocked = false;
+  for (const paneEl of panes) {
+    const term = (paneEl.getAttribute('data-layout-pane') || '').trim();
+    const info = term ? lockedByTerm.get(term) : null;
+    if (info) {
+      const rescued = rescueTerminalDraftToComposer(win, doc, paneEl, term);
+      try {
+        if (doc.activeElement && paneEl.contains(doc.activeElement)) doc.activeElement.blur();
+      } catch { /* ignore */ }
+      try {
+        paneEl.setAttribute('data-ch-pty-locked', '1');
+        mountPtyLockOverlay(doc, win, paneEl, info, rescued);
+      } catch { /* ignore */ }
+      if (term && term === activePaneId) activePaneLocked = true;
+    } else {
+      try {
+        if (paneEl.hasAttribute('data-ch-pty-locked')) paneEl.removeAttribute('data-ch-pty-locked');
+        const ov = paneEl.querySelector('.ch-pty-lock-overlay');
+        if (ov) ov.remove();
+      } catch { /* ignore */ }
+      if (term) rescuedDraftSigByTerm.delete(term);
+    }
+  }
+  // #rotateStageOverlay 防重影：活跃 pane 已挂全覆盖遮罩且非 rotating_blocked 时隐藏悬浮牌；未命中/阻塞时照常显示
+  try {
+    const stageEl = document.getElementById('rotateStageOverlay');
+    if (stageEl && stageEl.style.display === 'flex' && activePaneLocked) {
+      const mine = activePaneId ? (Array.isArray(activeRotates) ? activeRotates : []).find((a) => (a.hcTerm || a.address) === activePaneId) : null;
+      if (!mine || mine.lifecycle !== 'rotating_blocked') stageEl.style.display = 'none';
+    }
+  } catch { /* ignore */ }
+}
+
+/** 顶层门户 message 监听（阶段 056 · I-090）：index.html 配置面板点重生 0 秒上锁 / 取消或失败立即解锁刷新。 */
+window.addEventListener('message', (ev) => {
+  try {
+    if (ev.origin !== window.location.origin) return;
+    const d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'codinghub:rotate-started') {
+      if (typeof d.hcTerm === 'string' && d.hcTerm) optimisticLocks.set(d.hcTerm, Date.now() + OPTIMISTIC_LOCK_TTL_MS);
+      renderRotateLiveBadge(); // 0 秒上全覆盖锁（含 syncOvisPaneLocks，绝不强制切视图）
+      pollActiveRotates();
+    } else if (d.type === 'codinghub:rotate-refresh') {
+      if (typeof d.hcTerm === 'string' && d.hcTerm) optimisticLocks.delete(d.hcTerm);
+      else optimisticLocks.clear();
+      pollActiveRotates();
+    }
+  } catch { /* ignore */ }
+});
+
+/** 顶部中央大号悬浮重生提示牌（阶段 043 · I-050）：仅 Ovis Tab 且当前选中终端命中新生时显示，其余一律隐藏。 */
+function renderRotateStageOverlay(mine) {
+  const el = document.getElementById('rotateStageOverlay');
+  if (!el) return;
+  const ovisOn = document.getElementById('frameOvis')?.classList.contains('on');
+  if (!ovisOn || !mine) {
+    el.style.display = 'none';
+    el.className = '';
+    return;
+  }
+  const blocked = mine.lifecycle === 'rotating_blocked';
+  el.className = blocked ? 'rotating_blocked' : 'rotating';
+  const icon = el.querySelector('.rot-stage-icon');
+  const main = el.querySelector('.rot-stage-main');
+  const sub = el.querySelector('.rot-stage-sub');
+  if (icon) icon.textContent = blocked ? '⚠' : '🔄';
+  if (main) main.textContent = blocked ? t('当前会话重生已阻塞，请前往项目配置面板介入处理') : t('当前会话正在重生中，请等待完成后进行其他操作');
+  if (sub) sub.textContent = `${mine.project} · ${mine.role} · ${mine.engine || '?'} · ${mine.phase || '?'}`;
+  el.style.display = 'flex';
+}
+
+async function pollActiveRotates() {
+  if (!authState.authenticated) return;
+  try {
+    const r = await fetch('/_portal/api/rotate/active');
+    if (r.status === 401 || !r.ok) {
+      // 未登录 / 401 静默隐藏徽标（不得弹错）
+      activeRotates = [];
+      activePtyLocks = [];
+      hideRotateBadge();
+      renderRotateStageOverlay(null); // 401：大号悬浮牌与徽标一并静默隐藏
+      syncOvisPaneLocks(); // 401：同步解除全部 pane 锁屏遮罩
+      return;
+    }
+    const j = await r.json();
+    activeRotates = Array.isArray(j.active) ? j.active : [];
+    activePtyLocks = Array.isArray(j.locks) ? j.locks : [];
+  } catch { /* 网络抖动保持上次结果，不打扰 */ }
+  renderRotateLiveBadge();
+}
+if (CHI) {
+  applyPortalLanguage(CHI.getLang()); // 门户首次启动：按持久化/浏览器语言全套双语渲染
+  syncOvisLanguageNow(); // 门户首次启动：Ovis 原生语言冷启动对齐
+}
+setInterval(pollActiveRotates, 2000);
+setInterval(pollAlerts, 30000);
+bootstrapAuth();
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+initializer/logs/
+initializer/node_modules/
+agent-panel/target/
+agent-panel/web/node_modules/
+agent-panel/web/dist/
+agent-panel/web/tsconfig.tsbuildinfo
+bin/
+*.bak*
+.DS_Store

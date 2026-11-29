@@ -1,0 +1,1361 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Loader2,
+  RefreshCw,
+  Settings2,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { api, ApiError } from '../../api/client';
+import { AGENTS, MAX_GLOBAL_ENABLED_MODELS } from '../../constants/agents';
+import type {
+  AgentKind,
+  AgentRuntimeCapabilities,
+  GlobalRuntimeSettingsResponse,
+  ProfileRuntimeSettings,
+  ProfileRuntimeSettingsResponse,
+  ProfileSummary,
+  RuntimeModelOption,
+} from '../../types/api';
+import { translateText, useT } from '../../i18n';
+import { useToast } from '../Toast';
+
+/** S3 契约：独立于 ProfileFormModal 的每卡运行配置编辑弹窗（S4/S5 负责挂载）；
+ * 049（T177）：增补全局模式（mode='global' + globalAgent）承载 Pi/OMP 唯一全局运行配置弹窗，
+ * 单卡 profile 模式（默认）保持 100% 兼容 */
+export interface RuntimeSettingsModalProps {
+  /** 单卡模式（默认）目标卡；全局模式省略不传 */
+  profile?: ProfileSummary;
+  open: boolean;
+  onClose: () => void;
+  /** 保存成功后回调父组件刷新列表（含 toast 已在弹窗内弹出） */
+  onSaved?: () => void;
+  /** 049：'profile'（默认，单卡弹窗）| 'global'（Pi/OMP 唯一全局运行配置弹窗） */
+  mode?: 'profile' | 'global';
+  /** 全局模式必填：目标 CLI（仅 'pi' | 'omp'），数据源 /agents/{agent}/global-runtime-settings */
+  globalAgent?: 'pi' | 'omp';
+}
+
+/** 契约快捷按钮值：400K / 600K / 700K / 恢复默认 */
+const COMPACT_QUICK_PRESETS: { label: string; value: number | null }[] = [
+  { label: '400K', value: 400_000 },
+  { label: '600K', value: 600_000 },
+  { label: '700K', value: 700_000 },
+  { label: '恢复默认', value: null },
+];
+/** Pi 家族（pi / omp 共用 pi 运行核）的触发上限直译为 pi 配置的 reserveTokens */
+function isPiFamily(agent: ProfileSummary['agent']): boolean {
+  return agent === 'pi' || agent === 'omp';
+}
+
+function formatContextWindow(tokens: number): string {
+  if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
+  if (tokens % 1_000 === 0) return `${tokens / 1_000}K`;
+  return String(tokens);
+}
+
+type TokenInputParse =
+  | { valid: true; value: number | null }
+  | { valid: false; reason: string };
+
+/** token 输入解析：空串 = 未设置（null）；否则必须为非负安全整数 */
+function parseTokenInput(raw: string, label: string): TokenInputParse {
+  const trimmed = raw.trim();
+  if (!trimmed) return { valid: true, value: null };
+  if (!/^^\d+$/.test(trimmed)) {
+    return { valid: false, reason: translateText('{label}需为非负整数', { label }) };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    return { valid: false, reason: translateText('{label}超出安全整数范围', { label }) };
+  }
+  return { valid: true, value: parsed };
+}
+
+const SECTION_CLS =
+  'rounded-xl border border-slate-200/80 bg-slate-50/60 p-4 dark:border-slate-800 dark:bg-slate-950/40';
+const SECTION_TITLE_CLS = 'text-xs font-semibold text-slate-700 dark:text-slate-200';
+const LABEL_CLS = 'mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400';
+const HINT_CLS = 'mt-1.5 text-[11px] text-slate-500 dark:text-slate-400';
+const FIELD_CLS =
+  'w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100';
+const MODEL_ID_CLS =
+  'min-w-0 flex-1 truncate font-mono text-xs text-slate-600 dark:text-slate-300';
+const WINDOW_BADGE_CLS =
+  'shrink-0 rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400';
+/** 紧凑定宽下拉：不带 w-full（FIELD_CLS 的 w-full 会把逐模型行的下拉挤成 0px） */
+const SELECT_COMPACT_CLS =
+  'w-36 shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100';
+/** 定宽数字输入：例外模型触发上限专用（同理不带 w-full） */
+const NUMBER_COMPACT_CLS =
+  'w-32 shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100';
+/** 例外添加栏下拉的「手动输入模型 ID」哨兵值 */
+const COMPACT_CUSTOM = '__custom__';
+/** S3：增删模型会同步回写 enabledModels 的 API 预设卡（handleSave 与顶部提示共用） */
+const ENABLED_MODELS_SYNC_AGENTS: readonly AgentKind[] = ['pi', 'omp', 'codex', 'opencode'];
+/** 逐模型添加栏下拉的「手动输入模型 ID」哨兵值 */
+const ADD_MODEL_CUSTOM = '__add_model_custom__';
+/** S2（039）：逐模型添加栏下拉的未选态哨兵（初始/拉模/添加成功后回此态，思考强度下拉随之置灰「请先选模型」） */
+const ADD_MODEL_UNSELECTED = '';
+/** S2：默认主模型下拉的「手动输入模型 ID」哨兵值 */
+const DEFAULT_MODEL_CUSTOM = '__custom__';
+
+/** S3 候选池分离：保序去重合并（主模型下拉 / Subagent / 例外栏共用 activeModels ∪ candidateModels） */
+function dedupeModels(...groups: RuntimeModelOption[][]): RuntimeModelOption[] {
+  const seen = new Set<string>();
+  const merged: RuntimeModelOption[] = [];
+  for (const group of groups) {
+    for (const m of group) {
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        merged.push(m);
+      }
+    }
+  }
+  return merged;
+}
+
+/** 049 全局模式：候选模型按 <provider_id>/<model_id> 前缀厂商分组（无「/」前缀归「未分组」；
+ * 组序按首现顺序保持候选池原序），供「+ 添加模型」下拉 <optgroup label="<provider> (N)"> 陈列 */
+function groupAddableModelsByProvider(
+  models: RuntimeModelOption[],
+): { provider: string; items: RuntimeModelOption[] }[] {
+  const groups = new Map<string, RuntimeModelOption[]>();
+  for (const model of models) {
+    const slashIndex = model.id.indexOf('/');
+    const provider = slashIndex > 0 ? model.id.slice(0, slashIndex) : translateText('未分组');
+    const bucket = groups.get(provider);
+    if (bucket) bucket.push(model);
+    else groups.set(provider, [model]);
+  }
+  return Array.from(groups.entries()).map(([provider, items]) => ({
+    provider,
+    items,
+  }));
+}
+
+export function RuntimeSettingsModal({
+  profile: profileProp,
+  open,
+  onClose,
+  onSaved,
+  mode = 'profile',
+  globalAgent,
+}: RuntimeSettingsModalProps) {
+  const toast = useToast();
+  const t = useT();
+  /** 049：全局模式 = Pi/OMP 唯一全局运行配置弹窗（数据源 /agents/{agent}/global-runtime-settings） */
+  const isGlobalMode = mode === 'global';
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [capabilities, setCapabilities] = useState<AgentRuntimeCapabilities | null>(null);
+  /** S3 候选池分离：activeModels = 本卡已启用模型（逐模型行数据源）；candidateModels = 候选下拉池（拉模只进这里） */
+  const [activeModels, setActiveModels] = useState<RuntimeModelOption[]>([]);
+  const [candidateModels, setCandidateModels] = useState<RuntimeModelOption[]>([]);
+  /** 049 全局模式：当前已接入供应商（auth.json 生效厂商；空 = 未接入任何厂商 → 空态引导） */
+  const [activeProviders, setActiveProviders] = useState<string[]>([]);
+  /** 049 全局模式：已启用模型硬上限（后端响应 maxEnabledModels，缺省回落常量 10） */
+  const [maxEnabledModels, setMaxEnabledModels] = useState(MAX_GLOBAL_ENABLED_MODELS);
+
+  // 草稿态：数字/布尔均以原始输入或三态字符串承载，保存时统一收敛为线格式
+  const [defaultModel, setDefaultModel] = useState('');
+  /** S2：默认主模型「手动输入模型 ID」展开态（下拉选中哨兵 DEFAULT_MODEL_CUSTOM 时展开手输框） */
+  const [defaultModelCustomMode, setDefaultModelCustomMode] = useState(false);
+  const [defaultThinkingLevel, setDefaultThinkingLevel] = useState('');
+  const [modelThinkingLevels, setModelThinkingLevels] = useState<Record<string, string>>({});
+  const [subagentModel, setSubagentModel] = useState('');
+  const [subagentThinkingLevel, setSubagentThinkingLevel] = useState('');
+  const [compactTriggerInput, setCompactTriggerInput] = useState('');
+  const [keepRecentInput, setKeepRecentInput] = useState('');
+  const [modelCompactInputs, setModelCompactInputs] = useState<Record<string, string>>({});
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  // 「例外模型上限」按需添加栏草稿：下拉选已有模型或手输自定义 ID + 触发上限
+  const [exceptionModelId, setExceptionModelId] = useState<string>(COMPACT_CUSTOM);
+  const [exceptionCustomId, setExceptionCustomId] = useState('');
+  const [exceptionTrigger, setExceptionTrigger] = useState('');
+  // 「+ 添加模型」栏草稿（逐模型思考增删列表）：候选下拉（初始未选态）/ 手输 ID / 思考等级
+  const [addModelId, setAddModelId] = useState<string>(ADD_MODEL_UNSELECTED);
+  const [addCustomId, setAddCustomId] = useState('');
+  const [addModelLevel, setAddModelLevel] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    // 049：单卡/全局双模式目标守卫（全局必传 globalAgent；单卡必传 profile）
+    if (mode === 'global' ? !globalAgent : !profileProp) return;
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    let requestPromise: Promise<
+      ProfileRuntimeSettingsResponse | GlobalRuntimeSettingsResponse
+    >;
+    if (mode === 'global') {
+      requestPromise = api.getGlobalRuntimeSettings(globalAgent!);
+    } else {
+      requestPromise = api.getProfileRuntimeSettings(profileProp!.id);
+    }
+    requestPromise
+      .then((res) => {
+        if (cancelled) return;
+        setCapabilities(res.capabilities);
+        const s = res.runtimeSettings ?? {};
+        const listed = res.availableModels ?? [];
+        let active: RuntimeModelOption[];
+        if ('maxEnabledModels' in res) {
+          // 049 全局模式契约（GlobalRuntimeSettingsResponse）：activeModels = 已保存
+          // enabledModels 原样回显（?? []），绝不把 availableModels 自动灌入——「不加就空」
+          active = s.enabledModels ? [...s.enabledModels] : [];
+          setActiveProviders(res.activeProviders ?? []);
+          setMaxEnabledModels(res.maxEnabledModels ?? MAX_GLOBAL_ENABLED_MODELS);
+        } else if (profileProp?.agent === 'antigravity') {
+          // S2（039）：Antigravity 已配置行 = 仅 modelThinkingLevels 中配置过的模型
+          //（优先用 listed 完整元数据补齐 name/reasoningLevels/contextWindow）；
+          // 未配置基座全部留在「+ 添加模型」候选（Section ① allModels 仍含全部可用基座模型）
+          active = Object.keys(s.modelThinkingLevels ?? {}).map(
+            (id) => listed.find((m) => m.id === id) ?? { id },
+          );
+        } else {
+          // S3 契约初始化：activeModels 优先 enabledModels（后端落地前容错 undefined/空），回落 availableModels；
+          // 并把 modelThinkingLevels 里不在列表中的历史模型 ID 合并进 activeModels 防丢失
+          active = s.enabledModels?.length ? [...s.enabledModels] : [...listed];
+          for (const id of Object.keys(s.modelThinkingLevels ?? {})) {
+            if (!active.some((m) => m.id === id)) active.push({ id });
+          }
+        }
+        setActiveModels(active);
+        // candidateModels = activeModels ∪ availableModels 保序去重（listed 元数据优先）
+        setCandidateModels([
+          ...listed,
+          ...active.filter((m) => !listed.some((l) => l.id === m.id)),
+        ]);
+        setDefaultModel(s.defaultModel ?? '');
+        setDefaultModelCustomMode(false);
+        setDefaultThinkingLevel(s.defaultThinkingLevel ?? '');
+        setModelThinkingLevels(s.modelThinkingLevels ?? {});
+        setSubagentModel(s.subagentModel ?? '');
+        setSubagentThinkingLevel(s.subagentThinkingLevel ?? '');
+        setCompactTriggerInput(
+          s.autoCompactTriggerTokens != null ? String(s.autoCompactTriggerTokens) : '',
+        );
+        setKeepRecentInput(
+          s.autoCompactKeepRecentTokens != null ? String(s.autoCompactKeepRecentTokens) : '',
+        );
+        const overrides = s.modelCompactOverrides ?? {};
+        setModelCompactInputs(
+          Object.fromEntries(Object.entries(overrides).map(([k, v]) => [k, String(v)])),
+        );
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadError(err instanceof ApiError ? err.message : t('拉取运行配置失败'));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, mode, profileProp?.id, globalAgent, reloadNonce]);
+
+  if (!open) return null;
+  // 049：单卡/全局目标二次守卫（渲染期）：单卡模式 profile 必在，全局模式 globalAgent 必在
+  if (mode === 'global') {
+    if (!globalAgent) return null;
+  } else if (!profileProp) {
+    return null;
+  }
+  /** 049：全局模式目标 CLI（守卫后必非空；仅 'pi' | 'omp'） */
+  const globalAgentKind = globalAgent as 'pi' | 'omp';
+  /** 049：守卫后渲染目标——全局模式给最小占位对象（渲染路径派生值安全锚点，
+   * 防止对 undefined 解引用崩溃；id='__global__' 仅为占位，任何 /profiles/{id}/… 调用
+   * 均在 !isGlobalMode 分支内不可达：加载/刷新/保存三处已按 isGlobalMode 分流）；
+   * 单卡模式为真实目标卡 */
+  const profile: ProfileSummary = isGlobalMode
+    ? {
+        id: '__global__',
+        agent: globalAgentKind,
+        name: t('全局运行配置'),
+        authKind: 'api_key',
+        credentialHint: '',
+        tags: [],
+        isActiveDefault: false,
+        createdAt: '',
+        updatedAt: '',
+      }
+    : (profileProp as ProfileSummary);
+
+  const minCompactTokens = capabilities?.minCompactTokens ?? null;
+  const piMode = isPiFamily(profile.agent);
+  const triggerPreview = parseTokenInput(compactTriggerInput, '');
+  /** S3：本卡保存时是否回写 enabledModels（api_key 的 pi/omp/codex/opencode 卡；
+   * 049：全局模式恒 false——启用列表允许清空（「不加就空」），不受占位 authKind 影响） */
+  const isApiPreset = profile.authKind === 'api_key';
+  const syncsEnabledModels =
+    !isGlobalMode && isApiPreset && ENABLED_MODELS_SYNC_AGENTS.includes(profile.agent);
+  /** 049 全局模式：已启用模型是否达硬上限（满额禁用「+ 添加模型」并拦截保存） */
+  const maxModelsReached = activeModels.length >= maxEnabledModels;
+  /** S3 顶部小字提示：按模式/卡类型区分「全局启用列表」/「增删即同步启用列表」/「不改动 API 映射」语义 */
+  const perModelHint = isGlobalMode
+    ? t('在此增删模型将写入 {label} 全局启用模型列表（仅手动添加，不自动灌入可用模型）', { label: AGENTS[globalAgentKind].shortLabel })
+    : syncsEnabledModels
+      ? t('在此增删模型将同步更新该卡 API 配置中的启用模型列表')
+      : isApiPreset && profile.agent === 'claude'
+        ? t('默认带出 API 映射槽位模型；可按需添加其他模型单独设思考等级（不改动 API 映射）')
+        : t('增删仅影响本弹窗逐模型思考等级行，保存不回写启用模型列表');
+
+  /**
+   * S3 契约逐模型档位：
+   * - Pi/OMP：直接用能力矩阵（缺省回落固定阶梯，含 max）；
+   * - Claude/Codex 等：reasoningLevels 显式空数组 = 非思考模型返回空；缺省回落能力矩阵；
+   *   非空时与能力矩阵校验合并（按平台阶梯排序去重，平台含 max 时强制补上 max）；
+   * - S2（039）Antigravity：平台阶梯含 max，但各模型 declared 已严格枚举可用档位，
+   *   跳过补 max（如 gemini-4-neon 严格返回 4 档），其余平台维持原补 max 行为。
+   */
+  const levelOptionsFor = (model: RuntimeModelOption): string[] => {
+    if (piMode) {
+      return capabilities?.perModelThinkingLevels ?? ['off', 'low', 'medium', 'high', 'max'];
+    }
+    const declared = model.reasoningLevels;
+    if (Array.isArray(declared)) {
+      if (declared.length === 0) return [];
+      const platform = capabilities?.perModelThinkingLevels ?? [];
+      const options: string[] = [];
+      for (const lv of platform) {
+        if (declared.includes(lv) && !options.includes(lv)) options.push(lv);
+      }
+      for (const lv of declared) {
+        if (!options.includes(lv)) options.push(lv);
+      }
+      // S2（039）：Antigravity 严格按 declared（经平台阶梯过滤排序）返回，不追加 max；
+      // 043（I-049）：Kimi 同样严格按 declared，不强行追加 max；其余平台维持原补 max 行为
+      if (profile.agent === 'antigravity' || profile.agent === 'kimi') return options;
+      if (platform.includes('max') && !options.includes('max')) options.push('max');
+      return options;
+    }
+    return capabilities?.perModelThinkingLevels ?? [];
+  };
+
+  /** S3 候选池分离：已知模型全集 = activeModels ∪ candidateModels（去重，active 元数据优先） */
+  const allModels = dedupeModels(activeModels, candidateModels);
+  /** 「+ 添加模型」栏候选 = candidateModels 中尚未启用的模型 */
+  const addableModels = candidateModels.filter((m) => !activeModels.some((a) => a.id === m.id));
+  /** 添加栏下拉防陈旧：未选态/手输态原样保留；所选候选已加入 activeModels 时回退到手输模式 */
+  const effectiveAddModelId =
+    addModelId === ADD_MODEL_UNSELECTED || addModelId === ADD_MODEL_CUSTOM
+      ? addModelId
+      : !addableModels.some((m) => m.id === addModelId)
+        ? ADD_MODEL_CUSTOM
+        : addModelId;
+  /**
+   * Y5（030·S3）：添加栏思考档位按所选候选模型动态计算（levelOptionsFor）。
+   * 手输自定义 ID 无元数据 → 回落全局档位；非思考模型（reasoningLevels: []）返回空 → 禁用下拉显示「无可用档位」。
+   */
+  const addModelLevelOptions = (() => {
+    if (effectiveAddModelId === ADD_MODEL_CUSTOM) {
+      return capabilities?.perModelThinkingLevels ?? [];
+    }
+    const selectedMeta = candidateModels.find((m) => m.id === effectiveAddModelId);
+    return selectedMeta
+      ? levelOptionsFor(selectedMeta)
+      : (capabilities?.perModelThinkingLevels ?? []);
+  })();
+  /** 例外添加栏下拉候选 = 已知模型（active ∪ candidate）中尚未添加例外的模型 */
+  const unaddedCompactModels = allModels.filter((m) => !(m.id in modelCompactInputs));
+  /** 添加栏下拉防陈旧：所选模型已不在未添加列表时回退到手输模式 */
+  const effectiveExceptionModelId =
+    exceptionModelId !== COMPACT_CUSTOM &&
+    !unaddedCompactModels.some((m) => m.id === exceptionModelId)
+      ? COMPACT_CUSTOM
+      : exceptionModelId;
+
+  /**
+   * S2（039）Section ① 联动（Antigravity；043 起 Kimi 同步启用）：当前默认主模型的可用思考档位。
+   * 在 allModels 中按 id 忽略大小写查找；手输未知模型 ID 回落平台全局档位 capabilities.thinkingLevels。
+   */
+  const defaultModelLevelOptions = (() => {
+    if (profile.agent !== 'antigravity' && profile.agent !== 'kimi')
+      return capabilities?.thinkingLevels ?? [];
+    const trimmed = defaultModel.trim();
+    if (!trimmed) return [];
+    const meta = allModels.find((m) => m.id.toLowerCase() === trimmed.toLowerCase());
+    return meta ? levelOptionsFor(meta) : (capabilities?.thinkingLevels ?? []);
+  })();
+
+  /** S2（039）Section ① 联动（Antigravity；043 起 Kimi 同步启用）：切默认主模型时，新主模型为空或不支持当前档位则自动清空 defaultThinkingLevel */
+  const applyDefaultModelChange = (nextModel: string) => {
+    setDefaultModel(nextModel);
+    if (profile.agent !== 'antigravity' && profile.agent !== 'kimi') return;
+    const trimmed = nextModel.trim();
+    if (!trimmed) {
+      setDefaultThinkingLevel('');
+      return;
+    }
+    const meta = allModels.find((m) => m.id.toLowerCase() === trimmed.toLowerCase());
+    const nextOptions = meta
+      ? levelOptionsFor(meta)
+      : (capabilities?.thinkingLevels ?? []);
+    if (defaultThinkingLevel && !nextOptions.includes(defaultThinkingLevel)) {
+      setDefaultThinkingLevel('');
+    }
+  };
+
+  const setModelThinkingLevel = (modelId: string, level: string) => {
+    setModelThinkingLevels((prev) => {
+      const next = { ...prev };
+      if (level) next[modelId] = level;
+      else delete next[modelId];
+      return next;
+    });
+  };
+
+  const clearSubagentDefaults = () => {
+    setSubagentModel('');
+    setSubagentThinkingLevel('');
+  };
+
+  /** 「+ 添加模型」：从候选（带元数据）或手输 ID 追加进 activeModels，可选同时写入逐模型思考等级 */
+  const addActiveModel = () => {
+    // 049 全局模式：硬上限拦截（后端 PUT >10 返 400，前端先拦）
+    if (isGlobalMode && activeModels.length >= maxEnabledModels) {
+      toast.warning(
+        t('已达启用模型上限'),
+        t('最多启用 {max} 个模型，请先移除再添加', { max: maxEnabledModels }),
+      );
+      return;
+    }
+    const modelId = (
+      effectiveAddModelId === ADD_MODEL_CUSTOM ? addCustomId : effectiveAddModelId
+    ).trim();
+    if (!modelId) {
+      toast.error(t('添加模型失败'), t('请先选择或输入模型 ID'));
+      return;
+    }
+    if (activeModels.some((m) => m.id === modelId)) {
+      toast.error(t('添加模型失败'), t('「{model}」已在启用列表中', { model: modelId }));
+      return;
+    }
+    const meta = candidateModels.find((m) => m.id === modelId);
+    setActiveModels((prev) => [...prev, meta ?? { id: modelId }]);
+    // Y5：档位随所选候选动态变化，仅应用当前下拉仍可选的档位（防跨候选残留档位误写非思考模型）
+    if (addModelLevel && addModelLevelOptions.includes(addModelLevel)) {
+      setModelThinkingLevels((prev) => ({ ...prev, [modelId]: addModelLevel }));
+    }
+    setAddModelId(ADD_MODEL_UNSELECTED);
+    setAddCustomId('');
+    setAddModelLevel('');
+  };
+
+  /**
+   * 删除已启用模型：同时清理其逐模型思考等级键。
+   * Y1（030·S3）：同步类 API 卡禁止删空全部启用模型（后端 enabledModels: [] 且无主模型 = 400）。
+   * R4（030·S3）：删除的模型恰为当前主模型时，同步回落到剩余第一个模型（无剩余则回 CLI 默认）。
+   */
+  const removeActiveModel = (modelId: string) => {
+    if (syncsEnabledModels && activeModels.length <= 1) {
+      toast.warning(t('至少保留一个启用模型'), t('同步类 API 卡片不能清空全部启用模型'));
+      return;
+    }
+    if (defaultModel.trim() === modelId) {
+      const remaining = activeModels.filter((m) => m.id !== modelId);
+      setDefaultModel(remaining[0]?.id ?? '');
+      setDefaultModelCustomMode(false);
+    }
+    setActiveModels((prev) => prev.filter((m) => m.id !== modelId));
+    setModelThinkingLevels((prev) => {
+      const next = { ...prev };
+      delete next[modelId];
+      return next;
+    });
+  };
+
+  /**
+   * 「读取可用模型」：后端实时拉取。S2（039）：同 ID 元数据覆盖刷新候选池与已配置行；
+   * Antigravity 候选池整体替换为 res.models + 当前已配置 activeModels（清旧兜底残留项）；
+   * 非 Antigravity 维持「只并入候选池」追加行为；拉模后重置添加栏回未选态。
+   */
+  const handleRefreshModels = async () => {
+    if (refreshingModels) return;
+    setRefreshingModels(true);
+    try {
+      // 049：全局模式走 /agents/{agent}/global-runtime-settings/refresh-models（仅已接入厂商模型）；
+      // 单卡模式沿用 /profiles/{id}/runtime-settings/refresh-models（端点零改动）
+      const res = isGlobalMode
+        ? await api.refreshGlobalRuntimeModels(globalAgentKind)
+        : await api.refreshProfileRuntimeModels(profile.id);
+      const fresh = res.models ?? [];
+      // S2（039）：同步刷新 activeModels 同 ID 项元数据（name/reasoningLevels/contextWindow）
+      setActiveModels((prev) =>
+        prev.map((m) => {
+          const meta = fresh.find((f) => f.id === m.id);
+          return meta ? { ...m, ...meta } : m;
+        }),
+      );
+      if (!isGlobalMode && profile.agent === 'antigravity') {
+        // Antigravity：res.models + 当前已配置 activeModels（不在拉模结果中的保留）替换陈旧候选池
+        setCandidateModels([
+          ...fresh,
+          ...activeModels.filter((m) => !fresh.some((f) => f.id === m.id)),
+        ]);
+      } else {
+        // 非 Antigravity：同 ID 元数据覆盖更新 + 新模型追加（原候选池行为零回归）
+        setCandidateModels((prev) => {
+          const refreshed = prev.map((m) => {
+            const meta = fresh.find((f) => f.id === m.id);
+            return meta ? { ...m, ...meta } : m;
+          });
+          const ids = new Set(refreshed.map((m) => m.id));
+          return [...refreshed, ...fresh.filter((m) => !ids.has(m.id))];
+        });
+      }
+      setExceptionModelId(COMPACT_CUSTOM);
+      setAddModelId(ADD_MODEL_UNSELECTED);
+      setAddCustomId('');
+      setAddModelLevel('');
+      toast.success(
+        t('可用模型已读取'),
+        t('已读取 {count} 个可用模型到候选下拉池（可在下方按需添加）', { count: res.models?.length ?? 0 }),
+      );
+      if (res.warning) toast.warning(t('模型列表告警'), res.warning);
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : t('读取失败，请检查该卡 CLI 环境');
+      toast.error(t('读取可用模型失败'), msg);
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
+  /** 「+ 添加例外」：校验后写入 modelCompactInputs 草稿（保存时统一收敛到 modelCompactOverrides） */
+  const addCompactException = () => {
+    const modelId = (
+      effectiveExceptionModelId === COMPACT_CUSTOM ? exceptionCustomId : effectiveExceptionModelId
+    ).trim();
+    if (!modelId) {
+      toast.error(t('添加例外失败'), t('请先选择或输入模型 ID'));
+      return;
+    }
+    if (modelId in modelCompactInputs) {
+      toast.error(t('添加例外失败'), t('「{model}」已在例外列表中', { model: modelId }));
+      return;
+    }
+    const parsed = parseTokenInput(exceptionTrigger, t('「{model}」触发上限', { model: modelId }));
+    if (!parsed.valid) {
+      toast.error(t('添加例外失败'), parsed.reason);
+      return;
+    }
+    if (parsed.value == null) {
+      toast.error(t('添加例外失败'), t('请填写该模型的触发上限（tokens）'));
+      return;
+    }
+    if (minCompactTokens != null && parsed.value < minCompactTokens) {
+      toast.error(t('添加例外失败'), t('触发上限不能低于 {min} tokens', { min: minCompactTokens }));
+      return;
+    }
+    setModelCompactInputs((prev) => ({ ...prev, [modelId]: exceptionTrigger.trim() }));
+    setExceptionModelId(COMPACT_CUSTOM);
+    setExceptionCustomId('');
+    setExceptionTrigger('');
+  };
+
+  const removeCompactException = (modelId: string) => {
+    setModelCompactInputs((prev) => {
+      const next = { ...prev };
+      delete next[modelId];
+      return next;
+    });
+  };
+
+  const handleSave = async () => {
+    if (!capabilities?.supported) return;
+    const trigger = parseTokenInput(compactTriggerInput, t('触发上限'));
+    if (!trigger.valid) {
+      toast.error(t('保存失败'), trigger.reason);
+      return;
+    }
+    if (trigger.value != null && minCompactTokens != null && trigger.value < minCompactTokens) {
+      toast.error(t('保存失败'), t('触发上限不能低于 {min} tokens', { min: minCompactTokens }));
+      return;
+    }
+    const keepRecent = parseTokenInput(keepRecentInput, 'keepRecentTokens');
+    if (!keepRecent.valid) {
+      toast.error(t('保存失败'), keepRecent.reason);
+      return;
+    }
+    const overrides: Record<string, number> = {};
+    for (const [modelId, raw] of Object.entries(modelCompactInputs)) {
+      const parsed = parseTokenInput(raw, t('「{model}」触发上限', { model: modelId }));
+      if (!parsed.valid) {
+        toast.error(t('保存失败'), parsed.reason);
+        return;
+      }
+      if (parsed.value != null) {
+        if (minCompactTokens != null && parsed.value < minCompactTokens) {
+          toast.error(t('保存失败'), t('「{model}」触发上限不能低于 {min} tokens', { model: modelId, min: minCompactTokens }));
+          return;
+        }
+        overrides[modelId] = parsed.value;
+      }
+    }
+
+    // 049 全局模式：保存同步拦截超限（后端 PUT enabledModels > 10 返 400，前端先拦）
+    if (isGlobalMode && activeModels.length > maxEnabledModels) {
+      toast.error(
+        t('保存失败'),
+        t('已启用模型 {count} 个超出上限 {max}，请先移除再保存', { count: activeModels.length, max: maxEnabledModels }),
+      );
+      return;
+    }
+
+    // Y1 兜底（030·S3）：同步类卡启用列表最终为空且无主模型可补齐时阻止保存（先于后端 400；全局模式恒 false 不拦）
+    const trimmedDefaultModel = defaultModel.trim();
+    if (syncsEnabledModels && activeModels.length === 0 && !trimmedDefaultModel) {
+      toast.warning(t('至少保留一个启用模型'), t('同步类 API 卡片不能清空全部启用模型'));
+      return;
+    }
+
+    // S3 契约：api_key 的 pi/omp/codex/opencode 卡回写 enabledModels（带完整元数据，历史裸 ID 用候选元数据补全）；
+    // claude 与所有官方鉴权卡恒为 null，Claude 映射槽位零改动。
+    // R4（030·S3）：主模型不在启用列表时自动补齐（优先候选池完整元数据，兜底裸 ID），避免后端 400；
+    // 049 全局模式：启用模型 = 手动添加项原样入库（候选元数据补全；主模型不强制入列，
+    // 也绝不自动补齐以防超上限），「不加就空」语义由初始化与保存两端共同兑现。
+    let enabledModels: RuntimeModelOption[] | null = null;
+    if (isGlobalMode) {
+      enabledModels = activeModels.map(
+        (m) => candidateModels.find((c) => c.id === m.id) ?? m,
+      );
+    } else if (syncsEnabledModels) {
+      const merged = activeModels.map(
+        (m) => candidateModels.find((c) => c.id === m.id) ?? m,
+      );
+      if (trimmedDefaultModel && !activeModels.some((m) => m.id === trimmedDefaultModel)) {
+        merged.push(
+          candidateModels.find((c) => c.id === trimmedDefaultModel) ?? {
+            id: trimmedDefaultModel,
+          },
+        );
+      }
+      enabledModels = merged;
+    }
+
+    // 线格式全量覆盖：null = 清除回 CLI 默认（后端 Option 语义）
+    const nextSettings: ProfileRuntimeSettings = {
+      defaultModel: trimmedDefaultModel || null,
+      defaultThinkingLevel: defaultThinkingLevel || null,
+      modelThinkingLevels,
+      subagentModel: subagentModel.trim() || null,
+      subagentThinkingLevel: subagentThinkingLevel || null,
+      // 契约修订 C007：自动 Compact 开关不再可改，恒提交 null 跟随 CLI 默认（不可关闭）
+      autoCompactEnabled: null,
+      autoCompactTriggerTokens: trigger.value,
+      autoCompactKeepRecentTokens: keepRecent.value,
+      modelCompactOverrides: overrides,
+      enabledModels,
+    };
+
+    setSaving(true);
+    try {
+      if (isGlobalMode) {
+        // 049：全局模式保存（PUT /agents/{agent}/global-runtime-settings；绝不调任何 /profiles/{id}/…）
+        await api.updateGlobalRuntimeSettings(globalAgentKind, nextSettings);
+        toast.success(
+          t('全局运行配置已保存'),
+          t('{label} · 启用模型 {count}/{max}', { label: AGENTS[globalAgentKind].shortLabel, count: activeModels.length, max: maxEnabledModels }),
+        );
+        onSaved?.();
+        onClose();
+      } else {
+        await api.updateProfileRuntimeSettings(profile.id, nextSettings);
+        toast.success(t('运行配置已保存'), `${AGENTS[profile.agent].label} · ${profile.name}`);
+        onSaved?.();
+        onClose();
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError
+        ? err.message
+        : isGlobalMode
+          ? t('保存全局运行配置失败')
+          : t('保存运行配置失败');
+      toast.error(t('保存失败'), msg);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-500/10 text-indigo-500">
+              <Settings2 className="h-5 w-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {isGlobalMode
+                  ? t('{label} 全局运行配置', { label: AGENTS[globalAgentKind].shortLabel })
+                  : t('独立运行配置')}
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {isGlobalMode
+                  ? t('该 CLI 唯一全局运行配置入口 · 保存后写入全局 settings 生效')
+                  : `${AGENTS[profile.agent].label} · ${profile.name}`}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={onClose}
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* 顶部安全提示条（契约原文；049 增补全局模式文案） */}
+        <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5">
+          <div className="flex items-start gap-2">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+            <div>
+              <p className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                {isGlobalMode
+                  ? t('全局运行配置通道：仅读写该 CLI 全局运行参数文件，物理零触碰 API Key 与 auth.json/models.json')
+                  : t('独立运行配置通道：仅读写 CLI 运行参数文件，物理零触碰 OAuth 凭据与 API Key')}
+              </p>
+              {isGlobalMode ? (
+                <p className="mt-1 text-[11px] text-emerald-600/80 dark:text-emerald-400/80">
+                  {t('已启用模型（{current} / {max}）仅含手动添加项，不自动灌入可用模型；保存后对该 CLI 全局生效。', { current: activeModels.length, max: maxEnabledModels })}
+                </p>
+              ) : (
+                !profile.isActiveDefault && (
+                  <p className="mt-1 text-[11px] text-emerald-600/80 dark:text-emerald-400/80">
+                    {t('当前卡片未启用：保存后仅存入本卡，点击「启用(设为默认)」或多开隔离实例时自动套用')}
+                  </p>
+                )
+              )}
+            </div>
+          </div>
+        </div>
+
+        {loading && (
+          <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-500 dark:text-slate-400">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            {isGlobalMode ? t('正在拉取全局运行配置…') : t('正在拉取该卡运行配置…')}
+          </div>
+        )}
+
+        {!loading && loadError && (
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5">
+            <p className="text-xs text-rose-600 dark:text-rose-300">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="shrink-0 rounded-lg border border-rose-500/40 px-2.5 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-300"
+            >
+              {t('重试')}
+            </button>
+          </div>
+        )}
+
+        {!loading && !loadError && capabilities && !capabilities.supported && (
+          <div className="mt-4 flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+            <p className="text-xs text-amber-700 dark:text-amber-300">
+              {t('该平台/模式不支持独立运行配置覆写')}{capabilities.note ? `：${capabilities.note}` : ''}
+            </p>
+          </div>
+        )}
+
+        {!loading && !loadError && capabilities?.supported && (
+          <>
+            <div className="mt-4 space-y-3.5">
+              {/* ① 默认主模型与思考等级：一行两框 + 右上「读取可用模型」实时拉模 */}
+              <section className={SECTION_CLS}>
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className={SECTION_TITLE_CLS}>{t('① 默认主模型与思考等级')}</h4>
+                  <button
+                    type="button"
+                    onClick={handleRefreshModels}
+                    disabled={refreshingModels}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${refreshingModels ? 'animate-spin' : ''}`}
+                    />
+                    {t('读取可用模型')}
+                  </button>
+                </div>
+                <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className={LABEL_CLS}>{t('默认主模型')}</label>
+                    <select
+                      value={defaultModelCustomMode ? DEFAULT_MODEL_CUSTOM : defaultModel}
+                      disabled={!capabilities.supportsDefaultModel}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        if (next === DEFAULT_MODEL_CUSTOM) {
+                          setDefaultModelCustomMode(true);
+                        } else {
+                          setDefaultModelCustomMode(false);
+                          // S2（039）：Antigravity 切主模型时自动清不兼容的默认思考等级（043 起 Kimi 同步；其余平台等价 setDefaultModel）
+                          applyDefaultModelChange(next);
+                        }
+                      }}
+                      className={FIELD_CLS}
+                    >
+                      <option value="">{t('跟随 CLI 默认（未设置）')}</option>
+                      {defaultModel &&
+                        !defaultModelCustomMode &&
+                        !allModels.some((m) => m.id === defaultModel) && (
+                          <option value={defaultModel}>{defaultModel}</option>
+                        )}
+                      {allModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {[
+                            m.id,
+                            m.name && m.name !== m.id ? m.name : null,
+                            m.contextWindow != null
+                              ? formatContextWindow(m.contextWindow)
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </option>
+                      ))}
+                      <option value={DEFAULT_MODEL_CUSTOM}>{t('手动输入模型 ID…')}</option>
+                    </select>
+                    {defaultModelCustomMode && (
+                      <input
+                        value={defaultModel}
+                        placeholder={t('输入模型 ID')}
+                        disabled={!capabilities.supportsDefaultModel}
+                        onChange={(e) => applyDefaultModelChange(e.target.value)}
+                        className={`${FIELD_CLS} mt-1.5`}
+                      />
+                    )}
+                    <p className={HINT_CLS}>
+                      {capabilities.supportsDefaultModel
+                        ? isGlobalMode
+                          ? t('候选优先列已启用手动添加模型，可跨厂商选择；保存后写入全局默认模型。')
+                          : t('候选来自该卡已启用与拉取的模型列表；修改保存后同步更新 API 配置。')
+                        : t('该平台/模式不支持覆写默认模型（已置灰）。')}
+                    </p>
+                  </div>
+                  <div>
+                    <label className={LABEL_CLS}>{t('默认思考等级')}</label>
+                    {profile.agent === 'antigravity' || profile.agent === 'kimi' ? (
+                      /* S2（039）联动三态：未选主模型 → 置灰「请先选模型」；已选但无可用档位 → 置灰「无可用档位」；
+                          否则启用：「跟随默认（未设置）」+ 主模型档位（已保存值不在列表时保留回显项防丢值） */
+                      <select
+                        value={defaultThinkingLevel}
+                        disabled={
+                          !capabilities.supportsGlobalThinking ||
+                          !defaultModel.trim() ||
+                          defaultModelLevelOptions.length === 0
+                        }
+                        onChange={(e) => setDefaultThinkingLevel(e.target.value)}
+                        className={FIELD_CLS}
+                      >
+                        {!defaultModel.trim() ? (
+                          <option value="">{t('请先选模型')}</option>
+                        ) : defaultModelLevelOptions.length === 0 ? (
+                          <option value="">{t('无可用档位')}</option>
+                        ) : (
+                          <>
+                            <option value="">{t('跟随默认（未设置）')}</option>
+                            {defaultThinkingLevel &&
+                              !defaultModelLevelOptions.includes(defaultThinkingLevel) && (
+                                <option value={defaultThinkingLevel}>
+                                  {defaultThinkingLevel}
+                                </option>
+                              )}
+                            {defaultModelLevelOptions.map((lv) => (
+                              <option key={lv} value={lv}>
+                                {lv}
+                              </option>
+                            ))}
+                          </>
+                        )}
+                      </select>
+                    ) : (
+                      <select
+                        value={defaultThinkingLevel}
+                        disabled={!capabilities.supportsGlobalThinking}
+                        onChange={(e) => setDefaultThinkingLevel(e.target.value)}
+                        className={FIELD_CLS}
+                      >
+                        <option value="">{t('跟随默认（未设置）')}</option>
+                        {capabilities.thinkingLevels.map((lv) => (
+                          <option key={lv} value={lv}>
+                            {lv}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {!capabilities.supportsGlobalThinking && (
+                      <p className={HINT_CLS}>{t('该平台/模式不支持全局思考等级覆写（已置灰）。')}</p>
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              {/* ② 逐模型独立思考等级：可增删列表（S3 方案 A）+ 底部候选池按需添加栏；
+                  049 全局模式：标题行展示「已启用模型（X / 上限）」硬上限计数 */}
+              <section className={SECTION_CLS}>
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className={SECTION_TITLE_CLS}>{t('② 逐模型独立思考等级')}</h4>
+                  {isGlobalMode ? (
+                    <span
+                      className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                        maxModelsReached
+                          ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          : 'border-sky-200/70 bg-sky-50/70 text-slate-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                      }`}
+                    >
+                      {t('已启用模型（{current} / {max}）', { current: activeModels.length, max: maxEnabledModels })}
+                    </span>
+                  ) : null}
+                </div>
+                {capabilities.supportsPerModelThinking ? (
+                  <>
+                    <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      {perModelHint}
+                    </p>
+                    {/* 049 全局模式：未接入任何厂商时展示空态引导（候选池必空，先去账号库接入） */}
+                    {isGlobalMode && activeProviders.length === 0 ? (
+                      <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-dashed border-amber-500/40 bg-amber-500/10 px-3 py-2.5">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                        <span className="text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                          {t('尚未接入任何供应商：请先到「账号库」为 {label} 新建 API Key 卡并点击「接入」生效，再回到此处添加模型。', { label: AGENTS[globalAgentKind].shortLabel })}
+                        </span>
+                      </div>
+                    ) : null}
+                    {activeModels.length > 0 ? (
+                      <div className="mt-2.5 space-y-1.5">
+                        {activeModels.map((m) => {
+                          const options = levelOptionsFor(m);
+                          const savedLevel = modelThinkingLevels[m.id] ?? '';
+                          return (
+                            <div key={m.id} className="flex items-center justify-between gap-3">
+                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                {/* S2（039）：有更友好名称时展示 name (id)，否则裸 ID */}
+                                <span className={MODEL_ID_CLS}>
+                                  {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+                                </span>
+                                {m.contextWindow != null && (
+                                  <span className={WINDOW_BADGE_CLS}>
+                                    {formatContextWindow(m.contextWindow)}
+                                  </span>
+                                )}
+                              </span>
+                              {options.length > 0 ? (
+                                <select
+                                  value={savedLevel}
+                                  onChange={(e) => setModelThinkingLevel(m.id, e.target.value)}
+                                  className={SELECT_COMPACT_CLS}
+                                  aria-label={t('模型 {id} 思考等级', { id: m.id })}
+                                >
+                                  <option value="">{t('跟随全局')}</option>
+                                  {savedLevel && !options.includes(savedLevel) && (
+                                    <option value={savedLevel}>{savedLevel}</option>
+                                  )}
+                                  {options.map((lv) => (
+                                    <option key={lv} value={lv}>
+                                      {lv}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <span className="shrink-0 text-[11px] text-slate-400 dark:text-slate-500">
+                                  {t('无可用档位')}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={t('删除模型 {id}', { id: m.id })}
+                                onClick={() => removeActiveModel(m.id)}
+                                className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="mt-2.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        {t('暂无已启用模型，可在下方按需添加，或点上方「读取可用模型」拉取候选池。')}
+                      </p>
+                    )}
+                    <div className="mt-2.5 border-t border-slate-200/80 pt-2.5 dark:border-slate-800">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={effectiveAddModelId}
+                          disabled={maxModelsReached}
+                          onChange={(e) => {
+                            if (maxModelsReached) return;
+                            const nextId = e.target.value;
+                            setAddModelId(nextId);
+                            // S2（039）二级联动：切模型/切回未选态时，原 addModelLevel 不在新模型可用档位内则清空
+                            if (nextId === ADD_MODEL_UNSELECTED) {
+                              setAddModelLevel('');
+                              return;
+                            }
+                            const meta = candidateModels.find((m) => m.id === nextId);
+                            const nextOptions = meta
+                              ? levelOptionsFor(meta)
+                              : (capabilities?.perModelThinkingLevels ?? []);
+                            if (addModelLevel && !nextOptions.includes(addModelLevel)) {
+                              setAddModelLevel('');
+                            }
+                          }}
+                          className={SELECT_COMPACT_CLS}
+                          aria-label={t('选择要添加的模型')}
+                        >
+                          <option value={ADD_MODEL_UNSELECTED}>{t('请选择模型…')}</option>
+                          {/* 049 全局模式：候选按 <provider>/<model> 前缀厂商用 <optgroup label="<provider> (N)"> 分组；
+                              单卡模式保持原平铺列表零回归 */}
+                          {isGlobalMode
+                            ? groupAddableModelsByProvider(addableModels).map((group) => (
+                                <optgroup
+                                  key={group.provider}
+                                  label={`${group.provider} (${group.items.length})`}
+                                >
+                                  {group.items.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                      {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ))
+                            : addableModels.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+                                </option>
+                              ))}
+                          <option value={ADD_MODEL_CUSTOM}>手动输入模型 ID…</option>
+                        </select>
+                        {effectiveAddModelId === ADD_MODEL_CUSTOM && (
+                          <input
+                            value={addCustomId}
+                            placeholder={t('输入模型 ID')}
+                            onChange={(e) => setAddCustomId(e.target.value)}
+                            className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                        )}
+                        {effectiveAddModelId === ADD_MODEL_UNSELECTED ||
+                        (effectiveAddModelId === ADD_MODEL_CUSTOM &&
+                          !addCustomId.trim()) ? (
+                          /* S2（039）三态 1：未选模型（含手输框为空）→ 置灰「请先选模型」 */
+                          <select
+                            value=""
+                            disabled
+                            className={SELECT_COMPACT_CLS}
+                            aria-label={t('添加模型的思考等级')}
+                          >
+                            <option value="">{t('请先选模型')}</option>
+                          </select>
+                        ) : addModelLevelOptions.length === 0 ? (
+                          /* 三态 2：已选模型但无可用档位（非思考模型）→ 置灰「无可用档位」 */
+                          <select
+                            value=""
+                            disabled
+                            className={SELECT_COMPACT_CLS}
+                            aria-label={t('添加模型的思考等级')}
+                          >
+                            <option value="">{t('无可用档位')}</option>
+                          </select>
+                        ) : (
+                          /* 三态 3：已选模型且有档位 → 启用，「跟随全局」+ 档位 */
+                          <select
+                            value={addModelLevel}
+                            onChange={(e) => setAddModelLevel(e.target.value)}
+                            className={SELECT_COMPACT_CLS}
+                            aria-label={t('添加模型的思考等级')}
+                          >
+                            <option value="">{t('跟随全局')}</option>
+                            {addModelLevelOptions.map((lv) => (
+                              <option key={lv} value={lv}>
+                                {lv}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          disabled={maxModelsReached}
+                          title={
+                            maxModelsReached
+                              ? t('已启用模型已达上限（{current} / {max}），请先移除再添加', { current: activeModels.length, max: maxEnabledModels })
+                              : undefined
+                          }
+                          onClick={addActiveModel}
+                          className="shrink-0 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1.5 text-[11px] font-medium text-indigo-600 hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-50 dark:text-indigo-300"
+                        >
+                          + {t('添加模型')}
+                        </button>
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        {maxModelsReached
+                          ? t('已启用模型已达上限（{current} / {max}），请先移除模型再添加。', { current: activeModels.length, max: maxEnabledModels })
+                          : isGlobalMode
+                            ? t('候选按厂商分组陈列（<provider>/<model>）；「跟随全局」= 只加入列表不单独设档。')
+                            : t('从候选池选择或手动输入模型 ID 追加；「跟随全局」= 只加入列表不单独设档。')}
+                      </p>
+                    </div>
+                  </>
+                ) : (
+                  <p className="mt-2.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    {t('该平台/模式仅支持上方全局档位。')}
+                  </p>
+                )}
+              </section>
+
+              {/* ③ Subagent 配置：模型 + 思考等级 + 恢复默认（自动选择） */}
+              <section className={SECTION_CLS}>
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className={SECTION_TITLE_CLS}>{t('③ Subagent 配置')}</h4>
+                  <button
+                    type="button"
+                    onClick={clearSubagentDefaults}
+                    className="shrink-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    {t('恢复默认（自动选择）')}
+                  </button>
+                </div>
+                <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className={LABEL_CLS}>{t('默认 Subagent 模型')}</label>
+                    <select
+                      value={subagentModel}
+                      disabled={!capabilities.supportsSubagentModel}
+                      onChange={(e) => setSubagentModel(e.target.value)}
+                      className={FIELD_CLS}
+                    >
+                      <option value="">{t('自动选择（跟随主模型）')}</option>
+                      {subagentModel && !allModels.some((m) => m.id === subagentModel) && (
+                        <option value={subagentModel}>{subagentModel}</option>
+                      )}
+                      {allModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className={LABEL_CLS}>{t('默认 Subagent 思考等级')}</label>
+                    <select
+                      value={subagentThinkingLevel}
+                      disabled={!capabilities.supportsSubagentThinking}
+                      onChange={(e) => setSubagentThinkingLevel(e.target.value)}
+                      className={FIELD_CLS}
+                    >
+                      <option value="">{t('跟随默认（未设置）')}</option>
+                      {capabilities.subagentThinkingLevels.map((lv) => (
+                        <option key={lv} value={lv}>
+                          {lv}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                {(!capabilities.supportsSubagentModel ||
+                  !capabilities.supportsSubagentThinking) && (
+                  <p className={HINT_CLS}>
+                    {t('该平台/模式不支持 Subagent 模型/思考等级覆写（已置灰，走自动选择）。')}
+                  </p>
+                )}
+              </section>
+
+              {/* ④ 自动 Compact 触发上限：直填 + 快捷按钮 + Pi 换算 + 可选覆盖 */}
+              <section className={SECTION_CLS}>
+                <h4 className={SECTION_TITLE_CLS}>{t('④ 自动 Compact 触发上限')}</h4>
+                <div className="mt-2.5">
+                  <label className={LABEL_CLS}>{t('触发上限（tokens）')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={compactTriggerInput}
+                    placeholder={t('留空走 CLI 默认')}
+                    disabled={!capabilities.supportsAutoCompactTrigger}
+                    onChange={(e) => setCompactTriggerInput(e.target.value)}
+                    className={FIELD_CLS}
+                  />
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  {COMPACT_QUICK_PRESETS.map((preset) => {
+                    const presetRaw = preset.value != null ? String(preset.value) : '';
+                    const active = compactTriggerInput === presetRaw;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        disabled={!capabilities.supportsAutoCompactTrigger}
+                        onClick={() => setCompactTriggerInput(presetRaw)}
+                        className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                          active
+                            ? 'border-indigo-500 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {t(preset.label)}
+                      </button>
+                    );
+                  })}
+                </div>
+                {piMode &&
+                  (triggerPreview.valid && triggerPreview.value != null ? (
+                    triggerPreview.value > 1_000_000 ? (
+                      <p className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                        {t('触发上限超过 1M 窗口（换算 reserveTokens 将归零，请确认模型实际窗口）')}
+                      </p>
+                    ) : (
+                      <p className="mt-2 rounded-lg bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+                        {t('按 1M 窗口换算 ≈ reserveTokens: {remain}（触发上限 {window}）', { remain: 1_000_000 - triggerPreview.value, window: formatContextWindow(triggerPreview.value) })}
+                      </p>
+                    )
+                  ) : (
+                    <p className="mt-2 rounded-lg bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+                      {t('未设置时跟随 Pi 默认 compaction.reserveTokens')}
+                    </p>
+                  ))}
+                <div className="mt-2.5">
+                  <label className={LABEL_CLS}>{t('keepRecentTokens（保留最近上下文，可选）')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={keepRecentInput}
+                    placeholder={t('留空走 CLI 默认')}
+                    disabled={!capabilities.supportsKeepRecentTokens}
+                    onChange={(e) => setKeepRecentInput(e.target.value)}
+                    className={FIELD_CLS}
+                  />
+                </div>
+                {capabilities.supportsPerModelCompact && (
+                  <div className="mt-3 border-t border-slate-200/80 pt-3 dark:border-slate-800">
+                    <p className={SECTION_TITLE_CLS}>
+                      {t('例外模型上限（未设定的模型均跟随上方全局设定）')}
+                    </p>
+                    {Object.keys(modelCompactInputs).length > 0 && (
+                      <div className="mt-2 space-y-1.5">
+                        {Object.entries(modelCompactInputs).map(([modelId, raw]) => {
+                          const meta = allModels.find((m) => m.id === modelId);
+                          return (
+                            <div key={modelId} className="flex items-center gap-2">
+                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                <span className={MODEL_ID_CLS}>{modelId}</span>
+                                {meta?.contextWindow != null && (
+                                  <span className={WINDOW_BADGE_CLS}>
+                                    {formatContextWindow(meta.contextWindow)}
+                                  </span>
+                                )}
+                              </span>
+                              <input
+                                type="number"
+                                min={0}
+                                value={raw}
+                                placeholder={t('如 200000')}
+                                onChange={(e) =>
+                                  setModelCompactInputs((prev) => ({
+                                    ...prev,
+                                    [modelId]: e.target.value,
+                                  }))
+                                }
+                                className={NUMBER_COMPACT_CLS}
+                              />
+                              <button
+                                type="button"
+                                aria-label={t('删除例外 {id}', { id: modelId })}
+                                onClick={() => removeCompactException(modelId)}
+                                className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <div className="mt-2 flex items-center gap-2">
+                      <select
+                        value={effectiveExceptionModelId}
+                        onChange={(e) => setExceptionModelId(e.target.value)}
+                        className={SELECT_COMPACT_CLS}
+                      >
+                        {unaddedCompactModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+                          </option>
+                        ))}
+                        <option value={COMPACT_CUSTOM}>{t('手动输入模型 ID…')}</option>
+                      </select>
+                      {effectiveExceptionModelId === COMPACT_CUSTOM && (
+                        <input
+                          value={exceptionCustomId}
+                          placeholder={t('输入模型 ID')}
+                          onChange={(e) => setExceptionCustomId(e.target.value)}
+                          className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                      )}
+                      <input
+                        type="number"
+                        min={0}
+                        value={exceptionTrigger}
+                        placeholder={t('如 200000')}
+                        onChange={(e) => setExceptionTrigger(e.target.value)}
+                        className={NUMBER_COMPACT_CLS}
+                      />
+                      <button
+                        type="button"
+                        onClick={addCompactException}
+                        className="shrink-0 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1.5 text-[11px] font-medium text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300"
+                      >
+                        + {t('添加例外')}
+                      </button>
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      {t('为个别模型单独设定更早/更晚的触发上限；未添加的模型跟随上方全局设定。')}
+                    </p>
+                  </div>
+                )}
+              </section>
+            </div>
+
+            <div className="mt-5 flex items-center justify-between gap-3">
+              <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                {[
+                  minCompactTokens != null ? t('触发上限最低 {min} tokens', { min: minCompactTokens }) : null,
+                  capabilities.note ?? null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
+              <div className="flex shrink-0 items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={onClose}
+                  className="rounded-lg border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  {t('取消')}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleSave}
+                  className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-500 disabled:opacity-60"
+                >
+                  {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                  {t('保存运行配置')}
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

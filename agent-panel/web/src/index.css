@@ -1,0 +1,59 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  html:not(.dark) body {
+    background-color: #dfeeff;
+    background-image:
+      radial-gradient(at 8% 8%, rgba(147, 197, 253, 0.45) 0px, transparent 48%),
+      radial-gradient(at 92% 90%, rgba(165, 180, 252, 0.40) 0px, transparent 52%),
+      linear-gradient(135deg, #cde7ff 0%, #dff0ff 38%, #eaf3ff 68%, #d7e4fe 100%);
+    background-attachment: fixed;
+    min-height: 100vh;
+  }
+
+  html.dark body {
+    background-color: #020617;
+  }
+
+  /* Custom thin scrollbars for terminal and panels */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.35);
+    border-radius: 9999px;
+  }
+
+  html.dark ::-webkit-scrollbar-thumb {
+    background: rgba(71, 85, 105, 0.55);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(100, 116, 139, 0.65);
+  }
+}
+
+.light-sky-canvas {
+  background-color: #dfeeff;
+  background-image:
+    radial-gradient(at 8% 8%, rgba(147, 197, 253, 0.45) 0px, transparent 48%),
+    radial-gradient(at 92% 90%, rgba(165, 180, 252, 0.40) 0px, transparent 52%),
+    linear-gradient(135deg, #cde7ff 0%, #dff0ff 38%, #eaf3ff 68%, #d7e4fe 100%);
+  background-attachment: fixed;
+}

@@ -1,0 +1,15 @@
+{
+  "name": "codinghub",
+  "version": "4.7.0",
+  "private": true,
+  "type": "module",
+  "description": "CodingHub 统一 AI 工作台与多/单 Agent 协作工具箱（Ovis 工作台 + 项目配置面板 + 内置 Agent 面板）",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "scaffold": "node src/scaffold.mjs",
+    "build:panel": "bash -lc 'cd ../agent-panel/web && ([ -d node_modules ] || npm ci) && npm run build && cd .. && touch src/api/mod.rs && cargo build --release'",
+    "test:panel": "bash -lc 'cd ../agent-panel && env -u CODINGHUB_PROJECTS_FILE -u MULTI_CLI_PROJECTS_FILE cargo test --all-targets'",
+    "release": "node package-release.mjs"
+  },
+  "engines": { "node": ">=18" }
+}

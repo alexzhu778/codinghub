@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "engines": {
+    "claude": {
+      "kind": "herdrNative",
+      "hcAgent": "claude-code",
+      "matchArgv": "\\bclaude\\b",
+      "trustKeys": ["down", "enter"],
+      "modelFlag": "--model",
+      "effortFlag": "--effort",
+      "argvIdRegex": "--resume\\s+([A-Za-z0-9._-]+)",
+      "sessionStore": {
+        "type": "claudeJson",
+        "sessionsDir": "~/.claude/sessions",
+        "projectsDir": "~/.claude/projects"
+      },
+      "liveness": { "type": "claudeSocket" },
+      "resumeCmd": {
+        "standard": "claude --resume {id}",
+        "fullAccess": "claude --dangerously-skip-permissions --resume {id}"
+      }
+    },
+    "codex": {
+      "kind": "herdrNative",
+      "hcAgent": "codex",
+      "matchArgv": "\\bcodex\\b",
+      "argvIdRegex": "\\bresume\\b(?:\\s+--[A-Za-z0-9-]+)*\\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+      "postResumeKeys": { "waitMs": 4000, "keys": ["down", "enter"] },
+      "modelFlag": "--model",
+      "effortFlag": "-c model_reasoning_effort=",
+      "sessionStore": {
+        "type": "codexRollout",
+        "sessionsDir": "~/.codex/sessions"
+      },
+      "liveness": { "type": "codexProc" },
+      "resumeCmd": {
+        "standard": "codex resume {id}",
+        "fullAccess": "codex resume --dangerously-bypass-approvals-and-sandbox {id}"
+      }
+    },
+    "agy": {
+      "kind": "herdrNative",
+      "hcAgent": "antigravity",
+      "matchArgv": "\\bagy\\b",
+      "trustKeys": ["enter"],
+      "modelFlag": "--model",
+      "effortFlag": "--effort",
+      "argvIdRegex": "--conversation\\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+      "sessionStore": {
+        "type": "agyDb",
+        "conversationsDir": "~/.gemini/antigravity-cli/conversations",
+        "summariesDb": "~/.gemini/antigravity-cli/conversation_summaries.db"
+      },
+      "liveness": { "type": "procFdDb" },
+      "resumeCmd": {
+        "standard": "agy --conversation {id}",
+        "fullAccess": "agy --dangerously-skip-permissions --conversation {id}"
+      }
+    },
+    "zcode": {
+      "kind": "customShell",
+      "matchArgv": "(?:^|[\\s/])(zcode(?:\\.cjs)?|zcode-cli)(?:\\s|$)",
+      "trustKeys": ["enter"],
+      "argvIdRegex": "--resume\\s+(sess_[A-Za-z0-9._-]+)",
+      "sessionStore": {
+        "type": "sqlite",
+        "dbPath": "~/.zcode/cli/db/db.sqlite",
+        "table": "session",
+        "idCol": "id",
+        "cwdCol": "directory",
+        "timeCol": "time_updated",
+        "whereSql": "time_deleted IS NULL AND parent_id IS NULL AND (task_type IS NULL OR task_type = 'interactive')"
+      },
+      "liveness": {
+        "type": "sqlitePresence",
+        "dbPath": "~/.zcode/cli/db/db.sqlite",
+        "table": "session_runtime_presence",
+        "sessionCol": "session_id",
+        "pidCol": "process_id"
+      },
+      "resumeCmd": {
+        "standard": "zcode --resume {id}",
+        "fullAccess": "zcode --mode yolo --resume {id}"
+      },
+      "screenRules": {
+        "tailLines": 35,
+        "blocked": [
+          "Approval required:|Allow once|Allow always|Approve\\?|Permission requested|需要审批|允许一次|始终允许|\\[y/N\\]|\\(y/n\\)",
+          "Enter submits, Tab edits, Esc declines|Enter answers, s skips",
+          "model setup required|需要配置模型|Set Up Coding Plan|配置 Coding Plan|Waiting for (?:BigModel|Z\\.AI) authorization|等待 (?:BigModel|Z\\.AI) 授权|No available models|没有可用模型",
+          "Do you trust|Trust this (?:folder|workspace|project|directory)|信任此工作区"
+        ],
+        "working": [
+          "esc to interrupt|Type to queue input|输入内容会排队|Thinking\\.\\.\\.|正在思考|思考中\\.\\.\\.|Queueing input|Agent is still responding|Calling model|正在调用模型|Compressing context|正在压缩上下文|Retrying model stream|正在重试模型流|Starting ZCode|正在启动 ZCode|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]"
+        ],
+        "idle": [
+          "Type a prompt|输入提示词|(?:^|\\n)\\s*[❯>›]\\s*$"
+        ]
+      },
+      "inputGuard": {
+        "tailLines": 8,
+        "safePatterns": [
+          "Type a prompt",
+          "输入提示词",
+          "Type to queue input",
+          "输入内容会排队"
+        ],
+        "clearDraftKeys": ["ctrl+u"]
+      }
+    },
+    "pi": {
+      "kind": "herdrNative",
+      "hcAgent": "pi",
+      "matchArgv": "(?:^|[\\s/])pi(?:\\s|$)",
+      "trustKeys": ["enter"],
+      "modelFlag": "--model",
+      "effortFlag": "--thinking",
+      "argvIdRegex": "--session(?:-id)?(?:=|\\s+)([A-Za-z0-9._-]+)",
+      "sessionStore": {
+        "type": "piSessions",
+        "sessionsDir": "~/.pi/agent/sessions"
+      },
+      "liveness": { "type": "piProc" },
+      "resumeCmd": {
+        "standard": "pi --session {id}",
+        "fullAccess": "pi --approve --session {id}"
+      }
+    },
+    "kimi": {
+      "kind": "herdrNative",
+      "hcAgent": "kimi-code",
+      "hcAgentAliases": ["kimi"],
+      "matchArgv": "(?:^|[\\s/])kimi(?:-code)?(?:\\s|$)",
+      "trustKeys": ["enter"],
+      "modelFlag": "--model",
+      "effortFlag": null,
+      "argvIdRegex": "(?:^|\\s)(?:--session(?:=|\\s+)|-S\\s+)((?:session_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+      "sessionStore": {
+        "type": "kimiWire",
+        "homeDir": "~/.kimi-code",
+        "sessionsDir": "~/.kimi-code/sessions",
+        "indexFile": "~/.kimi-code/session_index.jsonl",
+        "locksDir": "~/.kimi-code/locks/sessions"
+      },
+      "liveness": { "type": "kimiProc" },
+      "resumeCmd": {
+        "standard": "kimi --session {id}",
+        "fullAccess": "kimi --auto --session {id}"
+      }
+    }
+  }
+}

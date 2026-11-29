@@ -1,0 +1,184 @@
+// 总台在管项目注册表唯一读写模块（带原子文件锁，S/M 双模式统一）
+// 默认路径：~/.config/codinghub/projects.json（可用 CODINGHUB_PROJECTS_FILE 覆盖，兼容 MULTI_CLI_PROJECTS_FILE）
+
+import {
+  closeSync,
+  copyFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+
+const REGISTRY_VERSION = 2;
+const LOCK_TIMEOUT_MS = 5_000;
+const LOCK_STALE_MS = 15_000;
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepMs(ms) {
+  Atomics.wait(SLEEP_BUF, 0, 0, ms);
+}
+
+function seedLegacyFileIfNeeded(targetPath, legacyPath) {
+  if (existsSync(targetPath) || !existsSync(legacyPath)) return;
+  try {
+    mkdirSync(dirname(targetPath), { recursive: true });
+    const tmp = `${targetPath}.seed-${process.pid}-${Date.now()}`;
+    copyFileSync(legacyPath, tmp);
+    try { chmodSync(tmp, 0o600); } catch { /* ignore */ }
+    renameSync(tmp, targetPath);
+  } catch { /* ignore */ }
+}
+
+export function getRegistryPath() {
+  if (process.env.CODINGHUB_PROJECTS_FILE) return process.env.CODINGHUB_PROJECTS_FILE;
+  if (process.env.MULTI_CLI_PROJECTS_FILE) return process.env.MULTI_CLI_PROJECTS_FILE;
+  const target = join(homedir(), '.config', 'codinghub', 'projects.json');
+  seedLegacyFileIfNeeded(target, join(homedir(), '.config', 'multi-cli', 'projects.json'));
+  return target;
+}
+
+function nowTimeStr() {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function isPidAliveSimple(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return e?.code === 'EPERM';
+  }
+}
+
+function acquireLock(lockPath) {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeFileSync(fd, `${process.pid}\n${Date.now()}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        try { unlinkSync(lockPath); } catch { /* ignore */ }
+      };
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+      try {
+        const st = statSync(lockPath);
+        const content = readFileSync(lockPath, 'utf8');
+        const holderPid = Number(content.split('\n')[0]);
+        const ageMs = Date.now() - st.mtimeMs;
+        if ((holderPid && !isPidAliveSimple(holderPid)) || ageMs > LOCK_STALE_MS) {
+          try { unlinkSync(lockPath); } catch { /* race */ }
+          continue;
+        }
+      } catch { /* lock just vanished */ }
+      sleepMs(25);
+    }
+  }
+  throw new Error(`获取注册表锁超时: ${lockPath}`);
+}
+
+export function withRegistryLock(fn, registryPath = getRegistryPath()) {
+  const release = acquireLock(`${registryPath}.lock`);
+  try {
+    return fn(registryPath);
+  } finally {
+    release();
+  }
+}
+
+function normalizeEntry(raw) {
+  if (!raw || typeof raw !== 'object' || !raw.dir) return null;
+  const dir = resolve(String(raw.dir));
+  const mode = raw.mode === 'S' || raw.mode === 'M' ? raw.mode : null;
+  const time = typeof raw.time === 'string' && raw.time ? raw.time : nowTimeStr();
+  const registeredAt = typeof raw.registeredAt === 'string' && raw.registeredAt ? raw.registeredAt : new Date().toISOString();
+  const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : registeredAt;
+  return { dir, mode, time, registeredAt, updatedAt };
+}
+
+export function readRegistry(registryPath = getRegistryPath()) {
+  if (!existsSync(registryPath)) {
+    return { version: REGISTRY_VERSION, projects: [] };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(registryPath, 'utf8'));
+    const list = Array.isArray(parsed?.projects) ? parsed.projects : [];
+    const byDir = new Map();
+    for (const item of list) {
+      const norm = normalizeEntry(item);
+      if (norm) byDir.set(norm.dir, norm);
+    }
+    return {
+      version: REGISTRY_VERSION,
+      projects: [...byDir.values()],
+    };
+  } catch {
+    return { version: REGISTRY_VERSION, projects: [] };
+  }
+}
+
+function writeRegistryAtomic(registryPath, data) {
+  mkdirSync(dirname(registryPath), { recursive: true });
+  const payload = {
+    version: REGISTRY_VERSION,
+    projects: (data.projects || []).map(normalizeEntry).filter(Boolean),
+  };
+  const tmp = `${registryPath}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
+  renameSync(tmp, registryPath);
+  return payload;
+}
+
+/** 原子写入/更新项目到总台注册表（支持 S 与 M 模式）。 */
+export function registerProject(dir, opts = {}, registryPath = getRegistryPath()) {
+  const absDir = resolve(String(dir));
+  const mode = opts.mode === 'S' || opts.mode === 'M' ? opts.mode : null;
+  const nowIso = new Date().toISOString();
+  const time = opts.time || nowTimeStr();
+  return withRegistryLock((p) => {
+    const data = readRegistry(p);
+    const idx = data.projects.findIndex((x) => resolve(x.dir) === absDir);
+    const existing = idx >= 0 ? data.projects[idx] : null;
+    const entry = {
+      dir: absDir,
+      mode: mode ?? existing?.mode ?? null,
+      time,
+      registeredAt: existing?.registeredAt || nowIso,
+      updatedAt: nowIso,
+    };
+    if (idx >= 0) data.projects[idx] = entry;
+    else data.projects.push(entry);
+    writeRegistryAtomic(p, data);
+    return { ...entry, count: data.projects.length, registryPath: p };
+  }, registryPath);
+}
+
+/** 原子从总台注册表移除指定项目。 */
+export function unregisterProject(dir, registryPath = getRegistryPath()) {
+  const absDir = resolve(String(dir));
+  return withRegistryLock((p) => {
+    const data = readRegistry(p);
+    const before = data.projects.length;
+    data.projects = data.projects.filter((x) => resolve(x.dir) !== absDir);
+    const removed = data.projects.length !== before;
+    if (removed || existsSync(p)) {
+      writeRegistryAtomic(p, data);
+    }
+    return { dir: absDir, removed, count: data.projects.length, registryPath: p };
+  }, registryPath);
+}
