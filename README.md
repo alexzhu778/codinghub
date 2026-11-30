@@ -256,7 +256,8 @@ CodingHub stands on the shoulders of open-source giants — with clear credit to
 **Design benchmarks & inspiration**
 
 - **[farion1231/cc-switch](https://github.com/farion1231/cc-switch)** — a key benchmark and design-inspiration source for the Agent Panel's third-party API presets, Codex model catalog and multi-platform runtime-config architecture.
-- **[pingdotgg/t3code](https://github.com/pingdotgg/t3code)** — an important learning source for multi-engine ACP adaptation, steer-mechanism research and compliance / anti-ban boundary references.
+- **[jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools)** — the Agent Panel's original multi-platform account management & quota dashboard form was inspired by Cockpit Tools and then reworked: the local relay reverse-proxy and auto-routing were proactively removed to focus on pure-local zero-copy manual switching and the native CLI login compliance route.
+- **[pingdotgg/t3code](https://github.com/pingdotgg/t3code)** — a design and engineering inspiration reference.
 
 And a heartfelt thanks to the wider open-source ecosystem: `xterm.js`, `React`, `Vite`, `Axum`, `Rust`, `Node.js`, `tmux` and `skills.sh`.
 

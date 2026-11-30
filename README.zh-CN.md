@@ -237,7 +237,8 @@ CodingHub 站在开源巨人的肩膀上——集成什么、受谁启发，一�
 **架构对标与设计灵感**
 
 - **[farion1231/cc-switch](https://github.com/farion1231/cc-switch)**——Agent 面板第三方 API 预设、Codex 模型目录与多平台运行配置架构的重要对标与设计灵感来源。
-- **[pingdotgg/t3code](https://github.com/pingdotgg/t3code)**——多引擎 ACP 适配、插话（steer）机制调研与合规防风控边界参考的重要学习来源。
+- **[jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools)**——Agent 面板最初的多平台账号管理与额度看板形态受 Cockpit Tools 启发并重构，随后主动移除了本地中转反代与自动路由，专注纯本地零拷贝手动切换与原生 CLI 登录合规路线。
+- **[pingdotgg/t3code](https://github.com/pingdotgg/t3code)**——部分工程思路与架构设计的学习参考。
 
 同时衷心感谢 `xterm.js`、`React`、`Vite`、`Axum`、`Rust`、`Node.js`、`tmux` 与 `skills.sh` 等开源社区生态。
 
