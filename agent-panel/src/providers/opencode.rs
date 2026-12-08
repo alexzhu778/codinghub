@@ -5,6 +5,7 @@ use super::{
 use crate::backup::atomic_write_file;
 use crate::models::{ProfileCheckResult, ProfileRuntimeSettings, SecretPayload};
 use anyhow::{bail, Context, Result};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -13,6 +14,7 @@ use url::Url;
 
 pub const CONFIG_FILE_KEY: &str = "opencode.json";
 pub const CONFIG_JSONC_FILE_KEY: &str = "opencode.jsonc";
+pub const DB_ACCOUNT_SNAPSHOT_KEY: &str = "opencode-db-account.json";
 pub const OPENCODE_CONFIG_DIR: &str = ".config/opencode";
 const DEFAULT_OPENCODE_NPM: &str = "@ai-sdk/openai-compatible";
 const DEFAULT_PROVIDER_ID: &str = "agent_panel";
@@ -128,8 +130,211 @@ fn parse_config_text(raw: &str) -> Result<Value> {
     Ok(val)
 }
 
+pub(crate) fn resolve_config_dir_with_env(
+    user_home: &Path,
+    opencode_config_dir: Option<&str>,
+    xdg_config_home: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = opencode_config_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("opencode");
+    }
+    user_home.join(OPENCODE_CONFIG_DIR)
+}
+
+pub(crate) fn resolve_config_dir(user_home: &Path) -> PathBuf {
+    #[cfg(not(test))]
+    {
+        let oc_dir = std::env::var("OPENCODE_CONFIG_DIR").ok();
+        let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        return resolve_config_dir_with_env(user_home, oc_dir.as_deref(), xdg.as_deref());
+    }
+    #[cfg(test)]
+    resolve_config_dir_with_env(user_home, None, None)
+}
+
+pub(crate) fn resolve_opencode_db_path_with_env(
+    user_home: &Path,
+    xdg_data_home: Option<&str>,
+) -> PathBuf {
+    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("opencode").join("opencode.db");
+    }
+    user_home
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db")
+}
+
+pub(crate) fn resolve_opencode_db_path(user_home: &Path) -> PathBuf {
+    #[cfg(not(test))]
+    {
+        let xdg = std::env::var("XDG_DATA_HOME").ok();
+        return resolve_opencode_db_path_with_env(user_home, xdg.as_deref());
+    }
+    #[cfg(test)]
+    resolve_opencode_db_path_with_env(user_home, None)
+}
+
+#[derive(Debug, Clone, Default)]
+struct OpencodeDbSnapshot {
+    active_account_email: Option<String>,
+    active_account_url: Option<String>,
+    active_access_token: Option<String>,
+    account_count: usize,
+    credential_count: usize,
+    first_credential_label: Option<String>,
+    first_credential_secret: Option<String>,
+}
+
+impl OpencodeDbSnapshot {
+    fn has_auth(&self) -> bool {
+        self.account_count > 0 || self.credential_count > 0
+    }
+}
+
+fn extract_secret_from_credential_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            for key in ["apiKey", "api_key", "key", "token", "access_token", "access"] {
+                if let Some(s) = val
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn inspect_opencode_db_at(db_path: &Path) -> Option<OpencodeDbSnapshot> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut snap = OpencodeDbSnapshot::default();
+
+    let active_id: Option<String> = conn
+        .query_row(
+            "SELECT active_account_id FROM account_state WHERE active_account_id IS NOT NULL AND active_account_id != '' LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, COALESCE(email, ''), COALESCE(url, ''), COALESCE(access_token, '') FROM account ORDER BY time_updated DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        }) {
+            let mut matched_active = false;
+            for item in rows.flatten() {
+                snap.account_count += 1;
+                let (id, email, url, access_token) = item;
+                let is_target = active_id.as_deref() == Some(id.trim()) || !matched_active;
+                if is_target {
+                    let email_t = email.trim();
+                    if !email_t.is_empty() {
+                        snap.active_account_email = Some(email_t.to_string());
+                    }
+                    let url_t = url.trim();
+                    if !url_t.is_empty() {
+                        snap.active_account_url = Some(url_t.to_string());
+                    }
+                    let tok_t = access_token.trim();
+                    if !tok_t.is_empty() {
+                        snap.active_access_token = Some(tok_t.to_string());
+                    }
+                    if active_id.as_deref() == Some(id.trim()) {
+                        matched_active = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT COALESCE(email, ''), COALESCE(url, ''), COALESCE(access_token, ''), COALESCE(active, 0) FROM control_account ORDER BY active DESC, time_updated DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        }) {
+            for (email, url, access_token, active) in rows.flatten() {
+                if active != 0 || snap.account_count == 0 {
+                    snap.account_count += 1;
+                    if snap.active_account_email.is_none() && !email.trim().is_empty() {
+                        snap.active_account_email = Some(email.trim().to_string());
+                    }
+                    if snap.active_account_url.is_none() && !url.trim().is_empty() {
+                        snap.active_account_url = Some(url.trim().to_string());
+                    }
+                    if snap.active_access_token.is_none() && !access_token.trim().is_empty() {
+                        snap.active_access_token = Some(access_token.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT COALESCE(NULLIF(label, ''), integration_id, id) AS lbl, value, COALESCE(active, 1) AS is_active FROM credential WHERE value IS NOT NULL AND value != '' ORDER BY is_active DESC, time_updated DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) {
+            for (lbl, raw_val, is_active) in rows.flatten() {
+                if is_active == 0 {
+                    continue;
+                }
+                if let Some(secret) = extract_secret_from_credential_value(&raw_val) {
+                    snap.credential_count += 1;
+                    if snap.first_credential_secret.is_none() {
+                        snap.first_credential_secret = Some(secret);
+                        snap.first_credential_label =
+                            lbl.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    snap.has_auth().then_some(snap)
+}
+
 fn resolve_config_paths(user_home: &Path) -> (PathBuf, PathBuf) {
-    let dir = user_home.join(OPENCODE_CONFIG_DIR);
+    let dir = resolve_config_dir(user_home);
     (dir.join("opencode.jsonc"), dir.join("opencode.json"))
 }
 
@@ -291,6 +496,22 @@ fn ensure_object<'a>(
         .with_context(|| format!("OpenCode config key `{key}` must be a JSON object"))
 }
 
+fn has_opencode_config_options(payload: &SecretPayload) -> bool {
+    payload.provider_options.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "opencodeProviderId"
+                | "opencodeNpm"
+                | "opencodeDisplayName"
+                | "opencodeSetCacheKey"
+                | "opencodeModelConfigs"
+                | "opencodeSubagentModel"
+                | "subagentModel"
+                | "subagentModelClear"
+        )
+    })
+}
+
 /// Merge payload credentials & model capabilities into an existing OpenCode
 /// config root, preserving unrelated keys (theme, `model`, other providers).
 fn merge_config_value(existing: Option<&Value>, payload: &SecretPayload) -> Result<Value> {
@@ -298,10 +519,7 @@ fn merge_config_value(existing: Option<&Value>, payload: &SecretPayload) -> Resu
         Some(val) if val.is_object() => val.clone(),
         _ => Value::Object(Map::new()),
     };
-    let has_options = payload
-        .provider_options
-        .keys()
-        .any(|k| k.starts_with("opencode") || k == "subagentModel" || k == "subagentModelClear");
+    let has_options = has_opencode_config_options(payload);
     let has_api_bits = payload.api_key.is_some()
         || payload.base_url.is_some()
         || payload.model.is_some()
@@ -400,7 +618,9 @@ fn merge_config_value(existing: Option<&Value>, payload: &SecretPayload) -> Resu
         }
     }
 
-    // Subagent routing: `small_model` plus the explore/general agent slots.
+    // Subagent routing (stage-088 D3, OpenCode v2.4.4): only the
+    // explore/general agent slots are written. The legacy top-level
+    // `small_model` slot is never written and is dropped on save.
     // `opencodeSubagentModel` wins over the generic `subagentModel`; a value
     // without a provider prefix is qualified with this payload's provider id.
     // `subagentModelClear` removes the slots instead; other keys of
@@ -420,12 +640,15 @@ fn merge_config_value(existing: Option<&Value>, payload: &SecretPayload) -> Resu
         let root_obj = root
             .as_object_mut()
             .context("OpenCode config root must be a JSON object")?;
+        // D3: the legacy `small_model` slot is no longer a panel-managed slot.
+        root_obj.remove("small_model");
         if subagent_clear {
-            root_obj.remove("small_model");
             if let Some(agent) = root_obj.get_mut("agent").and_then(Value::as_object_mut) {
                 for slot in ["explore", "general"] {
                     if let Some(entry) = agent.get_mut(slot).and_then(Value::as_object_mut) {
                         entry.remove("model");
+                        entry.remove("variant");
+                        entry.remove("reasoningEffort");
                     }
                 }
             }
@@ -435,100 +658,153 @@ fn merge_config_value(existing: Option<&Value>, payload: &SecretPayload) -> Resu
             } else {
                 format!("{provider_id}/{m}")
             };
-            root_obj.insert("small_model".to_string(), Value::String(qualified.clone()));
             let agent = ensure_object(root_obj, "agent")?;
             for slot in ["explore", "general"] {
                 let entry = ensure_object(agent, slot)?;
                 entry.insert("model".to_string(), Value::String(qualified.clone()));
+                // D3: `reasoningEffort` is the superseded v1 spelling.
+                entry.remove("reasoningEffort");
             }
         }
     }
     Ok(root)
 }
 
-/// Walk `provider.<id>.options.apiKey` entries and return the first non-empty key.
+fn provider_objects<'a>(val: &'a Value) -> impl Iterator<Item = &'a Map<String, Value>> {
+    ["provider", "providers"]
+        .into_iter()
+        .filter_map(|key| val.get(key).and_then(Value::as_object))
+}
+
+/// Walk `provider.<id>.options.apiKey` (and plural `providers`) entries and return the first non-empty key.
 fn extract_first_api_key(val: &Value) -> Option<String> {
-    val.get("provider")
-        .and_then(Value::as_object)
-        .and_then(|providers| {
-            for (_, entry) in providers {
-                if let Some(key) = entry
-                    .get("options")
-                    .and_then(|o| o.get("apiKey"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(key.to_string());
-                }
+    for providers in provider_objects(val) {
+        for (_, entry) in providers {
+            if let Some(key) = entry
+                .get("options")
+                .and_then(|o| o.get("apiKey"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(key.to_string());
             }
-            None
-        })
+        }
+    }
+    None
 }
 
 fn extract_first_base_url(val: &Value) -> Option<String> {
-    val.get("provider")
-        .and_then(Value::as_object)
-        .and_then(|providers| {
-            for (_, entry) in providers {
-                if let Some(url) = entry
-                    .get("options")
-                    .and_then(|o| o.get("baseURL"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(url.to_string());
-                }
+    for providers in provider_objects(val) {
+        for (_, entry) in providers {
+            if let Some(url) = entry
+                .get("options")
+                .and_then(|o| o.get("baseURL"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(url.to_string());
             }
-            None
-        })
+        }
+    }
+    None
 }
 
 fn provider_count(val: &Value) -> usize {
-    val.get("provider")
-        .and_then(Value::as_object)
-        .map(|o| o.len())
-        .unwrap_or(0)
+    provider_objects(val).map(|o| o.len()).sum()
 }
 
 fn provider_id_names(val: &Value) -> Vec<String> {
-    val.get("provider")
-        .and_then(Value::as_object)
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default()
+    let mut names = Vec::new();
+    for providers in provider_objects(val) {
+        for key in providers.keys() {
+            if !names.contains(key) {
+                names.push(key.clone());
+            }
+        }
+    }
+    names
 }
 
 impl AgentProvider for OpencodeProvider {
     fn capture_live(&self, user_home: &Path) -> Result<(SecretPayload, String)> {
-        let Some((_, key, raw, val)) = read_live_config(user_home) else {
-            bail!("未在本机检测到 OpenCode 配置（~/.config/opencode/opencode.json(c)）");
-        };
+        let live_cfg = read_live_config(user_home);
+        let db_snap = inspect_opencode_db_at(&resolve_opencode_db_path(user_home));
 
-        let mut payload = SecretPayload::default();
-        payload.files.insert(key.to_string(), raw);
+        if let Some((_, key, raw, val)) = live_cfg {
+            let mut payload = SecretPayload::default();
+            payload.files.insert(key.to_string(), raw);
 
-        payload.api_key = extract_first_api_key(&val);
-        payload.base_url = extract_first_base_url(&val);
-        if let Some(model) = val
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            // OpenCode stores the default model as `"<provider_id>/<model_id>"`.
-            let model_id = model.rsplit_once('/').map(|(_, m)| m).unwrap_or(model);
-            payload.model = Some(model_id.to_string());
+            payload.api_key = extract_first_api_key(&val).or_else(|| {
+                db_snap
+                    .as_ref()
+                    .and_then(|s| s.first_credential_secret.clone())
+            });
+            payload.base_url = extract_first_base_url(&val).or_else(|| {
+                db_snap
+                    .as_ref()
+                    .and_then(|s| s.active_account_url.clone())
+            });
+            if let Some(model) = val
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                // OpenCode stores the default model as `"<provider_id>/<model_id>"`.
+                let model_id = model.rsplit_once('/').map(|(_, m)| m).unwrap_or(model);
+                payload.model = Some(model_id.to_string());
+            }
+
+            let hint = match payload.api_key.as_deref() {
+                Some(k) => format!("OpenCode API Key ({})", mask_secret(k)),
+                None => match provider_id_names(&val).first() {
+                    Some(id) => format!("OpenCode 配置 ({id})"),
+                    None => "OpenCode 配置".to_string(),
+                },
+            };
+            return Ok((payload, hint));
         }
 
-        let hint = match payload.api_key.as_deref() {
-            Some(k) => format!("OpenCode API Key ({})", mask_secret(k)),
-            None => match provider_id_names(&val).first() {
-                Some(id) => format!("OpenCode 配置 ({id})"),
-                None => "OpenCode 配置".to_string(),
-            },
-        };
-        Ok((payload, hint))
+        if let Some(snap) = db_snap {
+            let mut payload = SecretPayload::default();
+            payload.api_key = snap.first_credential_secret.clone();
+            payload.base_url = snap.active_account_url.clone();
+            payload
+                .provider_options
+                .insert("opencodeDbSource".to_string(), "opencode.db".to_string());
+            if let Some(email) = snap.active_account_email.as_deref() {
+                payload
+                    .provider_options
+                    .insert("opencodeAccountEmail".to_string(), email.to_string());
+            }
+            if let Some(access_token) = snap.active_access_token.as_deref() {
+                let snapshot = json!({
+                    "source": "opencode.db",
+                    "email": snap.active_account_email,
+                    "url": snap.active_account_url,
+                    "accessToken": access_token,
+                });
+                let serialized = serde_json::to_string_pretty(&snapshot)
+                    .context("failed to serialize OpenCode 2.x DB account snapshot")?;
+                payload
+                    .files
+                    .insert(DB_ACCOUNT_SNAPSHOT_KEY.to_string(), serialized);
+            }
+            let hint = if let Some(email) = snap.active_account_email.as_deref() {
+                format!("OpenCode 2.x Account ({email})")
+            } else if let Some(label) = snap.first_credential_label.as_deref() {
+                format!("OpenCode 2.x ({label})")
+            } else if let Some(key) = snap.first_credential_secret.as_deref() {
+                format!("OpenCode 2.x Credential ({})", mask_secret(key))
+            } else {
+                "OpenCode 2.x DB".to_string()
+            };
+            return Ok((payload, hint));
+        }
+
+        bail!("未在本机检测到 OpenCode 配置（opencode.json(c) 或 OpenCode 2.x opencode.db）");
     }
 
     fn backup_targets(&self, user_home: &Path) -> Vec<PathBuf> {
@@ -539,7 +815,7 @@ impl AgentProvider for OpencodeProvider {
     fn apply_to_default(&self, user_home: &Path, payload: &SecretPayload) -> Result<Vec<PathBuf>> {
         let mut touched = Vec::new();
         let (jsonc_path, json_path) = resolve_config_paths(user_home);
-        let config_dir = user_home.join(OPENCODE_CONFIG_DIR);
+        let config_dir = resolve_config_dir(user_home);
         fs::create_dir_all(&config_dir)
             .with_context(|| format!("failed to create {}", config_dir.display()))?;
 
@@ -555,9 +831,7 @@ impl AgentProvider for OpencodeProvider {
         let has_api_bits = payload.api_key.is_some()
             || payload.base_url.is_some()
             || payload.model.is_some()
-            || payload.provider_options.keys().any(|k| {
-                k.starts_with("opencode") || k == "subagentModel" || k == "subagentModelClear"
-            });
+            || has_opencode_config_options(payload);
         if has_api_bits {
             let (target_path, existing) = if jsonc_path.exists() {
                 let raw = fs::read_to_string(&jsonc_path)?;
@@ -612,6 +886,10 @@ impl AgentProvider for OpencodeProvider {
             "OPENCODE_CONFIG".to_string(),
             config_path.display().to_string(),
         );
+        env.insert(
+            "OPENCODE_CONFIG_DIR".to_string(),
+            opencode_dir.display().to_string(),
+        );
         for (k, v) in &payload.extra_env {
             if !k.trim().is_empty() {
                 env.insert(k.clone(), v.clone());
@@ -627,6 +905,24 @@ impl AgentProvider for OpencodeProvider {
             if let Some(k) = extract_first_api_key(&val) {
                 parts.push(mask_secret(&k));
             }
+        }
+        if let Some(snap) = inspect_opencode_db_at(&resolve_opencode_db_path(user_home)) {
+            let mut db_parts = vec!["OpenCode 2.x DB".to_string()];
+            if let Some(email) = snap.active_account_email.as_deref() {
+                db_parts.push(email.to_string());
+            }
+            if snap.credential_count > 0 {
+                db_parts.push(format!("{} credentials", snap.credential_count));
+            }
+            if snap.account_count > 0 && snap.active_account_email.is_none() {
+                db_parts.push(format!("{} accounts", snap.account_count));
+            }
+            if let Some(secret) = snap.first_credential_secret.as_deref() {
+                if !parts.iter().any(|p| p.contains("...")) {
+                    db_parts.push(mask_secret(secret));
+                }
+            }
+            parts.push(db_parts.join(" · "));
         }
 
         if parts.is_empty() {
@@ -711,6 +1007,28 @@ impl AgentProvider for OpencodeProvider {
             };
         }
 
+        if payload
+            .provider_options
+            .get("opencodeDbSource")
+            .is_some_and(|v| !v.trim().is_empty())
+            || payload
+                .files
+                .get(DB_ACCOUNT_SNAPSHOT_KEY)
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            details.insert("authType".to_string(), "OpenCode 2.x DB".to_string());
+            if let Some(email) = payload.provider_options.get("opencodeAccountEmail") {
+                details.insert("account".to_string(), email.clone());
+            }
+            return ProfileCheckResult {
+                ok: true,
+                status: "valid".to_string(),
+                message: "OpenCode 2.x 本地凭据库已导入".to_string(),
+                details,
+                checked_at,
+            };
+        }
+
         ProfileCheckResult {
             ok: false,
             status: "error".to_string(),
@@ -778,9 +1096,59 @@ impl AgentProvider for OpencodeProvider {
     }
 }
 
+/// Stage-088 (D3)：解析 `compaction.buffer` 的百分比写法。只接受 `"1%"`–`"99%"`
+/// 区间内、可带小数的百分比（如 `"15%"` / `"12.5%"`）；合法时原样（trim 后）
+/// 写入字符串。其余写法返回 `None`，由调用方回落整数 token。
+fn parse_compaction_buffer_percent(expr: &str) -> Option<Value> {
+    let expr = expr.trim();
+    let number = expr.strip_suffix('%')?;
+    let looks_numeric = !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && number.chars().filter(|c| *c == '.').count() <= 1
+        && number.chars().any(|c| c.is_ascii_digit());
+    if !looks_numeric {
+        return None;
+    }
+    number
+        .parse::<f64>()
+        .ok()
+        .filter(|percent| *percent > 0.0 && *percent < 100.0)
+        .map(|_| Value::String(expr.to_string()))
+}
+
+/// Stage-088 (D3)：解析纯非负整数字符串（如 `"16000"`）为整数 token。
+fn parse_compaction_buffer_tokens(expr: &str) -> Option<Value> {
+    let expr = expr.trim();
+    if expr.is_empty() || !expr.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    expr.parse::<u64>().ok().map(Value::from)
+}
+
+/// Stage-088 (D3)：本次保存要写入 `compaction.buffer` 的值。优先
+/// `auto_compact_trigger_expr`（百分比 > 纯整数），非法表达式则回落
+/// `auto_compact_trigger_tokens`；两者皆无 → `None`（清理旧键）。
+fn resolve_compaction_buffer(settings: &ProfileRuntimeSettings) -> Option<Value> {
+    if let Some(expr) = settings
+        .auto_compact_trigger_expr
+        .as_deref()
+        .map(str::trim)
+        .filter(|expr| !expr.is_empty())
+    {
+        if let Some(percent) = parse_compaction_buffer_percent(expr) {
+            return Some(percent);
+        }
+        if let Some(tokens) = parse_compaction_buffer_tokens(expr) {
+            return Some(tokens);
+        }
+    }
+    settings.auto_compact_trigger_tokens.map(Value::from)
+}
+
 /// Merge runtime settings into an OpenCode config root value. Only the
-/// panel-managed slots are touched (`model`, `small_model`,
-/// `agent.{explore,general}.{model,reasoningEffort}`, `compaction.{auto,reserved}`);
+/// panel-managed slots are touched (`model`, `agent.{explore,general}.{model,variant}`,
+/// `compaction.{auto,keep.tokens,buffer}`); the superseded `small_model` /
+/// `reasoningEffort` / `compaction.reserved` spellings are cleaned on save.
 /// `provider.*.options.apiKey` and every unrelated key stay untouched.
 /// Returns true when any managed slot changed.
 fn apply_runtime_settings_to_value(
@@ -822,8 +1190,11 @@ fn apply_runtime_settings_to_value(
         }
     }
 
-    // Subagent slots: cleared when the setting is unset; other keys of
-    // `agent.explore` / `agent.general` stay untouched.
+    // Subagent slots (stage-088 D3 / OpenCode v2.4.4): model and thinking are
+    // written per agent as `agent.<id>.{model,variant}`; the legacy top-level
+    // `small_model` and per-agent `reasoningEffort` slots are never written and
+    // are cleaned on every save. Other keys of `agent.explore` /
+    // `agent.general` stay untouched.
     let sub_model = settings
         .subagent_model
         .as_deref()
@@ -834,14 +1205,11 @@ fn apply_runtime_settings_to_value(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if sub_model.is_some() || sub_effort.is_some() {
-        if let Some(m) = sub_model {
-            let qualified = qualify(m);
-            if obj.get("small_model").and_then(Value::as_str) != Some(qualified.as_str()) {
-                obj.insert("small_model".to_string(), Value::String(qualified));
-                changed = true;
-            }
-        }
+    if obj.remove("small_model").is_some() {
+        changed = true;
+    }
+    if let Some(m) = sub_model {
+        let qualified = qualify(m);
         let agent = match ensure_object(obj, "agent") {
             Ok(agent) => agent,
             Err(_) => return changed,
@@ -851,57 +1219,64 @@ fn apply_runtime_settings_to_value(
                 Ok(entry) => entry,
                 Err(_) => continue,
             };
-            if let Some(m) = sub_model {
-                let qualified = qualify(m);
-                if entry.get("model").and_then(Value::as_str) != Some(qualified.as_str()) {
-                    entry.insert("model".to_string(), Value::String(qualified));
-                    changed = true;
+            if entry.get("model").and_then(Value::as_str) != Some(qualified.as_str()) {
+                entry.insert("model".to_string(), Value::String(qualified.clone()));
+                changed = true;
+            }
+            match sub_effort {
+                Some(level) => {
+                    if entry.get("variant").and_then(Value::as_str) != Some(level) {
+                        entry.insert("variant".to_string(), Value::String(level.to_string()));
+                        changed = true;
+                    }
+                }
+                None => {
+                    if entry.remove("variant").is_some() {
+                        changed = true;
+                    }
                 }
             }
-            if let Some(level) = sub_effort {
-                if entry.get("reasoningEffort").and_then(Value::as_str) != Some(level) {
-                    entry.insert(
-                        "reasoningEffort".to_string(),
-                        Value::String(level.to_string()),
-                    );
-                    changed = true;
-                }
-            }
-        }
-    }
-    if sub_model.is_none() || sub_effort.is_none() {
-        if sub_model.is_none() {
-            if obj.remove("small_model").is_some() {
+            if entry.remove("reasoningEffort").is_some() {
                 changed = true;
             }
         }
-        if let Some(agent) = obj.get_mut("agent").and_then(Value::as_object_mut) {
-            for slot in ["explore", "general"] {
-                let Some(entry) = agent.get_mut(slot).and_then(Value::as_object_mut) else {
-                    continue;
-                };
-                if sub_model.is_none() && entry.remove("model").is_some() {
-                    changed = true;
-                }
-                if sub_effort.is_none() && entry.remove("reasoningEffort").is_some() {
-                    changed = true;
-                }
+    } else if let Some(agent) = obj.get_mut("agent").and_then(Value::as_object_mut) {
+        for slot in ["explore", "general"] {
+            let Some(entry) = agent.get_mut(slot).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if entry.remove("model").is_some() {
+                changed = true;
+            }
+            if entry.remove("variant").is_some() {
+                changed = true;
+            }
+            if entry.remove("reasoningEffort").is_some() {
+                changed = true;
             }
         }
     }
 
-    // Compaction: `auto` follows the toggle; `reserved` derives from the
-    // trigger cap against the main model's context window (1M default).
+    // Compaction (stage-088 D3 / OpenCode v2.4.4): `auto` follows the toggle,
+    // `keep.tokens` mirrors the keep-recent tunable and the threshold is
+    // written as `buffer` (percentage first). The legacy `reserved` key is no
+    // longer derived from the default model window and is cleaned on save.
+    let comp_trigger_expr = settings
+        .auto_compact_trigger_expr
+        .as_deref()
+        .map(str::trim)
+        .filter(|expr| !expr.is_empty());
     let comp_actionable = settings.auto_compact_enabled.is_some()
         || settings.auto_compact_trigger_tokens.is_some()
+        || comp_trigger_expr.is_some()
+        || settings.auto_compact_keep_recent_tokens.is_some()
         || obj.contains_key("compaction");
-    // Y2: 面板无表态（None）时清掉历史 `auto: false` 残留的标记。
-    let mut removed_stale_auto = false;
     if comp_actionable {
         let compaction = match ensure_object(obj, "compaction") {
             Ok(comp) => comp,
             Err(_) => return changed,
         };
+        // Y2: 面板无表态（None）时清掉历史 `auto: false` 残留的标记。
         if let Some(enabled) = settings.auto_compact_enabled {
             if compaction.get("auto").and_then(Value::as_bool) != Some(enabled) {
                 compaction.insert("auto".to_string(), Value::Bool(enabled));
@@ -912,40 +1287,58 @@ fn apply_runtime_settings_to_value(
             // 默认语义 = 键缺席，历史 false 不再每轮重写。
             compaction.remove("auto");
             changed = true;
-            removed_stale_auto = true;
         }
-        match settings.auto_compact_trigger_tokens {
-            Some(trigger) => {
-                let window = settings
-                    .default_model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|m| ctx.model_windows.get(m).copied())
-                    .unwrap_or(1_000_000);
-                let reserved = window
-                    .saturating_sub(trigger)
-                    .max(super::pi::PI_MIN_RESERVE_TOKENS);
-                if compaction.get("reserved").and_then(Value::as_u64) != Some(reserved) {
-                    compaction.insert("reserved".to_string(), Value::from(reserved));
+        // `compaction.keep.tokens`：保留 `keep` 内其他键，清空后整键移除。
+        match settings.auto_compact_keep_recent_tokens {
+            Some(tokens) => {
+                let keep = match ensure_object(compaction, "keep") {
+                    Ok(keep) => keep,
+                    Err(_) => return changed,
+                };
+                if keep.get("tokens").and_then(Value::as_u64) != Some(tokens) {
+                    keep.insert("tokens".to_string(), Value::from(tokens));
                     changed = true;
                 }
             }
             None => {
-                if compaction.remove("reserved").is_some() {
+                let mut drop_keep = false;
+                if let Some(keep) = compaction.get_mut("keep").and_then(Value::as_object_mut) {
+                    if keep.remove("tokens").is_some() {
+                        changed = true;
+                    }
+                    drop_keep = keep.is_empty();
+                }
+                if drop_keep {
+                    compaction.remove("keep");
+                    changed = true;
+                }
+            }
+        }
+        // D3：`compaction.reserved` 旧写法一律清理；阈值改写 `compaction.buffer`。
+        if compaction.remove("reserved").is_some() {
+            changed = true;
+        }
+        match resolve_compaction_buffer(settings) {
+            Some(buffer) => {
+                if compaction.get("buffer") != Some(&buffer) {
+                    compaction.insert("buffer".to_string(), buffer);
+                    changed = true;
+                }
+            }
+            None => {
+                if compaction.remove("buffer").is_some() {
                     changed = true;
                 }
             }
         }
     }
 
-    // Y2: 清理后 `compaction` 变成空对象则一并移除（compaction 借用已随
-    // 上一块结束，此处可安全改写 obj）。
-    if removed_stale_auto
-        && obj
-            .get("compaction")
-            .and_then(Value::as_object)
-            .is_some_and(|m| m.is_empty())
+    // 清理后 `compaction` 变成空对象则一并移除（compaction 借用已随上一块
+    // 结束，此处可安全改写 obj）。
+    if obj
+        .get("compaction")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.is_empty())
     {
         obj.remove("compaction");
         changed = true;
@@ -1327,7 +1720,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_subagent_model_writes_small_model_and_agent_slots() {
+    fn opencode_subagent_model_writes_agent_slots_without_small_model() {
         let tmp = tempdir().unwrap();
         let home = tmp.path().join("home");
         write_jsonc(
@@ -1356,7 +1749,8 @@ mod tests {
             &fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).unwrap(),
         )
         .unwrap();
-        assert_eq!(val["small_model"], "open-bigmodel-cn/glm-5.3-flash");
+        // AT6 / D3: the legacy `small_model` slot is no longer written.
+        assert!(val.get("small_model").is_none());
         assert_eq!(
             val["agent"]["explore"]["model"],
             "open-bigmodel-cn/glm-5.3-flash"
@@ -1392,7 +1786,7 @@ mod tests {
             &fs::read_to_string(home2.join(".config/opencode/opencode.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(val2["small_model"], "zhipu/glm-5.3-flash");
+        assert!(val2.get("small_model").is_none());
         assert_eq!(val2["agent"]["explore"]["model"], "zhipu/glm-5.3-flash");
         assert_eq!(val2["agent"]["general"]["model"], "zhipu/glm-5.3-flash");
     }
@@ -1406,8 +1800,8 @@ mod tests {
             r#"{
             "small_model": "open-bigmodel-cn/glm-5.3-flash",
             "agent": {
-                "explore": { "description": "keep me", "model": "old" },
-                "general": { "model": "old" }
+                "explore": { "description": "keep me", "model": "old", "variant": "high", "reasoningEffort": "high" },
+                "general": { "model": "old", "variant": "low" }
             },
         }"#,
         );
@@ -1429,7 +1823,10 @@ mod tests {
         .unwrap();
         assert!(val.get("small_model").is_none());
         assert!(val["agent"]["explore"].get("model").is_none());
+        assert!(val["agent"]["explore"].get("variant").is_none());
+        assert!(val["agent"]["explore"].get("reasoningEffort").is_none());
         assert!(val["agent"]["general"].get("model").is_none());
+        assert!(val["agent"]["general"].get("variant").is_none());
         // Non-model keys of the agent slots must survive the clear.
         assert_eq!(val["agent"]["explore"]["description"], "keep me");
         assert_eq!(val["model"], "open-bigmodel-cn/glm-5.4");
@@ -1443,7 +1840,7 @@ mod tests {
         fs::create_dir_all(&cfg_dir).unwrap();
         fs::write(
             cfg_dir.join("opencode.json"),
-            r#"{"theme":"dark","model":"open-bigmodel-cn/glm-5.4","provider":{"open-bigmodel-cn":{"options":{"apiKey":"sk-oc-keep","baseURL":"https://keep.test"}}},"agent":{"explore":{"description":"keep me"},"plan":{"model":"untouched"}}}"#,
+            r#"{"theme":"dark","model":"open-bigmodel-cn/glm-5.4","small_model":"open-bigmodel-cn/glm-old-flash","provider":{"open-bigmodel-cn":{"options":{"apiKey":"sk-oc-keep","baseURL":"https://keep.test"}}},"agent":{"explore":{"description":"keep me","reasoningEffort":"low"},"plan":{"model":"untouched"}},"compaction":{"reserved":448576,"keep":{"turns":5}}}"#,
         )
         .unwrap();
         let stamp = |p: &Path| fs::read_to_string(p).unwrap_or_default();
@@ -1455,12 +1852,21 @@ mod tests {
             subagent_thinking_level: Some("high".into()),
             auto_compact_enabled: Some(true),
             auto_compact_trigger_tokens: Some(600_000),
+            auto_compact_trigger_expr: Some("15%".into()),
+            auto_compact_keep_recent_tokens: Some(20_000),
+            enabled_models: Some(vec![RuntimeModelOption {
+                id: "glm-5.3-flash".into(),
+                name: Some("GLM 5.3 Flash".into()),
+                context_window: Some(1_048_576),
+                reasoning_levels: None,
+            }]),
             ..Default::default()
         };
         let ctx = RuntimeApplyContext {
             is_third_party_api: true,
             provider_id: Some("open-bigmodel-cn".into()),
             model_windows: HashMap::from([("glm-5.4".to_string(), 1_048_576)]),
+            ..Default::default()
         };
         let touched = OpencodeProvider
             .apply_runtime_settings_only(&home, &settings, &ctx)
@@ -1470,20 +1876,34 @@ mod tests {
         let val: Value = serde_json::from_str(&stamp(&cfg_dir.join("opencode.json"))).unwrap();
         assert_eq!(val["theme"], "dark");
         assert_eq!(val["model"], "open-bigmodel-cn/glm-5.4");
-        assert_eq!(val["small_model"], "open-bigmodel-cn/glm-5.3-flash");
+        // AT6 / D3: `small_model` / `reasoningEffort` / `compaction.reserved`
+        // are the superseded v1 spellings and are cleaned on save.
+        assert!(val.get("small_model").is_none());
         assert_eq!(
             val["agent"]["explore"]["model"],
             "open-bigmodel-cn/glm-5.3-flash"
         );
-        assert_eq!(val["agent"]["explore"]["reasoningEffort"], "high");
-        assert_eq!(val["agent"]["general"]["reasoningEffort"], "high");
+        assert_eq!(val["agent"]["explore"]["variant"], "high");
+        assert!(val["agent"]["explore"].get("reasoningEffort").is_none());
+        assert_eq!(val["agent"]["general"]["variant"], "high");
+        assert!(val["agent"]["general"].get("reasoningEffort").is_none());
         assert_eq!(val["agent"]["plan"]["model"], "untouched");
         assert_eq!(val["compaction"]["auto"], true);
-        assert_eq!(val["compaction"]["reserved"], 448_576);
+        assert_eq!(val["compaction"]["keep"]["tokens"], 20_000);
+        // Non-managed `keep` siblings survive.
+        assert_eq!(val["compaction"]["keep"]["turns"], 5);
+        // `autoCompactTriggerExpr "15%"` wins over the token fallback.
+        assert_eq!(val["compaction"]["buffer"], "15%");
+        assert!(val["compaction"].get("reserved").is_none());
         // AT2 red line: provider API keys survive byte-identical in value.
         assert_eq!(
             val["provider"]["open-bigmodel-cn"]["options"]["apiKey"],
             "sk-oc-keep"
+        );
+        // Stage-028 S1 zero regression: `enabled_models` still syncs in place.
+        assert_eq!(
+            val["provider"]["open-bigmodel-cn"]["models"]["glm-5.3-flash"]["name"],
+            "GLM 5.3 Flash"
         );
 
         // Unset slots are cleared; other agent/compaction keys survive.
@@ -1494,12 +1914,26 @@ mod tests {
         let val: Value = serde_json::from_str(&stamp(&cfg_dir.join("opencode.json"))).unwrap();
         assert!(val.get("small_model").is_none());
         assert!(val["agent"]["explore"].get("model").is_none());
+        assert!(val["agent"]["explore"].get("variant").is_none());
         assert!(val["agent"]["explore"].get("reasoningEffort").is_none());
         assert_eq!(val["agent"]["explore"]["description"], "keep me");
         // `model` has no None-delete semantics (auth channel owns the fallback).
         assert_eq!(val["model"], "open-bigmodel-cn/glm-5.4");
         assert_eq!(val["compaction"]["auto"], true);
+        // `keep` 的其他键保留，仅清理 `tokens`。
+        assert!(val["compaction"]["keep"].get("tokens").is_none());
+        assert_eq!(val["compaction"]["keep"]["turns"], 5);
+        assert!(val["compaction"].get("buffer").is_none());
         assert!(val["compaction"].get("reserved").is_none());
+        // The model catalog and API key survive the cleared-settings save.
+        assert_eq!(
+            val["provider"]["open-bigmodel-cn"]["options"]["apiKey"],
+            "sk-oc-keep"
+        );
+        assert_eq!(
+            val["provider"]["open-bigmodel-cn"]["models"]["glm-5.3-flash"]["name"],
+            "GLM 5.3 Flash"
+        );
         assert!(json_before.contains("sk-oc-keep"));
 
         // Isolated dir: XDG layout target.
@@ -1536,6 +1970,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("open-bigmodel-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
 
         // ① 历史 false 被清理；非托管兄弟键保留（reserved 为面板托管键，
@@ -1582,6 +2017,189 @@ mod tests {
         assert_eq!(root["compaction"]["auto"], false);
     }
 
+    // AT6 / D3：opencode v2.4.4 写法 —— subagent 思考走
+    // `agent.<id>.variant`，历史 `small_model` / `reasoningEffort` 保存时清理。
+    #[test]
+    fn opencode_runtime_settings_cleans_legacy_small_model_and_reasoning_effort() {
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: Some("open-bigmodel-cn".into()),
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+
+        // ① 仅历史旧键：`small_model` 与两槽位的 `reasoningEffort` 被清理。
+        let mut root = json!({
+            "small_model": "open-bigmodel-cn/glm-old-flash",
+            "agent": {
+                "explore": {
+                    "model": "open-bigmodel-cn/glm-old-flash",
+                    "reasoningEffort": "high",
+                    "description": "keep"
+                },
+                "general": { "reasoningEffort": "low" },
+                "plan": { "model": "untouched", "reasoningEffort": "high" }
+            }
+        });
+        assert!(apply_runtime_settings_to_value(
+            &mut root,
+            &ProfileRuntimeSettings::default(),
+            &ctx
+        ));
+        assert!(root.get("small_model").is_none());
+        assert!(root["agent"]["explore"].get("model").is_none());
+        assert!(root["agent"]["explore"].get("reasoningEffort").is_none());
+        assert_eq!(root["agent"]["explore"]["description"], "keep");
+        assert!(root["agent"]["general"].get("reasoningEffort").is_none());
+        // 未托管槽位（plan）不受影响。
+        assert_eq!(root["agent"]["plan"]["model"], "untouched");
+        assert_eq!(root["agent"]["plan"]["reasoningEffort"], "high");
+
+        // ② 新写法：`agent.<id>.variant`，不再写 `small_model` /
+        // `reasoningEffort`。
+        let mut root = json!({
+            "small_model": "old/flash",
+            "agent": { "explore": { "reasoningEffort": "low" } }
+        });
+        let settings = ProfileRuntimeSettings {
+            subagent_model: Some("glm-5.3-flash".into()),
+            subagent_thinking_level: Some("xhigh".into()),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+        assert!(root.get("small_model").is_none());
+        for slot in ["explore", "general"] {
+            assert_eq!(
+                root["agent"][slot]["model"],
+                "open-bigmodel-cn/glm-5.3-flash"
+            );
+            assert_eq!(root["agent"][slot]["variant"], "xhigh");
+            assert!(root["agent"][slot].get("reasoningEffort").is_none());
+        }
+
+        // ③ 清空思考档位：移除 `variant`，保留 `model`。
+        let settings = ProfileRuntimeSettings {
+            subagent_model: Some("glm-5.3-flash".into()),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+        assert_eq!(
+            root["agent"]["explore"]["model"],
+            "open-bigmodel-cn/glm-5.3-flash"
+        );
+        assert!(root["agent"]["explore"].get("variant").is_none());
+        // ④ 幂等：同一配置重放不再变更。
+        assert!(!apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+    }
+
+    // AT6 / D3：`compaction.keep.tokens` 开放写入与清理（保留 keep 内其他键）。
+    #[test]
+    fn opencode_runtime_settings_writes_and_clears_compaction_keep_tokens() {
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: Some("open-bigmodel-cn".into()),
+            ..Default::default()
+        };
+
+        // ① 写入 `keep.tokens`，保留 `keep` 内其他键；清掉 `reserved`。
+        let mut root = json!({"compaction": {"keep": {"turns": 5}, "reserved": 448_576}});
+        let settings = ProfileRuntimeSettings {
+            auto_compact_keep_recent_tokens: Some(20_000),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+        assert_eq!(root["compaction"]["keep"]["tokens"], 20_000);
+        assert_eq!(root["compaction"]["keep"]["turns"], 5);
+        assert!(root["compaction"].get("reserved").is_none());
+        // 幂等：同配置重放不再变更。
+        assert!(!apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+
+        // ② None 清理 `keep.tokens`；`keep` 空后整键移除，
+        // `compaction` 空后也整键移除。
+        let mut root = json!({"compaction": {"keep": {"tokens": 20_000}}});
+        assert!(apply_runtime_settings_to_value(
+            &mut root,
+            &ProfileRuntimeSettings::default(),
+            &ctx
+        ));
+        assert!(root.get("compaction").is_none());
+
+        // ③ `keep` 仍有其他键时只删 `tokens`。
+        let mut root = json!({"compaction": {"keep": {"tokens": 20_000, "turns": 5}}});
+        assert!(apply_runtime_settings_to_value(
+            &mut root,
+            &ProfileRuntimeSettings::default(),
+            &ctx
+        ));
+        assert!(root["compaction"]["keep"].get("tokens").is_none());
+        assert_eq!(root["compaction"]["keep"]["turns"], 5);
+    }
+
+    // AT6 / D3：阈值改写 `compaction.buffer`（百分比优先），不再按默认模型
+    // 窗口换算 `compaction.reserved`。
+    #[test]
+    fn opencode_runtime_settings_writes_compaction_buffer_and_cleans_reserved() {
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: Some("open-bigmodel-cn".into()),
+            model_windows: HashMap::from([("glm-5.4".to_string(), 1_048_576)]),
+            ..Default::default()
+        };
+
+        // ① 合法百分比优先于 `auto_compact_trigger_tokens`；旧 `reserved` 清理。
+        let mut root = json!({"compaction": {"auto": true, "reserved": 448_576}});
+        let settings = ProfileRuntimeSettings {
+            auto_compact_trigger_expr: Some(" 15% ".into()),
+            auto_compact_trigger_tokens: Some(600_000),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+        assert_eq!(root["compaction"]["buffer"], "15%");
+        assert!(root["compaction"].get("reserved").is_none());
+        assert_eq!(root["compaction"]["auto"], true);
+
+        // ② 纯非负整数字符串 → JSON 整数。
+        let mut root = json!({"compaction": {"reserved": 1}});
+        let settings = ProfileRuntimeSettings {
+            auto_compact_trigger_expr: Some("16000".into()),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+        assert_eq!(root["compaction"]["buffer"], 16_000);
+        assert!(root["compaction"]["buffer"].is_number());
+
+        // ③ 非法百分比表达式回落 `auto_compact_trigger_tokens`。
+        let mut root = json!({});
+        let settings = ProfileRuntimeSettings {
+            auto_compact_trigger_expr: Some("abc%".into()),
+            auto_compact_trigger_tokens: Some(80_000),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+        assert_eq!(root["compaction"]["buffer"], 80_000);
+
+        // ④ 越界百分比（100% / 0%）不是合法 buffer；无回落时清理旧值，
+        // `compaction` 空后整键移除。
+        for expr in ["100%", "0%", "-5%", "12.5.1%"] {
+            let mut root = json!({"compaction": {"buffer": "20%"}});
+            let settings = ProfileRuntimeSettings {
+                auto_compact_trigger_expr: Some(expr.into()),
+                ..Default::default()
+            };
+            assert!(apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+            assert!(root.get("compaction").is_none(), "expr={expr}");
+        }
+
+        // ⑤ 带小数的合法百分比原样写入。
+        let mut root = json!({});
+        let settings = ProfileRuntimeSettings {
+            auto_compact_trigger_expr: Some("12.5%".into()),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_value(&mut root, &settings, &ctx));
+        assert_eq!(root["compaction"]["buffer"], "12.5%");
+    }
+
     #[test]
     fn opencode_runtime_settings_enabled_models_syncs_provider_models_in_place() {
         let tmp = tempdir().unwrap();
@@ -1608,6 +2226,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("open-bigmodel-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let settings = ProfileRuntimeSettings {
             enabled_models: Some(vec![
@@ -1699,6 +2318,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("absent-provider".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let touched = OpencodeProvider
             .apply_runtime_settings_only(&home, &settings, &missing_ctx)
@@ -1731,6 +2351,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: Some("open-bigmodel-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let touched = OpencodeProvider
             .apply_runtime_settings_only(&home, &settings, &official_ctx)
@@ -1797,6 +2418,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("open-bigmodel-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         OpencodeProvider
             .apply_runtime_settings_to_isolated_dir(&inst_dir, &settings, &ctx)
@@ -1809,5 +2431,165 @@ mod tests {
         assert_eq!(models["glm-5.4"]["name"], "GLM 5.4");
         assert_eq!(models["glm-5.4"]["limit"]["context"], 1_048_576);
         assert!(models.get("glm-old").is_none());
+    }
+
+    #[test]
+    fn opencode_env_resolution_and_sqlite_2x_detection_and_capture() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // 1. Env resolution priority: OPENCODE_CONFIG_DIR > XDG_CONFIG_HOME/opencode > <home>/.config/opencode
+        assert_eq!(
+            resolve_config_dir_with_env(&home, Some("/custom/oc"), Some("/xdg/cfg")),
+            PathBuf::from("/custom/oc")
+        );
+        assert_eq!(
+            resolve_config_dir_with_env(&home, Some("  "), Some("/xdg/cfg")),
+            PathBuf::from("/xdg/cfg/opencode")
+        );
+        assert_eq!(
+            resolve_config_dir_with_env(&home, None, None),
+            home.join(".config/opencode")
+        );
+
+        // 2. OpenCode 2.x SQLite database without opencode.json(c)
+        let db_path = resolve_opencode_db_path_with_env(&home, None);
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE account (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                url TEXT NOT NULL,
+                access_token TEXT NOT NULL,
+                refresh_token TEXT NOT NULL,
+                token_expiry INTEGER,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE account_state (
+                id INTEGER PRIMARY KEY,
+                active_account_id TEXT
+            );
+            CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT,
+                label TEXT NOT NULL,
+                value TEXT NOT NULL,
+                connector_id TEXT,
+                method_id TEXT,
+                active INTEGER,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO account VALUES ('acc-1', 'dev@example.com', 'https://opencode.ai/zen/go/v1', 'oc-access-1234', 'oc-refresh', NULL, 1, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO account_state VALUES (1, 'acc-1')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO credential VALUES ('cred-1', 'zen-go', 'Zen Go Key', '{\"apiKey\":\"sk-oc2-cred-9876\"}', NULL, NULL, 1, 1, 2)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (detected, summary) = OpencodeProvider.detect_live_summary(&home);
+        assert!(detected, "expected DB detection: {summary}");
+        assert!(summary.contains("OpenCode 2.x DB"));
+        assert!(summary.contains("dev@example.com"));
+        assert!(summary.contains("1 credentials"));
+
+        let (captured, hint) = OpencodeProvider.capture_live(&home).unwrap();
+        assert_eq!(captured.api_key.as_deref(), Some("sk-oc2-cred-9876"));
+        assert_eq!(
+            captured.base_url.as_deref(),
+            Some("https://opencode.ai/zen/go/v1")
+        );
+        assert_eq!(
+            captured.provider_options.get("opencodeDbSource").map(String::as_str),
+            Some("opencode.db")
+        );
+        assert_eq!(
+            captured
+                .provider_options
+                .get("opencodeAccountEmail")
+                .map(String::as_str),
+            Some("dev@example.com")
+        );
+        assert!(
+            captured
+                .provider_options
+                .values()
+                .all(|v| !v.contains("oc-access-1234") && !v.contains("sk-oc2-cred-9876")),
+            "secrets must never leak into provider_options"
+        );
+        let acct_snap = captured
+            .files
+            .get(DB_ACCOUNT_SNAPSHOT_KEY)
+            .expect("opencode-db-account.json snapshot must be captured");
+        let acct_val: Value = serde_json::from_str(acct_snap).unwrap();
+        assert_eq!(acct_val["accessToken"], "oc-access-1234");
+        assert!(hint.contains("dev@example.com"));
+        let chk = OpencodeProvider.check_payload(&captured);
+        assert!(chk.ok, "check should pass for imported 2.x DB payload: {chk:?}");
+
+        // 3. Metadata-only provider_options (opencodeDbSource / opencodeAccountEmail) must NOT
+        // create a synthetic `provider` entry in opencode.json.
+        let mut meta_only_opts = HashMap::new();
+        meta_only_opts.insert("opencodeDbSource".to_string(), "opencode.db".to_string());
+        meta_only_opts.insert(
+            "opencodeAccountEmail".to_string(),
+            "dev@example.com".to_string(),
+        );
+        let meta_only_payload = SecretPayload {
+            files: HashMap::from([(DB_ACCOUNT_SNAPSHOT_KEY.to_string(), acct_snap.clone())]),
+            provider_options: meta_only_opts,
+            ..Default::default()
+        };
+        let meta_chk = OpencodeProvider.check_payload(&meta_only_payload);
+        assert!(meta_chk.ok, "DB-only payload without apiKey should pass check_payload: {meta_chk:?}");
+        assert_eq!(meta_chk.details.get("authType").map(String::as_str), Some("OpenCode 2.x DB"));
+        let merged = merge_config_value(None, &meta_only_payload).unwrap();
+        assert!(
+            merged.get("provider").is_none(),
+            "metadata-only DB payload must not create synthetic provider entry: {merged}"
+        );
+        let apply_home = tmp.path().join("apply-meta-only");
+        fs::create_dir_all(&apply_home).unwrap();
+        let touched = OpencodeProvider
+            .apply_to_default(&apply_home, &meta_only_payload)
+            .unwrap();
+        assert!(touched.is_empty(), "metadata-only apply_to_default must not write opencode.json");
+        assert!(!apply_home.join(".config/opencode/opencode.json").exists());
+
+        // 4. Support plural `"providers"` on read alongside singular `"provider"`.
+        let plural_home = tmp.path().join("plural-home");
+        write_jsonc(
+            &plural_home,
+            r#"{
+                "providers": {
+                    "custom": {
+                        "options": {
+                            "baseURL": "https://plural.example.test/v1",
+                            "apiKey": "sk-plural-5678"
+                        }
+                    }
+                }
+            }"#,
+        );
+        let (p_det, p_sum) = OpencodeProvider.detect_live_summary(&plural_home);
+        assert!(p_det && p_sum.contains("1 providers"), "plural summary: {p_sum}");
+        let (p_cap, _) = OpencodeProvider.capture_live(&plural_home).unwrap();
+        assert_eq!(p_cap.api_key.as_deref(), Some("sk-plural-5678"));
+        assert_eq!(
+            p_cap.base_url.as_deref(),
+            Some("https://plural.example.test/v1")
+        );
     }
 }

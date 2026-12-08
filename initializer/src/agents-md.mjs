@@ -51,6 +51,10 @@ export function deriveAgentsMd(sourcePath) {
     .join('\n')
     .replace(/^# (?:CodingHub|multi_cli) 文件架构契约（AGENTS\.md）/m, '# 项目文件架构契约（AGENTS.md）')
     .replace(/（工具箱自身为 (?:`repo\/CHANGELOG\.md`|根 `CHANGELOG\.md`)，随产物分发）/g, '（随产物分发）')
+    // 清除派生给目标项目的工具箱内部决策号：括号连同注释整段剥离（如「（D-022）」「（D-030，…）」），
+    // 并兜底清除裸编号残留；绝不留下空括号或 `（D-###，…）` 形状。
+    .replace(/[（(]\s*D-(?:\d{3}|###)(?:[，,、][^）)]*)?[）)]/g, '')
+    .replace(/\bD-(?:\d{3}|###)\b/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trimEnd() + '\n';
 }

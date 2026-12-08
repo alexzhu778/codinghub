@@ -1,9 +1,12 @@
 // 会话发现 —— hc（herdr-core）为主 + 原生 id 反查（v3.9：异步并行 hc get，移除 v2 死代码）
+//
+// 084 S2（I-158 / D2）：本模块被 server.mjs 进程内导入，严禁任何同步外部命令；
+// 全部 hc 调用一律经 hcRunAsync（带超时）异步执行，同步实现已彻底删除（单一 async 实现防漂移）。
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { engineFromHcAgent, matchCustomShellEngine, lookupNativeIdByEngine } from '../../scripts/engines.mjs';
 
 // G-010 纪律：spawn hc 一律净环境（本服务进程可能带脏 CLAUDE_CODE_*，不可透传）。
@@ -24,14 +27,6 @@ function hcBin() {
   return null;
 }
 
-export function hcRun(args, timeoutMs = 15_000) {
-  const bin = hcBin();
-  if (!bin) return { error: '未找到 hc/herdr-core（设 HC_BIN 指定）' };
-  const r = spawnSync(bin, args, { env: CLEAN_ENV, encoding: 'utf8', timeout: timeoutMs });
-  if (r.error) return { error: `hc ${args[0]} 失败: ${r.error.message}` };
-  return { out: (r.stdout || '').trim(), status: r.status };
-}
-
 export function hcRunAsync(args, timeoutMs = 15_000) {
   const bin = hcBin();
   if (!bin) return Promise.resolve({ error: '未找到 hc/herdr-core（设 HC_BIN 指定）' });
@@ -46,9 +41,9 @@ export function hcRunAsync(args, timeoutMs = 15_000) {
   });
 }
 
-/** hc get 单终端（含 labels）。 */
-export function hcGet(term) {
-  const r = hcRun(['get', term]);
+/** hc get 单终端（含 labels）；timeoutMs 仅测试注入用，生产沿用 15s。 */
+export async function hcGetAsync(term, timeoutMs = 15_000) {
+  const r = await hcRunAsync(['get', term], timeoutMs);
   if (r.error) return { error: r.error };
   try { return { labels: JSON.parse(r.out).labels ?? {} }; } catch { return { labels: {} }; }
 }
@@ -66,9 +61,12 @@ async function mapWithConcurrency(items, limit, worker) {
   return results;
 }
 
-/** 异步并行 hc 活终端清单（不阻塞 Node 事件循环，供 HTTP API 消费）。 */
-export async function hcLsAsync() {
-  const r = await hcRunAsync(['ls']);
+/**
+ * 异步并行 hc 活终端清单（不阻塞 Node 事件循环，供 HTTP API / scaffold 消费）。
+ * 超时参数仅供测试注入，生产默认沿用原值（ls 15s / 逐终端 get 5s）。
+ */
+export async function hcLsAsync({ timeoutMs = 15_000, getTimeoutMs = 5_000 } = {}) {
+  const r = await hcRunAsync(['ls'], timeoutMs);
   if (r.error) return { terminals: [], error: r.error };
   let list;
   try {
@@ -80,7 +78,7 @@ export async function hcLsAsync() {
     const hcTerm = t.name ?? t.address;
     let engine = engineFromHcAgent(t.agent);
     if (!engine && t.state === 'live' && hcTerm) {
-      const g = await hcRunAsync(['get', t.address ?? hcTerm], 5_000);
+      const g = await hcRunAsync(['get', t.address ?? hcTerm], getTimeoutMs);
       if (!g.error && g.out) {
         try {
           const j = JSON.parse(g.out);
@@ -101,54 +99,26 @@ export async function hcLsAsync() {
   return { terminals: mapped.filter((t) => t.hcTerm && t.engine), error: null };
 }
 
-/** 同步 hc 活终端清单（保留供 CLI scaffold.mjs 同步链路使用）。 */
-export function hcLs() {
-  const r = hcRun(['ls']);
-  if (r.error) return { terminals: [], error: r.error };
-  let list;
-  try {
-    list = JSON.parse(r.out).terminals ?? [];
-  } catch {
-    return { terminals: [], error: `hc ls 输出非 JSON: ${r.out.slice(0, 80)}` };
-  }
-  const terminals = list
-    .map((t) => {
-      const hcTerm = t.name ?? t.address;
-      let engine = engineFromHcAgent(t.agent);
-      if (!engine && t.state === 'live' && hcTerm) {
-        const g = hcRun(['get', t.address ?? hcTerm], 5_000);
-        if (!g.error && g.out) {
-          try {
-            const j = JSON.parse(g.out);
-            const argv = Array.isArray(j?.foreground?.argv) ? j.foreground.argv.join(' ') : String(j?.foreground?.argv ?? '');
-            engine = matchCustomShellEngine(argv, j?.foreground?.name || '');
-          } catch { /* 非法 JSON 忽略 */ }
-        }
-      }
-      return {
-        hcTerm,
-        engine,
-        cwd: t.cwd ?? '',
-        state: t.state ?? '?',
-      };
-    })
-    .filter((t) => t.hcTerm && t.engine);
-  return { terminals, error: null };
-}
-
-/** 绑定时反查原生会话 id（经由 engines.json 策略分发）。 */
-export function resolveNativeId(engine, hcTerm, cwd) {
+/** 绑定时反查原生会话 id（经由 engines.json 策略分发）；timeoutMs 仅测试注入用，生产沿用 15s。 */
+export async function resolveNativeIdAsync(engine, hcTerm, cwd, timeoutMs = 15_000) {
   let pid = null;
+  let termPid = null;
   let fgArgv = '';
   if (hcTerm) {
-    const g = hcRun(['get', hcTerm]);
+    const g = await hcRunAsync(['get', hcTerm], timeoutMs);
     if (!g.error && g.out) {
       try {
         const j = JSON.parse(g.out);
         pid = j?.foreground?.pid ?? null;
+        termPid = j?.pid ?? null;
         fgArgv = Array.isArray(j?.foreground?.argv) ? j.foreground.argv.join(' ') : String(j?.foreground?.argv ?? '');
       } catch { /* 忽略 */ }
     }
   }
-  return lookupNativeIdByEngine(engine, { hcTerm, cwd, pid, fgArgv });
+  return lookupNativeIdByEngine(engine, { hcTerm, cwd, pid, termPid, fgArgv });
 }
+
+// ---------- 兼容别名（单一 async 实现，零同步副本） ----------
+export const hcGet = hcGetAsync;
+export const hcLs = hcLsAsync;
+export const resolveNativeId = resolveNativeIdAsync;

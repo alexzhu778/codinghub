@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ledger 读取器 —— 老 record-read.mjs 的现代化身（CodingHub）
 //
-// 用法：node scripts/read.mjs <类别> [编号选择器] [--latest N]
+// 用法：node scripts/read.mjs <类别> [编号选择器] [--latest N] [--project-root <dir>]
 //   类别白名单：tasks log decisions gotchas issues params experiments research roster
 //   选择器示例：T005 / D-002 / I-001 / G-001（表格台账=打印命中行；## 节台账=打印整节）
 //   --latest N：表格台账取最近 N 行（如 log --latest 3）
@@ -11,6 +11,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { findProjectRoot } from './roster.mjs';
+import { assertNotInSubcli } from './identity.mjs';
+
+assertNotInSubcli('read.mjs');
 
 const FILES = {
   tasks: 'ledger/tasks.md',
@@ -24,7 +27,17 @@ const FILES = {
   roster: 'ledger/roster.md',
 };
 
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+let projectRoot = null;
+const args = [];
+for (let i = 0; i < rawArgs.length; i++) {
+  if (rawArgs[i] === '--project-root') {
+    if (i + 1 >= rawArgs.length) { console.error('--project-root 缺少路径'); process.exit(2); }
+    projectRoot = rawArgs[++i];
+    continue;
+  }
+  args.push(rawArgs[i]);
+}
 let latest = 0;
 {
   const i = args.indexOf('--latest');
@@ -37,13 +50,13 @@ const [category, selectorRaw] = args;
 const selector = selectorRaw?.toUpperCase();
 
 if (!category || !FILES[category] || (latest && selector)) {
-  console.error('用法: read.mjs <tasks|log|decisions|gotchas|issues|params|experiments|research|roster> [T005/D-002/…] [--latest N]');
+  console.error('用法: read.mjs <tasks|log|decisions|gotchas|issues|params|experiments|research|roster> [T005/D-002/…] [--latest N] [--project-root <dir>]');
   process.exit(2);
 }
 
-const root = findProjectRoot();
+const root = findProjectRoot(projectRoot);
 if (!root) {
-  console.error('未找到项目根（向上查找 ledger/roster.md 失败）');
+  console.error('未找到项目根——请传 --project-root <dir>（或设置 CODINGHUB_PROJECT_ROOT）');
   process.exit(3);
 }
 const lines = readFileSync(join(root, FILES[category]), 'utf8').split('\n');

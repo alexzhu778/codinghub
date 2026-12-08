@@ -27,9 +27,9 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::sync::Mutex as TokioMutex;
 
 // D-015 方案 A1：Antigravity 远程配额探测（Google 内部接口 + 伪造 UA）连同其
-// token 刷新/回写链路已整体移除；阶段 035 S1 起 `fetch_profile_quota` 在入口
-// 把 Antigravity 短路到独立 tmux 隐藏监控会话的 `/usage` 抓屏解析
-// （`agy_quota_daemon`），依然绝不触碰 OAuth 刷新链路。
+// token 刷新/回写链路已整体移除；D1（T307）起 `fetch_profile_quota` 在入口把
+// Antigravity 短路到官方 `agy usage --json` CLI 查询（`agy_usage`），依然绝不
+// 触碰 OAuth 刷新链路。
 
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 // I-094：Claude 伪造查额常量（内部 OAuth usage 端点 + 伪造 CLI UA）已随
@@ -58,13 +58,15 @@ const KIMI_USAGE_DEFAULT_BASE_URL: &str = "https://api.kimi.com/coding/v1";
 /// with `Bearer <api_key>`; the response shape matches the OAuth `/usages` wire.
 const KIMI_CODING_CN_USAGE_URL: &str = "https://api.kimi.com/coding/v1/usages";
 const KIMI_CODING_GLOBAL_USAGE_URL: &str = "https://api.kimi.ai/coding/v1/usages";
+/// OpenCode Go coding subscription usage endpoint (`https://opencode.ai/docs/go.md`).
+const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
 /// Refresh a Kimi managed OAuth token when `expires_at` is within this
 /// horizon of expiry (or the caller forces a refresh).
 const KIMI_REFRESH_THRESHOLD_SECS: i64 = 120;
 
 /// Third-party API-key vendors with a public balance / coding-plan quota endpoint,
 /// classified from the profile base_url. Vendors absent from this list (Volcano Ark,
-/// OpenCode Go, private relays, empty URLs) have no supported quota endpoint.
+/// pay-as-you-go OpenCode Zen, private relays, empty URLs) have no supported quota endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiVendorQuotaTarget {
     BigmodelCn,
@@ -74,6 +76,7 @@ pub enum ApiVendorQuotaTarget {
     MoonshotAi,
     KimiCodingCn,
     KimiCodingGlobal,
+    OpenCodeGo,
 }
 
 impl ApiVendorQuotaTarget {
@@ -88,8 +91,47 @@ impl ApiVendorQuotaTarget {
             ApiVendorQuotaTarget::MoonshotAi => MOONSHOT_AI_BALANCE_URL,
             ApiVendorQuotaTarget::KimiCodingCn => KIMI_CODING_CN_USAGE_URL,
             ApiVendorQuotaTarget::KimiCodingGlobal => KIMI_CODING_GLOBAL_USAGE_URL,
+            ApiVendorQuotaTarget::OpenCodeGo => OPENCODE_GO_USAGE_URL,
         }
     }
+}
+
+/// Classify OpenCode Go subscription endpoints (`https://opencode.ai/zen/go`,
+/// `/zen/go/v1`, `/inference/go`, `/inference/go/v1`) on `opencode.ai` or
+/// `*.opencode.ai` using strict host + segment-boundary path checks so
+/// pay-as-you-go `/zen`, `/zen/v1`, `/inference`, `/zen/goofy`,
+/// `/inference/google`, and foreign/relay hosts never match.
+fn is_opencode_go_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let Ok(parsed) = url::Url::parse(&candidate) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let is_opencode_host = host_lower == "opencode.ai"
+        || (host_lower.ends_with(".opencode.ai") && !host_lower.starts_with('.'));
+    if !is_opencode_host {
+        return false;
+    }
+    let path_lower = parsed.path().to_ascii_lowercase();
+    let norm_path = path_lower.trim_end_matches('/');
+    norm_path == "/zen/go"
+        || norm_path.starts_with("/zen/go/")
+        || norm_path == "/inference/go"
+        || norm_path.starts_with("/inference/go/")
 }
 
 /// Pure routing classifier: map a provider base_url to its vendor quota target.
@@ -117,6 +159,8 @@ pub fn classify_api_vendor_quota_target(base_url: Option<&str>) -> Option<ApiVen
         Some(ApiVendorQuotaTarget::KimiCodingCn)
     } else if lower.contains("api.kimi.ai/coding") {
         Some(ApiVendorQuotaTarget::KimiCodingGlobal)
+    } else if is_opencode_go_base_url(url) {
+        Some(ApiVendorQuotaTarget::OpenCodeGo)
     } else {
         None
     }
@@ -126,11 +170,12 @@ pub fn classify_api_vendor_quota_target(base_url: Option<&str>) -> Option<ApiVen
 /// `provider_options["piProviderId"]` to its vendor quota target when the
 /// profile carries no classifiable base_url. Unknown ids must not classify.
 pub fn classify_pi_provider_quota_target(provider_id: Option<&str>) -> Option<ApiVendorQuotaTarget> {
-    match provider_id?.trim() {
+    match provider_id?.trim().to_ascii_lowercase().as_str() {
         "kimi-coding" => Some(ApiVendorQuotaTarget::KimiCodingCn),
         "zai-coding-cn" => Some(ApiVendorQuotaTarget::BigmodelCn),
         "zai" => Some(ApiVendorQuotaTarget::ZaiGlobal),
         "deepseek" => Some(ApiVendorQuotaTarget::DeepSeek),
+        "opencode-go" => Some(ApiVendorQuotaTarget::OpenCodeGo),
         _ => None,
     }
 }
@@ -1192,6 +1237,108 @@ async fn ensure_fresh_codex(
     Ok(true)
 }
 
+/// Resolve the vendor quota target for a third-party API-key profile from
+/// its effective `base_url`, falling back to `piProviderId` and (when
+/// `base_url` is absent/empty) `presetId == "opencode-go"`.
+pub(crate) fn resolve_api_vendor_quota_target(
+    row: &ProfileRow,
+    payload: &SecretPayload,
+) -> Option<ApiVendorQuotaTarget> {
+    let base_url = payload
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            row.summary
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(target) = classify_api_vendor_quota_target(base_url) {
+        return Some(target);
+    }
+    let pi_provider = payload
+        .provider_options
+        .get("piProviderId")
+        .map(String::as_str)
+        .or(row.summary.pi_provider_id.as_deref());
+    if let Some(target) = classify_pi_provider_quota_target(pi_provider) {
+        return Some(target);
+    }
+    if base_url.is_none()
+        && payload
+            .provider_options
+            .get("presetId")
+            .map(|s| s.trim())
+            .is_some_and(|p| p.eq_ignore_ascii_case("opencode-go"))
+    {
+        return Some(ApiVendorQuotaTarget::OpenCodeGo);
+    }
+    None
+}
+
+/// I-173 方案 ②：为一张 OpenCode `LiveSnapshot` 卡在同一面板保险库内寻找可
+/// 复用的 OpenCode Go API 档案。返回 `(api_key, source_profile_name)`，仅用于
+/// 本次即时查询——零凭据复制、零凭据回写、零卡片改写。遍历所有平台档案
+/// （`pi` / `omp` / `opencode` / `claude` / `codex` …），确定性排序：
+/// 非 `test-full-copy` 标签优先 → `is_active_default` 优先 → OpenCode/Pi/Omp
+/// 优先 → `id` 字典序。解密失败或非 Go 目标的候选被静默跳过。
+fn find_linked_opencode_go_api_key(
+    state: &AppState,
+    exclude_profile_id: &str,
+) -> Option<(String, String)> {
+    let mut candidates: Vec<(bool, bool, bool, String)> = Vec::new();
+    for summary in state.db.list_profiles(None).ok()? {
+        if summary.id == exclude_profile_id || summary.auth_kind != AuthKind::ApiKey {
+            continue;
+        }
+        let is_test_full_copy = summary
+            .tags
+            .iter()
+            .any(|tag| tag.trim().eq_ignore_ascii_case("test-full-copy"));
+        let preferred_agent = matches!(
+            summary.agent,
+            AgentKind::Opencode | AgentKind::Pi | AgentKind::Omp
+        );
+        candidates.push((
+            is_test_full_copy,
+            !summary.is_active_default,
+            !preferred_agent,
+            summary.id.clone(),
+        ));
+    }
+    candidates.sort();
+
+    for (_, _, _, profile_id) in candidates {
+        let Some(row) = state.db.get_profile(&profile_id).ok().flatten() else {
+            continue;
+        };
+        let Ok(encoded) = std::str::from_utf8(&row.encrypted_payload) else {
+            continue;
+        };
+        let Ok(payload) = state.crypto.decrypt_json::<SecretPayload>(encoded) else {
+            continue;
+        };
+        if resolve_api_vendor_quota_target(&row, &payload)
+            != Some(ApiVendorQuotaTarget::OpenCodeGo)
+        {
+            continue;
+        }
+        let Some(api_key) = payload
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        else {
+            continue;
+        };
+        return Some((api_key.to_string(), row.summary.name.clone()));
+    }
+    None
+}
+
 /// Route third-party API-key profiles to their vendor balance / coding-plan quota
 /// endpoint. The plaintext api_key is only ever sent in the Authorization header and
 /// must never appear in any error string or log line produced here.
@@ -1200,6 +1347,16 @@ pub async fn fetch_api_vendor_quota(
     row: &ProfileRow,
     payload: &SecretPayload,
     updated_at: String,
+) -> Result<QuotaSnapshot> {
+    fetch_api_vendor_quota_inner(http, row, payload, updated_at, None).await
+}
+
+async fn fetch_api_vendor_quota_inner(
+    http: &reqwest::Client,
+    row: &ProfileRow,
+    payload: &SecretPayload,
+    updated_at: String,
+    opencode_go_url_override: Option<&str>,
 ) -> Result<QuotaSnapshot> {
     // Legacy per-agent placeholder tier shown on quota cards for API-key profiles whose
     // vendor has no public balance endpoint (pinned by api::tests::api_quota_and_ws_routes_work).
@@ -1226,23 +1383,8 @@ pub async fn fetch_api_vendor_quota(
         return Ok(unsupported(updated_at));
     };
 
-    let base_url = payload
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(row.summary.base_url.as_deref());
-    let target = match classify_api_vendor_quota_target(base_url) {
-        Some(t) => t,
-        // Pi-native cards carry no classifiable base_url; fall back to the
-        // provider id recorded by the platform in provider_options (I-069).
-        None => {
-            let pi_provider = payload.provider_options.get("piProviderId").map(String::as_str);
-            match classify_pi_provider_quota_target(pi_provider) {
-                Some(t) => t,
-                None => return Ok(unsupported(updated_at)),
-            }
-        }
+    let Some(target) = resolve_api_vendor_quota_target(row, payload) else {
+        return Ok(unsupported(updated_at));
     };
 
     match target {
@@ -1258,6 +1400,10 @@ pub async fn fetch_api_vendor_quota(
         ApiVendorQuotaTarget::KimiCodingCn | ApiVendorQuotaTarget::KimiCodingGlobal => {
             fetch_kimi_coding_vendor_quota(http, target, api_key, updated_at).await
         }
+        ApiVendorQuotaTarget::OpenCodeGo => match opencode_go_url_override {
+            Some(url) => fetch_opencode_go_vendor_quota_at(http, url, api_key, updated_at).await,
+            None => fetch_opencode_go_vendor_quota(http, api_key, updated_at).await,
+        },
     }
 }
 
@@ -1544,6 +1690,220 @@ async fn fetch_kimi_coding_vendor_quota_at(
     };
 
     Ok(parse_kimi_code_usage_quota(&val, None, updated_at))
+}
+
+fn sanitize_vendor_error_text(raw: &str, api_key: &str) -> String {
+    let trimmed_key = api_key.trim();
+    let redacted = if !api_key.is_empty() && !trimmed_key.is_empty() && api_key != trimmed_key {
+        raw.replace(api_key, "[REDACTED]")
+            .replace(trimmed_key, "[REDACTED]")
+    } else if !trimmed_key.is_empty() {
+        raw.replace(trimmed_key, "[REDACTED]")
+    } else {
+        raw.to_string()
+    };
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    const MAX_LEN: usize = 240;
+    if trimmed.chars().count() <= MAX_LEN {
+        trimmed.to_string()
+    } else {
+        let truncated: String = trimmed.chars().take(MAX_LEN).collect();
+        format!("{truncated}...")
+    }
+}
+
+/// OpenCode Go coding subscription usage (`https://opencode.ai/docs/go.md`):
+/// `GET https://opencode.ai/inference/go/v1/usage` with `Authorization: Bearer <key>`.
+async fn fetch_opencode_go_vendor_quota(
+    http: &reqwest::Client,
+    api_key: &str,
+    updated_at: String,
+) -> Result<QuotaSnapshot> {
+    fetch_opencode_go_vendor_quota_at(http, OPENCODE_GO_USAGE_URL, api_key, updated_at).await
+}
+
+/// Loopback-injectable variant: same request contract against an explicit URL
+/// so tests can exercise the full request/parse/error/redaction lifecycle offline.
+async fn fetch_opencode_go_vendor_quota_at(
+    http: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    updated_at: String,
+) -> Result<QuotaSnapshot> {
+    let resp = match http
+        .get(url)
+        .bearer_auth(api_key)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let safe_err = sanitize_vendor_error_text(&e.to_string(), api_key);
+            return Ok(QuotaSnapshot {
+                supported: true,
+                plan_tier: None,
+                account_email: None,
+                windows: Vec::new(),
+                is_forbidden: false,
+                error: Some(format!("OpenCode Go 配额请求失败: {safe_err}")),
+                updated_at,
+            });
+        }
+    };
+
+    let status = resp.status();
+    let raw_body = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => {
+            let safe_err = sanitize_vendor_error_text(&e.to_string(), api_key);
+            return Ok(QuotaSnapshot {
+                supported: true,
+                plan_tier: None,
+                account_email: None,
+                windows: Vec::new(),
+                is_forbidden: false,
+                error: Some(format!("OpenCode Go 配额响应读取失败: {safe_err}")),
+                updated_at,
+            });
+        }
+    };
+
+    if !status.is_success() {
+        let safe_body = sanitize_vendor_error_text(&raw_body, api_key);
+        let error = if status == reqwest::StatusCode::UNAUTHORIZED {
+            if safe_body.is_empty() {
+                "OpenCode Go API Key 无效或已过期 (401)".to_string()
+            } else {
+                format!("OpenCode Go API Key 无效或已过期 (401): {safe_body}")
+            }
+        } else if safe_body.is_empty() {
+            format!("OpenCode Go 配额查询失败 ({status})")
+        } else {
+            format!("OpenCode Go 配额查询失败 ({status}): {safe_body}")
+        };
+        return Ok(QuotaSnapshot {
+            supported: true,
+            plan_tier: None,
+            account_email: None,
+            windows: Vec::new(),
+            is_forbidden: status.as_u16() == 403,
+            error: Some(error),
+            updated_at,
+        });
+    }
+
+    let val: Value = match serde_json::from_str(&raw_body) {
+        Ok(v) => v,
+        Err(e) => {
+            let safe_err = sanitize_vendor_error_text(&e.to_string(), api_key);
+            return Ok(QuotaSnapshot {
+                supported: true,
+                plan_tier: None,
+                account_email: None,
+                windows: Vec::new(),
+                is_forbidden: false,
+                error: Some(format!("OpenCode Go 配额响应解析失败: {safe_err}")),
+                updated_at,
+            });
+        }
+    };
+
+    Ok(parse_opencode_go_usage_quota(&val, updated_at))
+}
+
+/// Parse the OpenCode Go `GET /inference/go/v1/usage` payload:
+/// `{ "usage": { "rolling": { "status", "percent", "resetsAt" }, "weekly": ..., "monthly": ... } }`.
+/// `percent` represents percentage consumed (0..=100), so `remaining_percent = 100 - percent`.
+pub fn parse_opencode_go_usage_quota(val: &Value, updated_at: String) -> QuotaSnapshot {
+    let Some(obj) = val.as_object() else {
+        return QuotaSnapshot {
+            supported: true,
+            plan_tier: None,
+            account_email: None,
+            windows: Vec::new(),
+            is_forbidden: false,
+            error: Some("OpenCode Go 配额响应不是 JSON 对象".to_string()),
+            updated_at,
+        };
+    };
+
+    let Some(usage) = obj.get("usage").and_then(Value::as_object) else {
+        return QuotaSnapshot {
+            supported: true,
+            plan_tier: None,
+            account_email: None,
+            windows: Vec::new(),
+            is_forbidden: false,
+            error: Some("OpenCode Go 配额响应缺少有效用量字段".to_string()),
+            updated_at,
+        };
+    };
+
+    let mut windows = Vec::new();
+    for (key, id, label) in [
+        ("rolling", "opencode_go_rolling", "5 小时额度"),
+        ("weekly", "opencode_go_weekly", "7 天额度"),
+        ("monthly", "opencode_go_monthly", "月度额度"),
+    ] {
+        let Some(entry) = usage.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(used_pct) = kimi_ratio_value(entry.get("percent")) else {
+            continue;
+        };
+        let remaining_percent = (100.0 - used_pct).round().clamp(0.0, 100.0) as i32;
+        let reset_at = entry
+            .get("resetsAt")
+            .or_else(|| entry.get("resetAt"))
+            .or_else(|| entry.get("reset_at"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let detail = entry
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| match s.to_ascii_lowercase().as_str() {
+                "ok" => "状态：正常 (ok)".to_string(),
+                "rate-limited" => "状态：已限流 (rate-limited)".to_string(),
+                _ => format!("状态：{s}"),
+            });
+
+        windows.push(QuotaWindow {
+            id: id.to_string(),
+            label: label.to_string(),
+            group: None,
+            remaining_percent,
+            reset_at,
+            detail,
+        });
+    }
+
+    if windows.is_empty() {
+        return QuotaSnapshot {
+            supported: true,
+            plan_tier: None,
+            account_email: None,
+            windows: Vec::new(),
+            is_forbidden: false,
+            error: Some("OpenCode Go 配额响应缺少有效用量字段".to_string()),
+            updated_at,
+        };
+    }
+
+    QuotaSnapshot {
+        supported: true,
+        plan_tier: Some("Go".to_string()),
+        account_email: None,
+        windows,
+        is_forbidden: false,
+        error: None,
+        updated_at,
+    }
 }
 
 /// Kimi managed base_url override from a captured `config.toml`
@@ -1977,13 +2337,32 @@ pub fn parse_kimi_code_usage_quota(
 
 /// Purely on-demand quota fetch for a single profile. Never polls in background.
 pub async fn fetch_profile_quota(state: &AppState, row: &ProfileRow) -> Result<QuotaSnapshot> {
+    fetch_profile_quota_inner(state, row, None).await
+}
+
+/// 单测专用入口：完整单卡额度查询并允许注入 OpenCode Go usage URL override，
+/// 使 I-173 的 LiveSnapshot 复用同库 Go key 路径可用本地 loopback mock 100% 离线实证。
+#[cfg(test)]
+async fn fetch_quota_for_profile_with_overrides(
+    state: &AppState,
+    row: &ProfileRow,
+    opencode_go_url_override: Option<&str>,
+) -> Result<QuotaSnapshot> {
+    fetch_profile_quota_inner(state, row, opencode_go_url_override).await
+}
+
+async fn fetch_profile_quota_inner(
+    state: &AppState,
+    row: &ProfileRow,
+    opencode_go_url_override: Option<&str>,
+) -> Result<QuotaSnapshot> {
     // Antigravity short-circuit: must fire before any OAuth refresh or network
-    // call so the Google internal quota endpoints are never touched. Stage 035
-    // S1: the snapshot now comes from the hidden tmux monitor session's
-    // `/usage` screen capture; deterministic pre-check failures (legacy card,
-    // not logged in, missing tmux/agy) come back as supported=false snapshots.
+    // call so the Google internal quota endpoints are never touched. D1 (T307):
+    // the snapshot comes from the official `agy usage --json` CLI; deterministic
+    // pre-check failures (legacy card, not logged in, missing agy) come back as
+    // supported=false snapshots.
     if row.summary.agent == AgentKind::Antigravity {
-        return crate::agy_quota_daemon::query_profile_quota_via_tmux(state, row).await;
+        return crate::agy_usage::query_profile_quota_via_cli(state, row).await;
     }
     let encoded =
         std::str::from_utf8(&row.encrypted_payload).context("corrupted encrypted payload utf8")?;
@@ -2035,8 +2414,22 @@ pub async fn fetch_profile_quota(state: &AppState, row: &ProfileRow) -> Result<Q
             .map(str::trim)
             .is_some_and(|k| !k.is_empty());
         if has_api_key {
-            return fetch_api_vendor_quota(state.oauth.http_client(), row, &payload, updated_at)
-                .await;
+            return match opencode_go_url_override {
+                Some(_) => {
+                    fetch_api_vendor_quota_inner(
+                        state.oauth.http_client(),
+                        row,
+                        &payload,
+                        updated_at,
+                        opencode_go_url_override,
+                    )
+                    .await
+                }
+                None => {
+                    fetch_api_vendor_quota(state.oauth.http_client(), row, &payload, updated_at)
+                        .await
+                }
+            };
         }
     }
 
@@ -2094,12 +2487,88 @@ pub async fn fetch_profile_quota(state: &AppState, row: &ProfileRow) -> Result<Q
             )
             .await
         }
+        AgentKind::Opencode => {
+            // Imported OpenCode LiveSnapshot profiles pointing to an OpenCode Go endpoint
+            // carry an extracted api_key + base_url from opencode.json and can query Go quota.
+            let has_api_key = payload
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|k| !k.is_empty());
+            if has_api_key
+                && resolve_api_vendor_quota_target(row, &payload)
+                    == Some(ApiVendorQuotaTarget::OpenCodeGo)
+            {
+                return fetch_api_vendor_quota_inner(
+                    state.oauth.http_client(),
+                    row,
+                    &payload,
+                    updated_at,
+                    opencode_go_url_override,
+                )
+                .await;
+            }
+            // I-173 方案 ②：`opencode 2.x` 导入的 `OpenCode-live` 快照卡没有
+            // Go `base_url`，自身也从不携带 Go key。复用同保险库内 OpenCode Go
+            // API 档案的 key 实时查询 Go 用量：零凭据复制、零凭据改写、零回写。
+            if row.summary.auth_kind == AuthKind::LiveSnapshot {
+                if let Some((api_key, _source_profile_name)) =
+                    find_linked_opencode_go_api_key(state, &row.summary.id)
+                {
+                    let mut snapshot = match opencode_go_url_override {
+                        Some(url) => {
+                            fetch_opencode_go_vendor_quota_at(
+                                state.oauth.http_client(),
+                                url,
+                                &api_key,
+                                updated_at,
+                            )
+                            .await?
+                        }
+                        None => {
+                            fetch_opencode_go_vendor_quota(
+                                state.oauth.http_client(),
+                                &api_key,
+                                updated_at,
+                            )
+                            .await?
+                        }
+                    };
+                    // 保留 Go 计划标识与三窗口额度（5 小时 / 7 天 / 月度）；
+                    // 绝不携带 key 或邮箱（解析端已固定 account_email=None）。
+                    if snapshot.plan_tier.is_none() {
+                        snapshot.plan_tier = Some("Go".to_string());
+                    }
+                    return Ok(snapshot);
+                }
+                return Ok(QuotaSnapshot {
+                    supported: false,
+                    plan_tier: Some("Go".to_string()),
+                    account_email: None,
+                    windows: Vec::new(),
+                    is_forbidden: false,
+                    error: Some(
+                        "该平台主要使用 API Key 或暂未开放统一远程配额接口（未在面板中找到可用的 OpenCode Go API 档案）"
+                            .to_string(),
+                    ),
+                    updated_at,
+                });
+            }
+            Ok(QuotaSnapshot {
+                supported: false,
+                plan_tier: Some(row.summary.agent.as_str().to_string()),
+                account_email: None,
+                windows: Vec::new(),
+                is_forbidden: false,
+                error: Some("该平台主要使用 API Key 或暂未开放统一远程配额接口".to_string()),
+                updated_at,
+            })
+        }
         AgentKind::Antigravity
         | AgentKind::Devin
         | AgentKind::Muse
         | AgentKind::Pi
-        | AgentKind::Omp
-        | AgentKind::Opencode => Ok(QuotaSnapshot {
+        | AgentKind::Omp => Ok(QuotaSnapshot {
             supported: false,
             plan_tier: Some(row.summary.agent.as_str().to_string()),
             account_email: None,
@@ -2283,18 +2752,30 @@ async fn fetch_codex_quota(
 /// Claude OAuth 账户计划档位归一化（纯本地解析）：优先 `rateLimitTier`
 /// （保 Max 5x/20x 档位精度），缺省或为空再回落 `subscriptionType`。
 /// 062 S3 起由 statusLine 额度读盘的生产路径复用（不再 test-only）。
+/// 077 I-110：`rateLimitTier` 归一化后为无意义泛指占位（小写比较
+/// `"ai"`/`"default"`，如 Pro 套餐的 `default_claude_ai`）时跳过并继续
+/// 回落 `subscriptionType`；`default_claude_max_5x/20x` 等精度档严格保留
+/// 既有优先级；两键皆缺/皆泛指时返回 `None`（绝不返回 `"Ai"`）。
 fn extract_claude_plan_tier(oauth: &Value) -> Option<String> {
-    for key in ["rateLimitTier", "subscriptionType"] {
-        let tier = oauth
-            .get(key)
-            .and_then(Value::as_str)
-            .map(format_plan_tier)
-            .filter(|s| !s.is_empty());
-        if tier.is_some() {
-            return tier;
-        }
+    let is_generic_placeholder = |tier: &str| {
+        matches!(
+            tier.to_ascii_lowercase().as_str(),
+            "" | "ai" | "default"
+        )
+    };
+    let rate_limit_tier = oauth
+        .get("rateLimitTier")
+        .and_then(Value::as_str)
+        .map(format_plan_tier)
+        .filter(|s| !is_generic_placeholder(s));
+    if let Some(tier) = rate_limit_tier {
+        return Some(tier);
     }
-    None
+    oauth
+        .get("subscriptionType")
+        .and_then(Value::as_str)
+        .map(format_plan_tier)
+        .filter(|s| !s.is_empty())
 }
 
 // ---------------- 062 S3：Claude 原生 statusLine `rate_limits` 纯本地读盘通道 ----------------
@@ -4270,9 +4751,9 @@ mod tests {
     /// Antigravity quota fetch must short-circuit before OAuth refresh: the
     /// payload deliberately carries an expired token + refresh token, so if
     /// the disabled refresh path were ever reached it would fire a live
-    /// Google token request. This test must stay fully offline. Stage 035 S1:
-    /// the fetch now routes into the tmux monitor daemon, where a legacy
-    /// copy-era card (no `AGY_ACCOUNT_HOME`) fails fast with a routing
+    /// Google token request. This test must stay fully offline. D1 (T307):
+    /// the fetch routes into the official `agy usage --json` module, where a
+    /// legacy copy-era card (no `AGY_ACCOUNT_HOME`) fails fast with a routing
     /// error — never an OAuth refresh error and never a network attempt.
     #[tokio::test]
     async fn fetch_profile_quota_short_circuits_antigravity_without_oauth_refresh() {
@@ -4341,6 +4822,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: encrypted.into_bytes(),
         };
@@ -4708,6 +5191,49 @@ mod tests {
 
         // 两键皆缺 → None。
         assert_eq!(extract_claude_plan_tier(&json!({})), None);
+    }
+
+    /// 077 I-110：Pro 套餐 `default_claude_ai` 泛指占位绝不误显 `Ai`——
+    /// rateLimitTier 归一化后为 `"ai"`/`"default"` 泛指时跳过并回落
+    /// subscriptionType；`default_claude_max_5x/20x` 精度档严格保留既有
+    /// 优先级；仅泛指 rateLimitTier 且无 subscriptionType 时返回 None
+    /// （绝不返回 `"Ai"`）。
+    #[test]
+    fn extract_claude_plan_tier_skips_generic_ai_placeholder_and_keeps_max_tiers() {
+        // ① Pro 套餐：default_claude_ai + pro → Some("Pro")（绝不 "Ai"）。
+        let pro = json!({
+            "subscriptionType": "pro",
+            "rateLimitTier": "default_claude_ai"
+        });
+        assert_eq!(extract_claude_plan_tier(&pro).as_deref(), Some("Pro"));
+
+        // ② default_claude_max_5x 精度档严格保留优先于 subscriptionType。
+        let five_x = json!({
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_5x"
+        });
+        assert_eq!(extract_claude_plan_tier(&five_x).as_deref(), Some("Max 5x"));
+
+        // ③ default_claude_max_20x 同理。
+        let twenty_x = json!({
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_20x"
+        });
+        assert_eq!(
+            extract_claude_plan_tier(&twenty_x).as_deref(),
+            Some("Max 20x")
+        );
+
+        // ④ claude_ai 泛指（无 default_ 前缀）同样跳过 → 回落 team。
+        let team = json!({
+            "subscriptionType": "team",
+            "rateLimitTier": "claude_ai"
+        });
+        assert_eq!(extract_claude_plan_tier(&team).as_deref(), Some("Team"));
+
+        // ⑤ 仅泛指 rateLimitTier 且无 subscriptionType → None（绝不 "Ai"）。
+        let ai_only = json!({ "rateLimitTier": "default_claude_ai" });
+        assert_eq!(extract_claude_plan_tier(&ai_only), None);
     }
 
     /// 阶段 040 S1：Codex JWT 计划兑底——合成无密钥 JWT 本地 base64url 解码，
@@ -5230,6 +5756,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: Vec::new(),
         };
@@ -5548,6 +6076,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: encrypted,
         };
@@ -6414,5 +6944,772 @@ mod tests {
         assert!(!snap.windows.is_empty());
         assert_eq!(snap.windows[0].id, "kimi_5h");
         assert_eq!(snap.windows[0].remaining_percent, 90);
+    }
+
+    // ---- I-151: OpenCode Go quota ----
+
+    #[test]
+    fn classify_api_vendor_quota_target_recognizes_opencode_go_and_excludes_non_go() {
+        use ApiVendorQuotaTarget as T;
+        assert_eq!(T::OpenCodeGo.quota_url(), "https://opencode.ai/inference/go/v1/usage");
+
+        for positive in [
+            "https://opencode.ai/zen/go",
+            "https://opencode.ai/zen/go/",
+            "https://opencode.ai/zen/go/v1",
+            "https://opencode.ai/inference/go",
+            "https://opencode.ai/inference/go/v1",
+            "HTTPS://OPENCODE.AI:443/ZEN/GO/V1?foo=bar#frag",
+            "https://api.opencode.ai/inference/go/v1/",
+            "opencode.ai/zen/go",
+        ] {
+            assert_eq!(
+                classify_api_vendor_quota_target(Some(positive)),
+                Some(T::OpenCodeGo),
+                "expected OpenCodeGo for {positive}"
+            );
+        }
+
+        for negative in [
+            "https://opencode.ai/zen",
+            "https://opencode.ai/zen/v1",
+            "https://opencode.ai/inference",
+            "https://opencode.ai/zen/goofy",
+            "https://opencode.ai/inference/google",
+            "https://notopencode.ai/zen/go",
+            "https://relay.example.com/opencode.ai/zen/go",
+            "https://opencode.ai@evil.example.com/zen/go",
+        ] {
+            assert_eq!(
+                classify_api_vendor_quota_target(Some(negative)),
+                None,
+                "expected None for {negative}"
+            );
+        }
+
+        assert_eq!(classify_pi_provider_quota_target(Some("opencode-go")), Some(T::OpenCodeGo));
+        assert_eq!(classify_pi_provider_quota_target(Some("OpenCode-Go")), Some(T::OpenCodeGo));
+        assert_eq!(classify_pi_provider_quota_target(Some("opencode")), None);
+    }
+
+    #[test]
+    fn parse_opencode_go_usage_quota_extracts_all_three_windows_ok() {
+        let payload = json!({
+            "usage": {
+                "rolling": { "status": "ok", "percent": 45, "resetsAt": "2026-12-03T15:00:00Z" },
+                "weekly": { "status": "ok", "percent": "20.4", "resetAt": "2026-12-08T00:00:00Z" },
+                "monthly": { "status": "ok", "percent": 5, "reset_at": "2027-01-01T00:00:00Z" }
+            }
+        });
+        let snap = parse_opencode_go_usage_quota(&payload, "2026-12-03T10:00:00Z".into());
+        assert!(snap.supported);
+        assert!(!snap.is_forbidden);
+        assert!(snap.error.is_none());
+        assert_eq!(snap.plan_tier.as_deref(), Some("Go"));
+        assert_eq!(snap.windows.len(), 3);
+
+        assert_eq!(snap.windows[0].id, "opencode_go_rolling");
+        assert_eq!(snap.windows[0].label, "5 小时额度");
+        assert_eq!(snap.windows[0].remaining_percent, 55);
+        assert_eq!(snap.windows[0].reset_at.as_deref(), Some("2026-12-03T15:00:00Z"));
+        assert_eq!(snap.windows[0].detail.as_deref(), Some("状态：正常 (ok)"));
+
+        assert_eq!(snap.windows[1].id, "opencode_go_weekly");
+        assert_eq!(snap.windows[1].label, "7 天额度");
+        assert_eq!(snap.windows[1].remaining_percent, 80);
+        assert_eq!(snap.windows[1].reset_at.as_deref(), Some("2026-12-08T00:00:00Z"));
+        assert_eq!(snap.windows[1].detail.as_deref(), Some("状态：正常 (ok)"));
+
+        assert_eq!(snap.windows[2].id, "opencode_go_monthly");
+        assert_eq!(snap.windows[2].label, "月度额度");
+        assert_eq!(snap.windows[2].remaining_percent, 95);
+        assert_eq!(snap.windows[2].reset_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert_eq!(snap.windows[2].detail.as_deref(), Some("状态：正常 (ok)"));
+    }
+
+    #[test]
+    fn parse_opencode_go_usage_quota_handles_rate_limited_and_partial_windows() {
+        let rate_limited = json!({
+            "usage": {
+                "rolling": { "status": "rate-limited", "percent": 100, "resetsAt": "2026-12-03T15:00:00Z" },
+                "weekly": { "status": "warning", "percent": 120 },
+                "monthly": { "status": "ok", "percent": -5 }
+            }
+        });
+        let snap = parse_opencode_go_usage_quota(&rate_limited, "t".into());
+        assert!(snap.supported);
+        assert!(snap.error.is_none());
+        assert_eq!(snap.plan_tier.as_deref(), Some("Go"));
+        assert_eq!(snap.windows.len(), 3);
+        assert_eq!(snap.windows[0].remaining_percent, 0);
+        assert_eq!(
+            snap.windows[0].detail.as_deref(),
+            Some("状态：已限流 (rate-limited)")
+        );
+        assert_eq!(
+            snap.windows[0].reset_at.as_deref(),
+            Some("2026-12-03T15:00:00Z")
+        );
+        assert_eq!(snap.windows[1].remaining_percent, 0);
+        assert_eq!(snap.windows[1].detail.as_deref(), Some("状态：warning"));
+        assert_eq!(snap.windows[2].remaining_percent, 100);
+
+        let partial = json!({
+            "usage": {
+                "rolling": { "status": "ok" },
+                "weekly": { "status": "ok", "percent": "NaN" },
+                "monthly": { "percent": 25 }
+            }
+        });
+        let snap = parse_opencode_go_usage_quota(&partial, "t".into());
+        assert!(snap.supported);
+        assert!(snap.error.is_none());
+        assert_eq!(snap.plan_tier.as_deref(), Some("Go"));
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].id, "opencode_go_monthly");
+        assert_eq!(snap.windows[0].remaining_percent, 75);
+        assert_eq!(snap.windows[0].detail, None);
+    }
+
+    #[test]
+    fn parse_opencode_go_usage_quota_reports_missing_or_invalid_payloads() {
+        for bad in [
+            json!("nope"),
+            json!([]),
+        ] {
+            let snap = parse_opencode_go_usage_quota(&bad, "t".into());
+            assert!(snap.supported);
+            assert!(snap.windows.is_empty());
+            assert_eq!(snap.plan_tier, None);
+            assert!(snap.error.as_deref().unwrap().contains("不是 JSON 对象"));
+        }
+
+        for missing in [
+            json!({}),
+            json!({ "usage": null }),
+            json!({ "usage": { "rolling": { "status": "ok" }, "weekly": { "percent": "Infinity" }, "monthly": {} } }),
+        ] {
+            let snap = parse_opencode_go_usage_quota(&missing, "t".into());
+            assert!(snap.supported);
+            assert!(snap.windows.is_empty());
+            assert_eq!(snap.plan_tier, None);
+            assert_eq!(
+                snap.error.as_deref(),
+                Some("OpenCode Go 配额响应缺少有效用量字段")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_opencode_go_vendor_quota_loopback_ok_rate_limited_errors_and_redaction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let secret = "mock-go-token-redact-01";
+        let ok_body = json!({
+            "usage": {
+                "rolling": { "status": "ok", "percent": 45, "resetsAt": "2026-12-03T15:00:00Z" },
+                "weekly": { "status": "ok", "percent": 20, "resetsAt": "2026-12-08T00:00:00Z" },
+                "monthly": { "status": "ok", "percent": 5, "resetsAt": "2027-01-01T00:00:00Z" }
+            }
+        })
+        .to_string();
+        let rl_body = json!({
+            "usage": {
+                "rolling": { "status": "rate-limited", "percent": 100, "resetsAt": "2026-12-03T16:00:00Z" },
+                "weekly": { "status": "ok", "percent": 60 },
+                "monthly": { "status": "ok", "percent": 30 }
+            }
+        })
+        .to_string();
+        let echo_401_body = format!("invalid bearer token {secret} expired");
+        let invalid_json_body = format!("not-json-{secret}");
+
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        let seq = Arc::new(AtomicUsize::new(0));
+        let seq_task = seq.clone();
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                let (mut s, _) = mock.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let req_lower = req.to_ascii_lowercase();
+                assert!(req_lower.contains("get /inference/go/v1/usage"), "req: {req}");
+                assert!(
+                    req.contains(&format!("Bearer {secret}"))
+                        || req_lower.contains(&format!("authorization: bearer {}", secret.to_ascii_lowercase())),
+                    "req: {req}"
+                );
+                assert!(req_lower.contains("accept: application/json"), "req: {req}");
+                let idx = seq_task.fetch_add(1, Ordering::SeqCst);
+                let resp = match idx {
+                    0 => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        ok_body.len(),
+                        ok_body
+                    ),
+                    1 => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        rl_body.len(),
+                        rl_body
+                    ),
+                    2 => format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        echo_401_body.len(),
+                        echo_401_body
+                    ),
+                    3 => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    4 => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops".to_string(),
+                    _ => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        invalid_json_body.len(),
+                        invalid_json_body
+                    ),
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/inference/go/v1/usage");
+
+        let ok = fetch_opencode_go_vendor_quota_at(&http, &url, secret, "t".into())
+            .await
+            .unwrap();
+        assert!(ok.supported);
+        assert!(ok.error.is_none());
+        assert!(!ok.is_forbidden);
+        assert_eq!(ok.plan_tier.as_deref(), Some("Go"));
+        assert_eq!(ok.windows.len(), 3);
+        assert_eq!(ok.windows[0].remaining_percent, 55);
+        assert_eq!(ok.windows[1].remaining_percent, 80);
+        assert_eq!(ok.windows[2].remaining_percent, 95);
+
+        let rl = fetch_opencode_go_vendor_quota_at(&http, &url, secret, "t".into())
+            .await
+            .unwrap();
+        assert!(rl.supported);
+        assert!(rl.error.is_none());
+        assert_eq!(rl.windows[0].remaining_percent, 0);
+        assert_eq!(
+            rl.windows[0].detail.as_deref(),
+            Some("状态：已限流 (rate-limited)")
+        );
+
+        let unauth = fetch_opencode_go_vendor_quota_at(&http, &url, secret, "t".into())
+            .await
+            .unwrap();
+        assert!(unauth.supported);
+        assert!(!unauth.is_forbidden);
+        assert!(unauth.windows.is_empty());
+        let unauth_err = unauth.error.as_deref().unwrap();
+        assert!(unauth_err.contains("401"), "err: {unauth_err}");
+        assert!(!unauth_err.contains(secret), "secret leaked: {unauth_err}");
+        assert!(unauth_err.contains("[REDACTED]"), "err: {unauth_err}");
+
+        let forbidden = fetch_opencode_go_vendor_quota_at(&http, &url, secret, "t".into())
+            .await
+            .unwrap();
+        assert!(forbidden.supported);
+        assert!(forbidden.is_forbidden);
+        assert!(forbidden.windows.is_empty());
+        assert!(forbidden.error.as_deref().unwrap().contains("403"));
+
+        let err500 = fetch_opencode_go_vendor_quota_at(&http, &url, secret, "t".into())
+            .await
+            .unwrap();
+        assert!(err500.supported);
+        assert!(!err500.is_forbidden);
+        assert!(err500.windows.is_empty());
+        assert!(err500.error.as_deref().unwrap().contains("500"));
+
+        let bad_json = fetch_opencode_go_vendor_quota_at(&http, &url, secret, "t".into())
+            .await
+            .unwrap();
+        assert!(bad_json.supported);
+        assert!(bad_json.windows.is_empty());
+        let bad_json_err = bad_json.error.as_deref().unwrap();
+        assert!(bad_json_err.contains("解析失败"), "err: {bad_json_err}");
+        assert!(!bad_json_err.contains(secret), "secret leaked: {bad_json_err}");
+
+        // Closed port -> HTTP send error handled gracefully without panic or leak
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let net_err = fetch_opencode_go_vendor_quota_at(
+            &http,
+            &format!("http://{closed_addr}/inference/go/v1/usage"),
+            secret,
+            "t".into(),
+        )
+        .await
+        .unwrap();
+        assert!(net_err.supported);
+        assert!(net_err.windows.is_empty());
+        let net_msg = net_err.error.as_deref().unwrap();
+        assert!(net_msg.contains("请求失败"), "err: {net_msg}");
+        assert!(!net_msg.contains(secret), "secret leaked: {net_msg}");
+    }
+
+    #[tokio::test]
+    async fn fetch_profile_quota_routes_opencode_go_across_agents_and_rejects_non_go() {
+        use crate::models::{ProfileSummary, SecretPayload};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let body = json!({
+            "usage": {
+                "rolling": { "status": "ok", "percent": 15, "resetsAt": "2026-12-03T15:00:00Z" },
+                "weekly": { "status": "ok", "percent": 25, "resetsAt": "2026-12-08T00:00:00Z" },
+                "monthly": { "status": "ok", "percent": 10, "resetsAt": "2027-01-01T00:00:00Z" }
+            }
+        })
+        .to_string();
+
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = mock.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(
+                    req.to_ascii_lowercase().contains("authorization: bearer sk-go-route-test"),
+                    "req: {req}"
+                );
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempdir().unwrap();
+        let (state, _) = kimi_quota_test_state(&tmp);
+        let mock_url = format!("http://{addr}/inference/go/v1/usage");
+        let now = "2026-12-03T10:00:00Z".to_string();
+
+        let mk_card = |id: &str,
+                       agent: AgentKind,
+                       auth_kind: AuthKind,
+                       base_url: Option<&str>,
+                       opts: Vec<(&str, &str)>| {
+            let mut provider_options = HashMap::new();
+            for (k, v) in opts {
+                provider_options.insert(k.to_string(), v.to_string());
+            }
+            let payload = SecretPayload {
+                api_key: Some("sk-go-route-test".to_string()),
+                base_url: base_url.map(str::to_string),
+                model: Some("deepseek-v4.1-flash".to_string()),
+                provider_options,
+                ..Default::default()
+            };
+            let encrypted = state.crypto.encrypt_json(&payload).unwrap().into_bytes();
+            crate::db::ProfileRow {
+                summary: ProfileSummary {
+                    id: id.to_string(),
+                    agent,
+                    name: id.to_string(),
+                    auth_kind,
+                    base_url: base_url.map(str::to_string),
+                    model: Some("deepseek-v4.1-flash".to_string()),
+                    credential_hint: None,
+                    tags: vec![],
+                    notes: None,
+                    is_active_default: false,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    last_checked_at: None,
+                    last_check_status: None,
+                    last_check_message: None,
+                    quota: None,
+                    runtime_settings: None,
+                    cached_models: None,
+                    pi_provider_id: None,
+                    pi_live_enabled: None,
+                    is_host_default: None,
+                    host_api_remnants: None,
+                },
+                encrypted_payload: encrypted,
+            }
+        };
+
+        let positive_cases = vec![
+            mk_card("omp-opencode", AgentKind::Omp, AuthKind::ApiKey, Some("https://opencode.ai/zen/go"), vec![]),
+            mk_card("omp-pi-id", AgentKind::Omp, AuthKind::ApiKey, None, vec![("piProviderId", "opencode-go")]),
+            mk_card("oc-apikey", AgentKind::Opencode, AuthKind::ApiKey, Some("https://opencode.ai/zen/go/v1"), vec![]),
+            mk_card("oc-live", AgentKind::Opencode, AuthKind::LiveSnapshot, Some("https://opencode.ai/zen/go"), vec![]),
+            mk_card("pi-go", AgentKind::Pi, AuthKind::ApiKey, Some("https://opencode.ai/inference/go"), vec![]),
+            mk_card("claude-go", AgentKind::Claude, AuthKind::ApiKey, Some("https://opencode.ai/zen/go"), vec![]),
+            mk_card("codex-preset", AgentKind::Codex, AuthKind::ApiKey, None, vec![("presetId", "opencode-go")]),
+            mk_card("grok-blank-preset", AgentKind::Grok, AuthKind::ApiKey, Some("   "), vec![("presetId", "opencode-go")]),
+        ];
+
+        for row in &positive_cases {
+            let snap = fetch_profile_quota_inner(&state, row, Some(&mock_url))
+                .await
+                .unwrap();
+            assert!(snap.supported, "card {} must be supported", row.summary.id);
+            assert!(snap.error.is_none(), "card {} error: {:?}", row.summary.id, snap.error);
+            assert_eq!(snap.plan_tier.as_deref(), Some("Go"));
+            assert_eq!(snap.windows.len(), 3);
+            assert_eq!(snap.windows[0].remaining_percent, 85);
+            assert_eq!(snap.windows[1].remaining_percent, 75);
+            assert_eq!(snap.windows[2].remaining_percent, 90);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), positive_cases.len());
+
+        // Non-Go OpenCode (/zen/v1) and custom relay with presetId must return unsupported without touching network
+        let non_go_api = mk_card(
+            "oc-zen-v1",
+            AgentKind::Opencode,
+            AuthKind::ApiKey,
+            Some("https://opencode.ai/zen/v1"),
+            vec![("piProviderId", "opencode")],
+        );
+        let snap = fetch_profile_quota(&state, &non_go_api).await.unwrap();
+        assert!(!snap.supported);
+        assert!(snap
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("该 API 供应商暂未开放公开余额查询接口"));
+
+        let relay_with_preset = mk_card(
+            "relay-with-preset",
+            AgentKind::Omp,
+            AuthKind::ApiKey,
+            Some("https://relay.example.com/v1"),
+            vec![("presetId", "opencode-go")],
+        );
+        let snap = fetch_profile_quota(&state, &relay_with_preset).await.unwrap();
+        assert!(!snap.supported);
+        assert!(snap
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("该 API 供应商暂未开放公开余额查询接口"));
+
+        let non_go_live = mk_card(
+            "oc-live-zen",
+            AgentKind::Opencode,
+            AuthKind::LiveSnapshot,
+            Some("https://opencode.ai/zen/v1"),
+            vec![],
+        );
+        let snap = fetch_profile_quota(&state, &non_go_live).await.unwrap();
+        assert!(!snap.supported);
+        assert!(snap
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("该平台主要使用 API Key"));
+
+        assert_eq!(hits.load(Ordering::SeqCst), positive_cases.len());
+    }
+
+    // ---- I-173: OpenCode LiveSnapshot reuses a sibling Go API profile key ----
+
+    fn insert_i173_profile(
+        state: &AppState,
+        id: &str,
+        agent: AgentKind,
+        auth_kind: AuthKind,
+        payload: &SecretPayload,
+        tags: Vec<&str>,
+        is_active_default: bool,
+    ) -> crate::db::ProfileRow {
+        use crate::models::ProfileSummary;
+        let now = "2026-12-03T10:00:00Z".to_string();
+        let row = crate::db::ProfileRow {
+            summary: ProfileSummary {
+                id: id.to_string(),
+                agent,
+                name: format!("{id}-name"),
+                auth_kind,
+                base_url: payload.base_url.clone(),
+                model: None,
+                credential_hint: None,
+                tags: tags.into_iter().map(str::to_string).collect(),
+                notes: None,
+                is_active_default,
+                created_at: now.clone(),
+                updated_at: now,
+                last_checked_at: None,
+                last_check_status: None,
+                last_check_message: None,
+                quota: None,
+                runtime_settings: None,
+                cached_models: None,
+                pi_provider_id: None,
+                pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
+            },
+            encrypted_payload: state.crypto.encrypt_json(payload).unwrap().into_bytes(),
+        };
+        state.db.insert_profile(&row).unwrap();
+        row
+    }
+
+    #[tokio::test]
+    async fn opencode_live_snapshot_reuses_sibling_opencode_go_profile_quota() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let go_key = "sk-go-linked-i173";
+        let body = json!({
+            "usage": {
+                "rolling": { "status": "ok", "percent": 20, "resetsAt": "2026-12-03T15:00:00Z" },
+                "weekly": { "status": "ok", "percent": 40, "resetsAt": "2026-12-08T00:00:00Z" },
+                "monthly": { "status": "ok", "percent": 10, "resetsAt": "2027-01-01T00:00:00Z" }
+            }
+        })
+        .to_string();
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        let mock_body = body.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = mock.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(
+                    req.to_ascii_lowercase().contains(&format!(
+                        "authorization: bearer {}",
+                        go_key.to_ascii_lowercase()
+                    )),
+                    "req: {req}"
+                );
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    mock_body.len(),
+                    mock_body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempdir().unwrap();
+        let (state, _) = kimi_quota_test_state(&tmp);
+        // `opencode 2.x` 导入的 LiveSnapshot：无 Go base_url、无 Go key。
+        let live_payload = SecretPayload {
+            provider_options: HashMap::from([(
+                "opencodeDbSource".to_string(),
+                "opencode.db".to_string(),
+            )]),
+            ..Default::default()
+        };
+        let live_row = insert_i173_profile(
+            &state,
+            "OpenCode-live",
+            AgentKind::Opencode,
+            AuthKind::LiveSnapshot,
+            &live_payload,
+            vec![],
+            true,
+        );
+        let cipher_before = state
+            .db
+            .get_profile("OpenCode-live")
+            .unwrap()
+            .unwrap()
+            .encrypted_payload;
+        // 同保险库内的 Go API 档案（Pi 平台，自带 Go base_url + key）。
+        insert_i173_profile(
+            &state,
+            "pi-opencode",
+            AgentKind::Pi,
+            AuthKind::ApiKey,
+            &SecretPayload {
+                api_key: Some(go_key.to_string()),
+                base_url: Some("https://opencode.ai/zen/go/v1".to_string()),
+                ..Default::default()
+            },
+            vec![],
+            false,
+        );
+
+        let mock_url = format!("http://{addr}/inference/go/v1/usage");
+        let snap = fetch_quota_for_profile_with_overrides(&state, &live_row, Some(&mock_url))
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(snap.supported);
+        assert!(snap.error.is_none(), "error: {:?}", snap.error);
+        assert_eq!(snap.plan_tier.as_deref(), Some("Go"));
+        assert_eq!(snap.windows.len(), 3);
+        let labels: Vec<&str> = snap.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5 小时额度", "7 天额度", "月度额度"]);
+        assert_eq!(snap.windows[0].remaining_percent, 80);
+        assert_eq!(snap.windows[1].remaining_percent, 60);
+        assert_eq!(snap.windows[2].remaining_percent, 90);
+        assert!(snap.account_email.is_none());
+
+        let wire = serde_json::to_string(&snap).unwrap();
+        assert!(!wire.contains(go_key), "response must not leak the Go key");
+        assert!(!wire.contains('@'), "response must not leak an email: {wire}");
+
+        // 原 LiveSnapshot 卡零改写：密文逐字节一致，解密后仍无 key/base_url。
+        let live_after = state.db.get_profile("OpenCode-live").unwrap().unwrap();
+        assert_eq!(live_after.encrypted_payload, cipher_before);
+        let decrypted: SecretPayload = state
+            .crypto
+            .decrypt_json(std::str::from_utf8(&live_after.encrypted_payload).unwrap())
+            .unwrap();
+        assert!(decrypted.api_key.is_none());
+        assert!(decrypted.base_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn opencode_live_snapshot_without_sibling_go_profile_reports_unsupported() {
+        use std::collections::HashMap;
+        use tempfile::tempdir;
+
+        let tmp = tempdir().unwrap();
+        let (state, _) = kimi_quota_test_state(&tmp);
+        let live_payload = SecretPayload {
+            provider_options: HashMap::from([(
+                "opencodeDbSource".to_string(),
+                "opencode.db".to_string(),
+            )]),
+            ..Default::default()
+        };
+        let live_row = insert_i173_profile(
+            &state,
+            "OpenCode-live-no-go",
+            AgentKind::Opencode,
+            AuthKind::LiveSnapshot,
+            &live_payload,
+            vec![],
+            true,
+        );
+        // 非 Go 的 API 档案绝不能被误用。
+        insert_i173_profile(
+            &state,
+            "pi-deepseek",
+            AgentKind::Pi,
+            AuthKind::ApiKey,
+            &SecretPayload {
+                api_key: Some("sk-deepseek-not-go".to_string()),
+                base_url: Some("https://api.deepseek.com".to_string()),
+                ..Default::default()
+            },
+            vec![],
+            false,
+        );
+
+        let snap = fetch_quota_for_profile_with_overrides(
+            &state,
+            &live_row,
+            Some("http://127.0.0.1:9/inference/go/v1/usage"),
+        )
+        .await
+        .unwrap();
+        assert!(!snap.supported);
+        assert!(snap.windows.is_empty());
+        assert!(!snap.is_forbidden);
+        let err = snap.error.as_deref().unwrap();
+        assert!(
+            err.contains("未在面板中找到可用的 OpenCode Go API 档案"),
+            "error: {err}"
+        );
+    }
+
+    #[test]
+    fn find_linked_opencode_go_api_key_prefers_non_test_copy_active_preferred_agent_then_id() {
+        use tempfile::tempdir;
+
+        let tmp = tempdir().unwrap();
+        let (state, _) = kimi_quota_test_state(&tmp);
+        let payload = |key: &str| SecretPayload {
+            api_key: Some(key.to_string()),
+            base_url: Some("https://opencode.ai/zen/go/v1".to_string()),
+            ..Default::default()
+        };
+        insert_i173_profile(
+            &state,
+            "go-00-testcopy",
+            AgentKind::Opencode,
+            AuthKind::ApiKey,
+            &payload("key-00"),
+            vec!["test-full-copy"],
+            true,
+        );
+        insert_i173_profile(
+            &state,
+            "go-01-inactive-opencode",
+            AgentKind::Opencode,
+            AuthKind::ApiKey,
+            &payload("key-01"),
+            vec![],
+            false,
+        );
+        insert_i173_profile(
+            &state,
+            "go-02-active-claude",
+            AgentKind::Claude,
+            AuthKind::ApiKey,
+            &payload("key-02"),
+            vec![],
+            true,
+        );
+        insert_i173_profile(
+            &state,
+            "go-03-active-opencode",
+            AgentKind::Opencode,
+            AuthKind::ApiKey,
+            &payload("key-03"),
+            vec![],
+            true,
+        );
+        insert_i173_profile(
+            &state,
+            "go-04-active-opencode",
+            AgentKind::Opencode,
+            AuthKind::ApiKey,
+            &payload("key-04"),
+            vec![],
+            true,
+        );
+        // 非 ApiKey 的卡（即使带 Go key）绝不参与。
+        insert_i173_profile(
+            &state,
+            "go-05-live-go",
+            AgentKind::Opencode,
+            AuthKind::LiveSnapshot,
+            &payload("key-05"),
+            vec![],
+            true,
+        );
+
+        let (key, source_name) =
+            find_linked_opencode_go_api_key(&state, "some-live-card").expect("linked Go key");
+        assert_eq!(key, "key-03");
+        assert_eq!(source_name, "go-03-active-opencode-name");
     }
 }

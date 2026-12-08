@@ -4,7 +4,7 @@
 
 **Linux 原生多 AI Agent 工程指挥台 · 为你的每一个编码账号提供零拷贝控制面。**
 
-![Release](https://img.shields.io/badge/Release-v4.7.0-blue)
+![Release](https://img.shields.io/badge/Release-v4.8.0-blue)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20Native-2ea44f)
 ![Docker](https://img.shields.io/badge/Docker-Planned-orange)
 ![Stack](https://img.shields.io/badge/Stack-Node%2022%2B%20%26%20Rust-informational)
@@ -12,7 +12,7 @@
 
 [English](README.md) | **简体中文**
 
-[核心特性](#features) · [三面板功能详解](#panels) · [架构总览](#architecture) · [合规设计](#compliance) · [平台矩阵](#matrix) · [快速开始](#quickstart) · [自举致谢](#credits) · [开源前辈](#acknowledgments) · [路线图](#roadmap)
+[核心特性](#features) · [三面板功能详解](#panels) · [架构总览](#architecture) · [邮局系统](#mail) · [subcli 异步工作树](#subcli) · [合规设计](#compliance) · [平台矩阵](#matrix) · [快速开始](#quickstart) · [自举致谢](#credits) · [开源前辈](#acknowledgments) · [路线图](#roadmap)
 
 ![CodingHub 单端口门户总览——Ovis 面板的聊天与终端双工作区](docs/screenshots/01-ovis-workspace.jpg)
 
@@ -23,10 +23,14 @@
 <a name="features"></a>
 ## 🧭 为什么是 CodingHub · 核心特性
 
+- **📬 邮局防撞车系统（Anti-Collision Post Office）与 6 家官方硬通道。** 所有 Agent 间通信与看门狗通知统一落盘到邮局队列（`work/mail/<收件人>/`），优先投递当时可用的最高优先级官方硬通道——Claude（`claude-socket` / `claude-stop-hook`）、Codex（`app-server`）、Antigravity（后台 `watch`）、OpenCode（`HTTP` / `plugin`）、Pi/OMP（`ext-inbox` 扩展）——仅在无硬通道时回退 PTY 读屏；`ws-gate` 代理层真锁、统一 10 秒邮件图标预告、完整「暂存 → 清空 → 投递 → 贴回 → 核对」闭环保护未发送草稿，原子 `C###` 领号与类型化协作协议杜绝并发重号与跨角色冒用。
+- **🌿 `subcli` 隔离 Git 工作树与多 CLI 异步工人池。** 顶配主会话（`leader` / `supervisor`）专注架构、审 diff 与实证，边界清晰的编码与检索任务按文件边界分波异步派发给可配置的异构子 CLI（如 `pi`、`opencode`、`codex`、`claude`）。每个写任务独占 `work/subcli/worktrees/<job>` 工作树（分支 `subcli/<job>`）与私有 `tmux -L codinghub` 窗格，前端依赖按 `worktree_seed` 播种，Rust 任务共享 `work/subcli/cargo-target/` 编译缓存——多波写任务绝不污染主树。主会话逐项审 `git diff` 并用 `merge` / `resume` / `discard` 独立收口，父席额度耗尽或失联时可用 `adopt` 无缝转交。
 - **单端口，三面板合一。** 统一网关独占 `:7320` 一个端口服务全部能力：**Ovis 面板**（可替换的 Agent 聊天/终端壳层）、`/_init/` 的**项目配置面板**（项目治理与多 Agent 编排）、内置 Rust **Agent 面板**（`/_panel/`，账号/会话/配额控制台）——Agent 面板经 `0600` Unix Domain Socket 接线，零额外监听端口。
-- **S/M 双模式多 Agent 工程治理。** 单人（`S`）或舰队（`M`）皆宜：`leader` / `supervisor` / `verifier` 三角色独立对抗验收互查，单写者 `ledger/` 账本记录每个任务的结局，`work/stages/` 全程只保持一个活跃阶段，systemd 看门狗自动自愈崩溃会话。
-- **跨引擎「会话新生（Session Rotation）」。** 在同一终端内原壳换引擎、换模型、换思考强度：结构化交接包 `LATEST.md`、新引擎在原壳无缝接棒、PTY 锁屏与草稿抢救、归档轻量按需检索，`--complete` 五门禁自动清理老会话。
-- **五平台零拷贝账号与全合规查额。** `antigravity` / `claude` / `codex` / `kimi` / `grok` 各自拥有隔离账号目录，原生 CLI 原地持有并轮换自己的凭据——零 Token 重放、零伪造客户端、零后台轮询；配额快照只走官方通道（本地 `statusLine` 钩子、私有 `tmux -L codinghub` `/usage` 树、官方 `/coding/v1/usages` 接口、各厂商官方余额接口）。
+- **S/M 彻底大一统的单骨架动态席位编排。** 1 位必选 `leader` + 0–3 位动态 `supervisor` + 0–1 位可选 `verifier` 共享单一席位合同并独立对抗验收：`leader` 是唯一总设计师、唯一 `ledger/` 写者与唯一面向 `human` 的决策出口，`supervisor` 负责 `execution` / `submission`，0 位 `supervisor`（独奏阵容）时由 `leader` 直接派发 `subcli` / 子代理并自维护 `execution.md`。统一骨架脚手架铺设受治理工作区，项目配置面板支持任意稀疏席位增删、0 位独奏与 3 位上限提示，并可一键无损升级旧版 S 项目；单写者 `ledger/` 账本记录每个任务的结局，10 份声明式 TOML（`config/agents/*.toml`）定义各引擎能力，systemd 看门狗自动自愈崩溃会话。
+- **首机首次登录强制改密。** 全新安装仍以 **`admin` / `111111`** 登录，但首台浏览器必须先按弹窗强制修改密码（禁止保留 `111111`），改密完成才自动免配对码加入永久白名单。管理员已通过 SSH 预先改密时首台浏览器保持一步直通；非首机与存量安装的每台新设备仍走原有两步 Token 配对。
+- **在职席位账户环境持久化与整机重启无感自愈。** `ledger/roster.md` 的 `## 席位环境` 块持久化在职席位的账户目录与引擎身份，复活、新生、回收、看门狗自愈与面板重启均按原账号精确还原。宿主机 `agy` 采用单目录双凭据后端，桌面钥匙串锁定态与整机重启后均可自动恢复；隔离 `claude` 实例按原实例目录无缝续跑。
+- **跨引擎「会话新生（Session Rotation · `/new`）」。** 在同一终端内原壳换引擎、换模型、换思考强度：结构化交接包 `LATEST.md`、新引擎在原壳无缝接棒、PTY 锁屏与草稿抢救、归档轻量按需检索，`--complete` 五门禁自动清理老会话。
+- **五平台零拷贝与全合规查额。** `antigravity` / `claude` / `codex` / `kimi` / `grok` 各自拥有隔离账号目录，原生 CLI 原地持有并轮换自己的凭据——零 Token 重放、零伪造客户端、零后台轮询；配额快照只走官方通道（本地 `statusLine` 钩子、官方 `agy usage --json` 接口（需 `agy >= 1.5.22`，不再沿用旧套餐档缓存）、官方 `/coding/v1/usages` 接口、各厂商官方余额接口）。
 - **双语实时联动与移动端友好。** 顶栏 `🌐 EN / 中文` 一键切换门户与全三面板、零刷新换语；Agy 长会话历史经增量分块反代突破 64 MiB 硬墙、冷切入自动落底；手机端获得紧凑胶囊下拉而非拥挤顶栏。
 
 **CodingHub 明确不做什么：** 不做任何 AI API 反向代理或号池中转，不做任何自动化/定时切号（仅限人工手动切换），不支持 macOS / Windows——只做 Linux 原生。
@@ -54,10 +58,10 @@
 |---|---|
 | *铺设向导——先干跑出计划，再 --apply 落盘。* | *打开已有项目——先漂移检查，再 --sync 修复。* |
 
-- **S/M 双模式脚手架 + 干跑铺设。** `codinghub-scaffold` 铺设受治理工作区（`ledger/`、`work/stages/`、`.agents/skills/`）：默认干跑只出全量计划，`--apply` 才落盘；目标已有 `ledger/` 一律拒绝覆盖。
+- **统一骨架 + 动态席位脚手架 + 干跑铺设。** `codinghub-scaffold` 铺设受治理工作区（`ledger/`、`work/stages/`、`.agents/skills/`）：1 位必选 `leader`（`--leader <term>`）+ 0–3 位 `supervisor`（`--supervisor <term>`）+ 0–1 位可选 `verifier`（`--verifier <term>`）；默认干跑只出全量计划，`--apply` 才落盘；目标已有 `ledger/` 一律拒绝覆盖。
 - **打开已有项目与角色漂移修复。** 收编既有仓库，面板自动检测配置/角色漂移，`--sync` 一键修复——并自带保护：严禁对 CodingHub 工具箱自身仓库执行 `--sync`。
-- **S/M 统一看门狗总台。** 一份看门狗账本统一承接崩溃自愈、防假闲置检测与完结销账清理；逐角色 hold 标记可只暂停该成员的自动复活。
-- **三入口会话新生。** 原地按原 Agent 重生；经三级联动（引擎/模型/思考强度）换 Agent 重生；会话卡死时 `--force` 强制重生——历史交接包随时可按需从归档检索。
+- **统一看门狗总台与 `subcli` 隔离工作树。** 一份看门狗账本统一承接崩溃自愈、防假闲置检测与完结销账清理（逐角色 hold 标记可单独暂停某成员自动复活）；委托任务经 `subcli` 跑在隔离 Git 工作树与私有 `tmux -L codinghub` 窗格内，并由 `config/agents/` 下 10 份声明式 TOML 驱动引擎能力表。
+- **三入口会话新生。** 原地按原 Agent 重生（`/new`）；经三级联动（引擎/模型/思考强度）换 Agent 重生；会话卡死时 `--force` 强制重生——历史交接包随时可按需从归档检索。
 
 ### ③ Agent 面板（/_panel/）——账号、实例与配额
 
@@ -68,7 +72,7 @@
 - **总览仪表盘双分区。** 官方 OAuth 账号以三列卡片呈现，第三方 API Profile 以四列卡片呈现，逐卡带厂商标识栏与套餐徽章；每次刷新均为用户主动操作——零后台轮询。
 - **五平台零拷贝建号与人工手动切默认。** `antigravity` / `claude` / `codex` / `kimi` / `grok` 走隔离目录建号向导；默认账号切换全程原地、纯人工——面板绝不拷贝或重放已作废的 Refresh Token。
 - **单卡独立运行配置 + Pi/OMP 常驻置顶全局运行配置。** 每张账号卡自带独立运行配置；Pi 与 Oh My Pi 另有置顶全局配置卡：已启用模型 ≤10、Subagent 模型与思考强度、逐模型思考开关——移除模型卡即级联清理。
-- **全合规原生配额通道。** Claude 走本地 `statusLine` 钩子；Antigravity 走私有 `tmux -L codinghub` 树内自带的 `/usage` TUI；Kimi 走官方 `/coding/v1/usages` 接口；第三方 Profile 走各厂商官方余额接口。
+- **全合规原生配额通道。** Claude 走本地 `statusLine` 钩子；Antigravity 走官方 `agy usage --json` CLI（需 `agy >= 1.5.22`，零对话、零 Token）；Kimi 走官方 `/coding/v1/usages` 接口；第三方 Profile 走各厂商官方余额接口。
 - **12 平台隔离多开与历史会话恢复。** 12 个可见平台均可隔离多开实例；运行中会话提供「原壳换号」与「重启会话」，历史会话提供「选鉴权恢复」或直接「恢复会话」——全程 Deny>Allow 防呆双表守卫。
 - **AES-256-GCM 加密库与备份。** 落盘密钥全部 AES-256-GCM 加密、权限 `0600`，备份与恢复一条命令完成。
 
@@ -84,7 +88,7 @@ flowchart TB
     BR["桌面浏览器"]
     MB["手机浏览器 / Ovis App"]
 
-    GW["CodingHub 网关 :7320<br/>鉴权 + Agy JSONL 反代 + 门户"]
+    GW["CodingHub 网关 :7320<br/>鉴权 + ws-gate + Agy JSONL 反代 + 门户"]
 
     S1["Ovis 面板<br/>可替换聊天与终端壳层"]
     S2["项目配置面板 /_init/<br/>项目治理与多 Agent 编排"]
@@ -92,7 +96,7 @@ flowchart TB
 
     CORE["herdr-core 会话引擎"]
     ZCD["五平台零拷贝账号目录<br/>antigravity / claude / codex / kimi / grok"]
-    TMUX["私有 tmux -L codinghub 配额树<br/>原生 /usage TUI 读取"]
+    TMUX["私有 tmux -L codinghub<br/>subcli 隔离任务窗格与工作树"]
 
     BR --> GW
     MB --> GW
@@ -100,12 +104,36 @@ flowchart TB
     GW --> S2
     GW --> S3
     S2 --> CORE
+    S2 --> TMUX
     S3 --> CORE
     S3 --> ZCD
-    S3 --> TMUX
 ```
 
-一个进程、一个端口：网关负责鉴权、Agy JSONL 反代与三面板路由；会话运行在 `herdr-core` 之上，凭据始终留在五平台零拷贝账号目录内，配额快照来自私有 `tmux -L codinghub` 配额树。
+一个进程、一个端口：网关负责鉴权、邮局投递期 `ws-gate` 锁输入、Agy JSONL 反代与三面板路由；会话运行在 `herdr-core` 之上，`subcli` 隔离任务窗格托管在私有 `tmux -L codinghub` 服务中，凭据始终留在五平台零拷贝账号目录内，Antigravity 配额经官方 `agy usage --json` 直读。
+
+<a name="mail"></a>
+## 📬 邮局防撞车机制
+
+普通终端注入脚本遇到人类正在打字或 Agent 正在执行回合时，只能「干等超时硬撞」或「直接丢弃消息」。CodingHub 将所有 Agent 间通信与看门狗通知收口到落盘邮局队列（`work/mail/<收件人>/`），由四层协同机制消除撞车：
+
+- **① 官方硬通道优先，PTY 读屏兜底。** 优先走 6 家官方硬通道——Claude（`claude-socket` / `claude-stop-hook`）、Codex（`app-server`）、Antigravity（后台 `watch`）、OpenCode（`HTTP` / `plugin`）、Pi/OMP（`ext-inbox` 扩展）——仅在目标未挂载硬通道时才回退 PTY 读屏投递。
+- **② 代理层真锁（`ws-gate`）。** 投递期间由 `:7320` 网关内 `ws-gate` 在代理层锁定终端输入，拒收并发按键并弹出可见提示，原样保住用户已敲文字、绝不串字。
+- **③ 统一 10 秒邮件图标预告。** 每批投递前统一弹出 10 秒邮件图标倒计时预告，在锁输入前让终端前的人清晰感知来信。
+- **④ 兜底态完整暂存恢复闭环。** 走 PTY 兜底时严格执行「暂存 → 清空 → 投递 → 贴回 → 核对」闭环；若贴回或核对异常，未发送草稿仍留盘备份（`work/mail/<收件人>/.stash/`，`0600`）随时可恢复。
+
+**诚实边界说明：** PTY 兜底道依赖各引擎输入框识别规则；若上游 CLI 大版本重构 TUI 布局，需复跑五引擎输入框回归夹具（`test-stage079`）校验或更新识别规则。
+
+<a name="subcli"></a>
+## 🌿 subcli 隔离工作树与异步派单系统
+
+![Agent 面板子代理池（subclis）：实时运行中的独立 tmux 窗格任务与只读架构巡检状态](docs/screenshots/09-subcli-worker-pool.jpg)
+
+`subcli` 把一支多 Agent 团队变成按成本分层的车间：架构设计、diff 审查与终验留在顶配主会话，边界清晰的编码与检索任务则异步交给更便宜或更专长的 CLI，在主工作树之外执行。
+
+- **① 主从分工与成本分层。** 主会话（`leader` / `supervisor`）专注架构、`git diff` 审查与实证；高强度编码、检索与机械修改按文件边界分波派发给 `pi`、`opencode`、`codex`、`claude` 等可配置的异构子 CLI。`ledger/roster.md` 的 `## subcli` 表为每个工人行绑定 CLI、模型与思考强度。
+- **② 隔离 Git 工作树与依赖播种。** 每个写任务自动签出到 `work/subcli/worktrees/<job>`（分支 `subcli/<job>`）并跑在私有 `tmux -L codinghub` 窗格；前端依赖按 `worktree_seed` 链接或复制，Rust 任务共享 `work/subcli/cargo-target/` 编译缓存，多波写任务因此绝不污染主树。
+- **③ 严格审 diff 合入与容错转交。** 主会话逐项审 `git diff` 并通过 `subcli.mjs merge` 逐任务独立合入；不达标用 `resume` 打回返工或 `discard` 丢弃。遇 `needs_context` 可补充上下文续接；遇父席额度耗尽或失联，由 `leader` 用 `subcli.mjs adopt` 无缝转交。
+- **④ 内建安全边界。** 写类子任务默认注入 `CODINGHUB_TEST=1` 写保护，误碰生产项目注册表或账本会被拒绝；子任务亦禁止反向调用宿主协作脚本（`send.mjs`、`mail.mjs`、`rotate.mjs`、`watchdog.mjs`）。逐任务工作树、私有窗格与隔离分支共同保证并发波次互不撞车。
 
 <a name="compliance"></a>
 ## 🛡️ 合规与防风控设计
@@ -125,7 +153,7 @@ flowchart TB
 
 **③ 全合规原生配额读取。**
 - **Claude**：原生 `statusLine` 钩子——纯本地 JSON，零网络。
-- **Antigravity**：CLI 自带的 `/usage` TUI，读取自私有 `tmux -L codinghub` 会话。
+- **Antigravity**：官方 `agy usage --json` CLI（需 `agy >= 1.5.22`）——零对话、零 Token，不触碰 OAuth 刷新链。
 - **Kimi**：官方 `/coding/v1/usages` 接口。
 - **第三方 API Profile**：各厂商官方余额 / 编码套餐接口（GLM、Z.ai、DeepSeek、Moonshot、Kimi Coding 等）。
 
@@ -143,41 +171,43 @@ flowchart TB
 <a name="matrix"></a>
 ## 🔌 全平台兼容与默认路径矩阵
 
-| 平台（CLI） | 鉴权 / 多号模式 | 运行配置 | 配额通道（全合规） | 多开 / 换引擎 | 默认宿主配置目录 | 覆盖环境变量 |
-|---|---|---|---|---|---|---|
-| **Antigravity**（`agy`） | Google OAuth · 零拷贝目录 | 每账号独立 `settings.json`，绝不软链 | 原生 `/usage` TUI，经私有 `tmux -L codinghub` | 零拷贝原地切默认 + 隔离多开 | `~/.gemini/antigravity-cli/` | `HOME`、`AGY_SHIM_BYPASS` |
-| **Claude Code**（`claude`） | OAuth / API Key · 零拷贝目录 | 种子复制 `settings.json`，剥离第三方 env 键 | 原生 `statusLine` 本地 JSON，零网络 | 零拷贝原地切默认 + 隔离多开 | `~/.claude/`（+ `~/.claude.json`） | `CLAUDE_CONFIG_DIR`、`CLAUDE_SHIM_BYPASS` |
-| **Codex CLI**（`codex`） | ChatGPT OAuth / API Key · 零拷贝目录 | `config.toml` + 可编辑模型目录 | 官方用量接口，离线本地 JWT 兜底 | 零拷贝原地切默认 + 隔离多开 | `~/.codex/` | `CODEX_HOME`、`CODEX_SHIM_BYPASS` |
-| **Kimi Code**（`kimi`） | OAuth / API Key · 零拷贝目录 | `config.toml` 含 `[thinking]` / `[secondary_model]` | 官方 `/coding/v1/usages`（国内与全球） | 零拷贝原地切默认 + 隔离多开 | `~/.kimi-code/`（兜底 `~/.kimi/`） | `KIMI_CODE_HOME`、`KIMI_SHIM_BYPASS` |
-| **Grok**（`grok`） | OAuth · 零拷贝目录 | `config.toml` | 官方订阅与额度接口 | 零拷贝原地切默认 + 隔离多开 | `~/.grok/` | `GROK_HOME`、`GROK_SHIM_BYPASS` |
-| **Pi**（`pi`） | 第三方 API Key Profile | `auth.json` / `settings.json` 直写 | 官方厂商余额接口（GLM / Z.ai / DeepSeek / Moonshot / Kimi Coding 等） | Provider 级联同步 + 隔离实例 | `~/.pi/agent/` | 逐实例 `HOME` |
-| **OpenCode**（`opencode`） | 第三方 API Key Profile | `opencode.json(c)` | 有公开接口的厂商官方余额通道 | 隔离实例 | `~/.config/opencode/` | 逐实例 `HOME` |
-| **Gemini**（`gemini`） | Google OAuth / API Key | `settings.json` + `.env` | 套餐徽章快照，不实时轮询 | 隔离实例 | `~/.gemini/` | `GEMINI_API_KEY`、`GOOGLE_GEMINI_BASE_URL`、`GEMINI_MODEL` |
-| **GitHub Copilot**（`copilot`） | GitHub OAuth 快照 | `config.json` + providers 文件 | 官方 Copilot 用户接口 | 隔离实例 | `~/.copilot/` | 逐实例 `HOME` |
-| **ZCode**（`zcode`） | 凭据快照，桌面 App 与 CLI 共享 `~/.zcode/v2` | `~/.zcode/cli/config.json` | 套餐徽章快照，不实时轮询 | 隔离实例 | `~/.zcode/` | 逐实例 `HOME` |
+| 平台（CLI） | 鉴权 / 多号模式 | 运行配置 | 配额通道（全合规） | 多开 / 换引擎 | 默认宿主配置目录 | 覆盖环境变量 | 实机验证 |
+|---|---|---|---|---|---|---|---|
+| **Antigravity**（`agy`） | Google OAuth · 零拷贝目录 | 每账号独立 `settings.json`，绝不软链 | 官方 `agy usage --json`（`>= 1.5.22`，零 Token） | 零拷贝原地切默认 + 隔离多开 | `~/.gemini/antigravity-cli/` | `HOME`、`AGY_SHIM_BYPASS` | 已实机验证（Linux 桌面） |
+| **Claude Code**（`claude`） | OAuth / API Key · 零拷贝目录 | 种子复制 `settings.json`，剥离第三方 env 键 | 原生 `statusLine` 本地 JSON，零网络 | 零拷贝原地切默认 + 隔离多开 | `~/.claude/`（+ `~/.claude.json`） | `CLAUDE_CONFIG_DIR`、`CLAUDE_SHIM_BYPASS` | 已实机验证（Linux 桌面） |
+| **Codex CLI**（`codex`） | ChatGPT OAuth / API Key · 零拷贝目录 | `config.toml` + 可编辑模型目录 | 官方用量接口，离线本地 JWT 兜底 | 零拷贝原地切默认 + 隔离多开 | `~/.codex/` | `CODEX_HOME`、`CODEX_SHIM_BYPASS` | 已实机验证（Linux 桌面） |
+| **Kimi Code**（`kimi`） | OAuth / API Key · 零拷贝目录 | `config.toml` 含 `[thinking]` / `[secondary_model]` | 官方 `/coding/v1/usages`（国内与全球） | 零拷贝原地切默认 + 隔离多开 | `~/.kimi-code/`（兜底 `~/.kimi/`） | `KIMI_CODE_HOME`、`KIMI_SHIM_BYPASS` | 已实机验证（Linux 桌面） |
+| **Grok**（`grok`） | OAuth · 零拷贝目录 | `config.toml` | 官方订阅与额度接口 | 零拷贝原地切默认 + 隔离多开 | `~/.grok/` | `GROK_HOME`、`GROK_SHIM_BYPASS` | 未实测（代码已接入，未经真实账号实机验证） |
+| **Pi**（`pi`） | 第三方 API Key Profile | `auth.json` / `settings.json` 直写 | 官方厂商余额接口（GLM / Z.ai / DeepSeek / Moonshot / Kimi Coding 等） | Provider 级联同步 + 隔离实例 | `~/.pi/agent/` | 逐实例 `HOME` | 已实机验证（Linux 桌面） |
+| **Oh My Pi**（`omp`） | 宿主只读 Provider 聚合（`agent.db` / `models.yml` / `auth.json`） | 宿主只读配置（`config.yml` 启动前后逐字节还原） | 有公开接口的厂商官方余额通道 | 宿主直启隔离多开 | `~/.omp/agent/` | 逐实例 `HOME` | 已实机验证（Linux 桌面） |
+| **OpenCode**（`opencode`） | 第三方 API Key Profile | `opencode.json(c)` | 有公开接口的厂商官方余额通道 | 隔离实例 | `~/.config/opencode/` | 逐实例 `HOME` | 已实机验证（Linux 桌面） |
+| **Gemini**（`gemini`） | Google OAuth / API Key | `settings.json` + `.env` | 套餐徽章快照，不实时轮询 | 隔离实例 | `~/.gemini/` | `GEMINI_API_KEY`、`GOOGLE_GEMINI_BASE_URL`、`GEMINI_MODEL` | 代码已接入（仅凭据快照，未经真实账号全链路实测） |
+| **GitHub Copilot**（`copilot`） | GitHub OAuth 快照 | `config.json` + providers 文件 | 官方 Copilot 用户接口 | 隔离实例 | `~/.copilot/` | 逐实例 `HOME` | 代码已接入（仅凭据快照，未经真实账号全链路实测） |
+| **ZCode**（`zcode`） | 凭据快照，桌面 App 与 CLI 共享 `~/.zcode/v2` | `~/.zcode/cli/config.json` | 套餐徽章快照，不实时轮询 | 隔离实例 | `~/.zcode/` | 逐实例 `HOME` | 已实机验证（Linux 桌面） |
+| **Muse**（`muse`） | API Key / 凭据快照 | `~/.config/muse/{auth,trust}.json` | 套餐徽章快照，不实时轮询 | 隔离实例 | `~/.config/muse/` | 逐实例 `HOME` | 未实测（代码已接入，未经真实账号实机验证） |
 
-> `omp`（Oh My Pi）与 Pi 同族同管线，独立目录 `~/.omp/agent/`。
+**平台实机验证状态。** 12 个可见平台按真实账号实测程度透明分层：**8 个已本机实机验证（Linux 桌面原生）**（`claude`、`codex`、`agy`、`pi`、`omp`、`opencode`、`kimi`、`zcode`）；**2 个代码已接入（仅凭据快照）**（`gemini`、`copilot`，支持凭据快照，未经真实账号全链路实测）；**2 个未实测**（`grok`、`muse`，仅完成代码接入，未经真实账号实机验证）。宿主机已在桌面钥匙串锁定态下实测验证 agy 走 0600 文件令牌（~/.gemini/antigravity-cli/antigravity-oauth-token）回退与开机自动恢复；纯净无桌面最小化发行版整机安装与公司代理全链路出网暂未在独立虚拟机中实测。
 
-**CLI 启动程序如何被找到——你的 `PATH` 又如何保持原样。** 启动器沿 `PATH` 查找（其中通常已含 `~/.local/bin`）；唯一兜底是 Kimi Code v2 的自带二进制 `~/.kimi-code/bin/kimi`，CodingHub 绝不改写你的全局 `PATH`。安装时，`install.sh` 收集宿主机上真实存在的用户态 `bin` 目录——`~/.local/bin`、`~/.kimi-code/bin`、`~/.npm-global/bin`、`~/.cargo/bin`、`~/.volta/bin`、`~/.local/share/pnpm`，以及 `$PATH` 中实际存在的 `nvm` / `fnm` / `volta` node `bin`——去重后写入 `codinghub.service` 的 `Environment=PATH=` 行，让 systemd 拉起的会话看到你所装的全部工具。
+**CLI 启动程序如何被找到——`PATH` 与用户态 shims 机制。** 启动器沿 `PATH` 查找（唯一兜底是 Kimi Code v2 的自带二进制 `~/.kimi-code/bin/kimi`），CodingHub 绝不修改 `/etc` 系统全局 `PATH`。安装时，`install.sh` 会在 `$DEPLOY_ROOT/shims/` 布置 `agy` / `claude` / `codex` / `kimi` / `grok` 薄垫片，并在 `~/.bashrc`（及存在的 `~/.profile`）维护可逆的 `# >>> codinghub agy shim >>>` 块（`uninstall.sh` 会干净移除），将 10 份 TOML 引擎定义（`_sample.toml` + 9 家引擎）部署至 `$DEPLOY_ROOT/config/agents/`，并同步安装 `codinghub-health.service` 与 `codinghub-health.timer`（每 2 分钟外部探测 `:7320/_portal/health`）。同时，`install.sh` 会自动收集宿主机上真实存在的用户态 `bin` 目录——`~/.local/bin`、`~/.kimi-code/bin`、`~/.npm-global/bin`、`~/.cargo/bin`、`~/.volta/bin`、`~/.local/share/pnpm`、`~/.opencode/bin`，以及调用环境 `$PATH` 中位于 `$HOME` 下的实际目录（如 `nvm` / `fnm` / `volta`）——去重后写入 `codinghub.service` 的 `Environment=PATH=`，确保 systemd 拉起的会话看到你所装的全部工具。
 
 <a name="quickstart"></a>
 ## 🚀 快速开始（Linux 原生）
 
-**运行前提。** Linux x86_64 / arm64；`PATH` 上的 Node.js 22+（无警示 `node:sqlite` 需 ≥ 22.13）；单独安装的 `herdr-core` / `hc`（会话发现与 M 模式桥接依赖它）；Ovis（`ovis-server`）可选——在场时门户经 `127.0.0.1:7317` 反代；`tmux` 用于 Antigravity 原生 `/usage` 监控；推荐 `systemd --user`（容器与测试可用 `CODINGHUB_SKIP_SYSTEMD=1` 跳过）。
+**运行前提。** Linux x86_64 / arm64；`PATH` 上的 Node.js（硬门槛 `>= 18`，无警示 `node:sqlite` 需 `>= 22.13`）、`curl`、`ss`（`iproute2`）、`tar`；单独安装的 `herdr-core` / `hc`（会话发现与多 Agent 协作桥接依赖它）；Ovis（`ovis-server`）可选——在场时门户经 `127.0.0.1:7317` 反代；`tmux` 用于 `subcli` 隔离任务窗格（`tmux -L codinghub`）；若使用 Antigravity 官方 `agy usage --json` 查额需 `agy >= 1.5.22`；推荐 `systemd --user`（容器与测试可用 `CODINGHUB_SKIP_SYSTEMD=1` 跳过）。
 
-1. **获取离线包**：在 [Releases](https://github.com/alexzhu778/codinghub/releases) 下载对应架构的包，例如 `codinghub-v4.7.0-linux-x86_64.tar.gz`。
+1. **获取离线包**：在 [Releases](https://github.com/alexzhu778/codinghub/releases) 下载对应架构的包，例如 `codinghub-v4.8.0-linux-x86_64.tar.gz`。
 2. **解压并安装**（一条命令，无需 sudo）：
 
    ```bash
-   tar -xzf codinghub-v4.7.0-linux-x86_64.tar.gz
-   cd codinghub-v4.7.0-linux-x86_64
+   tar -xzf codinghub-v4.8.0-linux-x86_64.tar.gz
+   cd codinghub-v4.8.0-linux-x86_64
    ./install.sh --no-apt --start
    ```
 
    从源码构建？在仓库内改跑 `./install.sh --build-panel --start` 即可。
-3. **打开** `http://<你的主机>:7320`，用默认管理员账号登录：**`admin` / `111111`**。
+3. **打开** `http://<你的主机>:7320`，用默认管理员账号登录：**`admin` / `111111`**。全新安装的首台浏览器登录后必须先在弹窗中强制修改密码（禁止保留 `111111`），改密完成才自动免配对码加入永久白名单。
 
-**首台设备，免 SSH。** 全新安装的实例会直接把第一台完成登录的浏览器设备加入白名单——无需配对仪式。请立即在顶栏「🔐 安全与配对」修改默认密码。此后的每台新设备都需两步配对：由已授权设备生成 10 分钟一次性配对码，或经 SSH 执行 `codinghub-auth token`。一旦全撤销（或设备丢失），免 Token 引导通道永久锁闭——恢复须走 SSH 或重装。
+**首台设备，免 SSH。** 全新安装的实例会引导第一台浏览器完成强制改密，随后自动将其加入白名单——无需配对仪式；若管理员已通过 SSH 预先改密，首台浏览器仍可直接登录。此后的每台新设备都需两步配对：由已授权设备生成 10 分钟一次性配对码，或经 SSH 执行 `codinghub-auth token`。一旦全撤销（或设备丢失），免 Token 引导通道永久锁闭——恢复须走 SSH 或重装。
 
 <details>
 <summary><b>常用 CLI 命令</b></summary>
@@ -215,7 +245,7 @@ codinghub-uninstall    # 干净卸载用户级部署
 <a name="credits"></a>
 ## 🤖 由 CodingHub 自己构建（AI 原生工程自举）
 
-CodingHub 是一场公开进行的 AI 原生工程实验：人类创始人定下构想、系统架构与每一次合规拍板——CodingHub 自身的 M 模式多 Agent 团队则全程自举了整个工程，逐阶段完成编码、测试与独立对抗验收。
+CodingHub 是一场公开进行的 AI 原生工程实验：人类创始人定下构想、系统架构与每一次合规拍板——CodingHub 自身的多 Agent 团队则全程自举了整个工程，逐阶段完成编码、测试与独立对抗验收。
 
 | 角色 | 是谁 |
 |---|---|
@@ -247,9 +277,10 @@ CodingHub 站在开源巨人的肩膀上——集成什么、受谁启发，一�
 
 CodingHub 只专注 **Linux 原生版 + 规划中的 Docker 版**——路线图上没有 macOS / Windows 构建。
 
-- ✅ **v4.7.0（当前）**——五平台零拷贝账号目录、会话新生、全三面板中英实时语言联动、双语可视化主页、手机紧凑顶栏。
+- ✅ **v4.8.0（当前）**——防撞车邮局与 6 家官方硬通道、`subcli` 隔离 Git 工作树与多 CLI 异步工人池、S/M 大一统单骨架动态席位编排（1 leader + 0–3 supervisor + 0–1 verifier）、首机首次登录强制改密、在职席位账户环境持久化与整机重启无感自愈、10 份声明式 TOML 引擎配置与平台净度门禁。
+- ✅ **v4.7.0**——统一防撞车邮局与 6 家官方硬通道（原路线图 Mail Switcher 已落地）、`/new` 跨引擎会话新生、`subcli` 隔离 Git 工作树、10 份声明式 TOML 引擎配置、五平台零拷贝账号目录、全三面板中英实时语言联动、双语可视化主页与手机紧凑顶栏。
+- 🚧 **无头 Linux 与代理出网实机验证**——针对纯 SSH 无头 Linux（无桌面钥匙串）与 HTTP/SOCKS 代理出网环境的虚拟机实机验证，验证后回填平台矩阵结果。
 - 🚧 **Docker 版**——双卷极简容器架构：CodingHub 本体进镜像 `/opt/codinghub`，`$HOME` 命名卷承载你自装的 CLI 与状态，`/workspace` 映射业务项目，`tmpfs /tmp`。
-- 🔭 **邮件交换机（Mail Switcher）**——下一代统一异步收件箱，承接 Agent 之间与人对 Agent 的异步通信。
 
 本项目基于 MIT License 开源——详见 [LICENSE](LICENSE)。
 

@@ -104,7 +104,7 @@ function normalizeUrlForMatch(url?: string | null): string {
 function protocolGroupOf(agent: AgentKind): VendorProtocolGroup {
   if (agent === 'claude') return 'claude';
   if (agent === 'codex') return 'codex';
-  if (agent === 'pi' || agent === 'omp') return 'pi';
+  if (agent === 'pi') return 'pi';
   return 'generic';
 }
 
@@ -150,8 +150,7 @@ function seedModelConfigsForBinding(
   // 052/I-072：Pi 原生内置绑定重种时逐条补回 builtinInherit——否则 handleSelectAgent /
   // applyPreset / handleSelectCandidateEndpoint 三条路径都会把继承标记擦成普通本地模型，
   // 后端据此把继承模型当本地覆写推入 models.json，击穿原生内置零写不变式。
-  const nativeBuiltin =
-    (agent === 'pi' || agent === 'omp') && binding.piNativeBuiltin === true;
+  const nativeBuiltin = agent === 'pi' && binding.piNativeBuiltin === true;
   return ids.map((id) => {
     const cfg = buildModelConfig(id, { agent, baseUrl: binding.baseUrl });
     if (nativeBuiltin) cfg.builtinInherit = true;
@@ -200,13 +199,6 @@ function subagentFieldFor(agent: AgentKind): SubagentFieldSpec | null {
         clearKey: 'subagentModelClear',
         persistedHint:
           '落盘 ~/.pi/agent/settings.json → subagents.defaultModel（自动仅写纯模型名，不绑定 providerId）',
-      };
-    case 'omp':
-      return {
-        optionKey: 'subagentModel',
-        clearKey: 'subagentModelClear',
-        persistedHint:
-          '落盘 ~/.omp/agent/settings.json → subagents.defaultModel（自动仅写纯模型名，不绑定 providerId）',
       };
     case 'opencode':
       return {
@@ -694,19 +686,22 @@ export function ProfileFormModal({
 
   if (!open) return null;
 
+  /** 088（S2-B/D4）：OMP 已退出配置体系——意外传入历史 omp 卡时禁止新建/保存。 */
+  const isRetiredOmpAgent = agent === 'omp';
+
   const isOAuth = editingProfile?.authKind === 'oauth';
   const isLiveSnapshot =
     editingProfile?.authKind === 'live_snapshot' || isOAuth;
 
-  // 048：Pi 原生极简模式——非快照 + pi/omp + piNativeBuiltin === 'true' 且
-  // provider id 属 Pi 原生内置集合（与后端 NATIVE_BUILTIN_PROVIDERS 同源；
-  // 049/D-016：OMP 与 Pi 共用同一套原生 id 集合，预设绑定同走 pi 协议组，零额外分支）。
+  // 048：Pi 原生极简模式——非快照 + pi + piNativeBuiltin === 'true' 且
+  // provider id 属 Pi 原生内置集合（与后端 NATIVE_BUILTIN_PROVIDERS 同源）。
+  // 088（S2-B/D4）：OMP 退出配置体系，不再走本分支。
   // 命中时主视区只留供应商卡（含变体切换）+ Profile 名称 + API Key + 绿色提示条；
   // 其余表单段全部默认折叠进「高级设置与自定义覆写」。切到非原生预设/其他 Agent
   // 即自动回完整表单（零回归）。
   const isPiNativeSimpleMode =
     !isLiveSnapshot &&
-    (agent === 'pi' || agent === 'omp') &&
+    agent === 'pi' &&
     providerOptions.piNativeBuiltin === 'true' &&
     PI_NATIVE_BUILTIN_IDS.has((providerOptions.piProviderId ?? '').trim());
 
@@ -1076,6 +1071,11 @@ export function ProfileFormModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    // 088（S2-B/D4）：OMP 退出配置体系，任何历史 omp 卡都不允许新建/保存配置
+    if (isRetiredOmpAgent) {
+      toast.warning(t('OMP 已退出配置体系，仅保留历史档案展示与已有实例启动，不支持新建或保存配置。'));
+      return;
+    }
     if (!name.trim()) {
       toast.warning(t('请填写 Profile 名称'));
       return;
@@ -1152,7 +1152,7 @@ export function ProfileFormModal({
 
   const endpointCandidates = resolvedActivePreset?.endpointCandidates ?? [];
   const endpointLabels = resolvedActivePreset?.endpointLabels ?? {};
-  const isPiFamily = agent === 'pi' || agent === 'omp';
+  const isPiFamily = agent === 'pi';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
@@ -1215,7 +1215,9 @@ export function ProfileFormModal({
             </div>
             <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
               {AGENT_ORDER.filter(
-                (kind) => isEdit || AGENTS[kind].supportsApiPreset,
+                (kind) =>
+                  kind !== 'omp' &&
+                  (isEdit || AGENTS[kind].supportsApiPreset),
               ).map((kind) => {
                 const meta = AGENTS[kind];
                 const selected = agent === kind;
@@ -1241,8 +1243,18 @@ export function ProfileFormModal({
             </div>
           </div>
 
+          {/* 088（S2-B/D4）：OMP 已退出配置体系——历史 omp 卡只读展示，禁止新建/保存 */}
+          {isRetiredOmpAgent ? (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+              <span>
+                {t('OMP 已退出配置体系，仅保留历史档案展示与已有实例启动，不支持新建或保存配置。')}
+              </span>
+            </div>
+          ) : null}
+
           {/* 历史兼容提示：zcode / devin 不再支持新建 API 预设，旧 API profile 仍可编辑保存 */}
-          {isEdit && !isLiveSnapshot && !AGENTS[agent].supportsApiPreset ? (
+          {!isRetiredOmpAgent && isEdit && !isLiveSnapshot && !AGENTS[agent].supportsApiPreset ? (
             <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
               <span>
@@ -2352,7 +2364,7 @@ export function ProfileFormModal({
             </button>
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || isRetiredOmpAgent}
               className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-indigo-500 disabled:opacity-60"
             >
               {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}

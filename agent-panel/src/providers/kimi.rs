@@ -408,6 +408,56 @@ impl KimiProvider {
 
         Ok(doc.to_string())
     }
+
+    /// D-021：仅在 `kimi_dir` 内写 `config.toml`（及 `payload.files` 携带的
+    /// credentials/device_id/region 快照），宿主默认通道（`apply_to_default`，
+    /// 经 `resolve_live_dir` 委托）与单一共享 API 副本目录通道（S2 接线
+    /// `accounts/kimi/api-shared`）共用本核心逻辑，绝不触碰宿主目录。
+    pub(crate) fn apply_to_dir(
+        &self,
+        kimi_dir: &Path,
+        payload: &SecretPayload,
+    ) -> Result<Vec<PathBuf>> {
+        let mut touched = Vec::new();
+        fs::create_dir_all(kimi_dir)
+            .with_context(|| format!("failed to create {}", kimi_dir.display()))?;
+
+        for (file_key, file_name) in [
+            (KIMI_CODE_CREDENTIALS_KEY, KIMI_CODE_CREDENTIALS_KEY),
+            (CREDENTIALS_FILE_KEY, CREDENTIALS_FILE_KEY),
+            (KIMI_DEVICE_ID_KEY, KIMI_DEVICE_ID_KEY),
+            (KIMI_REGION_KEY, KIMI_REGION_KEY),
+        ] {
+            if let Some(raw) = payload.files.get(file_key) {
+                let path = kimi_dir.join(file_name);
+                if file_key == KIMI_CODE_CREDENTIALS_KEY {
+                    ensure_private_dir(path.parent().context("credentials file has no parent")?)?;
+                }
+                write_snapshot_file(&path, raw, true)?;
+                touched.push(path);
+            }
+        }
+
+        let config_path = kimi_dir.join("config.toml");
+        if payload.files.contains_key(CONFIG_FILE_KEY)
+            || payload
+                .api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || payload.model.is_some()
+        {
+            let existing = if config_path.exists() {
+                Some(fs::read_to_string(&config_path)?)
+            } else {
+                None
+            };
+            let merged = Self::merge_config_toml(existing.as_deref(), payload)?;
+            atomic_write_file(&config_path, merged.as_bytes(), true)?;
+            touched.push(config_path);
+        }
+
+        Ok(touched)
+    }
 }
 
 /// I-049: read-only echo of the runtime settings already present in a Kimi
@@ -816,46 +866,7 @@ impl AgentProvider for KimiProvider {
     }
 
     fn apply_to_default(&self, user_home: &Path, payload: &SecretPayload) -> Result<Vec<PathBuf>> {
-        let mut touched = Vec::new();
-        let dir = Self::resolve_live_dir(user_home);
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-
-        for (file_key, file_name) in [
-            (KIMI_CODE_CREDENTIALS_KEY, KIMI_CODE_CREDENTIALS_KEY),
-            (CREDENTIALS_FILE_KEY, CREDENTIALS_FILE_KEY),
-            (KIMI_DEVICE_ID_KEY, KIMI_DEVICE_ID_KEY),
-            (KIMI_REGION_KEY, KIMI_REGION_KEY),
-        ] {
-            if let Some(raw) = payload.files.get(file_key) {
-                let path = dir.join(file_name);
-                if file_key == KIMI_CODE_CREDENTIALS_KEY {
-                    ensure_private_dir(path.parent().context("credentials file has no parent")?)?;
-                }
-                write_snapshot_file(&path, raw, true)?;
-                touched.push(path);
-            }
-        }
-
-        let config_path = dir.join("config.toml");
-        if payload.files.contains_key(CONFIG_FILE_KEY)
-            || payload
-                .api_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || payload.model.is_some()
-        {
-            let existing = if config_path.exists() {
-                Some(fs::read_to_string(&config_path)?)
-            } else {
-                None
-            };
-            let merged = Self::merge_config_toml(existing.as_deref(), payload)?;
-            atomic_write_file(&config_path, merged.as_bytes(), true)?;
-            touched.push(config_path);
-        }
-
-        Ok(touched)
+        self.apply_to_dir(&Self::resolve_live_dir(user_home), payload)
     }
 
     fn prepare_isolated_dir(
@@ -1149,6 +1160,12 @@ impl AgentProvider for KimiProvider {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn file_stamp(path: &Path) -> (Vec<u8>, Option<std::time::SystemTime>) {
+        let bytes = fs::read(path).unwrap_or_default();
+        let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        (bytes, mtime)
+    }
 
     #[test]
     fn kimi_apply_merges_toml_and_supports_kimi_code_fallback() {
@@ -1505,6 +1522,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let touched = KimiProvider
             .apply_runtime_settings_only(&home, &settings, &ctx)
@@ -1597,6 +1615,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         provider
             .apply_runtime_settings_to_isolated_dir(&inst_dir, &settings, &ctx)
@@ -2261,5 +2280,44 @@ mod tests {
             Some("kimi-code/kimi-for-coding")
         );
         assert_eq!(echoed.subagent_thinking_level.as_deref(), Some("max"));
+    }
+
+    /// D-021：`apply_to_dir` 只在目标目录内写 `config.toml`（及
+    /// `payload.files` 快照），绝不触碰宿主 `~/.kimi-code/`；共享 API 副本
+    /// 目录（S2 接线）与宿主默认通道（`resolve_live_dir` 委托）共用本核心。
+    #[test]
+    fn kimi_apply_to_dir_targets_dir_and_never_touches_host() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_kimi = home.join(".kimi-code");
+        fs::create_dir_all(host_kimi.join("credentials")).unwrap();
+        fs::write(
+            host_kimi.join("credentials/kimi-code.json"),
+            r#"{"access_token":"oauth-stub"}"#,
+        )
+        .unwrap();
+        fs::write(host_kimi.join("config.toml"), "yolo = true\n").unwrap();
+        let creds_before = file_stamp(&host_kimi.join("credentials/kimi-code.json"));
+        let config_before = file_stamp(&host_kimi.join("config.toml"));
+
+        let api_shared = tmp.path().join("data/accounts/kimi/api-shared");
+        let payload = SecretPayload {
+            api_key: Some("test-key-073".into()),
+            base_url: Some("https://relay.example.com/v1".into()),
+            model: Some("relay/glm".into()),
+            ..Default::default()
+        };
+        let touched = KimiProvider.apply_to_dir(&api_shared, &payload).unwrap();
+
+        assert!(touched.contains(&api_shared.join("config.toml")));
+        let toml_after = fs::read_to_string(api_shared.join("config.toml")).unwrap();
+        assert!(toml_after.contains("https://relay.example.com/v1"));
+        assert!(toml_after.contains("test-key-073"));
+        // 宿主 `~/.kimi-code/` 字节 + mtime 100% 零改动。
+        assert_eq!(
+            file_stamp(&host_kimi.join("credentials/kimi-code.json")),
+            creds_before
+        );
+        assert_eq!(file_stamp(&host_kimi.join("config.toml")), config_before);
     }
 }

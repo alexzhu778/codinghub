@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Clock,
   Copy,
   FolderOpen,
-  Gauge,
   History,
   Layers,
   Loader2,
@@ -26,10 +25,10 @@ import {
   supportsIsolatedProfileSwitch,
 } from '../constants/agents';
 import type {
-  AgyQuotaMonitorSession,
   AgentKind,
   DiscoveredSession,
   InstanceView,
+  SubcliPoolEntry,
 } from '../types/api';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { translateText, useT } from '../i18n';
@@ -48,7 +47,7 @@ interface InstancesPageProps {
   refreshSignal: number;
 }
 
-type InstancesSubTab = 'running' | 'agy_monitors' | 'sessions';
+type InstancesSubTab = 'running' | 'subclis' | 'sessions';
 
 // 049（T177/D-016）：ZCode 收口——会话列表与实例切换目标不再包含 zcode
 const SESSION_AGENTS: AgentKind[] = [
@@ -89,35 +88,25 @@ const lifecycleLockTitle = (
     : translateText('会话新生（rotating）进行中：{action}已锁定以防并发冲突，请等待新生完成或由 human 解除后再试', { action: label });
 };
 
-/** S3（035）：额度监控状态灯文案与配色（契约四态：运行中 / 未启动 / 未登录 / 不可用） */
-const AGY_QUOTA_STATUS_META: Record<
-  AgyQuotaMonitorSession['status'],
-  { label: string; dotClass: string; chipClass: string }
-> = {
-  running: {
-    label: translateText('运行中'),
-    dotClass: 'bg-emerald-500',
-    chipClass:
-      'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300',
-  },
-  stopped: {
-    label: translateText('未启动'),
-    dotClass: 'bg-slate-400',
-    chipClass:
-      'border-slate-400/40 bg-slate-400/10 text-slate-600 dark:border-slate-600/50 dark:bg-slate-700/30 dark:text-slate-300',
-  },
-  not_logged_in: {
-    label: translateText('未登录'),
-    dotClass: 'bg-amber-500',
-    chipClass:
-      'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-300',
-  },
-  unavailable: {
-    label: translateText('不可用'),
-    dotClass: 'bg-rose-500',
-    chipClass:
-      'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:border-rose-400/30 dark:bg-rose-500/15 dark:text-rose-300',
-  },
+/** D3（D-034 第 6 点）：subcli 池元数据缺失时的统一展示回退。 */
+const subcliRoleLabel = (role: string | null): string => {
+  if (role === 'write') return translateText('写入');
+  if (role === 'read') return translateText('只读');
+  return role || '—';
+};
+
+const subcliParentLabel = (entry: SubcliPoolEntry): string => {
+  const nativeId = entry.parentNativeId ? entry.parentNativeId.slice(0, 8) : '';
+  const parts = [entry.parentName, entry.parentTerm, nativeId].filter(Boolean);
+  return parts.length > 0 ? parts.join(' · ') : '—';
+};
+
+const subcliAttemptsLabel = (entry: SubcliPoolEntry): string => {
+  if (entry.attempts == null) return '—';
+  return translateText('尝试 {attempts} 次 · 打回 {reviewResumes} 次', {
+    attempts: entry.attempts,
+    reviewResumes: entry.reviewResumes ?? 0,
+  });
 };
 
 /** 会话新生状态灯：圆角小方块 + 白色循环双箭头 SVG（rotating 蓝底 / rotating_blocked 红底） */
@@ -173,14 +162,11 @@ export function InstancesPage({
   const [loading, setLoading] = useState(true);
   const [activeTerminal, setActiveTerminal] = useState<InstanceView | null>(null);
 
-  // S3（035）：Antigravity 额度监控会话（tmux 隐藏守护；独立分区，不受「仅显示面板托管」勾选影响）
-  const [agyQuotaMonitors, setAgyQuotaMonitors] = useState<AgyQuotaMonitorSession[]>(
-    [],
-  );
-  const [agyQuotaMonitorsLoading, setAgyQuotaMonitorsLoading] = useState(false);
-  const [agyQuotaMonitorBusyId, setAgyQuotaMonitorBusyId] = useState<string | null>(
-    null,
-  );
+  // D3（D-034 第 6 点）：subcli 子代理池只读视图（进入页面加载一次；可见时每 10 s 静默刷新）
+  const [subcliPool, setSubcliPool] = useState<SubcliPoolEntry[]>([]);
+  const [subcliPoolLoading, setSubcliPoolLoading] = useState(false);
+  const [subcliPoolError, setSubcliPoolError] = useState(false);
+  const subcliPoolLoadingRef = useRef(false);
 
   const [confirmAction, setConfirmAction] = useState<{
     type: 'kill' | 'delete';
@@ -258,16 +244,20 @@ export function InstancesPage({
     [sessionAgentFilter, toast],
   );
 
-  // S3（035）：Antigravity 额度监控会话加载（后端未落地时 404/undefined 容错为空数组，不弹错误提示）
-  const loadAgyQuotaMonitors = useCallback(async () => {
-    setAgyQuotaMonitorsLoading(true);
+  /** D3：子代理池只读加载（进程内重入守卫；失败只显示本地化错误态，不冒泡崩溃） */
+  const loadSubcliPool = useCallback(async () => {
+    if (subcliPoolLoadingRef.current) return;
+    subcliPoolLoadingRef.current = true;
+    setSubcliPoolLoading(true);
     try {
-      const list = await api.listAgyQuotaMonitors();
-      setAgyQuotaMonitors(Array.isArray(list) ? list : []);
+      const list = await api.listSubcliPool();
+      setSubcliPool(Array.isArray(list) ? list : []);
+      setSubcliPoolError(false);
     } catch {
-      setAgyQuotaMonitors([]);
+      setSubcliPoolError(true);
     } finally {
-      setAgyQuotaMonitorsLoading(false);
+      subcliPoolLoadingRef.current = false;
+      setSubcliPoolLoading(false);
     }
   }, []);
 
@@ -275,16 +265,43 @@ export function InstancesPage({
     loadInstances();
   }, [loadInstances, refreshSignal]);
 
-  // S3（035）：初始化加载同步拉取额度监控会话（绝不引入周期轮询定时器，契约 AT5）
+  // D3：进入页面加载一次子代理池
   useEffect(() => {
-    void loadAgyQuotaMonitors();
-  }, [loadAgyQuotaMonitors]);
+    void loadSubcliPool();
+  }, [loadSubcliPool]);
+
+  // D3：页面可见时每 10 s 静默刷新（隐藏时暂停；恢复可见立即补一次）。
+  // 使用可暂停的 setTimeout 链而非 setInterval，沿用仓库前端零轮询调用约束。
+  useEffect(() => {
+    const AUTO_REFRESH_MS = 10000;
+    let timer: number | null = null;
+    let stopped = false;
+    const schedule = () => {
+      if (stopped) return;
+      timer = window.setTimeout(() => {
+        if (document.visibilityState === 'visible') void loadSubcliPool();
+        schedule();
+      }, AUTO_REFRESH_MS);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void loadSubcliPool();
+    };
+    schedule();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      stopped = true;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [loadSubcliPool]);
 
   const handleSelectSubTab = (next: InstancesSubTab) => {
     setSubTab(next);
-    // 036/S2：切到额度监控独立页签时自动拉取监控会话列表
-    if (next === 'agy_monitors') {
-      void loadAgyQuotaMonitors();
+    // D3：切到子代理池页签时拉取最新 pane 视图（进行中由加载函数自行去重）
+    if (next === 'subclis') {
+      void loadSubcliPool();
     }
     if (next === 'sessions' && !sessionsLoaded && !sessionsLoading) {
       void loadSessions(sessionAgentFilter);
@@ -328,6 +345,21 @@ export function InstancesPage({
         s.cwd.toLowerCase().includes(q),
     );
   }, [sessions, onlyActiveProjectSessions, onlyRunningSessions, sessionSearch]);
+
+  // D3：按 tmux window（`项目/父级`）分组，保持后端返回顺序。
+  const subcliPoolGroups = useMemo(() => {
+    const groups = new Map<string, SubcliPoolEntry[]>();
+    for (const entry of subcliPool) {
+      const key = entry.window || '—';
+      const list = groups.get(key);
+      if (list) {
+        list.push(entry);
+      } else {
+        groups.set(key, [entry]);
+      }
+    }
+    return Array.from(groups.entries());
+  }, [subcliPool]);
 
   const isInstanceStillRunning = (inst: InstanceView): boolean => {
     const stateLower = (inst.state || '').toLowerCase();
@@ -544,44 +576,10 @@ export function InstancesPage({
     }
   };
 
-  /** S3（035）：运行实例主视图手动刷新 —— 同步拉取运行实例与 Antigravity 额度监控会话 */
+  /** D3：运行实例主视图手动刷新 —— 仅拉取运行实例（子代理池有独立刷新与 10 s 可见轮询） */
   const handleRefreshRunningView = useCallback(() => {
     void loadInstances();
-    void loadAgyQuotaMonitors();
-  }, [loadInstances, loadAgyQuotaMonitors]);
-
-  /** S3（035）：单卡「刷新额度」—— 调既有 refreshProfileQuota 并 toast 反馈结果 */
-  const handleRefreshAgyQuota = async (m: AgyQuotaMonitorSession) => {
-    setAgyQuotaMonitorBusyId(m.profileId);
-    try {
-      const updated = await api.refreshProfileQuota(m.profileId);
-      if (updated.quota?.error && !updated.quota?.windows.length) {
-        toast.warning(t('额度查询提示 · {name}', { name: m.profileName }), updated.quota.error);
-      } else {
-        toast.success(t('已刷新额度 · {name}', { name: m.profileName }));
-      }
-    } catch (err) {
-      const msg = err instanceof ApiError ? err.message : t('刷新额度失败');
-      toast.error(t('刷新额度失败'), msg);
-    } finally {
-      setAgyQuotaMonitorBusyId(null);
-    }
-  };
-
-  /** S3（035）：单卡「重启监控」—— 按原账号重启 tmux 隐藏守护并刷新该区块 */
-  const handleRestartAgyQuotaMonitor = async (m: AgyQuotaMonitorSession) => {
-    setAgyQuotaMonitorBusyId(m.profileId);
-    try {
-      await api.restartAgyQuotaMonitor(m.profileId);
-      toast.success(t('已重启额度监控守护'), t('{name} · 将按原账号自动拉起', { name: m.profileName }));
-      await loadAgyQuotaMonitors();
-    } catch (err) {
-      const msg = err instanceof ApiError ? err.message : t('重启额度监控失败');
-      toast.error(t('重启监控失败'), msg);
-    } finally {
-      setAgyQuotaMonitorBusyId(null);
-    }
-  };
+  }, [loadInstances]);
 
   const handleResumeOrSwitchSuccess = async (instance: InstanceView) => {
     const currentModal = resumeModalTarget;
@@ -717,13 +715,11 @@ export function InstancesPage({
             <button
               type="button"
               onClick={handleRefreshRunningView}
-              disabled={loading || agyQuotaMonitorsLoading}
+              disabled={loading}
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200/80 bg-white/80 px-3 py-2 text-sm font-medium text-slate-700 shadow-sm shadow-sky-900/[0.04] backdrop-blur-sm transition-colors hover:bg-white disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:shadow-none dark:hover:bg-slate-800"
             >
               <RefreshCw
-                className={`h-4 w-4 ${
-                  loading || agyQuotaMonitorsLoading ? 'animate-spin' : ''
-                }`}
+                className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}
               />
               {t('手动刷新')}
             </button>
@@ -737,20 +733,19 @@ export function InstancesPage({
               {t('启动新实例')}
             </button>
           </div>
-        ) : subTab === 'agy_monitors' ? (
+        ) : subTab === 'subclis' ? (
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={() => void loadAgyQuotaMonitors()}
-              disabled={agyQuotaMonitorsLoading}
+              onClick={() => void loadSubcliPool()}
+              disabled={subcliPoolLoading}
+              title={t('刷新子代理池')}
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200/80 bg-white/80 px-3 py-2 text-sm font-medium text-slate-700 shadow-sm shadow-sky-900/[0.04] backdrop-blur-sm transition-colors hover:bg-white disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:shadow-none dark:hover:bg-slate-800"
             >
               <RefreshCw
-                className={`h-4 w-4 ${
-                  agyQuotaMonitorsLoading ? 'animate-spin' : ''
-                }`}
+                className={`h-4 w-4 ${subcliPoolLoading ? 'animate-spin' : ''}`}
               />
-              {t('刷新监控会话')}
+              {t('手动刷新')}
             </button>
           </div>
         ) : (
@@ -805,23 +800,23 @@ export function InstancesPage({
 
         <button
           type="button"
-          onClick={() => handleSelectSubTab('agy_monitors')}
+          onClick={() => handleSelectSubTab('subclis')}
           className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors ${
-            subTab === 'agy_monitors'
+            subTab === 'subclis'
               ? 'bg-indigo-600 text-white shadow-sm'
               : 'text-slate-600 hover:bg-sky-50/80 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/80 dark:hover:text-slate-100'
           }`}
         >
-          <Gauge className="h-4 w-4" />
-          <span>{t('agy额度会话运行中实例')}</span>
+          <Layers className="h-4 w-4" />
+          <span>{t('子代理池（subclis）')}</span>
           <span
             className={`rounded-full px-1.5 py-0.5 font-mono text-[11px] leading-none ${
-              subTab === 'agy_monitors'
+              subTab === 'subclis'
                 ? 'bg-white/20 text-white'
                 : 'bg-sky-100/80 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
             }`}
           >
-            {agyQuotaMonitors.length}
+            {subcliPool.length}
           </span>
         </button>
 
@@ -848,192 +843,153 @@ export function InstancesPage({
         </button>
       </div>
 
-      {/* 036/S2：Antigravity 额度监控会话独立页签（agy_monitors；不受「仅显示面板托管」勾选影响） */}
-      {subTab === 'agy_monitors' ? (
+      {/* D3（D-034 第 6 点）：subcli 子代理池只读分区（按 window 分组，不受「仅显示面板托管」影响） */}
+      {subTab === 'subclis' ? (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <Gauge className="h-4 w-4 shrink-0 text-violet-500" />
+              <Layers className="h-4 w-4 shrink-0 text-sky-500" />
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {t('Antigravity 额度监控会话（')}
-                <span className="font-mono">tmux</span> {t('隐藏守护）')}
+                {t('子代理池（subclis）')}
               </h2>
-              <span className="rounded-full border border-violet-500/30 bg-violet-500/10 px-2.5 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-400/30 dark:bg-violet-500/15 dark:text-violet-300">
-                {t('Ovis 不可见 · 随服务自启 · 掉线自动按原账号拉起')}
+              <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300">
+                {t('tmux · 只读')}
               </span>
             </div>
             <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-              {t('{count} 个守护', { count: agyQuotaMonitors.length })}
+              {t('{count} 个子代理', { count: subcliPool.length })}
             </span>
           </div>
 
-          {agyQuotaMonitorsLoading && agyQuotaMonitors.length === 0 ? (
-            <div className="flex items-center justify-center rounded-2xl border border-violet-300/50 bg-white/70 py-8 text-xs text-slate-500 shadow-sm shadow-sky-900/[0.03] backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
+          {subcliPoolError ? (
+            <div
+              role="alert"
+              className="rounded-2xl border border-rose-300/60 bg-rose-50/70 px-4 py-3 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+            >
+              {t('读取子代理池失败，请稍后重试')}
+            </div>
+          ) : null}
+
+          {subcliPoolLoading && subcliPool.length === 0 ? (
+            <div className="flex items-center justify-center rounded-2xl border border-sky-300/50 bg-white/70 py-8 text-xs text-slate-500 shadow-sm shadow-sky-900/[0.03] backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
               <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
-              {t('正在读取 Antigravity 额度监控会话...')}
+              {t('刷新中...')}
             </div>
-          ) : agyQuotaMonitors.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-violet-300/60 bg-white/60 px-6 py-8 text-center backdrop-blur-md dark:border-violet-500/20 dark:bg-slate-900/40">
-              <Gauge className="h-7 w-7 text-violet-300 dark:text-violet-700" />
-              <h3 className="mt-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-                {t('暂无 Antigravity 额度监控会话')}
-              </h3>
-              <p className="mt-1 max-w-md text-[11px] text-slate-500 dark:text-slate-400">
-                {t('在「鉴权管理」创建 Antigravity 合规账号后，面板服务会自动为每个账号拉起 tmux 隐藏守护，随服务自启并在掉线后按原账号自动恢复。')}
-              </p>
-            </div>
+          ) : subcliPool.length === 0 ? (
+            subcliPoolError ? null : (
+              <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-sky-300/60 bg-white/60 px-6 py-8 text-center backdrop-blur-md dark:border-sky-500/20 dark:bg-slate-900/40">
+                <Layers className="h-7 w-7 text-sky-300 dark:text-sky-700" />
+                <h3 className="mt-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+                  {t('暂无在跑的子代理')}
+                </h3>
+                <p className="mt-1 max-w-md text-[11px] text-slate-500 dark:text-slate-400">
+                  {t('子代理池只读视图，按 window（项目/父级）分组；页面可见时每 10 秒自动刷新。')}
+                </p>
+              </div>
+            )
           ) : (
-            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-              {agyQuotaMonitors.map((m) => {
-                const statusMeta =
-                  AGY_QUOTA_STATUS_META[m.status] ?? AGY_QUOTA_STATUS_META.stopped;
-                const busy = agyQuotaMonitorBusyId === m.profileId;
-                return (
-                  <div
-                    key={m.profileId}
-                    className="flex flex-col justify-between rounded-2xl border border-violet-300/60 bg-white/85 p-4 shadow-sm shadow-sky-900/[0.04] backdrop-blur-md transition-colors hover:border-violet-400/70 dark:border-violet-500/25 dark:bg-slate-900/80 dark:hover:border-violet-500/40"
-                  >
-                    <div>
-                      {/* 对应账号：profileName + accountEmail + 徽标 + 状态灯 */}
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-violet-200/70 bg-violet-50/80 dark:border-slate-700 dark:bg-slate-800">
-                          <AgentBrandIcon agent="antigravity" size={14} />
-                        </span>
-                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {m.profileName}
-                        </span>
-                        {m.accountEmail ? (
-                          <span
-                            title={m.accountEmail}
-                            className="max-w-[200px] truncate font-mono text-[11px] text-slate-500 dark:text-slate-400"
-                          >
-                            {m.accountEmail}
-                          </span>
-                        ) : null}
-                        {m.isActiveDefault ? (
-                          <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300">
-                            {t('使用中')}
-                          </span>
-                        ) : m.isHostDefault ? (
-                          <span className="inline-flex items-center rounded-md border border-violet-500/35 bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:border-violet-400/30 dark:bg-violet-500/15 dark:text-violet-300">
-                            {t('宿主主号')}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300">
-                            {t('独立目录')}
-                          </span>
-                        )}
-                        <span
-                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${statusMeta.chipClass}`}
-                        >
-                          <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`}
-                          />
-                          {statusMeta.label}
-                        </span>
-                      </div>
-
-                      {/* 明细：账号卡 ID + 064/D-018 四级坐标（socket -L → session:window → pane）+ PID */}
-                      <div className="mt-2.5 space-y-1.5 rounded-xl border border-violet-200/60 bg-violet-50/40 p-3 text-[11px] dark:border-violet-500/20 dark:bg-slate-950/60">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="shrink-0 text-slate-500 dark:text-slate-400">
-                            {t('账号卡 ID')}
-                          </span>
-                          <span
-                            title={m.profileId}
-                            className="truncate font-mono text-slate-700 dark:text-slate-200"
-                          >
-                            {m.profileId}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="shrink-0 text-slate-500 dark:text-slate-400">
-                            socket (-L)
-                          </span>
-                          <span
-                            title={m.tmuxSocket}
-                            className="truncate font-mono text-slate-700 dark:text-slate-200"
-                          >
-                            {m.tmuxSocket}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="shrink-0 text-slate-500 dark:text-slate-400">
-                            session / window
-                          </span>
-                          <span
-                            title={`${m.tmuxSession}${m.tmuxWindow ? `:${m.tmuxWindow}` : ''}`}
-                            className="truncate font-mono text-slate-700 dark:text-slate-200"
-                          >
-                            {m.tmuxSession}
-                            {m.tmuxWindow ? `:${m.tmuxWindow}` : ''}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="shrink-0 text-slate-500 dark:text-slate-400">
-                            pane ID
-                          </span>
-                          <span
-                            title={m.tmuxPane ?? undefined}
-                            className="truncate font-mono text-slate-700 dark:text-slate-200"
-                          >
-                            {m.tmuxPane ?? '—'}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="shrink-0 text-slate-500 dark:text-slate-400">
-                            PID
-                          </span>
-                          <span className="truncate font-mono text-slate-700 dark:text-slate-200">
-                            {typeof m.pid === 'number' ? m.pid : '—'}
-                          </span>
-                        </div>
-                      </div>
-
-                      {m.lastError ? (
-                        <div
-                          title={m.lastError}
-                          className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-300"
-                        >
-                          {m.lastError}
-                        </div>
-                      ) : null}
-                    </div>
-
-                    {/* 快捷按钮 */}
-                    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-violet-200/50 pt-3 dark:border-violet-500/20">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleRefreshAgyQuota(m)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-50 dark:border-sky-400/30 dark:text-sky-300"
-                        title={t('查询该账号当前配额快照')}
-                      >
-                        {busy ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Gauge className="h-3.5 w-3.5" />
-                        )}
-                        {t('刷新额度')}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleRestartAgyQuotaMonitor(m)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-55 dark:border-emerald-400/30 dark:text-emerald-300"
-                        title={t('按原账号重启 tmux 隐藏守护并刷新该区块')}
-                      >
-                        {busy ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <RotateCw className="h-3.5 w-3.5" />
-                        )}
-                        {t('重启监控')}
-                      </button>
-                    </div>
+            <div className="space-y-4">
+              {subcliPoolGroups.map(([windowName, entries]) => (
+                <section
+                  key={windowName}
+                  className="overflow-hidden rounded-2xl border border-sky-200/70 bg-white/85 shadow-sm shadow-sky-900/[0.04] backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/80"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200/60 bg-sky-50/60 px-4 py-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                    <span className="font-mono text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      {windowName}
+                    </span>
+                    <span className="rounded-full border border-sky-200/70 bg-white/70 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                      {t('{count} 个 pane', { count: entries.length })}
+                    </span>
                   </div>
-                );
-              })}
+                  <div className="divide-y divide-sky-200/50 dark:divide-slate-800">
+                    {entries.map((entry) => (
+                      <article
+                        key={entry.paneId || `${entry.window}:${entry.job}`}
+                        className="px-4 py-3"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            {t('任务号')}
+                          </span>
+                          <span className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {entry.job || '—'}
+                          </span>
+                          {entry.paneDead ? (
+                            <span className="rounded-md border border-slate-400/40 bg-slate-400/10 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                              {t('pane 已退出')}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="mt-1 text-sm font-medium text-slate-900 dark:text-slate-100">
+                          {entry.title || t('（无标题）')}
+                        </div>
+                        <div className="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 text-[11px] sm:grid-cols-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-slate-500 dark:text-slate-400">
+                              {t('读写类')}
+                            </span>
+                            <span className="truncate font-mono text-slate-700 dark:text-slate-200">
+                              {subcliRoleLabel(entry.role)}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-slate-500 dark:text-slate-400">
+                              {t('CLI / 模型 / 思考')}
+                            </span>
+                            <span
+                              title={[entry.cli, entry.model, entry.effort].filter(Boolean).join(' / ')}
+                              className="truncate font-mono text-slate-700 dark:text-slate-200"
+                            >
+                              {[entry.cli, entry.model, entry.effort].filter(Boolean).join(' / ') || '—'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-slate-500 dark:text-slate-400">
+                              {t('状态')}
+                            </span>
+                            <span className="truncate font-mono text-slate-700 dark:text-slate-200">
+                              {entry.status || '—'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-slate-500 dark:text-slate-400">
+                              {t('尝试次数')}
+                            </span>
+                            <span className="truncate font-mono text-slate-700 dark:text-slate-200">
+                              {subcliAttemptsLabel(entry)}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-slate-500 dark:text-slate-400">
+                              {t('开始时间')}
+                            </span>
+                            <span className="truncate font-mono text-slate-700 dark:text-slate-200">
+                              {formatDateTime(entry.startedAt)}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-slate-500 dark:text-slate-400">
+                              {t('pane id')}
+                            </span>
+                            <span className="truncate font-mono text-slate-700 dark:text-slate-200">
+                              {entry.paneId || '—'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 sm:col-span-2">
+                            <span className="shrink-0 text-slate-500 dark:text-slate-400">
+                              {t('父级')}
+                            </span>
+                            <span className="truncate font-mono text-slate-700 dark:text-slate-200">
+                              {subcliParentLabel(entry)}
+                            </span>
+                          </div>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                </section>
+              ))}
             </div>
           )}
         </div>
@@ -1478,10 +1434,18 @@ export function InstancesPage({
                 const running = Boolean(runningTarget);
                 const key = sessionKey(s);
                 const checked = !running && selectedSessionKeys.has(key);
+                const rawProfileName = s.profileName?.trim() || '';
+                const hasProfileName = Boolean(rawProfileName);
+                const profileLabel =
+                  rawProfileName === '宿主默认'
+                    ? t('宿主默认')
+                    : rawProfileName || '—';
 
                 return (
                   <div
                     key={key}
+                    data-testid="session-card"
+                    data-session-id={s.sessionId}
                     className={`flex flex-col justify-between gap-4 rounded-2xl border p-4 shadow-sm shadow-sky-900/[0.04] backdrop-blur-md transition-colors sm:flex-row sm:items-center ${
                       checked
                         ? 'border-rose-400/70 bg-rose-50/45 dark:border-rose-500/50 dark:bg-rose-950/20'
@@ -1514,16 +1478,30 @@ export function InstancesPage({
                             <AgentBrandIcon agent={s.agent} size={14} />
                           </span>
                           <AgentBadge agent={s.agent} />
+                          <span
+                            data-testid="session-profile-badge"
+                            title={profileLabel}
+                            className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                              hasProfileName
+                                ? 'border-indigo-500/25 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                                : 'border-slate-300/70 bg-slate-100/80 text-slate-500 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-400'
+                            }`}
+                          >
+                            {profileLabel}
+                          </span>
                           <LifecycleStatusLight lifecycle={s.lifecycle} />
 
                           <button
                             type="button"
+                            data-testid="session-id-button"
+                            data-full-session-id={s.sessionId}
                             onClick={() => handleCopySessionId(s.sessionId)}
                             title={t('点击复制完整 Session ID: {id}', { id: s.sessionId })}
+                            aria-label={t('点击复制完整 Session ID: {id}', { id: s.sessionId })}
                             className="inline-flex items-center gap-1 rounded-md border border-sky-200/70 bg-sky-50/75 px-2 py-0.5 font-mono text-[11px] text-slate-600 transition-colors hover:border-sky-300 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:text-slate-100"
                           >
-                            <span className="max-w-[180px] truncate sm:max-w-[240px]">
-                              {s.sessionId}
+                            <span data-testid="session-id-short">
+                              {s.sessionId.slice(0, 8)}
                             </span>
                             <Copy className="h-3 w-3 shrink-0" />
                           </button>

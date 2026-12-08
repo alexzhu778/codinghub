@@ -60,7 +60,7 @@ export interface VendorGroupBinding {
   claudeAuthMode?: 'auth_token' | 'api_key';
   /** Claude 附加 providerOptions（如 claudeMaxContextTokens） */
   claudeExtraOptions?: Record<string, string>;
-  /** Codex wire_api（缺省 responses；OpenCode Go 端点仅 chat） */
+  /** Codex wire_api（缺省 responses；Codex 0.173+ 已移除 wire_api = "chat"） */
   codexWireApi?: 'responses' | 'chat';
   /** Pi 原生内置 provider：落盘 piNativeBuiltin = "true" */
   piNativeBuiltin?: boolean;
@@ -802,11 +802,11 @@ export const VENDOR_PRESETS: VendorPreset[] = [
           baseUrl: 'https://opencode.ai/zen/go/v1',
           defaultModel: 'deepseek-v4.1-flash',
           providerId: 'opencode-go',
-          codexWireApi: 'chat',
+          codexWireApi: 'responses',
           defaultSubagentModel: 'glm-5.3-flash',
-          hint: 'OpenCode Go /zen/go/v1 · 仅 Chat Completions',
+          hint: 'OpenCode Go /zen/go/v1 · wire_api=responses · deepseek-v4.1-flash',
           compatNotice:
-            '该端点仅支持 Chat Completions，不支持 Codex 原生 Responses 直连；建议改用 Pi / Claude Code / OpenCode 接入 OpenCode Go。',
+            'Codex 0.173+ 已移除 wire_api = "chat"；OpenCode Go 支持 /zen/go/v1/responses（wire_api = "responses"）。',
         },
         pi: {
           baseUrl: 'https://opencode.ai/zen/go',

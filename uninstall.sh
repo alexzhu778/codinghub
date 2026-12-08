@@ -61,7 +61,7 @@ done
 echo "== CodingHub user-level uninstaller =="
 
 if [[ "$SKIP_SYSTEMD" != "1" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
-  for unit in codinghub.service multi-cli-initializer.service multi-cli-portal.service; do
+  for unit in codinghub.service codinghub-health.timer codinghub-health.service multi-cli-initializer.service multi-cli-portal.service; do
     if systemctl --user list-unit-files "$unit" --no-legend 2>/dev/null | grep -q "${unit%%.service}"; then
       systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
     fi
@@ -74,7 +74,7 @@ if [[ "$SKIP_SYSTEMD" != "1" ]] && command -v systemctl >/dev/null 2>&1 && syste
   fi
 fi
 
-rm -f "$SYSTEMD_USER_DIR/codinghub.service" "$SYSTEMD_USER_DIR/multi-cli-initializer.service" "$SYSTEMD_USER_DIR/multi-cli-portal.service"
+rm -f "$SYSTEMD_USER_DIR/codinghub.service" "$SYSTEMD_USER_DIR/codinghub-health.service" "$SYSTEMD_USER_DIR/codinghub-health.timer" "$SYSTEMD_USER_DIR/multi-cli-initializer.service" "$SYSTEMD_USER_DIR/multi-cli-portal.service"
 if [[ "$STOP_WATCHDOGS" -eq 1 ]]; then
   shopt -s nullglob
   for wf in "$SYSTEMD_USER_DIR"/codinghub-watchdog-*.timer "$SYSTEMD_USER_DIR"/codinghub-watchdog-*.service "$SYSTEMD_USER_DIR"/multi-cli-watchdog-*.timer "$SYSTEMD_USER_DIR"/multi-cli-watchdog-*.service; do
@@ -103,7 +103,7 @@ echo "  [OK] Removed wrappers & service unit files"
 
 if [[ -n "$SHARE_DIR" && "$SHARE_DIR" != "/" && -d "$SHARE_DIR" ]]; then
   rm -rf "$SHARE_DIR"
-  echo "  [OK] Removed deployed payload: $SHARE_DIR"
+  echo "  [OK] Removed deployed payload (initializer / scripts / .agents / config): $SHARE_DIR"
 else
   echo "  [OK] No deployed payload found at $SHARE_DIR"
 fi

@@ -477,6 +477,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("deepseek".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let touched = OmpProvider
             .apply_runtime_settings_only(&home, &settings, &ctx)
@@ -508,6 +509,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         OmpProvider
             .apply_runtime_settings_to_isolated_dir(

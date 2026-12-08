@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Archive,
@@ -21,6 +21,8 @@ import type {
   AgentKind,
   CliStatus,
   GlobalRuntimeSettingsResponse,
+  OmpProviderEntry,
+  OmpProvidersResponse,
   OverviewResponse,
   ProfileSummary,
 } from '../types/api';
@@ -39,6 +41,10 @@ interface OverviewPageProps {
   onNavigateProfiles: (agent: AgentKind) => void;
   onLaunchInstance: (agent: AgentKind, profileId?: string) => void;
   onHealthSync: (herdrConnected: boolean, version: string) => void;
+  /** 074/S2：路 B 总览到货后把 overview.clis 回传 App 复用（同步侧栏安装徽章，免重复请求） */
+  onOverviewSync?: (clis: CliStatus[]) => void;
+  /** 074/S2：侧栏「↻ 检测」修订号（递增 = 重扫完成）→ 静默轻拉 profiles，新内置宿主卡即刻呈现 */
+  cliScanRevision?: number;
 }
 
 /**
@@ -46,20 +52,52 @@ interface OverviewPageProps {
  * 后端 quota 已按 base_url 路由查询智谱/DeepSeek/Moonshot 额度，
  * 因此 pi/opencode/kimi 等平台下的 API Key 档案同样解锁配额 UI。
  */
+export function isOpenCodeGoBaseUrl(baseUrl?: string | null): boolean {
+  const raw = baseUrl?.trim();
+  if (!raw) return false;
+  try {
+    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw)
+      ? raw
+      : `https://${raw}`;
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'opencode.ai' && !host.endsWith('.opencode.ai')) {
+      return false;
+    }
+    const path = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+    return (
+      path === '/zen/go' ||
+      path.startsWith('/zen/go/') ||
+      path === '/inference/go' ||
+      path.startsWith('/inference/go/')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function canQueryProfileQuota(profile: ProfileSummary): boolean {
+  // 088（S2-B/D4）：OMP 已退出配置体系——历史档案不再提供刷新/查询配额入口
+  //（存量配额快照仍由 QuotaBars 只读展示）。
+  if (profile.agent === 'omp') return false;
   return Boolean(
-    AGENTS[profile.agent]?.supportsQuota || profile.authKind === 'api_key',
+    AGENTS[profile.agent]?.supportsQuota ||
+      profile.authKind === 'api_key' ||
+      (profile.agent === 'opencode' && isOpenCodeGoBaseUrl(profile.baseUrl)),
   );
 }
 
 /** S5 ⚙️ 入口平台白名单：与后端 profiles.rs runtime_capabilities 匹配臂一致
- *（claude/codex/pi/omp/opencode/grok；S3（035）增补 antigravity 文件级运行配置；043 增补 kimi；其余平台后端拒绝运行配置调优）。 */
+ *（claude/codex/pi/opencode/grok；S3（035）增补 antigravity 文件级运行配置；043 增补 kimi；其余平台后端拒绝运行配置调优）。
+ * 088（S2-B/D4）：OMP 退出配置体系，白名单同步移除 omp。 */
 const RUNTIME_SETTINGS_AGENTS: ReadonlySet<AgentKind> = new Set([
   'antigravity',
   'claude',
   'codex',
   'pi',
-  'omp',
   'opencode',
   'grok',
   'kimi',
@@ -74,6 +112,8 @@ export function OverviewPage({
   onNavigateProfiles,
   onLaunchInstance,
   onHealthSync,
+  onOverviewSync,
+  cliScanRevision,
 }: OverviewPageProps) {
   const t = useT();
   const toast = useToast();
@@ -88,38 +128,40 @@ export function OverviewPage({
     cachedProfiles === null || cachedOverview === null,
   );
   const [refreshingAllQuotas, setRefreshingAllQuotas] = useState(false);
+  const refreshingAllQuotasRef = useRef(false);
+  const [quotaBusyProfileIds, setQuotaBusyProfileIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const quotaBusyProfileIdsRef = useRef<Set<string>>(new Set());
   const [busyProfileId, setBusyProfileId] = useState<string | null>(null);
   const [quotaFilter, setQuotaFilter] = useState<AgentKind | 'all'>('all');
   const [oauthModalAgent, setOAuthModalAgent] = useState<AgentKind | null>(null);
   const [runtimeSettingsProfileId, setRuntimeSettingsProfileId] = useState<
     string | null
   >(null);
-  /** 049：当前打开全局运行配置弹窗的 agent（null = 关闭）；Pi/OMP 分组标题右侧唯一全局入口 */
-  const [globalRuntimeAgent, setGlobalRuntimeAgent] = useState<'pi' | 'omp' | null>(
-    null,
-  );
-  /** I-074（052）：Pi/OMP 全局运行配置摘要（常驻卡展示；静默加载，失败置 null 绝不弹 toast） */
-  const [piFamilyRuntimeData, setPiFamilyRuntimeData] = useState<{
-    pi: GlobalRuntimeSettingsResponse | null;
-    omp: GlobalRuntimeSettingsResponse | null;
-  }>({ pi: null, omp: null });
-  const [piFamilyRuntimeLoading, setPiFamilyRuntimeLoading] = useState<{
-    pi: boolean;
-    omp: boolean;
-  }>({ pi: false, omp: false });
+  /** 049：当前打开全局运行配置弹窗的 agent（null = 关闭）；088/D4：OMP 退出后仅剩 Pi 全局入口 */
+  const [globalRuntimeAgent, setGlobalRuntimeAgent] = useState<'pi' | null>(null);
+  /** I-074（052）：Pi 全局运行配置摘要（常驻卡展示；静默加载，失败置 null 绝不弹 toast） */
+  const [piGlobalRuntimeData, setPiGlobalRuntimeData] =
+    useState<GlobalRuntimeSettingsResponse | null>(null);
+  const [piGlobalRuntimeLoading, setPiGlobalRuntimeLoading] = useState(false);
+  /** 090/S2：OMP 已录 API 只读汇总（S1 接口；零密钥、零宿主绝对路径、零写入） */
+  const [ompProvidersData, setOmpProvidersData] =
+    useState<OmpProvidersResponse | null>(null);
+  const [ompProvidersLoading, setOmpProvidersLoading] = useState(false);
+  const [ompProvidersError, setOmpProvidersError] = useState<string | null>(null);
 
-  /** I-074（052）：静默刷新 Pi/OMP 两份全局运行配置摘要（并发独立，失败置 null 零 toast） */
-  const refreshPiFamilyRuntime = useCallback(async () => {
-    setPiFamilyRuntimeLoading({ pi: true, omp: true });
-    const [piResult, ompResult] = await Promise.allSettled([
-      api.getGlobalRuntimeSettings('pi'),
-      api.getGlobalRuntimeSettings('omp'),
-    ]);
-    setPiFamilyRuntimeData({
-      pi: piResult.status === 'fulfilled' ? piResult.value : null,
-      omp: ompResult.status === 'fulfilled' ? ompResult.value : null,
-    });
-    setPiFamilyRuntimeLoading({ pi: false, omp: false });
+  /** I-074（052）：静默刷新 Pi 全局运行配置摘要（失败置 null 零 toast）
+   * 088（S2-B/D4）：OMP 退出配置体系，不再拉取 omp 全局配置。 */
+  const refreshPiGlobalRuntime = useCallback(async () => {
+    setPiGlobalRuntimeLoading(true);
+    try {
+      setPiGlobalRuntimeData(await api.getGlobalRuntimeSettings('pi'));
+    } catch {
+      setPiGlobalRuntimeData(null);
+    } finally {
+      setPiGlobalRuntimeLoading(false);
+    }
   }, []);
 
   // S2（037）秒开解耦：两路独立并发，不 Promise.all 互等——
@@ -147,13 +189,14 @@ export function OverviewPage({
         toast.error(t('加载档案失败'), msg);
         setLoading(false); // 路 A 失败也收尾，防手动刷新后旋转图标卡死（loading 仅由路 A 触碰）
       });
-    // 路 B：系统总览（独立完成即上屏 + 更新缓存 + 同步 herdr 健康态）
+    // 路 B：系统总览（独立完成即上屏 + 更新缓存 + 同步 herdr 健康态；074/S2 复用同一份 clis 回传 App 侧栏徽章）
     api
       .getOverview({ refresh: forceRefresh })
       .then((data) => {
         cachedOverview = data;
         setOverview(data);
         onHealthSync(data.herdr.connected, data.version);
+        onOverviewSync?.(data.clis);
       })
       .catch((err) => {
         const msg =
@@ -161,13 +204,71 @@ export function OverviewPage({
         toast.error(t('加载总览失败'), msg);
       });
     // I-074（052）：总览加载（含手动刷新、OAuth/运行配置/全局弹窗保存后回调、
-    // 接入/移出等既有刷新时机）顺带静默刷新 Pi/OMP 全局运行配置摘要
-    void refreshPiFamilyRuntime();
-  }, [onHealthSync, refreshPiFamilyRuntime, toast]);
+    // 接入/移出等既有刷新时机）顺带静默刷新 Pi 全局运行配置摘要
+    //（088/D4：OMP 退出配置体系，不再刷新 omp 摘要）
+    void refreshPiGlobalRuntime();
+  }, [onHealthSync, onOverviewSync, refreshPiGlobalRuntime, toast]);
 
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
+
+  /** 090/S2：拉取 OMP 已录 API 只读汇总（S1 `GET /api/v1/agents/omp/providers`）。
+   * silent=true 时静默刷新（不弹成功 toast，失败仍提示），分组「刷新」按钮传 false 给出轻提示。 */
+  const loadOmpProviders = useCallback(
+    async (silent = false) => {
+      setOmpProvidersLoading(true);
+      try {
+        const data = await api.listOmpProviders();
+        setOmpProvidersData(data);
+        setOmpProvidersError(null);
+        if (!silent) {
+          toast.success(
+            t('OMP 已录 API 已刷新'),
+            t('当前 {count} 个已录 API', {
+              count: data.providers?.length ?? 0,
+            }),
+          );
+        }
+      } catch (err) {
+        const msg =
+          err instanceof ApiError ? err.message : t('加载 OMP 已录 API 失败');
+        setOmpProvidersError(msg);
+        // 不把后端错误原文渲染到页面（避免偶然回显宿主路径）；统一走翻译后的通用文案
+        if (!silent) {
+          toast.error(t('刷新失败'), t('加载 OMP 已录 API 失败'));
+        }
+      } finally {
+        setOmpProvidersLoading(false);
+      }
+    },
+    [toast, t],
+  );
+
+  // 090/S2：挂载及切到「全部 / OMP」筛选时自动静默加载一次
+  useEffect(() => {
+    if (quotaFilter !== 'all' && quotaFilter !== 'omp') return;
+    void loadOmpProviders(true);
+  }, [quotaFilter, loadOmpProviders]);
+
+  // 074/S2：侧栏「↻ 检测」完成（cliScanRevision 递增）→ 静默轻拉 profiles（不闪加载屏），
+  // 新自动建出的内置宿主默认卡即刻呈现；初始挂载不重复拉（loadOverview 已拉过）
+  const lastScanRevRef = useRef(cliScanRevision);
+  useEffect(() => {
+    if (cliScanRevision === lastScanRevRef.current) return;
+    lastScanRevRef.current = cliScanRevision;
+    api
+      .listProfiles()
+      .then((profileList) => {
+        // 049（T177/D-016）：ZCode 收口——与 loadOverview 路_A 同源过滤
+        const visibleProfiles = profileList.filter((p) => p.agent !== 'zcode');
+        cachedProfiles = visibleProfiles;
+        setProfiles(visibleProfiles);
+      })
+      .catch(() => {
+        // 静默失败：保留现有列表
+      });
+  }, [cliScanRevision]);
 
   const mergeUpdatedProfiles = (updatedList: ProfileSummary[]) => {
     const byId = new Map(updatedList.map((p) => [p.id, p]));
@@ -175,6 +276,7 @@ export function OverviewPage({
   };
 
   const handleRefreshAllQuotas = async () => {
+    if (refreshingAllQuotasRef.current) return;
     const targetProfiles = profiles.filter(
       (p) =>
         (quotaFilter === 'all' || p.agent === quotaFilter) &&
@@ -185,6 +287,7 @@ export function OverviewPage({
       return;
     }
 
+    refreshingAllQuotasRef.current = true;
     setRefreshingAllQuotas(true);
     try {
       const updated = await api.refreshAllQuotas(
@@ -199,12 +302,25 @@ export function OverviewPage({
       const msg = err instanceof ApiError ? err.message : t('批量刷新配额失败');
       toast.error(t('刷新配额失败'), msg);
     } finally {
+      refreshingAllQuotasRef.current = false;
       setRefreshingAllQuotas(false);
     }
   };
 
   const handleRefreshSingleQuota = async (profile: ProfileSummary) => {
-    setBusyProfileId(profile.id);
+    // D3：单卡请求按 profile.id 独立跟踪，后发的不同卡请求不会提前清掉前一张卡的加载态。
+    if (
+      quotaBusyProfileIdsRef.current.has(profile.id) ||
+      refreshingAllQuotasRef.current
+    ) {
+      return;
+    }
+    quotaBusyProfileIdsRef.current.add(profile.id);
+    setQuotaBusyProfileIds((prev) => {
+      const next = new Set(prev);
+      next.add(profile.id);
+      return next;
+    });
     try {
       const updated = await api.refreshProfileQuota(profile.id);
       setProfiles((prev) =>
@@ -212,6 +328,19 @@ export function OverviewPage({
       );
       if (updated.quota?.error && !updated.quota?.windows.length) {
         toast.warning(t('配额查询提示 · {name}', { name: profile.name }), updated.quota.error);
+      } else if (
+        // 076 S1 (I-107)：已登出短路清缓存回卡（quota null + error 检测态）不误报绿色成功；
+        // 注意此处用 updated.lastCheckStatus，不干扰 test-stage075 的 profile.lastCheckStatus 计数。
+        !updated.quota &&
+        updated.lastCheckStatus &&
+        updated.lastCheckStatus !== 'valid' &&
+        updated.lastCheckStatus !== 'ok' &&
+        updated.lastCheckStatus !== 'warning'
+      ) {
+        toast.warning(
+          t('配额查询提示 · {name}', { name: profile.name }),
+          updated.lastCheckMessage || undefined,
+        );
       } else {
         toast.success(t('已刷新配额 · {name}', { name: profile.name }));
       }
@@ -219,7 +348,12 @@ export function OverviewPage({
       const msg = err instanceof ApiError ? err.message : t('查询配额失败');
       toast.error(t('刷新配额失败'), msg);
     } finally {
-      setBusyProfileId(null);
+      quotaBusyProfileIdsRef.current.delete(profile.id);
+      setQuotaBusyProfileIds((prev) => {
+        const next = new Set(prev);
+        next.delete(profile.id);
+        return next;
+      });
     }
   };
 
@@ -293,8 +427,15 @@ export function OverviewPage({
   const countByAgent = (kind: AgentKind) =>
     profiles.filter((p) => p.agent === kind).length;
 
+  // 090/S2：OMP 已安装（CLI 探测）或存在已录 provider 时允许选中 OMP 筛选页签
+  const ompProviderCount = ompProvidersData?.providers?.length ?? 0;
+  const ompInstalled = findCli('omp')?.installed === true;
+
   const quotaAgentTabs = AGENT_ORDER.filter(
-    (kind) => countByAgent(kind) > 0 || quotaFilter === kind,
+    (kind) =>
+      countByAgent(kind) > 0 ||
+      quotaFilter === kind ||
+      (kind === 'omp' && (ompInstalled || ompProviderCount > 0)),
   );
 
   const hasQuotaCapableProfiles = profiles.some(
@@ -309,21 +450,66 @@ export function OverviewPage({
     profiles,
     quotaFilter,
   );
-  // I-074（052）：Pi/OMP 分组在匹配筛选（'all'/pi/omp）时永远存在——0 张 API 卡也不坍缩
+  // 074/S2：内置宿主默认卡在同平台官方 OAuth 卡片中置顶排第一（稳定排序，不打乱既有默认/名称序）
+  const hostFirstAuthGroups = authGroups.map((group) => ({
+    ...group,
+    items: [...group.items].sort(
+      (a, b) =>
+        Number(b.isHostDefault === true) - Number(a.isHostDefault === true),
+    ),
+  }));
+  // 074/S2：仪表盘清爽过滤——内置宿主卡未登录且非使用中、且同平台存在至少 1 张其他官方 OAuth 副号时
+  // 隐藏该空宿主卡（保持全独立多号仪表盘紧凑无空卡；单平台账号库 ProfilesPage 仍常驻可见）
+  const isEmptyHostCardHidden = (
+    profile: ProfileSummary,
+    siblings: ProfileSummary[],
+  ): boolean =>
+    profile.isHostDefault === true &&
+    profile.lastCheckStatus !== 'valid' &&
+    profile.lastCheckStatus !== 'ok' &&
+    !profile.isActiveDefault &&
+    siblings.some(
+      (item) => item.id !== profile.id && item.authKind === 'oauth',
+    );
+  const dashboardAuthGroups = hostFirstAuthGroups
+    // 090/S2（C188/D-046）：DB 历史 omp 档案不混排进仪表盘卡片分组（库内保留不删）
+    .filter((group) => group.agent !== 'omp')
+    .map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) => !isEmptyHostCardHidden(item, group.items),
+      ),
+    }));
+  // I-074（052）：Pi 分组在匹配筛选（'all'/pi）时永远存在——0 张 API 卡也不坍缩
   // 为空态，供常驻「全局运行配置」卡固定网格第一张；合成空组不影响 authGroups/行源
-  const piFamilyApiGroups: ProfileAgentGroup[] = [...apiGroups];
-  if (quotaFilter === 'all' || quotaFilter === 'pi' || quotaFilter === 'omp') {
-    for (const kind of ['pi', 'omp'] as const) {
-      if (quotaFilter !== 'all' && quotaFilter !== kind) continue;
-      if (!piFamilyApiGroups.some((group) => group.agent === kind)) {
-        piFamilyApiGroups.push({ agent: kind, items: [] });
-      }
+  // 088（S2-B/D4）：OMP 退出配置体系，不再合成 omp 空组/常驻卡
+  // 090/S2（C188）：改为合成 OMP 只读分组（filter all/omp 且可展示时）——无「启用(设为默认)」、
+  // 无单卡多开，仅分组级唯一「多开」+「刷新」，provider 卡片只读。
+  const piFamilyApiGroups: ProfileAgentGroup[] = apiGroups.filter(
+    (group) => group.agent !== 'omp',
+  );
+  if (quotaFilter === 'all' || quotaFilter === 'pi') {
+    if (!piFamilyApiGroups.some((group) => group.agent === 'pi')) {
+      piFamilyApiGroups.push({ agent: 'pi', items: [] });
     }
+  }
+  if (
+    (quotaFilter === 'all' || quotaFilter === 'omp') &&
+    (quotaFilter === 'omp' || ompInstalled || ompProviderCount > 0) &&
+    !piFamilyApiGroups.some((group) => group.agent === 'omp')
+  ) {
+    piFamilyApiGroups.push({ agent: 'omp', items: [] });
+  }
+  if (
+    quotaFilter === 'all' ||
+    quotaFilter === 'pi' ||
+    quotaFilter === 'omp'
+  ) {
     piFamilyApiGroups.sort(
       (a, b) => AGENT_ORDER.indexOf(a.agent) - AGENT_ORDER.indexOf(b.agent),
     );
   }
-  const authVisibleGroups = authGroups.map((group) => group.agent);
+  const authVisibleGroups = dashboardAuthGroups.map((group) => group.agent);
   const apiVisibleGroups = piFamilyApiGroups.map((group) => group.agent);
 
   const runtimeSettingsProfile =
@@ -342,12 +528,169 @@ export function OverviewPage({
     (kind) => !activeMatrixPlatforms.includes(kind),
   );
 
+  /** 090/S2：OMP 已录 API 来源标签（后端枚举 → 只读文件标签，不回显宿主路径/密钥） */
+  const ompSourceLabel = (source: string): string => {
+    if (source === 'agent_db') return 'agent.db';
+    if (source === 'models_yml') return 'models.yml';
+    if (source === 'auth_json') return 'auth.json';
+    return 'OMP';
+  };
+
+  /** 090/S2：仪表盘 OMP 精简只读 provider 卡（无启用/使用中/单卡多开/编辑/删除等动作） */
+  const renderOmpProviderMiniCard = (entry: OmpProviderEntry) => (
+    <div
+      key={entry.providerId}
+      data-testid="omp-provider-card"
+      data-provider-id={entry.providerId}
+      className="flex flex-col justify-between rounded-xl border border-sky-200/60 bg-sky-50/55 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+    >
+      <div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <h3 className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+            {entry.displayName}
+          </h3>
+          <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+            {entry.authType === 'oauth' ? 'OAuth' : 'API Key'}
+          </span>
+          {entry.disabled ? (
+            <span className="rounded-md border border-slate-400/40 bg-slate-500/10 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300">
+              {t('已停用')}
+            </span>
+          ) : null}
+        </div>
+        <div className="mt-1 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+          {entry.providerId}
+        </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+          {(entry.sources ?? []).map((source) => (
+            <span
+              key={source}
+              className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+            >
+              {ompSourceLabel(source)}
+            </span>
+          ))}
+        </div>
+        {entry.baseUrl ? (
+          <div className="mt-1.5 truncate font-mono text-[10px] text-slate-600 dark:text-slate-400">
+            {entry.baseUrl}
+          </div>
+        ) : null}
+        {(entry.configuredModels ?? []).length > 0 ? (
+          <div className="mt-1 truncate font-mono text-[10px] text-slate-600 dark:text-slate-400">
+            {(entry.configuredModels ?? []).join(' · ')}
+          </div>
+        ) : null}
+      </div>
+      <div className="mt-2 border-t border-sky-200/60 pt-1.5 text-[10px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+        {t('多 API 同时生效 · 只读同步')}
+      </div>
+    </div>
+  );
+
+  /** 090/S2：仪表盘 OMP 只读分组——分组级唯一「多开」+「刷新」+「管理档案」 */
+  const renderOmpGroup = () => {
+    const ompLaunchable = findCli('omp')?.installed ?? true;
+    const notInstalledHint = t('本机未安装 {binary}，仅保留预设，安装后即可启用', {
+      binary: AGENTS.omp.binary,
+    });
+    const ompProviders = ompProvidersData?.providers ?? [];
+    const defaultModel = ompProvidersData?.configSummary?.defaultModel?.trim();
+
+    return (
+      <div key="omp" data-testid="omp-group" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-sky-200/70 bg-sky-50/75 dark:border-slate-800 dark:bg-slate-950">
+              <AgentBrandIcon agent="omp" size={20} />
+            </span>
+            <AgentBadge agent="omp" />
+            <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+              {t('{count} 个已录 API', { count: ompProviders.length })}
+            </span>
+            {defaultModel ? (
+              <span className="rounded-full border border-sky-200/70 bg-sky-50/70 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+                {t('默认模型：{model}', { model: defaultModel })}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="omp-refresh-btn"
+              disabled={ompProvidersLoading}
+              onClick={() => void loadOmpProviders(false)}
+              title={t('从宿主 ~/.omp/agent/ 只读同步已录 API')}
+              className="inline-flex items-center gap-1 rounded-md border border-sky-200/80 bg-white/85 px-2 py-1 text-[11px] whitespace-nowrap font-medium text-slate-700 transition-colors hover:bg-white disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${ompProvidersLoading ? 'animate-spin' : ''}`}
+              />
+              {t('刷新')}
+            </button>
+            <button
+              type="button"
+              data-testid="omp-launch-btn"
+              disabled={!ompLaunchable}
+              onClick={() => onLaunchInstance('omp')}
+              title={ompLaunchable ? undefined : notInstalledHint}
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-[11px] whitespace-nowrap font-medium text-indigo-600 transition-colors hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
+            >
+              <Rocket className="h-3 w-3" />
+              {t('多开')}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateProfiles('omp')}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-600 transition-colors hover:bg-sky-100/70 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              {t('管理档案')}
+            </button>
+          </div>
+        </div>
+
+        {ompProvidersData?.warning ? (
+          <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-800 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-200">
+            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{ompProvidersData.warning}</span>
+          </div>
+        ) : null}
+        {ompProvidersError ? (
+          <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2.5 text-xs leading-relaxed text-rose-700 dark:border-rose-400/30 dark:bg-rose-500/10 dark:text-rose-300">
+            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{t('加载 OMP 已录 API 失败')}</span>
+          </div>
+        ) : null}
+
+        {ompProviders.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-sky-200/80 bg-sky-50/55 px-4 py-4 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+            {ompProvidersLoading
+              ? t('正在同步 OMP 已录 API...')
+              : t('尚未在 ~/.omp/agent/ 检测到已录 API，请在 omp CLI 中录入后点击「刷新」同步。')}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {ompProviders.map((entry) => renderOmpProviderMiniCard(entry))}
+          </div>
+        )}
+
+        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+          {t('OMP 使用宿主 ~/.omp/agent/ 中已录入的全部 API，多厂商同时生效；本分组为只读同步，卡片区不提供任何配置或切换动作。')}
+        </p>
+      </div>
+    );
+  };
+
   const renderAgentGroup = (
     kind: AgentKind,
     groupProfiles: ProfileSummary[],
     showOAuthAction: boolean,
     variant: 'auth' | 'api',
   ) => {
+    // 090/S2（C188/D-046）：OMP 走专属只读精简分组（无单卡动作按钮）
+    if (kind === 'omp') {
+      return renderOmpGroup();
+    }
     const meta = AGENTS[kind];
     // S2（037）：组内顺序已由 profileOrdering.partitionAndGroupProfiles 按 AGENT_ORDER
     // + 各自比较器（官方鉴权/API 稳定排序链）排定，此处不再本地重排
@@ -396,34 +739,33 @@ export function OverviewPage({
               : 'grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3'
           }
         >
-          {/* I-074（052）：Pi/OMP API 分组网格第一张固定渲染常驻「全局运行配置」卡
-            （0 张 API 卡也展示，所有第三方 API 卡片依次排在其后） */}
-          {variant === 'api' && (kind === 'pi' || kind === 'omp') ? (
+          {/* I-074（052）：Pi API 分组网格第一张固定渲染常驻「全局运行配置」卡
+            （0 张 API 卡也展示，所有第三方 API 卡片依次排在其后）
+            088/D4：OMP 退出配置体系，omp 分组不再挂载全局运行配置卡 */}
+          {variant === 'api' && kind === 'pi' ? (
             <PiGlobalRuntimeCard
-              agent={kind}
-              title={`⚙️ ${AGENTS[kind].shortLabel} 全局运行配置`}
-              data={piFamilyRuntimeData[kind]}
-              loading={piFamilyRuntimeLoading[kind]}
+              agent="pi"
+              title={`⚙️ ${AGENTS.pi.shortLabel} 全局运行配置`}
+              data={piGlobalRuntimeData}
+              loading={piGlobalRuntimeLoading}
               compact
-              onOpenEdit={() => setGlobalRuntimeAgent(kind)}
+              onOpenEdit={() => setGlobalRuntimeAgent('pi')}
             />
           ) : null}
           {orderedProfiles.map((profile) => {
-            const isBusy = busyProfileId === profile.id;
+            const isBusy =
+              busyProfileId === profile.id || quotaBusyProfileIds.has(profile.id);
             // I-041：复用同一安装判定（overview.clis 按 name/binary 匹配），未安装禁激活/多开
             const agentInstalled = findCli(profile.agent)?.installed ?? true;
             const notInstalledHint = t('本机未安装 {binary}，仅保留预设，安装后即可启用', {
               binary: AGENTS[profile.agent].binary,
             });
-            // 049/C033-2A：所有 Pi/OMP 卡（含快照/OAuth）隐藏单卡运行配置 ⚙️；
+            // 049/C033-2A：所有 Pi 卡（含快照/OAuth）隐藏单卡运行配置 ⚙️；
             // isPiFamilyApiKey 继续限定 使用中徽标/启用按钮 的隐藏（仅 api_key）
-            const isPiFamily = profile.agent === 'pi' || profile.agent === 'omp';
+            const isPiFamily = profile.agent === 'pi';
             const isPiFamilyApiKey = isPiFamily && profile.authKind === 'api_key';
-            // 049：Pi 家族接入/移出标题中的 agent 目录（OMP = ~/.omp/agent，Pi = ~/.pi/agent）
-            const piFamilyDirLabel =
-              profile.agent === 'omp'
-                ? '~/.omp/agent/auth.json'
-                : '~/.pi/agent/auth.json';
+            // 049：Pi 家族接入/移出标题中的 agent 目录（088/D4：OMP 退出配置，仅剩 pi）
+            const piFamilyDirLabel = '~/.pi/agent/auth.json';
             const authLabel =
               profile.authKind === 'oauth'
                 ? 'OAuth'
@@ -478,6 +820,12 @@ export function OverviewPage({
                           <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
                             <Sparkles className="h-2.5 w-2.5" />
                             {t('使用中')}
+                          </span>
+                        ) : null}
+                        {/* 074/S2：内置宿主默认坑位卡「默认目录」徽章（sky 色系） */}
+                        {profile.isHostDefault === true ? (
+                          <span className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300">
+                            {t('默认目录')}
                           </span>
                         ) : null}
                         {/* 048/049：Pi 家族多厂商共存态——Pi/OMP API Key 卡显示已接入徽标（文案按 agent 取） */}
@@ -539,11 +887,11 @@ export function OverviewPage({
                   {canQueryProfileQuota(profile) ? (
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={isBusy || refreshingAllQuotas}
                       onClick={() => handleRefreshSingleQuota(profile)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200/80 bg-white/85 px-2 py-1 text-[11px] whitespace-nowrap font-medium text-slate-700 transition-colors hover:bg-white disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                     >
-                      {isBusy ? (
+                      {quotaBusyProfileIds.has(profile.id) ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
                       ) : (
                         <Gauge className="h-3 w-3 text-indigo-500" />
@@ -671,7 +1019,11 @@ export function OverviewPage({
             <span className="rounded-full border border-sky-200/70 bg-sky-50/70 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
               {t('{count} 个账户', {
                 count: config.groups.reduce(
-                  (total, group) => total + group.items.length,
+                  (total, group) =>
+                    total +
+                    (group.agent === 'omp'
+                      ? ompProviderCount
+                      : group.items.length),
                   0,
                 ),
               })}
@@ -946,7 +1298,7 @@ export function OverviewPage({
               icon: Globe,
               iconClass:
                 'border-violet-500/35 bg-violet-500/10 text-violet-600 dark:text-violet-300',
-              groups: authGroups,
+              groups: dashboardAuthGroups,
               emptyHint: t('当前筛选范围内暂无官方鉴权登录档案，可发起 OAuth 登录或导入本机登录态。'),
               showOAuthAction: true,
               variant: 'auth',

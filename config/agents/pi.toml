@@ -1,0 +1,371 @@
+# Pi（pi）引擎定义 —— 阶段 088 轨道 2 · D1.1 / D1.2。
+# 各键的含义、可填值与使用者见同目录 `_sample.toml`（变量字典）。
+# 本文件：`[identity]` / `[engine]` 按 S15 定稿；`[runtime.*]` 与 `[models]` 为 S16 前的保守占位（全 no / none）。
+
+schema_version = 1
+
+[identity]
+id = "pi"
+display_name = "Pi"
+panel_kind = "pi"
+herdr_names = ["pi"]
+registry_order = 5
+panel_config = true
+
+# [engine] 整节 1:1 映射 engines.json 的同名条目（键名与 engines.json 完全相同，供 gen-engines.mjs 原样搬运）。
+[engine]
+kind = "herdrNative"
+seat = true
+hcAgent = "pi"
+matchArgv = '(?:^|[\s/])pi(?:\s|$)'
+trustKeys = ["enter"]
+modelFlag = "--model"
+effortFlag = "--thinking"
+argvIdRegex = '--session(?:-id)?(?:=|\s+)([A-Za-z0-9._-]+)'
+binary = "pi"
+fullAccessFlags = ["--approve"]
+
+[engine.sessionStore]
+type = "piSessions"
+sessionsDir = "~/.pi/agent/sessions"
+
+[engine.liveness]
+type = "piProc"
+
+[engine.halfDeadRules]
+tailLines = 30
+patterns = []
+
+[engine.mail]
+adapter = "pty"
+clear = ["ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"]
+foldChars = 1023
+foldMarkers = ["[paste #"]
+channels = ["ext-inbox", "editor", "pty"]
+retryWaitMs = 3000
+maxFailRounds = 3
+unreadAlertMs = 1800000
+slashProbe = false
+
+[engine.mail.channel.ext-inbox]
+enabled = true
+ackTimeoutMs = 1000
+visibleTimeoutMs = 10000
+pollMs = 100
+deliverAsBusy = "followUp"
+
+[engine.mail.channel.editor]
+enabled = true
+ackTimeoutMs = 3000
+visibleTimeoutMs = 10000
+hotkey = "ctrl+g"
+submitKey = "enter"
+wrapperTimeoutSec = 10
+filePatterns = ["/tmp/pi-editor-*/prompt.md"]
+
+[engine.mail.channel.pty]
+enabled = true
+ackTimeoutMs = 15000
+visibleTimeoutMs = 10000
+
+[engine.input]
+
+[engine.input.status]
+source = "herdr-7501"
+holdStates = ["blocked", "error"]
+allowUnreported = false
+
+[engine.input.prompt]
+glyphs = [">"]
+prefix = '^\s*'
+
+[engine.input.body]
+end = "rule"
+endPattern = '^\s*[─━]{8,}\s*$'
+continuation = '^\s{3,}\S'
+footerPatterns = []
+stripLeft = '^\s{3}'
+stripRight = '\s+$'
+maxRows = 200
+
+[engine.input.menu]
+rowPattern = '^PREFIX(?:GLYPH)\s*\d+[.)](?:\s|$)'
+
+[engine.input.placeholder]
+patterns = ["^type your message$", "^send a message$"]
+dropIfUnclearable = true
+
+[engine.input.clear]
+moveToEnd = []
+keys = [
+  "ctrl+a",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+]
+maxRounds = 3
+
+[engine.input.paste]
+mode = "bracketed-no-enter"
+
+[engine.input.paste.collapsed]
+pattern = '^\[paste #\d+ \+(?<lines>\d+) lines\]$'
+
+[engine.input.submit]
+keys = ["enter"]
+timeoutMs = 5000
+pollMs = 200
+
+[engine.input.submit.queuedEvidence]
+requireInputEmpty = true
+requireAnchor = true
+aboveLinePatterns = ['^\s*(?:Steering|Follow-up):\s*']
+
+[engine.input.read]
+source = "herdr-read"
+
+[engine.input.adapter]
+enabled = false
+dirEnv = "CODINGHUB_INPUT_ADAPTER_DIR"
+timeoutMs = 2000
+pollMs = 50
+
+[engine.sessionArg]
+kind = "flag"
+flag = "--session"
+aliases = ["--session-id"]
+
+[engine.launchCmd]
+standard = "{binary}"
+fullAccess = "{binary} {fullAccessFlags}"
+
+[engine.resumeCmd]
+standard = "{binary} --session {id}"
+fullAccess = "{binary} {fullAccessFlags} --session {id}"
+
+[engine.subcli]
+canSpawn = false
+canBeSubcli = true
+adapter = "pi"
+run = [
+  "-p",
+  "--mode",
+  "json",
+  "--no-extensions",
+  "--no-skills",
+  "--no-prompt-templates",
+  "--no-themes",
+  "--no-context-files",
+  "--no-mcp",
+  "--no-approve",
+  "--no-tools",
+]
+resume = [
+  "-p",
+  "--mode",
+  "json",
+  "--no-extensions",
+  "--no-skills",
+  "--no-prompt-templates",
+  "--no-themes",
+  "--no-context-files",
+  "--no-mcp",
+  "--no-approve",
+  "--no-tools",
+  "--session",
+  "{sessionId}",
+]
+toolsFlag = "--tools"
+modelFlag = "--model"
+effortFlag = "--thinking"
+sessionDirFlag = "--session-dir"
+rolePromptFlag = "--append-system-prompt"
+efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+envPassthrough = [
+  "PI_CODING_AGENT_DIR",
+  "PI_PACKAGE_DIR",
+  "OPENCODE_API_KEY",
+  "KIMI_API_KEY",
+  "ZAI_API_KEY",
+  "ZAI_CODING_CN_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "OPENROUTER_API_KEY",
+  "MINIMAX_API_KEY",
+  "MOONSHOT_API_KEY",
+  "XAI_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "CEREBRAS_API_KEY",
+  "FIREWORKS_API_KEY",
+  "TOGETHER_API_KEY",
+  "NVIDIA_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+  "XIAOMI_API_KEY",
+  "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+]
+
+[engine.subcli.tools]
+read = "read,grep,find,ls"
+write = "read,bash,edit,write,grep,find,ls"
+
+[engine.subcli.env]
+PI_OFFLINE = "1"
+PI_TELEMETRY = "0"
+
+[engine.subcli.errorPatterns]
+quota = [
+  '\b429\b',
+  "rate[_ -]?limit",
+  "too many requests",
+  "quota",
+  "insufficient_quota",
+  "billing",
+  "credit balance",
+  "exhausted",
+]
+config = [
+  '\b(400|401|403|404)\b',
+  "invalid[_ -]?api[_ -]?key",
+  "invalid credential",
+  "authentication_error",
+  "unauthorized",
+  "permission_error",
+  "model.*not found",
+  "isn't included",
+  "unknown model",
+  "no api key",
+]
+
+[runtime.default_model]
+support = "full"
+scope = "global"
+write_file = "~/.pi/agent/settings.json"
+write_key = "defaultProvider+defaultModel"
+write_format = "json"
+precedence = "--model > enabledModels / --models 范围（默认模型在范围内才用它）> 恢复会话 > 本键 > provider 默认 > 第一个可用；两键必须成对写"
+evidence = "R27 pi-omp.md §7.1 pi·默认模型"
+
+[runtime.default_thinking]
+support = "full"
+scope = "global"
+levels_source = "fixed"
+levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+write_file = "~/.pi/agent/settings.json"
+write_key = "defaultThinkingLevel"
+write_format = "json"
+precedence = "--thinking > --model x:级别 > 范围条目 :级别 > 恢复会话 > modelThinkingLevels > 本键 > medium；按模型能力 clamp，xhigh / max 只在模型定义 thinkingLevelMap 时可用"
+evidence = "R27 pi-omp.md §7.1 pi·默认思考"
+
+[runtime.per_model_thinking]
+support = "full"
+scope = "per_model"
+levels_source = "per_model"
+write_file = "~/.pi/agent/settings.json"
+write_key = "modelThinkingLevels.<provider/modelId>"
+write_format = "json"
+precedence = "启动和切换模型时都高于 defaultThinkingLevel；键必须是精确 provider/modelId"
+evidence = "R27 pi-omp.md §7.1 pi·逐模型思考"
+
+[runtime.subagent_model]
+support = "partial"
+partial_note = "需要 pi-subagents 扩展；未安装时灰锁（检测：settings.json packages[]、npm 依赖、node_modules/pi-subagents、last-seen-version.json，均只读且不以 settings.json.subagents 存在为据）"
+scope = "subagent_only"
+write_file = "~/.pi/agent/settings.json"
+write_key = "subagents.defaultModel"
+write_format = "json"
+precedence = "单次运行 > 按 provider 的角色覆盖 > agentOverrides.<n>.model > frontmatter model > 本键 > 主会话模型"
+evidence = "R27 pi-omp.md §7.1 pi·subagent 模型 + S1 evidence/s1-panel-audit.md §三"
+
+[runtime.subagent_thinking]
+support = "partial"
+partial_note = "需要 pi-subagents 扩展；未安装时灰锁；内置 6 角色要用 agentOverrides 才生效"
+scope = "subagent_only"
+levels_source = "per_model"
+write_file = "~/.pi/agent/settings.json"
+write_key = "subagents.defaultThinking"
+write_format = "json"
+precedence = "单次运行 / agentOverrides.<n>.thinking > frontmatter > defaultThinking；上限 subagents.maxThinking"
+evidence = "R27 pi-omp.md §7.1 pi·subagent 思考"
+
+[runtime.compact_toggle]
+support = "full"
+scope = "global"
+write_file = "~/.pi/agent/settings.json"
+write_key = "compaction.enabled"
+write_format = "json"
+precedence = "项目级覆盖用户级；保存不得抹掉用户手动设的 compaction.enabled=false"
+evidence = "R27 pi-omp.md §7.1 pi·compaction 开关"
+
+[runtime.compact_trigger]
+support = "full"
+scope = "global"
+value_format = "tokens"
+write_file = "~/.pi/agent/settings.json"
+write_key = "compaction.reserveTokens"
+write_format = "json"
+precedence = "逐模型覆盖 > 本键 > 16384；触发条件 = 上下文 > 窗口 − reserve，面板按触发值换算，不得原样写"
+evidence = "R27 pi-omp.md §7.1 pi·触发阈值"
+
+[runtime.compact_keep_recent]
+support = "full"
+scope = "global"
+value_format = "tokens"
+write_file = "~/.pi/agent/settings.json"
+write_key = "compaction.keepRecentTokens"
+write_format = "json"
+precedence = "逐模型覆盖 > 本键 > 20000"
+evidence = "R27 pi-omp.md §7.1 pi·保留最近"
+
+[runtime.compact_per_model]
+support = "full"
+scope = "per_model"
+value_format = "tokens"
+write_file = "~/.pi/agent/settings.json"
+write_key = "compaction.modelOverrides.<provider/modelId>.reserveTokens+keepRecentTokens"
+write_format = "json"
+precedence = "高于全局；键必须精确 provider/modelId"
+evidence = "R27 pi-omp.md §7.1 pi·逐模型 compact"
+
+[models]
+live_source = "command"
+live_command = "pi --list-models"
+live_parser = "pi-provider-models"
+fallback_note = "真源为本机内置目录 + models-store.json + 自定义 models.json（只列有可用凭据的模型）；不设兜底表，编辑器允许自由输入"
+
+[models.auth.api_key]
+live_source = "api"
+live_parser = "openai-models-api"
+
+# 阶段 092 S5：会话内重生活参数（/new 后补投恢复思考等级、原生 id 读取方式、合法档位集合）。
+[engine.rotate]
+supportsInPlaceNew = true
+newSessionCommand = "/new"
+postNewCommandTemplate = "/thinking {effort}"
+newIdSource = "session_jsonl_latest"
+allowedEfforts = ["off", "minimal", "low", "medium", "high", "xhigh"]
+# 阶段 093 S2：/new 后靠补投 /thinking {effort} 恢复档位，屏幕不可稳定读出，仅读数且不匹配时回退。
+effortObservable = false

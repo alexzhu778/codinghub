@@ -1,0 +1,82 @@
+# Third-party notices / 第三方组件登记
+
+This file lists third-party code included in or adapted for this project
+(`CodingHub`, formerly `multi_cli`). Each adaptation keeps its upstream license.
+本文件登记本项目包含或改编的第三方代码；各改编项保留其上游许可。
+
+## 1. Ovis — `shared/input-row.ts`
+
+- **Used by / 使用处**: `scripts/input-row.mjs` (partial adaptation / 部分改编)
+- **Adapted from / 改编自**: Ovis `shared/input-row.ts` (read-only reference snapshot
+  `ref/ovis-src/shared/input-row.ts`; 只读参考快照)
+- **License / 许可**: MIT License, Copyright (c) 2026 devswha
+- **Scope / 范围**: input-row recognition subset for stage 079 (D4) —
+  `screenFromAnsi` SGR state machine, per-engine input row recognizers, and typed-evidence
+  rules, extended with draft-region span output. Semantics follow the original
+  implementation. / 阶段 079（D4）输入框识别子集——`screenFromAnsi` SGR 状态机、
+  各引擎输入框识别器与键入正证据规则，扩展草稿区域 span 出参；识别语义与原实现逐条对应。
+
+The MIT License text above applies to the adapted portions of `scripts/input-row.mjs`.
+上述 MIT 许可全文适用于 `scripts/input-row.mjs` 的改编部分。
+
+```
+MIT License
+
+Copyright (c) 2026 devswha
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## 2. oh-my-pi (OMP) — `packages/collab-web/public/favicon.svg`
+
+- **Used by / 使用处**: `agent-panel/web/src/components/AgentIcons.tsx` (`OmpIcon`)
+- **Source / 来源**: <https://github.com/can1357/oh-my-pi/blob/8079c28c3803d6c5de5378ca884c9d178680f55c/packages/collab-web/public/favicon.svg>
+  (commit `8079c28c3803d6c5de5378ca884c9d178680f55c`)
+- **License / 许可**: MIT License, Copyright (c) 2025 Mario Zechner,
+  Copyright (c) 2025-2026 Can Bölük, Copyright (c) 2026 Stencil Labs, Inc.
+- **Scope / 范围**: OMP 官方 favicon 图形直接内联为 React SVG 组件（未自行绘制、未改形），
+  仅由 `OmpIcon`（及 `AgentBrandIcon` 的 `omp` 分支）引用。
+  The official OMP favicon is inlined as a React SVG component (no redrawing or reshaping),
+  used only by `OmpIcon` (and the `omp` branch of `AgentBrandIcon`).
+
+```
+MIT License
+
+Copyright (c) 2025 Mario Zechner
+Copyright (c) 2025-2026 Can Bölük
+Copyright (c) 2026 Stencil Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

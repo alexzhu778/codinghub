@@ -3,25 +3,30 @@
 // 干跑（默认）只出计划；--apply 才落盘。保护门：目标已有 ledger/ ⇒ 拒绝。
 // 退出码：0 成功/计划 ｜ 2 用法错误 ｜ 3 目标不安全（已初始化/不存在）｜ 4 绑定解析失败
 
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, copyFileSync, unlinkSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, copyFileSync, unlinkSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { hcLs, hcGet, resolveNativeId } from './sessions.mjs';
+import { hcLsAsync, hcGetAsync, resolveNativeIdAsync } from './sessions.mjs';
 import { deriveAgentsMd } from './agents-md.mjs';
 import { rosterMd, parseRosterText } from './render.mjs';
 import { hasEngine } from '../../scripts/engines.mjs';
+import { syncProjectSeatEnv } from '../../scripts/seat-env.mjs';
 import {
   getRegistryPath,
   readRegistry,
   registerProject,
   unregisterProject,
 } from '../../scripts/registry.mjs';
+import { assertWritableRoot, isTestMode } from '../../scripts/test-guard.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TPL = join(HERE, '..', 'templates');
 const TOOLBOX = join(HERE, '..', '..');
+
+/** 统一架构合法的 supervisor 席位名（0–3 位，允许任意子集，按名字绑定终端防在跑信箱断联）。 */
+export const SUPERVISOR_SLOT_NAMES = ['supervisor', 'supervisor2', 'supervisor3'];
 
 const LEDGER_HEADERS = {
   'tasks.md': '# 任务进度（tasks）——任务总表\n\n> `T###` = 任务（承诺/验收单位），三位递增、全局唯一、**从属阶段**；一行一任务。\n> 阶段 = `work/stages/NNN-<slug>/` 文件夹（三位序号递增），任务清单与结果在该阶段 `execution.md`。\n> **当前指针**：（待第一个阶段立项）\n\n| 编号 | 任务 | 状态 | 指针 |\n|---|---|---|---|\n',
@@ -36,7 +41,10 @@ const LEDGER_HEADERS = {
 
 // v3.2（T019）：入参 = hc 终端名；engine 由 hc ls 判定；原生 id/home/space 反查回填（喂 T020 resume 映射）。
 // 共用单成员解析：scaffold 与 server /api/save 共用，避免重复逻辑；existingMembers 用于离线保留原记录与防同 cwd 启发式覆盖。
-export function resolveMemberFromHc(role, hcTerm, byName, existing = null, statusOverride = null) {
+// 084 S2（I-158）：本函数被 server.mjs 进程内导入 ⇒ 一律 async（await 异步 hc，零同步外部命令）。
+export async function resolveMemberFromHc(role, hcTerm, byName, existing = null, statusOverride = null, extra = {}) {
+  const name = extra?.name || existing?.name || role;
+  const position = extra?.position || existing?.position || role;
   const t = byName.get(hcTerm);
   const existingValidId =
     existing?.nativeId && existing.nativeId !== '?' && existing.nativeId !== '—' ? existing.nativeId : null;
@@ -47,7 +55,7 @@ export function resolveMemberFromHc(role, hcTerm, byName, existing = null, statu
     // 同终端换引擎（I-055）：旧 nativeId 属旧引擎，绑定漂移时严禁沿用 existingValidId，必须以新引擎反查为准。
     const sameEngine = !existing?.engine || existing.engine === t.engine;
     const sameBinding = sameTerm && sameEngine;
-    const nid = resolveNativeId(t.engine, t.hcTerm, t.cwd);
+    const nid = await resolveNativeIdAsync(t.engine, t.hcTerm, t.cwd);
     const isExact = /直提|pid.*精确/i.test(nid.how || '') && !/启发式|最近|cwd/i.test(nid.how || '');
     let nativeId;
     let note;
@@ -64,9 +72,11 @@ export function resolveMemberFromHc(role, hcTerm, byName, existing = null, statu
       note = `id 反查：${nid.how}`;
       isHeuristic = !isExact;
     }
-    const space = hcGet(t.hcTerm)?.labels?.['herdr.space'] || existing?.space || ''; // space=标签持久真身（复活不掉桶）
+    const space = (await hcGetAsync(t.hcTerm))?.labels?.['herdr.space'] || existing?.space || ''; // space=标签持久真身（复活不掉桶）
     return {
-      role,
+      role: name,
+      name,
+      position,
       engine: t.engine,
       hcTerm: t.hcTerm,
       nativeId,
@@ -79,7 +89,9 @@ export function resolveMemberFromHc(role, hcTerm, byName, existing = null, statu
   }
   if (existing && hasEngine(existing.engine)) {
     return {
-      role,
+      role: name,
+      name,
+      position,
       engine: existing.engine,
       hcTerm,
       nativeId: existing.nativeId || '—',
@@ -91,26 +103,28 @@ export function resolveMemberFromHc(role, hcTerm, byName, existing = null, statu
     };
   }
   throw new Error(
-    `hc 无终端 "${hcTerm}"（职位 ${role}）——用 env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" hc ls 核对；先在 Ovis/hc 里于目标目录拉起会话`
+    `hc 无终端 "${hcTerm}"（职位 ${position}）——用 env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" hc ls 核对；先在 Ovis/hc 里于目标目录拉起会话`
   );
 }
 
-export function resolveMembersFromList(mode, wanted, existingMembers = []) {
-  const hc = hcLs();
+export async function resolveMembersFromList(mode, wanted, existingMembers = []) {
+  const hc = await hcLsAsync();
   if (hc.error) throw new Error(`hc 会话发现失败：${hc.error}`);
   const byName = new Map(hc.terminals.map((t) => [t.hcTerm, t]));
-  const existingByRole = new Map(existingMembers.map((m) => [m.role, m]));
+  const existingByRole = new Map(existingMembers.map((m) => [m.name || m.role, m]));
   const existingByTerm = new Map(existingMembers.map((m) => [m.hcTerm, m]));
   const seenTerms = new Map();
   const members = [];
   for (const w of wanted) {
-    if (!w.id || w.id === '—') throw new Error(`缺少 ${w.key} 的 hc 终端名`);
+    const wName = w.name || w.key;
+    const wPos = w.position || w.key;
+    if (!w.id || w.id === '—') throw new Error(`缺少 ${wName} 的 hc 终端名`);
     if (seenTerms.has(w.id)) {
-      throw new Error(`角色 ${seenTerms.get(w.id)} 与 ${w.key} 不能绑定同一 hc 终端 "${w.id}"`);
+      throw new Error(`角色 ${seenTerms.get(w.id)} 与 ${wName} 不能绑定同一 hc 终端 "${w.id}"`);
     }
-    seenTerms.set(w.id, w.key);
-    const prev = existingByTerm.get(w.id) ?? existingByRole.get(w.key) ?? null;
-    members.push(resolveMemberFromHc(w.key, w.id, byName, prev, w.status ?? null));
+    seenTerms.set(w.id, wName);
+    const prev = existingByTerm.get(w.id) ?? existingByRole.get(wName) ?? null;
+    members.push(await resolveMemberFromHc(wName, w.id, byName, prev, w.status ?? null, { name: wName, position: wPos }));
   }
 
   // 跨角色 nativeId 去重防串号（同 cwd 下启发式反查撞号时降级为 '?' 提示确认）
@@ -138,21 +152,94 @@ export function resolveMembersFromList(mode, wanted, existingMembers = []) {
   return members;
 }
 
-function resolveMembers(opts) {
-  const wanted =
-    opts.mode === 'S'
-      ? [{ key: 'agent', id: opts.agent }]
-      : [
-          { key: 'leader', id: opts.leader },
-          { key: 'supervisor', id: opts.supervisor },
-          ...(opts.verifier ? [{ key: 'verifier', id: opts.verifier }] : []),
-        ];
-  return resolveMembersFromList(opts.mode, wanted);
+function memberPosition(m) {
+  return String(m?.position || m?.role || '').trim();
+}
+
+function memberName(m) {
+  return String(m?.name || m?.role || '').trim();
+}
+
+function memberHcTerm(m) {
+  return String(m?.hcTerm ?? m?.id ?? '').trim();
+}
+
+/** 显式遗留编程态：仅 `mode: 'S'` + 平铺 agent，且未混入统一架构字段时走薄兼容分支。 */
+function isLegacySMode(opts) {
+  return String(opts?.mode || '').toUpperCase() === 'S'
+    && Boolean(opts.agent)
+    && !opts.leader
+    && !Array.isArray(opts.members);
+}
+
+/** 统一架构成员校验：恰 1 位 leader、0–3 位 supervisor（固定名字集合）、0–1 位 verifier。 */
+function validateUnifiedMemberList(list) {
+  if (!Array.isArray(list) || list.length === 0) throw new Error('members 不能为空');
+  const allowed = ['leader', 'supervisor', 'verifier'];
+  const rows = list.map((m) => ({
+    name: memberName(m),
+    position: memberPosition(m),
+    id: memberHcTerm(m),
+  }));
+  for (const r of rows) {
+    if (!allowed.includes(r.position)) throw new Error(`统一项目不支持角色 ${r.position || '(空)'}`);
+    if (!r.id || r.id === '—') throw new Error(`缺少 ${r.name || r.position} 的 hc 终端名`);
+  }
+  const leaders = rows.filter((r) => r.position === 'leader');
+  if (leaders.length !== 1) throw new Error('统一项目必须包含恰 1 位 leader');
+  if (leaders[0].name !== 'leader') throw new Error('leader 席位的名字必须为 leader');
+  const supervisors = rows.filter((r) => r.position === 'supervisor');
+  if (supervisors.length > SUPERVISOR_SLOT_NAMES.length) {
+    throw new Error('supervisor 最多 3 位（超过 3 位建议引入独立架构师角色）');
+  }
+  const seenSupervisorNames = new Set();
+  for (const r of supervisors) {
+    if (!SUPERVISOR_SLOT_NAMES.includes(r.name)) {
+      throw new Error(`supervisor 席位名必须为 ${SUPERVISOR_SLOT_NAMES.join(' / ')} 之一`);
+    }
+    if (seenSupervisorNames.has(r.name)) throw new Error(`supervisor 席位名不能重复：${r.name}`);
+    seenSupervisorNames.add(r.name);
+  }
+  const verifiers = rows.filter((r) => r.position === 'verifier');
+  if (verifiers.length > 1) throw new Error('verifier 最多 1 位');
+  for (const r of verifiers) {
+    if (r.name !== 'verifier') throw new Error('verifier 席位的名字必须为 verifier');
+  }
+  const seenTerms = new Map();
+  for (const r of rows) {
+    const prev = seenTerms.get(r.id);
+    if (prev) throw new Error(`角色 ${prev} 与 ${r.name} 不能绑定同一 hc 终端 "${r.id}"`);
+    seenTerms.set(r.id, r.name);
+  }
+  return rows.map((r) => ({ key: r.name, name: r.name, position: r.position, id: r.id }));
+}
+
+/** 解析统一架构成员（或显式遗留 S 的 agent 单席）；供 buildPlan / server /api/preview 共用。 */
+export async function resolveMembers(opts) {
+  if (isLegacySMode(opts)) {
+    return resolveMembersFromList('S', [{ key: 'agent', id: opts.agent }]);
+  }
+  let wanted;
+  if (Array.isArray(opts.members)) {
+    wanted = validateUnifiedMemberList(opts.members);
+  } else {
+    wanted = [{ key: 'leader', name: 'leader', position: 'leader', id: opts.leader }];
+    for (const slot of SUPERVISOR_SLOT_NAMES) {
+      if (opts[slot]) wanted.push({ key: slot, name: slot, position: 'supervisor', id: opts[slot] });
+    }
+    if (opts.verifier) wanted.push({ key: 'verifier', name: 'verifier', position: 'verifier', id: opts.verifier });
+    wanted = validateUnifiedMemberList(wanted);
+  }
+  return resolveMembersFromList('M', wanted);
 }
 
 export const TOOLBOX_SCRIPT_FILES = [
   'send.mjs',
   'protocol.mjs',
+  'mail.mjs',
+  'mail-admin.mjs',
+  'courier.mjs',
+  'input-row.mjs',
   'revive.mjs',
   'hc.mjs',
   'pty-lock.mjs',
@@ -167,6 +254,7 @@ export const TOOLBOX_SCRIPT_FILES = [
   'watchdog-stop.mjs',
   'rotate-config.mjs',
   'rotate.mjs',
+  'seat-env.mjs',
   'README.md',
 ];
 
@@ -187,66 +275,215 @@ export const GITIGNORE_ENTRIES = [
   '/scripts/',
 ];
 
-function hasForeignScripts(targetDir) {
+const TOOLBOX_ONLY_SCRIPT_FILES = new Set(['auth-cli.mjs', 'agy-shim.sh', 'agent-shim.sh', 'claude-statusline-hook.sh', 'health-probe.mjs']); // C053 裁 A：宿主级 shim/hook（agy-shim→<deploy-root>/shims/agy、agent-shim→<deploy-root>/shims/、claude-statusline-hook→宿主 Claude statusLine），toolbox-only，不进 M 项目；084 D3：health-probe 由 systemd 用户定时器从部署根执行，同样不进目标项目
+
+function isExcludedToolboxScriptName(name) {
+  return TOOLBOX_ONLY_SCRIPT_FILES.has(name) || /\.bak([.-]|$)/.test(name);
+}
+
+function normalizeRelScriptPath(entry) {
+  const s = String(entry || '').trim().replace(/\\/g, '/');
+  if (!s || s === '/scripts' || s === 'scripts' || s === '/scripts/' || s === 'scripts/') return '';
+  return s.replace(/^\/?scripts\//, '').replace(/^\/+|\/+$/g, '');
+}
+
+function isDirectoryDirent(dirPath, entry) {
+  if (entry.isDirectory()) return true;
+  if (entry.isSymbolicLink()) {
+    try {
+      return statSync(join(dirPath, entry.name)).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function isFileDirent(dirPath, entry) {
+  if (entry.isFile()) return true;
+  if (entry.isSymbolicLink()) {
+    try {
+      return statSync(join(dirPath, entry.name)).isFile();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function walkToolboxScriptFiles(scriptsSrc, prefix = '', out = []) {
+  if (!existsSync(scriptsSrc)) return out;
+  for (const entry of readdirSync(scriptsSrc, { withFileTypes: true })) {
+    if (isExcludedToolboxScriptName(entry.name)) continue;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = join(scriptsSrc, entry.name);
+    if (isDirectoryDirent(scriptsSrc, entry)) {
+      walkToolboxScriptFiles(full, rel, out);
+    } else if (isFileDirent(scriptsSrc, entry)) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+/** 递归扫描工具箱 scripts/（排除宿主机专用与 *.bak*），生成精确逐文件条目 /scripts/<relFile>。 */
+export function listToolboxScriptEntries(scriptsSrc = join(TOOLBOX, 'scripts')) {
+  if (!existsSync(scriptsSrc)) return [];
+  try {
+    return walkToolboxScriptFiles(scriptsSrc)
+      .map((rel) => `/scripts/${rel}`)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+export function hasForeignScripts(targetDir, knownRelFiles = []) {
   const sdir = join(targetDir, 'scripts');
   if (!existsSync(sdir)) return false;
-  const known = new Set(TOOLBOX_SCRIPT_FILES);
+  const knownFiles = new Set(
+    [
+      ...TOOLBOX_SCRIPT_FILES,
+      ...listToolboxScriptEntries().map(normalizeRelScriptPath),
+      ...Array.from(knownRelFiles || [], normalizeRelScriptPath),
+    ].filter(Boolean)
+  );
+  const knownDirs = new Set();
+  for (const rel of knownFiles) {
+    const parts = rel.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      knownDirs.add(parts.slice(0, i).join('/'));
+    }
+  }
+  const walk = (dir, prefix = '') => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = join(dir, entry.name);
+      if (isDirectoryDirent(dir, entry)) {
+        if (!knownDirs.has(rel)) return true;
+        if (walk(full, rel)) return true;
+      } else {
+        if (!knownFiles.has(rel)) return true;
+      }
+    }
+    return false;
+  };
   try {
-    return readdirSync(sdir).some((f) => !known.has(f) && !/\.bak(-|$)/.test(f));
+    return walk(sdir);
   } catch {
     return false;
   }
 }
 
-function appendIgnoreEntriesToFile(filePath, entries) {
+function syncIgnoreFile(filePath, entries, staleDirRules = new Set()) {
   const existingText = existsSync(filePath) ? readFileSync(filePath, 'utf8') : '';
+  const removed = [];
+  let prunedText = existingText;
+  if (staleDirRules.size > 0 && existingText) {
+    const normalized = existingText.replace(/\r\n/g, '\n');
+    const endsWithNewline = normalized.endsWith('\n');
+    const rawLines = normalized.split('\n');
+    if (endsWithNewline) rawLines.pop();
+    const keptLines = [];
+    for (const line of rawLines) {
+      if (staleDirRules.has(line.trim())) {
+        removed.push(line.trim());
+      } else {
+        keptLines.push(line);
+      }
+    }
+    if (removed.length > 0) {
+      prunedText = keptLines.length > 0 ? `${keptLines.join('\n')}\n` : '';
+    }
+  }
+
   const existingLines = new Set(
-    existingText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    prunedText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
   );
   const missing = entries.filter((entry) => {
     const bare = entry.replace(/^\//, '');
     const noSlash = bare.replace(/\/$/, '');
     return !existingLines.has(entry) && !existingLines.has(bare) && !existingLines.has(`/${noSlash}`) && !existingLines.has(noSlash);
   });
-  if (missing.length === 0) return { updated: false, added: [], path: filePath };
-  const sep = existingText && !existingText.endsWith('\n') ? '\n' : '';
+  if (removed.length === 0 && missing.length === 0) {
+    return { updated: false, added: [], removed: [], path: filePath };
+  }
+  if (missing.length === 0) {
+    writeFileSync(filePath, prunedText);
+    return { updated: true, added: [], removed, path: filePath };
+  }
+  const sep = prunedText && !prunedText.endsWith('\n') ? '\n' : '';
   const hasHeader =
     existingLines.has('# codinghub local collaboration workbench (do not commit to business branches)') ||
     existingLines.has('# multi_cli local collaboration workbench (do not commit to business branches)');
   const blockHeader = hasHeader
     ? ''
-    : `${existingText.trim() ? '\n' : ''}# codinghub local collaboration workbench (do not commit to business branches)\n`;
-  writeFileSync(filePath, `${existingText}${sep}${blockHeader}${missing.join('\n')}\n`);
-  return { updated: true, added: missing, path: filePath };
+    : `${prunedText.trim() ? '\n' : ''}# codinghub local collaboration workbench (do not commit to business branches)\n`;
+  writeFileSync(filePath, `${prunedText}${sep}${blockHeader}${missing.join('\n')}\n`);
+  return { updated: true, added: missing, removed, path: filePath };
 }
 
-function detectProjectMode(targetDir) {
+export function detectProjectMode(targetDir) {
   const rp = join(targetDir, 'ledger', 'roster.md');
-  if (!existsSync(rp)) return 'S';
+  if (!existsSync(rp)) return 'M';
   try {
-    return parseRosterText(readFileSync(rp, 'utf8')).mode || 'S';
+    return parseRosterText(readFileSync(rp, 'utf8')).mode || 'M';
   } catch {
-    return 'S';
+    return 'M';
   }
 }
 
-/** 幂等向目标仓 .gitignore（及 .git/info/exclude）追加工作台与辅助隔离条目；S 模式不写 /scripts/，M 模式若已有业务 scripts/ 则精准忽略工具箱脚本名。 */
+/** 幂等向目标仓 .gitignore（及 .git/info/exclude）维护工作台与辅助隔离条目；S 模式不写 /scripts/，M 模式若已有业务 scripts/ 则清除旧整目录规则并写入逐文件精确规则。 */
 export function ensureTargetGitignore(targetDir, opts = {}) {
   const mode = opts.mode || detectProjectMode(targetDir);
   let entries;
+  let staleDirRules = new Set();
   if (mode === 'M') {
-    entries = hasForeignScripts(targetDir)
-      ? [...GITIGNORE_ENTRIES_BASE, ...TOOLBOX_SCRIPT_FILES.map((f) => `/scripts/${f}`)]
-      : GITIGNORE_ENTRIES;
+    const rawEntries = Array.isArray(opts.scriptIgnoreEntries)
+      ? opts.scriptIgnoreEntries
+      : [...TOOLBOX_SCRIPT_FILES.map((f) => `/scripts/${f}`), ...listToolboxScriptEntries()];
+    const perFileScriptEntries = [...new Set(
+      rawEntries
+        .map((e) => String(e || '').trim().replace(/\\/g, '/'))
+        .filter((e) => e && !e.endsWith('/'))
+        .map(normalizeRelScriptPath)
+        .filter(Boolean)
+        .map((rel) => `/scripts/${rel}`)
+    )].sort();
+    if (hasForeignScripts(targetDir, perFileScriptEntries)) {
+      entries = [...new Set([...GITIGNORE_ENTRIES_BASE, ...perFileScriptEntries])];
+      staleDirRules = new Set(['/scripts/', 'scripts/', '/scripts', 'scripts']);
+      for (const entry of perFileScriptEntries) {
+        const rel = normalizeRelScriptPath(entry);
+        const parts = rel.split('/');
+        for (let i = 1; i < parts.length; i++) {
+          const subDir = parts.slice(0, i).join('/');
+          staleDirRules.add(`/scripts/${subDir}/`);
+          staleDirRules.add(`scripts/${subDir}/`);
+          staleDirRules.add(`/scripts/${subDir}`);
+          staleDirRules.add(`scripts/${subDir}`);
+        }
+      }
+    } else {
+      entries = GITIGNORE_ENTRIES;
+    }
   } else {
     entries = GITIGNORE_ENTRIES_BASE;
   }
-  const res = appendIgnoreEntriesToFile(join(targetDir, '.gitignore'), entries);
+  const res = syncIgnoreFile(join(targetDir, '.gitignore'), entries, staleDirRules);
   const gitInfoExclude = join(targetDir, '.git', 'info', 'exclude');
+  let excludeRes = null;
   if (existsSync(dirname(gitInfoExclude))) {
-    try { appendIgnoreEntriesToFile(gitInfoExclude, entries); } catch { /* ignore */ }
+    try {
+      excludeRes = syncIgnoreFile(gitInfoExclude, entries, staleDirRules);
+    } catch { /* ignore */ }
   }
-  return res;
+  return {
+    updated: res.updated || Boolean(excludeRes?.updated),
+    added: res.added,
+    removed: res.removed,
+    path: res.path,
+  };
 }
 
 function backupPreExistingDocIfNeeded(targetDir, relPath) {
@@ -272,13 +509,15 @@ function backupPreExistingDocIfNeeded(targetDir, relPath) {
   }
 }
 
-export function buildPlan(opts) {
+export async function buildPlan(opts) {
   const target = opts.targetDir;
   if (!target) throw new Error('缺少 --dir');
   if (existsSync(join(target, 'ledger'))) {
     return { unsafe: true, reason: `目标已有 ledger/（已初始化项目）——拒绝覆盖。人工处理后再来。` };
   }
-  const members = resolveMembers(opts);
+  const isLegacyS = isLegacySMode(opts);
+  const effectiveMode = isLegacyS ? 'S' : 'M';
+  const members = await resolveMembers(opts);
   const files = [];
   const push = (path, source, note) => files.push({ path, source, note });
 
@@ -286,43 +525,76 @@ export function buildPlan(opts) {
   push('CLAUDE.md', join(TPL, 'CLAUDE.md'), '入口指针');
   for (const f of Object.keys(LEDGER_HEADERS)) push(`ledger/${f}`, `text:${f}`, '账本头');
   push('ledger/archive/.keep', 'text:', '归档目录');
-  push('ledger/roster.md', 'generate:roster', `mode:${opts.mode} + ${members.length} 成员锁定`);
+  push('ledger/roster.md', 'generate:roster', `mode:${effectiveMode} + ${members.length} 成员锁定`);
   const cp = (src, dst, note) => push(dst, src, note);
   cp(join(TPL, 'work', 'stages', '_template', 'contract.md'), 'work/stages/_template/contract.md', '阶段契约模板');
   cp(join(TPL, 'work', 'stages', '_template', 'execution.md'), 'work/stages/_template/execution.md', '阶段执行模板');
-  if (opts.mode === 'M') {
-    cp(join(TPL, 'work', 'stages', '_template', 'submission.md'), 'work/stages/_template/submission.md', 'M 阶段提交模板');
+  if (!isLegacyS) {
+    cp(join(TPL, 'work', 'stages', '_template', 'submission.md'), 'work/stages/_template/submission.md', '统一架构阶段提交模板');
   }
   cp(join(TPL, 'skills', 'codinghub-discipline'), '.agents/skills/codinghub-discipline', '工作纪律 skill（目录复制）');
   push('repo', 'mkdir:repo', '纯净业务本体目录（对外发布所需全部文件与 .git 统一落此）');
-  // D-014：会话新生交接区初始占位（S=agent；M=leader/supervisor/verifier）。validateTree 不检查该目录，旧项目零波及。
-  for (const r of opts.mode === 'M' ? ['leader', 'supervisor', 'verifier'] : ['agent'])
+  // D-014：会话新生交接区初始占位（S=agent；统一架构=所有在职席位）。validateTree 不检查该目录，旧项目零波及。
+  // 088 S18（D6 / C159）：改为按已解析的 members 生成——第二位 supervisor（supervisor2）等成员自动获得交接区；
+  // 对既有 leader/supervisor/verifier 三席位产物逐字节不变（resolveMembers 的顺序与名称未变）。
+  for (const m of members) {
+    const r = m?.name || m?.role;
+    if (!r || r === 'human') continue;
     push(`work/handoffs/${r}/archive/.keep`, 'text:', `会话新生交接区（${r}）归档目录占位`);
+  }
 
-  if (opts.mode === 'M') {
+  if (!isLegacyS) {
     cp(join(TOOLBOX, 'scripts'), 'scripts', '协作脚本副本（send/protocol/revive/read/who + watchdog 三件——源头=工具箱 live scripts/）');
     for (const r of ['leader', 'supervisor', 'verifier'])
-      cp(join(TPL, 'm', 'skills', `codinghub-${r}`), `.agents/skills/codinghub-${r}`, `M 角色 skill：${r}（D-009 强Leader契约版）`);
-    cp(join(TPL, 'm', 'work', 'coordination-README.md'), 'work/coordination/README.md', 'M 共享面说明');
-    cp(join(TPL, 'm', 'work', 'status-README.md'), 'work/status/README.md', 'M 共享面说明');
-    cp(join(TPL, 'm', 'work', 'verification-README.md'), 'work/verification/README.md', 'M 共享面说明（verifier 报告）');
+      cp(join(TPL, 'm', 'skills', `codinghub-${r}`), `.agents/skills/codinghub-${r}`, `协作角色 skill：${r}（D-009 强Leader契约版）`);
+    cp(join(TPL, 'm', 'work', 'coordination-README.md'), 'work/coordination/README.md', '协作共享面说明');
+    cp(join(TPL, 'm', 'work', 'status-README.md'), 'work/status/README.md', '协作共享面说明');
+    cp(join(TPL, 'm', 'work', 'verification-README.md'), 'work/verification/README.md', '协作共享面说明（verifier 报告）');
   }
   push('.gitignore', 'gitignore:guard', '幂等写入工作台与辅助隔离层 .gitignore 守卫（D-010）');
-  return { unsafe: false, mode: opts.mode, fullAccess: opts.fullAccess !== false, members, files };
+  return { unsafe: false, mode: effectiveMode, fullAccess: opts.fullAccess !== false, members, files };
 }
 
-const TOOLBOX_ONLY_SCRIPT_FILES = new Set(['auth-cli.mjs', 'agy-shim.sh', 'agent-shim.sh', 'claude-statusline-hook.sh']); // C053 裁 A：宿主级 shim/hook（agy-shim→<deploy-root>/shims/agy、agent-shim→<deploy-root>/shims/、claude-statusline-hook→宿主 Claude statusLine），toolbox-only，不进 M 项目
+function isToolboxBackupForBase(name, base) {
+  return name === `${base}.bak` || name.startsWith(`${base}.bak-`) || name.startsWith(`${base}.bak.`);
+}
+
+function cleanupToolboxBackupsForFiles(dst, relFiles) {
+  const basesByDir = new Map();
+  for (const rel of relFiles) {
+    const dstFile = join(dst, rel);
+    const dir = dirname(dstFile);
+    const base = basename(rel);
+    if (!basesByDir.has(dir)) basesByDir.set(dir, new Set());
+    basesByDir.get(dir).add(base);
+  }
+  for (const [dir, bases] of basesByDir) {
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      // G1：绝不递归删除非本次工具箱写入的东西，只删对应写入文件的非目录 .bak* 备份
+      if (isDirectoryDirent(dir, entry)) continue;
+      for (const base of bases) {
+        if (isToolboxBackupForBase(entry.name, base)) {
+          unlinkSync(join(dir, entry.name));
+          break;
+        }
+      }
+    }
+  }
+}
 
 function copyScriptsClean(src, dst) {
-  cpSync(src, dst, {
-    recursive: true,
-    filter: (p) => {
-      const name = basename(p);
-      return !TOOLBOX_ONLY_SCRIPT_FILES.has(name) && !/\.bak(-|$)/.test(name);
-    },
-  });
-  // T019：工具箱的 .bak 备份不进新项目
-  for (const e of readdirSync(dst)) if (/\.bak(-|$)/.test(e)) rmSync(join(dst, e));
+  mkdirSync(dst, { recursive: true });
+  const relFiles = walkToolboxScriptFiles(src).sort();
+  for (const rel of relFiles) {
+    const srcFile = join(src, rel);
+    const dstFile = join(dst, rel);
+    mkdirSync(dirname(dstFile), { recursive: true });
+    cpSync(srcFile, dstFile);
+  }
+  cleanupToolboxBackupsForFiles(dst, relFiles);
+  const entries = relFiles.map((rel) => `/scripts/${rel}`);
+  return { entries, relFiles };
 }
 
 /** 同步工具箱最新 AGENTS.md、阶段模板、.gitignore 防线、scripts/（仅 M）与 .agents/skills/ 到既有项目，不碰 ledger/ 与已立阶段/运行目录。 */
@@ -340,7 +612,7 @@ export function buildSyncPlan(targetDir) {
   const rosterPath = join(targetDir, 'ledger', 'roster.md');
   if (!existsSync(rosterPath)) return { missing: true, reason: '目标未初始化（无 ledger/roster.md）' };
   const parsed = parseRosterText(readFileSync(rosterPath, 'utf8'));
-  const mode = parsed.mode || 'S';
+  const mode = parsed.mode || 'M';
   const items = [
     { path: 'AGENTS.md', kind: 'agents-md' },
     { path: 'work/stages/_template/contract.md', source: join(TPL, 'work', 'stages', '_template', 'contract.md'), kind: 'file' },
@@ -362,7 +634,9 @@ export function buildSyncPlan(targetDir) {
 }
 
 export function applySyncPlan(plan, targetDir) {
+  assertWritableRoot(targetDir, 'scaffold');
   const updated = [];
+  let copiedScriptEntries = null;
   for (const it of plan.items) {
     const dst = join(targetDir, it.path);
     mkdirSync(dirname(dst), { recursive: true });
@@ -371,10 +645,20 @@ export function applySyncPlan(plan, targetDir) {
       writeFileSync(dst, deriveAgentsMd());
       updated.push(it.path);
     } else if (it.kind === 'gitignore') {
-      const res = ensureTargetGitignore(targetDir, { mode: plan.mode });
-      updated.push(res.updated ? `.gitignore(+${res.added.length})` : '.gitignore(已齐)');
+      const scriptEntries =
+        copiedScriptEntries ??
+        (() => {
+          const scriptsItem = plan.items.find((x) => x.kind === 'scripts');
+          return scriptsItem?.source ? listToolboxScriptEntries(scriptsItem.source) : undefined;
+        })();
+      const res = ensureTargetGitignore(targetDir, {
+        mode: plan.mode,
+        ...(scriptEntries ? { scriptIgnoreEntries: scriptEntries } : {}),
+      });
+      updated.push(res.updated ? `.gitignore(+${res.added.length}${res.removed?.length ? `,-${res.removed.length}` : ''})` : '.gitignore(已齐)');
     } else if (it.kind === 'scripts') {
-      copyScriptsClean(it.source, dst);
+      const copied = copyScriptsClean(it.source, dst);
+      copiedScriptEntries = copied.entries;
       updated.push(it.path);
     } else if (it.kind === 'file_if_missing') {
       if (!existsSync(dst)) {
@@ -390,6 +674,36 @@ export function applySyncPlan(plan, targetDir) {
     }
   }
   return updated;
+}
+
+/**
+ * 088 S18（D6 / C159）：按成员补齐运行时目录——会话新生交接区与状态文件首行。
+ * 保存 roster 后调用（/api/save），供面板新增的第二位 supervisor 等成员直接可用。
+ * 幂等：已存在的文件一律不覆盖（状态文件里的人工记录绝不丢失）；跳过 human。
+ * 返回本次新建的相对路径列表（测试与响应可据）。
+ */
+export function ensureMemberRuntimeDirs(targetDir, members) {
+  assertWritableRoot(targetDir, 'scaffold');
+  const created = [];
+  for (const m of members || []) {
+    const name = String((m && (m.name || m.role)) || '').trim();
+    if (!name || name === 'human') continue;
+    const keepRel = `work/handoffs/${name}/archive/.keep`;
+    const keepAbs = join(targetDir, keepRel);
+    if (!existsSync(keepAbs)) {
+      mkdirSync(dirname(keepAbs), { recursive: true });
+      writeFileSync(keepAbs, ''); // 与 buildPlan 的 text: 占位（applyPlan 对 .keep 写空串）保持一致
+      created.push(keepRel);
+    }
+    const statusRel = `work/status/${name}.md`;
+    const statusAbs = join(targetDir, statusRel);
+    if (!existsSync(statusAbs)) {
+      mkdirSync(dirname(statusAbs), { recursive: true });
+      writeFileSync(statusAbs, '🟢闲：待派单\n');
+      created.push(statusRel);
+    }
+  }
+  return created;
 }
 
 export function getWatchdogRegistryFile() {
@@ -424,7 +738,10 @@ export function unregisterWatchdogProject(targetDir) {
 }
 
 export function applyPlan(plan, targetDir) {
+  assertWritableRoot(targetDir, 'scaffold');
   const made = [];
+  let copiedScriptEntries = null;
+  let wroteRoster = false;
   for (const f of plan.files) {
     const dst = join(targetDir, f.path);
     if (f.source === 'mkdir:repo') {
@@ -439,25 +756,58 @@ export function applyPlan(plan, targetDir) {
     } else if (f.path === 'CLAUDE.md') {
       backupPreExistingDocIfNeeded(targetDir, 'CLAUDE.md');
       cpSync(f.source, dst, { recursive: true });
-    } else if (f.source === 'generate:roster') writeFileSync(dst, rosterMd(plan.mode, plan.members, [], { fullAccess: plan.fullAccess }));
-    else if (f.source === 'gitignore:guard') ensureTargetGitignore(targetDir, { mode: plan.mode });
-    else if (f.source.startsWith('text:')) writeFileSync(dst, LEDGER_HEADERS[basename(dst)] ?? '');
-    else if (f.path === 'scripts') copyScriptsClean(f.source, dst);
-    else cpSync(f.source, dst, { recursive: true });
+    } else if (f.source === 'generate:roster') {
+      writeFileSync(dst, rosterMd(plan.mode, plan.members, [], {
+        fullAccess: plan.fullAccess,
+        ...(Array.isArray(plan.seatEnvs) && plan.seatEnvs.length > 0 ? { seatEnvs: plan.seatEnvs } : {}),
+      }));
+      wroteRoster = true;
+    } else if (f.source === 'gitignore:guard') {
+      const scriptEntries =
+        copiedScriptEntries ??
+        (() => {
+          const scriptsItem = plan.files.find((x) => x.path === 'scripts');
+          return scriptsItem?.source ? listToolboxScriptEntries(scriptsItem.source) : undefined;
+        })();
+      ensureTargetGitignore(targetDir, {
+        mode: plan.mode,
+        ...(scriptEntries ? { scriptIgnoreEntries: scriptEntries } : {}),
+      });
+    } else if (f.source.startsWith('text:')) writeFileSync(dst, LEDGER_HEADERS[basename(dst)] ?? '');
+    else if (f.path === 'scripts') {
+      const copied = copyScriptsClean(f.source, dst);
+      copiedScriptEntries = copied.entries;
+    } else cpSync(f.source, dst, { recursive: true });
     made.push(f.path);
   }
-  // S 与 M 模式项目统一登记至总台注册表（S 模式由总台直调工具箱 watchdog，不复制 scripts/）
+  // 阶段 098（T449）：初始化落盘 roster.md 后尽力同步 `## 席位环境`。
+  // 仅真实宿主（非测试态、非 HC_BIN 伪终端）且成员已绑定终端时尝试；任何异常都不得阻断铺设。
+  if (wroteRoster && shouldSyncSeatEnvAfterInit(plan)) {
+    try { syncProjectSeatEnv(targetDir); } catch { /* 探测/回写失败不阻断初始化 */ }
+  }
+  // 统一架构：落盘后幂等补齐在职席位的状态文件与交接区（显式遗留 S 保持旧行为）。
+  if (plan.mode !== 'S') ensureMemberRuntimeDirs(targetDir, plan.members);
+  // 统一架构项目与显式遗留 S 项目均登记至总台注册表（遗留 S 由总台直调工具箱 watchdog，不复制 scripts/）
   registerWatchdogProject(targetDir, { mode: plan.mode });
   return made;
 }
 
-export function validateTree(targetDir, mode) {
+/** 初始化后是否尝试席位环境同步（真实宿主 + 至少一个已绑定终端的非 human 成员）。 */
+function shouldSyncSeatEnvAfterInit(plan) {
+  if (isTestMode() || process.env.HC_BIN) return false;
+  return Array.isArray(plan?.members) && plan.members.some((m) => {
+    const name = String(m?.name || m?.role || '').trim();
+    return name && name !== 'human' && String(m?.hcTerm || '').trim();
+  });
+}
+
+export function validateTree(targetDir, mode = 'M') {
   const expect = ['AGENTS.md', 'CLAUDE.md', '.gitignore', 'repo', 'ledger/roster.md', 'ledger/tasks.md', 'ledger/log.md',
     'ledger/decisions.md', 'ledger/gotchas.md', 'ledger/issues.md', 'ledger/params.md',
     'ledger/experiments.md', 'ledger/research.md', 'ledger/archive/.keep',
     'work/stages/_template/contract.md', 'work/stages/_template/execution.md',
     '.agents/skills/codinghub-discipline/SKILL.md'];
-  if (mode === 'M') expect.push('work/stages/_template/submission.md', 'scripts/send.mjs', 'scripts/protocol.mjs', 'scripts/revive.mjs', 'scripts/hc.mjs', 'scripts/engines.json', 'scripts/engines.mjs', 'scripts/registry.mjs', 'scripts/watchdog.mjs', 'scripts/watchdog-start.mjs', 'scripts/watchdog-stop.mjs', '.agents/skills/codinghub-leader/SKILL.md', '.agents/skills/codinghub-supervisor/SKILL.md', 'work/coordination/README.md', 'work/status/README.md', 'work/verification/README.md');
+  if (mode === 'M') expect.push('work/stages/_template/submission.md', 'scripts/send.mjs', 'scripts/protocol.mjs', 'scripts/revive.mjs', 'scripts/hc.mjs', 'scripts/engines.json', 'scripts/engines.mjs', 'scripts/mail.mjs', 'scripts/mail-admin.mjs', 'scripts/courier.mjs', 'scripts/input-row.mjs', 'scripts/registry.mjs', 'scripts/watchdog.mjs', 'scripts/watchdog-start.mjs', 'scripts/watchdog-stop.mjs', '.agents/skills/codinghub-leader/SKILL.md', '.agents/skills/codinghub-supervisor/SKILL.md', '.agents/skills/codinghub-verifier/SKILL.md', 'work/coordination/README.md', 'work/status/README.md', 'work/verification/README.md');
   const missing = expect.filter((p) => !existsSync(join(targetDir, p)));
   const roster = readFileSync(join(targetDir, 'ledger/roster.md'), 'utf8');
   const modeOk = roster.includes(`mode: ${mode}`);
@@ -466,7 +816,7 @@ export function validateTree(targetDir, mode) {
 
 // ---------- CLI ----------
 if (process.argv[1] && process.argv[1].endsWith('scaffold.mjs')) {
-  const opts = { mode: 'S' };
+  const opts = { mode: 'M' };
   for (let i = 2; i < process.argv.length; i++) {
     const a = process.argv[i];
     if (a === '--apply' || a === '--sync') opts[a.slice(2)] = true;
@@ -488,10 +838,10 @@ if (process.argv[1] && process.argv[1].endsWith('scaffold.mjs')) {
     console.log(`\n✓ 已同步 ${updated.length} 项`);
     process.exit(0);
   }
-  opts.mode = (opts.mode ?? 'S').toUpperCase();
+  opts.mode = (opts.mode ?? 'M').toUpperCase();
   let plan;
   try {
-    plan = buildPlan(opts);
+    plan = await buildPlan(opts);
   } catch (e) {
     console.error(`✗ ${e.message}`);
     process.exit(/缺少|--/.test(e.message) ? 2 : 4);
@@ -501,6 +851,11 @@ if (process.argv[1] && process.argv[1].endsWith('scaffold.mjs')) {
     process.exit(3);
   }
   console.log(`计划（mode ${plan.mode}，${plan.files.length} 项）：`);
+  const lineup = plan.members
+    .filter((m) => m && (m.name || m.role) && (m.name || m.role) !== 'human')
+    .map((m) => `${m.name || m.role}(${m.position || m.role})@${m.hcTerm || '—'}`)
+    .join(' · ');
+  console.log(`席位阵容：${lineup || '（无）'}`);
   for (const f of plan.files) console.log(`  ${f.path}${f.note ? '  # ' + f.note : ''}`);
   if (!opts.apply) {
     console.log('\n（干跑——加 --apply 落盘）');
@@ -508,7 +863,7 @@ if (process.argv[1] && process.argv[1].endsWith('scaffold.mjs')) {
   }
   mkdirSync(opts.targetDir, { recursive: true });
   const made = applyPlan(plan, opts.targetDir);
-  const v = validateTree(opts.targetDir, opts.mode);
+  const v = validateTree(opts.targetDir, plan.mode);
   console.log(`\n已落盘 ${made.length} 项；回读校验：${v.ok ? '✓ 全过' : '✗ ' + JSON.stringify({ missing: v.missing, modeOk: v.modeOk })}`);
   process.exit(v.ok ? 0 : 4);
 }

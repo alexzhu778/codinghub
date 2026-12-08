@@ -2,10 +2,40 @@
 // 目标：M 模式 agent 之间严禁传递自由正文（物理封死“私货”），一律由 --type + 锚点参数合成固定短指针，
 // 并现场校验发送方角色权限、防身份伪造、以及目标文件真身已在磁盘落盘非空。
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync,
+  renameSync, statSync, unlinkSync, writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
+import { parseRoster } from './roster.mjs';
+import { assertWritableRoot } from './test-guard.mjs';
 
 const TEMPLATE_UNEDITED_RE = /^#\s*(?:T###|NNN)-<slug>/;
+
+/**
+ * 多 supervisor 阶段交付文件命名（085 S4 / D6）：
+ *   - 名字为 'supervisor'（单 supervisor 现状）→ execution.md / submission.md（逐字不变）；
+ *   - 职位为 supervisor 但名字不同（如 'supervisor2'）→ execution-<名字>.md / submission-<名字>.md。
+ * 纯函数，供 protocol.mjs / watchdog.mjs 共用。
+ */
+export function supervisorStageFiles(role) {
+  return role === 'supervisor'
+    ? { execFile: 'execution.md', subFile: 'submission.md' }
+    : { execFile: `execution-${role}.md`, subFile: `submission-${role}.md` };
+}
+
+/** 从 roster 按成员名字（role 字段即名字）解析职位；成员不在册 / 无 roster 时返回 null。 */
+function resolveRosterPosition(root, name) {
+  if (!root || !name) return null;
+  try {
+    if (!existsSync(join(root, 'ledger', 'roster.md'))) return null;
+    const roster = parseRoster(root);
+    const hit = roster.members.find((m) => m.name === name || m.role === name);
+    return hit?.position || null;
+  } catch {
+    return null;
+  }
+}
 
 export function normalizeStage(raw) {
   const m = /^0*(\d{1,3})$/.exec(String(raw ?? '').trim());
@@ -19,6 +49,258 @@ export function normalizeCoordId(raw) {
   if (!m) return null;
   const n = Number(m[1]);
   return n >= 1 ? `C${String(n).padStart(3, '0')}` : null;
+}
+
+// ---------- 协调编号原子领号（I-206） ----------
+// 并发进程通过 work/coordination/.coord-id.lock（O_EXCL）串行化：持锁期间读取 .coord-id.seq
+// 与既有 C###-* 文件名取最大号，+1 后原子回写序号（临时文件 + rename），finally 释放锁。
+const COORD_LOCK_STALE_MS = 15_000;
+const COORD_LOCK_WAIT_MS = 15_000;
+
+const coordSleep = (ms) => {
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+
+function coordBackoffMs() {
+  return 2 + Math.floor(Math.random() * 9); // 2–10ms 抖动
+}
+
+function coordLockOwnerAlive(lockPath) {
+  try {
+    const info = JSON.parse(readFileSync(lockPath, 'utf8').trim() || '{}');
+    const pid = Number(info.pid);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (e) {
+      return e?.code === 'EPERM';
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 清理超时锁：仅当锁文件 mtime 超过 staleMs 且（锁主已死或已超时）才删除。
+ * 返回 true 表示锁已不存在/已清理，可立即重新抢锁。
+ */
+function removeStaleCoordLock(lockPath, staleMs) {
+  let before;
+  try {
+    before = statSync(lockPath);
+  } catch (e) {
+    return e?.code === 'ENOENT';
+  }
+  const age = Date.now() - before.mtimeMs;
+  if (age <= staleMs) return false;
+  // 锁主已死或等待已超时（age > staleMs）均视为陈旧锁；进程号复用/锁主挂死由超时兜底。
+  const alive = coordLockOwnerAlive(lockPath);
+  if (!alive || age > staleMs) {
+    // 删除前复核锁未被其他 waiter 替换（mtime/inode 变化则放弃本次清理，直接重试抢锁）。
+    try {
+      const after = statSync(lockPath);
+      if (after.mtimeMs !== before.mtimeMs || after.ino !== before.ino) return true;
+      unlinkSync(lockPath);
+      return true;
+    } catch (e) {
+      return e?.code === 'ENOENT';
+    }
+  }
+  return false;
+}
+
+function readCoordSeq(dir) {
+  try {
+    const m = /^C?0*(\d+)$/i.exec(readFileSync(join(dir, '.coord-id.seq'), 'utf8').trim());
+    return m ? Number(m[1]) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function scanMaxCoordId(dir) {
+  let max = 0;
+  for (const name of readdirSync(dir)) {
+    const m = /^C(\d+)-/.exec(name);
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return max;
+}
+
+function coordClaimsDir(coordDir) {
+  return join(coordDir, '.coord-claims');
+}
+
+function scanMaxCoordClaim(coordDir) {
+  let max = 0;
+  let names;
+  try {
+    names = readdirSync(coordClaimsDir(coordDir));
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
+    const m = /^C(\d+)\.json$/i.exec(name);
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return max;
+}
+
+function writeCoordClaim(claimPath, claim) {
+  const fd = openSync(claimPath, 'wx', 0o644);
+  try {
+    writeSync(fd, JSON.stringify(claim));
+    fsyncSync(fd);
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function createCoordReservation(reservedPath) {
+  const fd = openSync(reservedPath, 'wx', 0o644);
+  try { fsyncSync(fd); } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function writeCoordSeqAtomic(dir, value) {
+  const seqPath = join(dir, '.coord-id.seq');
+  const tmpPath = join(dir, `.coord-id.seq.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
+  let fd;
+  try {
+    fd = openSync(tmpPath, 'wx', 0o644);
+    writeSync(fd, `${value}\n`);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmpPath, seqPath);
+  } catch (e) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+/**
+ * 原子领取下一个协调编号（如 C001 / C232 / C1009）。
+ * 多进程并发安全：O_EXCL 锁 + 序号文件原子回写，绝不重号。
+ */
+export function allocateNextCoordId(root, opts = {}) {
+  if (!root) throw new Error('allocateNextCoordId 需要项目根目录');
+  assertWritableRoot(root, 'protocol.allocateNextCoordId');
+  const coordDir = opts.coordinationDir || join(root, 'work', 'coordination');
+  const staleMs = Number.isFinite(opts.staleLockMs) ? opts.staleLockMs : COORD_LOCK_STALE_MS;
+  const waitMs = Number.isFinite(opts.lockWaitMs) ? opts.lockWaitMs : COORD_LOCK_WAIT_MS;
+  const owner = opts.owner == null ? null : (String(opts.owner).trim() || null);
+  mkdirSync(coordDir, { recursive: true });
+  const claimsDir = coordClaimsDir(coordDir);
+  mkdirSync(claimsDir, { recursive: true });
+
+  const lockPath = join(coordDir, '.coord-id.lock');
+  const deadline = Date.now() + waitMs;
+  let fd;
+  let lockIno;
+  for (;;) {
+    try {
+      fd = openSync(lockPath, 'wx', 0o644);
+      lockIno = fstatSync(fd).ino;
+      break;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+      if (removeStaleCoordLock(lockPath, staleMs)) continue;
+      if (Date.now() >= deadline) {
+        throw new Error(`协调编号领取超时：锁文件 ${lockPath} 被占用超过 ${waitMs}ms`);
+      }
+      coordSleep(coordBackoffMs());
+    }
+  }
+
+  try {
+    writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+    fsyncSync(fd);
+    const base = Math.max(scanMaxCoordId(coordDir), readCoordSeq(coordDir), scanMaxCoordClaim(coordDir));
+    let next = base + 1;
+    let coordId;
+    for (let attempt = 0; ; attempt += 1) {
+      if (attempt >= 10_000) {
+        throw new Error(`协调编号分配失败：连续 ${attempt} 次冲突（${coordDir}）`);
+      }
+      coordId = `C${String(next).padStart(3, '0')}`;
+      const claimPath = join(claimsDir, `${coordId}.json`);
+      const reservedPath = join(coordDir, `${coordId}-.reserved`);
+      try {
+        writeCoordClaim(claimPath, { id: coordId, owner, pid: process.pid, createdAt: Date.now() });
+      } catch (e) {
+        if (e?.code === 'EEXIST') { next += 1; continue; }
+        throw e;
+      }
+      try {
+        createCoordReservation(reservedPath);
+      } catch (e) {
+        // 占位已存在：本次 claim 是刚由自己创建的，先撤回再自增重试，绝不复用他人编号。
+        try { unlinkSync(claimPath); } catch { /* ignore */ }
+        if (e?.code === 'EEXIST') { next += 1; continue; }
+        throw e;
+      }
+      break;
+    }
+    writeCoordSeqAtomic(coordDir, next);
+    return coordId;
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+    // 陈旧锁可能已被其他 waiter 清理并由新持锁者重建：inode 不一致时绝不误删新锁。
+    try {
+      if (statSync(lockPath).ino === lockIno) unlinkSync(lockPath);
+    } catch { /* ignore */ }
+  }
+}
+
+const COORD_OWNERSHIP_GUARDED_TYPES = new Set(['ask', 'query', 'notify']);
+
+/** 读取协调编号归属记录；无记录 / 编号非法 / JSON 损坏时返回 null。 */
+export function readCoordClaim(root, coordId) {
+  const cid = normalizeCoordId(coordId);
+  if (!root || !cid) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(join(root, 'work', 'coordination', '.coord-claims', `${cid}.json`), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 跨角色归属护栏：hc 终端内代理发送 ask / query / notify 时，若该 C### 已有非空 owner
+ * 且与当前角色不一致，则拒绝（exitCode 2）。reply / response 与宿主机 human 不受限。
+ */
+export function assertCoordOwnership(root, coordId, fromRole, type, { inHcTerminal = false } = {}) {
+  if (inHcTerminal !== true) return { ok: true };
+  if (!COORD_OWNERSHIP_GUARDED_TYPES.has(String(type ?? ''))) return { ok: true };
+  const cid = normalizeCoordId(coordId);
+  if (!cid) return { ok: true };
+  const claim = readCoordClaim(root, cid);
+  const owner = claim && typeof claim.owner === 'string' ? claim.owner.trim() : '';
+  if (!owner) return { ok: true, claim };
+  const sender = String(fromRole ?? '').trim();
+  if (owner !== sender) {
+    return { exitCode: 2, error: `协调编号 ${cid} 已由 ${owner} 领取，禁止 ${sender} 冒用或覆盖`, claim };
+  }
+  return { ok: true, claim };
+}
+
+/** 正式协调文件通过校验后清理可见占位（保留 .coord-claims/C###.json 审计记录）。 */
+export function cleanupCoordReservation(root, coordId) {
+  const cid = normalizeCoordId(coordId);
+  if (!root || !cid) return false;
+  try {
+    unlinkSync(join(root, 'work', 'coordination', `${cid}-.reserved`));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function normalizeRound(raw) {
@@ -118,6 +400,8 @@ export function buildProtocolMessage(opts) {
     mode = 'M',
     fromRole,
     toRole,
+    fromPosition = null,
+    toPosition = null,
     inHcTerminal = false,
     explicitFrom = null,
     type = null,
@@ -140,6 +424,29 @@ export function buildProtocolMessage(opts) {
   }
   if (inHcTerminal && explicitFrom && fromRole && explicitFrom !== fromRole) {
     return { exitCode: 2, error: `权限越界：hc 终端内代理（当前职位 "${fromRole}"）禁止伪造 --from ${explicitFrom}` };
+  }
+
+  // 1.5) 邮局死信通知系统通道（D-022 D1 / 阶段 079 S3）：watchdog / 宿主 human → leader，
+  // 正文只含死信 ID、原收件人、原因码；由 mail.mjs::expireAndNotify 自动入队（system:true）。
+  if (type === 'mail_dead') {
+    const allowed = fromRole === 'watchdog' || (fromRole === 'human' && !inHcTerminal);
+    if (!allowed) {
+      return { exitCode: 2, error: `权限越界：--type mail_dead 仅限 watchdog 系统通道与宿主机 human 发往 leader（当前 "${fromRole}"）` };
+    }
+    if (toRole !== 'leader') {
+      return { exitCode: 2, error: `路由越界：--type mail_dead 只能发给 leader，不能发给 "${toRole}"` };
+    }
+    const deadId = String(id ?? '').trim();
+    if (!/^\d{13}-\d{6}-[A-Za-z0-9_-]+$/.test(deadId)) {
+      return { exitCode: 2, error: '--type mail_dead 必须提供合法死信 ID（--id <ts13>-<seq6>-<发件人>）' };
+    }
+    const reason = sanitizeMetric(code) || 'expired';
+    const origTo = sanitizeMetric(metric) || 'unknown';
+    return {
+      ok: true,
+      isWatchdog: true,
+      signed: `[from: ${fromRole}] [MAIL_DEAD ${deadId}] 死信通知：信件 ${deadId}（原收件人 ${origTo}）已过期转入死信盒（原因 ${reason}）。核查: node scripts/mail.mjs show ${toRole} ${deadId}；重投: node scripts/mail.mjs retry ${toRole} ${deadId}`,
+    };
   }
 
   // 2) watchdog 系统通道
@@ -211,13 +518,17 @@ export function buildProtocolMessage(opts) {
     return { exitCode: 2, error: `缺少 --type 参数。\n${AGENT_TYPES_USAGE}` };
   }
 
-  // 发送方能力矩阵：防止 supervisor 冒发 pass，防止 leader 冒发 stage_done
+  // 发送方能力矩阵：防止 supervisor 冒发 pass，防止 leader 冒发 stage_done。
+  // 085 S4（D6）：白名单按“职位”比对；未显式传入 fromPosition/toPosition 时按 roster 名字解析职位，
+  // 成员不在册 / 无 roster 时回落名字，保证旧单测与单 supervisor 行为零变化。
+  const fromPos = fromPosition || resolveRosterPosition(root, fromRole) || fromRole;
+  const toPos = toPosition || resolveRosterPosition(root, toRole) || toRole;
   const allowHumanBypass = fromRole === 'human' && !inHcTerminal;
   const checkPerm = (allowedSenders, allowedReceivers) => {
-    if (!allowHumanBypass && !allowedSenders.includes(fromRole)) {
+    if (!allowHumanBypass && !allowedSenders.includes(fromPos)) {
       return `权限越界：发送方 "${fromRole}" 无权发送 --type ${type}（仅允许: ${allowedSenders.join(', ')}）`;
     }
-    if (allowedReceivers && !allowedReceivers.includes(toRole)) {
+    if (allowedReceivers && !allowedReceivers.includes(toPos)) {
       return `路由越界：--type ${type} 只能发给 ${allowedReceivers.join('/')}，不能发给 "${toRole}"`;
     }
     return null;
@@ -238,9 +549,12 @@ export function buildProtocolMessage(opts) {
     if (err) return { exitCode: 2, error: err };
     const st = resolveStageDir(root, stage);
     if (st.error) return { exitCode: 4, error: st.error };
-    const sub = assertNonEmptyDoc(root, `${st.relDir}/submission.md`, '阶段提交');
+    // 单 supervisor 名字 'supervisor'：submission.md / execution.md（与改前逐字节一致）；
+    // 第二 supervisor（如 supervisor2）：submission-<名字>.md / execution-<名字>.md。
+    const { execFile, subFile } = supervisorStageFiles(fromRole);
+    const sub = assertNonEmptyDoc(root, `${st.relDir}/${subFile}`, '阶段提交');
     if (sub.error) return { exitCode: 4, error: sub.error };
-    const exe = assertNonEmptyDoc(root, `${st.relDir}/execution.md`, '阶段执行账');
+    const exe = assertNonEmptyDoc(root, `${st.relDir}/${execFile}`, '阶段执行账');
     if (exe.error) return { exitCode: 4, error: exe.error };
     return { ok: true, signed: `[from: ${fromRole}] [STAGE_DONE ${st.nnn}] 阶段自检已提交，见 ${sub.relPath}` };
   }
@@ -279,8 +593,11 @@ export function buildProtocolMessage(opts) {
     if (err) return { exitCode: 2, error: err };
     const cid = normalizeCoordId(id);
     if (!cid) return { exitCode: 2, error: `--type ${type} 必须提供合法 --id C###` };
+    const ownership = assertCoordOwnership(root, cid, fromRole, type, { inHcTerminal });
+    if (ownership.error) return ownership;
     const doc = assertNonEmptyDoc(root, `work/coordination/${cid}-${spec.suffix}.md`, spec.desc);
     if (doc.error) return { exitCode: 4, error: doc.error };
+    cleanupCoordReservation(root, cid);
     return { ok: true, signed: `[from: ${fromRole}] [${spec.label} ${cid}] ${spec.msg}，见 ${doc.relPath}` };
   }
 

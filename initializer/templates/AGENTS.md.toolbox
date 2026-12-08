@@ -20,7 +20,7 @@ This file provides guidance to AI coding agents (Claude Code, Codex, Cursor, Gem
   **`.ovis/`**（按需，Ovis 剪贴板/上传暂存）。
   关键路径见 `ledger/params.md`。
 - **目标项目（initializer 铺设产物 · 统一三层工作台布局）**：项目根为**工作台壳**（**严禁在项目根 `git init`**；Agent 会话 `cwd` 固定在此），白名单分三层：
-  1. **治理层**：`AGENTS.md` · `CLAUDE.md` · `.agents/skills/`（S 仅纪律 skill；M 增补角色 skills）· `ledger/`（唯一配置 `ledger/roster.md`，不存在 `config/` 或第二份配置）· `work/`（见下）· **仅 M 模式另建根 `scripts/`**（协作脚本 `send/protocol/revive/read/who/watchdog`；S 模式不建根 `scripts/`，由常驻总台直调工具箱看门狗巡检自愈）。S/M 项目启动时均写入总台注册表 `~/.config/codinghub/projects.json`，完结时统一销账。
+  1. **治理层**：`AGENTS.md` · `CLAUDE.md` · `.agents/skills/`（全量铺设纪律 skill 与 `leader`/`supervisor`/`verifier` 角色 skills）· `ledger/`（唯一配置 `ledger/roster.md`，不存在 `config/` 或第二份配置）· `work/`（见下）· 根 `scripts/`（协作脚本 `send/protocol/revive/read/who/watchdog/subcli/seat-env`）。所有项目启动即写入总台注册表 `~/.config/codinghub/projects.json`，由常驻总台看门狗巡检自愈，完结时统一销账。
   2. **辅助隔离层（按需使用、统一命名、永不进业务 Git 或发布包）**：
      - **`ref/`**：只读外部参考源码/文档（**严禁自造 `references/`**，永不修改、永不进包）；
      - **`download/`**：外部下载包或待交付下载文件暂存；
@@ -29,17 +29,17 @@ This file provides guidance to AI coding agents (Claude Code, Codex, Cursor, Gem
   3. **业务本体层（`repo/`，初始化即建好空目录）**：**对外发布所需的全部内容整体收口在 `repo/` 内**——单仓即 `repo/.git`，多仓则 `repo/<name>/.git`（**严禁将嵌套业务仓命名为 `src/`**），天然与治理层物理隔离、零 `.gitignore` 污染。`repo/` 内部约定：
      - 交付与说明：`README.md`（双语项目默认英文 + `README.zh-CN.md` 统一后缀，不混用 `README.en.md`；纯中文单 `README.md`）· `CHANGELOG.md` · `LICENSE` / `NOTICE` · `install.sh` / `uninstall.sh`（按需）；
      - `docs/`：**仅放随仓入 Git 的正式对外文档**（用户手册/架构图/API）；**严禁放提示词、内部改造草稿或交接书**（那些归 `work/stages/`）；
-     - `scripts/`：业务构建/打包/开发运维脚本（统一替代 `tools/`、`packaging/`，与根级 M 协作 `scripts/` 零冲突）；
+     - `scripts/`：业务构建/打包/开发运维脚本（统一替代 `tools/`、`packaging/`，与根级协作 `scripts/` 零冲突）；
      - `deploy/`：systemd `.service` / Docker / 部署配置模板；`tests/`：独立集成/E2E 测试；`vendor/`：实际参与编译构建的随仓第三方源码（区别于只读 `ref/`）；其余源码目录（`src/`、`crates/`、`web/`、`bin/`、`assets/` 等）按语言惯例组织。
   - *存量老项目兼容*：若旧项目在引入本契约前已将 `.git` 建在根目录，`scaffold.mjs --sync` 自动检测并维护根 `.gitignore` 隔离块（不强制搬迁）；新项目一律采用 `repo/` 纯净布局。
 
-## ledger/（账本：记阶段承诺与结局。两模式一致，永远单写者：S=agent 本人，M=仅 leader）
+## ledger/（账本：记阶段承诺与结局。永远单写者：仅 leader）
 
 | 文件 | 放什么 | 何时读 |
 |---|---|---|
 | `ledger/tasks.md` | 任务总表：`T###` 一行一任务（编号/标题/状态/指针/所属阶段）+ 头部**当前任务指针** | 每会话开局 |
 | `ledger/log.md` | 任务结局台账：一行一 `T###`（结局/验收结论/存放处），与 tasks.md **一一对应** | 收尾/交接 |
-| `ledger/roster.md` | **唯一配置文件**：模式开关 + hc 终端地址簿 + 角色定义（M：写权限/模型档位） | 每会话开局 / 投递路由时 |
+| `ledger/roster.md` | **唯一配置文件**：席位编排（1 必选 leader + 0–3 supervisor + 0–1 verifier）+ 成员表（名字 / 职位 / 引擎 / hc 终端 / 原生会话 id…）+ 角色定义（写权限/模型档位）+ subcli 与席位环境 | 每会话开局 / 投递路由时 |
 | `ledger/decisions.md` | 关键结论/决策（`D###` 全文就地，跨任务知识） | 引用结论前 |
 | `ledger/issues.md` | **问题台账**（`I-###` 四态）——**发现未决问题只许落这里**（契约见下） | 每轮收尾 |
 | `ledger/gotchas.md` | 坑记录（`G-###` 全文就地：现象/根因/解法/复发条件） | 排查/踩坑前 |
@@ -48,51 +48,61 @@ This file provides guidance to AI coding agents (Claude Code, Codex, Cursor, Gem
 | `ledger/research.md` | **`R#` 索引**：一行一调研（编号/标题/所属 T/指针），正文在阶段 `execution.md` | 查调研结论 |
 | `ledger/archive/` | 已完结/过期记录归档，`YYYY-MM-DD-` 前缀命名 | — |
 
-### roster.md（唯一配置文件 · 模式开关 · hc 终端地址簿 · 角色定义）
+### roster.md（唯一配置文件 · 席位编排 · hc 终端地址簿 · 角色定义）
 
 - **项目的全部配置只在这一个文件**（**不存在第二份配置文件**）：
-  `mode: S|M` 与 `full_access: true|false`（默认 `true`，控制 watchdog 复活时是否带全权限参数）开关 + 成员表（职位 ↔ 引擎 ↔ hc终端 ↔ 原生会话id ↔ 主目录 ↔ space ↔ 状态）+ 角色定义节（仅 M：每角色 `model` 档位与 `write` 写权限清单）。
-- 写入：initializer 初始化时写入首版（**选定 S/M 并锁定各成员 hc 终端名**；M 模式约定终端名=职位）；
-  运行期由立项者更新（S=agent 本人，M=leader；`initializer /api/save` 与 `watchdog/revive` 自愈换壳为被授权的自动地址列更新者；状态列标 `⏸` 或建 `work/status/<role>.hold` 可临时暂停该成员看门狗自愈）。
-- 模式切换：改 `mode` 即切换，**自下一个立项的阶段生效**（进行中的阶段按原模式收尾）；
-  S→M = 增角色行 + 锁新终端 + 补齐根 `scripts/` 与 `submission/coordination/status`；M→S 反向停用。`work/stages/` 与 `repo/` 零搬迁。
-- 用途：传话桥（v3 hc 统一通道）的路由依据；事实校验用 `env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" hc ls`（M 模式亦可用 `node scripts/hc.mjs ls`，防空 PATH 报 127）。
+  `full_access: true|false`（默认 `true`，控制 watchdog 复活时是否带全权限参数；底层静默保留 `mode: M` 兼容字段，不再设 S/M 模式开关）+ 成员表（**1 位必选 `leader` + 0–3 位动态 `supervisor`（`supervisor`/`supervisor2`/`supervisor3`）+ 0–1 位可选 `verifier`**；列：名字 ↔ 职位 ↔ 引擎 ↔ hc终端 ↔ 原生会话id ↔ 主目录 ↔ space ↔ 状态）+ 角色定义节（每角色 `model` 档位与 `write` 写权限清单）。成员表首列为**名字**（唯一标识：信箱、交接、父子关系均按名字），次列为**职位**（类型：权限、信件类型、skill）；同职位多人时第二个起名字带编号。`## subcli` 章节登记各席位的子 CLI 设置（名字 / 父级名字 / 父级终端 / CLI / 模型 / 思考 / 状态，及并发、超时、worktree 播种参数），`## 席位环境` 章节记录在职席位账号目录与实例目录，均由项目配置面板与协作脚本维护。
+- 写入：initializer 初始化时写入首版（锁定各成员 hc 终端名）；
+  运行期由 `leader` 更新（`initializer /api/save` 与 `watchdog/revive` 自愈换壳为被授权的自动地址列更新者；状态列标 `⏸` 或建 `work/status/<名字>.hold` 可临时暂停该成员看门狗自愈）。
+- 席位调整：增减 `supervisor`（0–3 位）或启停 `verifier` **自下一个立项的阶段生效**（进行中的阶段按原阵容收尾），`work/stages/` 与 `repo/` 零搬迁；0 位 `supervisor`（独奏阵容）时由 `leader` 按 `codinghub-leader` 独奏自适应规则直接派发 `subcli`/子代理并维护 `execution.md`。
+- 用途：传话桥（v3 hc 统一通道）的路由依据；事实校验用 `env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" hc ls`（亦可用 `node scripts/hc.mjs ls`，防空 PATH 报 127）。
 
-## work/（工地：记每个阶段怎么干的。两模式同一个家，禁止在 `work/` 根放散落文件）
+## work/（工地：记每个阶段怎么干的，禁止在 `work/` 根放散落文件）
 
 ```
 work/stages/NNN-<slug>/           # 阶段文件夹：NNN 三位序号递增（001, 002…），立项时复制 _template/ 建立
-├── contract.md                    # 阶段纲领：目标 · 验收标准 ·（收尾补）验收结论（S=agent ｜ M=leader）
-├── execution.md                   # 任务清单 + 逐项执行结果（S=agent ｜ M=supervisor，leader 不读）
-├── submission.md                  # 仅 M：supervisor 向 leader 的提交（自检摘要+指针）。S 模式不建。
+├── contract.md                    # 阶段纲领：目标 · 验收标准 ·（收尾补）验收结论（仅 leader 写，supervisor 只读）
+├── execution.md                   # 任务清单 + 逐项执行结果（有 supervisor 时由 supervisor 写，leader 不读，多 supervisor 时第二位起各写 execution-<名字>.md；0 位 supervisor 独奏时由 leader 自行维护）
+├── submission.md                  # supervisor 向 leader 的提交（自检摘要+指针；多 supervisor 时第二位起各写 submission-<名字>.md；0 位 supervisor 独奏时不写）
 ├── evidence/                      # [可选] 实测日志、截图、数据样本、压测报告等验收铁证
 └── scratch/                       # [可选] 本阶段一次性草稿、提示词、临时脚本（禁自造 data/prompts/tools）
 work/probes/                       # [可选] 短期技术探针 / PoC 验证代码（不放仓库根；转正后迁入 repo/tests/）
-work/runtime/                      # [可选] 本地运行态文件（S 模式 watchdog.md、pid、临时调试日志）
-work/coordination/                 # 仅 M：请示/答复与问询/知会（C###-{request,reply,query,response,notify}.md）
-work/status/                       # 仅 M：角色心跳与 M 看门狗账本（支持 waiting_until 声明）
-work/verification/                 # 仅 M：verifier 独立验收报告 `R<n>-<日期>.md`（最多两轮；pass/fail/block 三态）
-work/handoffs/<role>/              # 会话新生交接区（S=agent ｜ M=leader/supervisor/verifier；按职位物理隔离）
+work/runtime/                      # [可选] 本地运行态文件（pid、部署/备份脚本、临时调试日志）
+work/coordination/                 # 请示/答复与问询/知会（C###-{request,reply,query,response,notify}.md；0 位 supervisor 独奏时不建）
+work/status/                       # 角色心跳与看门狗账本（支持 waiting_until 声明）
+work/mail/<收件人>/                # 邮局（D-022）：agent / watchdog / 系统脚本的信件一律先落盘再投递；
+│                                  #   只由 send.mjs 与邮局投递员读写，agent 与 human 不手工改动；human 直接输入不进邮局
+├── queue/                         # 待投：一信一 JSON（<ts13>-<seq6>-<发件人>.json，字典序即 FIFO），原子改名流转
+├── delivered/                     # 已投（保留 7 天）
+├── dead/                          # 死信：过期或无法投递，附原因（已通知发件方与 leader）
+├── .stash/                        # 投递时暂存的 human 未发草稿（0600；贴回确认或删除信号触发即删，兜底 24 小时）
+└── mail.log                       # 只追加流水：时间 / 发件人 / 收件人 / 信件 ID / 状态，不记正文
+work/mail/fallback.log             # 投递异常专用日志：便捷通道回退成功/全部通道失败终态，一信最多一行；正常投递不记
+work/subcli/                       # subcli（D-030）：只由 scripts/subcli.mjs 读写，agent 与 human 不手工改动
+├── jobs/<任务号>/                 # 一任务一目录：task.md · meta.json · events-<n>.jsonl · result.md · card.md · pane.log · session/
+├── worktrees/<任务号>/            # 写类任务的 repo 隔离副本（分支 subcli/<任务号>），合并或丢弃后删除
+└── cargo-target/                  # 写类任务共享的 Rust 编译缓存（与主树 target 分开）
+work/verification/                 # verifier 独立验收报告 `R<n>-<日期>.md`（最多两轮；pass/fail/block 三态）
+work/handoffs/<名字>/              # 会话新生交接区（leader/supervisor/verifier，按成员名字物理隔离）
 ├── LATEST.md                      # 唯一活体入口：新会话开局恒定只读这一份（脚本 YAML 机读头+主观热记忆+归档索引）
 ├── archive/                       # 每班不可变快照 `<ts>-<old_id8>-{handoff,transcript}.md`：按需检索、永不整篇加载
-├── .inbox/                        # 新生期异步信箱：其他 Agent 来信自动排队，解标后按 FIFO 冲刷
 └── .pending-handoff.md            # 过程暂存：老会话新生写作唯一触碰文件，质检吸收后由脚本删除
 ```
 
-- **禁放散落文件**：`work/` 根与项目根严禁自建 `BRIEFING.md`、`HANDOFF*.md` 或临时草稿文件（交接靠 `ledger/tasks.md` + `ledger/log.md`；跨会话新生交接统一走 `work/handoffs/<role>/`）。
-- **会话新生（Rotate）纪律**：收到 `rotate_warn` 警示 ⇒ 本轮任务告一段落后择机调 `rotate.mjs <role> --prepare` → 对话窗大字喊话 → 写 `.pending-handoff.md` → 调 `--exec`；新会话开局只读 `LATEST.md`（`archive/` 永不整篇加载），输出完成喊话后调 `--complete`。新生期间其他会话严禁打断；完整流程见 `.agents/skills/codinghub-discipline/`。
+- **禁放散落文件**：`work/` 根与项目根严禁自建 `BRIEFING.md`、`HANDOFF*.md` 或临时草稿文件（交接靠 `ledger/tasks.md` + `ledger/log.md`；跨会话新生交接统一走 `work/handoffs/<名字>/`）。
+- **会话新生（Rotate）纪律**：收到 `rotate_warn` 警示 ⇒ 本轮任务告一段落后择机调 `rotate.mjs <名字> --prepare` → 对话窗大字喊话 → 写 `.pending-handoff.md` → 调 `--exec`；新会话开局只读 `LATEST.md`（`archive/` 永不整篇加载），输出完成喊话后调 `--complete`。新生期间其他会话严禁打断；完整流程见 `.agents/skills/codinghub-discipline/`。
 - **任务分解与过程记录永不进 ledger**；细分长成大活 ⇒ 另立新 `T###`，原清单行改指针 `[→ T###]`。
-- **开工先建骨架**：项目启动即建齐 `ledger/` 全部文件、`work/stages/_template/` 与空 `repo/`（不许"用到才建"）。
+- **开工先建骨架**：项目启动即建齐 `ledger/` 全部文件、`work/stages/_template/`、根 `scripts/` 与空 `repo/`（不许"用到才建"）。
 
-## 账本法则（两模式通用）
+## 账本法则
 
 - **两级立项：阶段 ⊃ 任务**。阶段 = `work/stages/NNN-<slug>/` 文件夹（`NNN` 三位序号递增、按顺序命名）；
   **`work/stages/` 只立当前唯一活跃阶段**（已结案历史阶段保留归档，未来未开工的多阶段路线先记 `ledger/decisions.md`，待当前阶段验收后再依次建下一 `NNN-<slug>/`，防多角色/新会话开局扫目录读串契约）；
   任务 = `T###`（ledger 一行一任务，**从属某阶段**，可并行行加 `[P]` 标记）。
-  立阶段 = 建文件夹（复制 `_template/`）+ 写 contract（M 模式含细分任务设计 S1/S2/…）；立任务 = tasks.md 建行 + 所属阶段 execution.md 加清单项。
-  阶段可大可小（单任务小阶段也行）。M 模式阶段内细分任务追踪**不立账**（记 execution.md）。
-- **账随动作走**：立项建行、验收改行（contract.md 补结论 + tasks.md 改状态 + log.md 记结局）。
-- **`log.md` 一一对应铁律**：tasks.md 有一行 `T###`，log.md 必有一行结局（含回退/放弃原因与**存放处**）。
+  立阶段 = 建文件夹（复制 `_template/`）+ 写 `contract.md`（含细分任务设计 S1/S2/…）；立任务 = `tasks.md` 建行 + 所属阶段 `execution*.md` 加清单项。
+  阶段可大可小（单任务小阶段也行）。阶段内细分任务追踪**不立账**（记 `execution*.md`）。
+- **账随动作走**：立项建行、验收改行（`contract.md` 补结论 + `tasks.md` 改状态 + `log.md` 记结局）。
+- **`log.md` 一一对应铁律**：`tasks.md` 有一行 `T###`，`log.md` 必有一行结局（含回退/放弃原因与**存放处**）。
   事后翻案 ⇒ 当日补条，标「事后追溯」+ 发现契机。
 - **触发更新**：改参数→`params.md`；做实验→正文入阶段 `execution.md` + `experiments.md` 索引行；
   查资料→同理 `research.md`；踩坑→`gotchas.md`；定方向→`decisions.md`；

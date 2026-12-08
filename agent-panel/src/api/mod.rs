@@ -38,6 +38,7 @@ pub struct AppState {
     pub oauth: OAuthManager,
 }
 
+#[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
@@ -113,7 +114,9 @@ pub fn build_router(state: AppState) -> Router {
     }
     let api_routes = Router::new()
         .route("/health", get(system::health))
+        .route("/system/engines", get(instances::system_engines))
         .route("/system/overview", get(system::overview))
+        .route("/system/active-projects", get(system::active_projects))
         .route(
             "/system/rotate-capabilities",
             get(system::rotate_capabilities),
@@ -179,6 +182,11 @@ pub fn build_router(state: AppState) -> Router {
             "/agents/{agent}/global-runtime-settings/refresh-models",
             post(profiles::refresh_global_runtime_models),
         )
+        // 090 S1 (C188)：OMP 已录 API 只读汇总（分组展示用，绝不回传密钥/路径）。
+        .route(
+            "/agents/omp/providers",
+            get(profiles::list_omp_providers),
+        )
         .route("/profiles/{id}/check", post(profiles::check_profile))
         .route("/profiles/{id}/reveal-key", post(profiles::reveal_profile_key))
         .route("/profiles/{id}/quota", post(profiles::refresh_profile_quota))
@@ -225,16 +233,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions", get(instances::list_sessions))
         .route("/sessions/delete", post(instances::delete_sessions))
         .route("/instances", get(instances::list_instances))
+        .route("/instances/subclis", get(instances::list_subclis))
         .route("/instances/launch", post(instances::launch_instance))
         .route("/instances/resume", post(instances::resume_session))
-        .route(
-            "/instances/agy-quota-monitors",
-            get(profiles::list_agy_quota_monitors),
-        )
-        .route(
-            "/instances/agy-quota-monitors/{id}/restart",
-            post(profiles::restart_agy_quota_monitor),
-        )
         .route("/instances/{target}/ws", get(instances::ws_terminal))
         .route("/instances/{target}/screen", get(instances::read_screen))
         .route("/instances/{target}/send", post(instances::send_text))
@@ -398,6 +399,7 @@ mod tests {
     use super::*;
     use crate::db::ProfileRow;
     use crate::models::{AgentKind, AuthKind, ProfileRuntimeSettings, ProfileSummary, SecretPayload};
+    use serde_json::Value;
     use std::collections::HashMap;
     use std::fs;
     use tempfile::tempdir;
@@ -456,12 +458,8 @@ mod tests {
         }
     }
 
-    // 035 S2 测试隔离：临时改写进程环境变量（每键静态互斥锁 + 守卫退出恢复旧值），
-    // 同 keyring_store::test_support 的模式；并行测试互不干扰。socket 环境变量
-    //（AGENT_PANEL_TMUX_SOCKET / AGENT_PANEL_AGY_TMUX_SOCKET）为进程全局态，
-    // 与 agy_quota_daemon 单测共享 [`socket_env_test_lock`] 互斥。
-    static AGY_MODELS_BIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    // 测试隔离：临时改写进程环境变量（每键静态互斥锁 + 守卫退出恢复旧值），
+    // 同 keyring_store::test_support 的模式；并行测试互不干扰。
     struct ScopedEnv {
         _lock: std::sync::MutexGuard<'static, ()>,
         key: &'static str,
@@ -590,6 +588,13 @@ mod tests {
         let crypto = CryptoService::load_or_create(&cfg.data_dir).unwrap();
         let db = Db::open(&cfg.db_path()).unwrap();
         let herdr = HerdrClient::with_socket(home.clone(), sock_path);
+        // D-021：ApiKey 卡激活统一写入唯一共享副本目录（data 已移入 cfg，先快照路径）。
+        let shared_api_settings = cfg
+            .data_dir
+            .join("accounts")
+            .join("claude")
+            .join("account-api")
+            .join("settings.json");
         let oauth = OAuthManager::new(db.clone(), crypto.clone());
         let state = AppState {
             config: cfg,
@@ -633,7 +638,8 @@ mod tests {
         let created: serde_json::Value = serde_json::from_str(&body).unwrap();
         let pid = created["id"].as_str().unwrap().to_string();
 
-        // 4. Activate profile (backs up old config & merges new)
+        // 4. Activate profile（D-021：ApiKey 卡统一写入唯一共享副本目录
+        // accounts/claude/account-api/settings.json；宿主 ~/.claude 零触碰）
         let (code, body) = http_req(
             addr,
             "POST",
@@ -646,9 +652,13 @@ mod tests {
         let act: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(act["activated"], true);
         let backup_id = act["backupId"].as_str().unwrap().to_string();
-        let settings_now = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
-        assert!(settings_now.contains("sk-ant-secret-9999"));
-        assert!(settings_now.contains("permissions"));
+        let settings_now = fs::read_to_string(&shared_api_settings).unwrap();
+        assert!(settings_now.contains("sk-ant-secret-9999"), "共享副本目录必须承载第三方 API Key");
+        // D-021 AT1 红线：宿主旧配置（permissions + 旧 key）字节零触碰。
+        let host_settings_now = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
+        assert!(host_settings_now.contains("permissions"));
+        assert!(host_settings_now.contains("sk-ant-old-0001"));
+        assert!(!host_settings_now.contains("sk-ant-secret-9999"));
 
         // 5. Check profile
         let (code, body) = http_req(
@@ -697,7 +707,8 @@ mod tests {
         .await;
         assert_eq!(code, 200);
 
-        // 7. Restore backup
+        // 7. Restore backup（D-021：激活备份覆盖 account-api 既有文件；全新副本
+        // 为零文件占位记录，宿主 settings.json 全程未被覆写）
         let (code, _) = http_req(
             addr,
             "POST",
@@ -709,6 +720,9 @@ mod tests {
         assert_eq!(code, 200);
         let restored = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
         assert!(restored.contains("sk-ant-old-0001"));
+        assert!(fs::read_to_string(&shared_api_settings)
+            .unwrap()
+            .contains("sk-ant-secret-9999"));
 
         mock_server.abort();
     }
@@ -1144,8 +1158,13 @@ mod tests {
         let kimi_pointer = data.join("accounts").join("kimi-default-dir");
         assert_eq!(fs::read_to_string(&kimi_pointer).unwrap().trim(), kimi_dir);
 
-        // 5. 切回 Claude api_key 卡：先清除 claude 残留指针（防旧 OAuth 指针
-        // 劫持第三方 API 默认卡）
+        // 5. 切回 Claude api_key 卡（D-021）：第三方 API 统一落盘唯一共享副本
+        // 目录 accounts/claude/account-api 并原子写指针指向它（不再交还宿主，
+        // 宿主 ~/.claude 字节与 mtime 零触碰）
+        let host_creds_before = {
+            let p = panel_home.join(".claude/.credentials.json");
+            (fs::read(&p).unwrap(), fs::metadata(&p).unwrap().modified().unwrap())
+        };
         let (code, body) = http_req(
             addr,
             "POST",
@@ -1157,7 +1176,7 @@ mod tests {
         assert_eq!(code, 201, "create claude api_key failed: {body}");
         let created: serde_json::Value = serde_json::from_str(&body).unwrap();
         let key_pid = created["id"].as_str().unwrap().to_string();
-        let (code, _) = http_req(
+        let (code, body) = http_req(
             addr,
             "POST",
             &format!("/api/v1/profiles/{key_pid}/activate"),
@@ -1165,10 +1184,37 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(code, 200);
+        assert_eq!(code, 200, "activate claude api_key failed: {body}");
+        let act: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let shared_api_dir = data.join("accounts").join("claude").join("account-api");
+        assert_eq!(
+            act["defaultDir"].as_str(),
+            Some(shared_api_dir.to_str().unwrap()),
+            "ApiKey 卡激活必须指向唯一共享副本目录"
+        );
+        assert_eq!(
+            fs::read_to_string(&claude_pointer).unwrap().trim(),
+            shared_api_dir.to_str().unwrap(),
+            "切回 api_key 卡必须把默认指针写向共享副本目录"
+        );
+        let api_settings =
+            fs::read_to_string(shared_api_dir.join("settings.json")).unwrap();
         assert!(
-            !claude_pointer.exists(),
-            "切回 api_key 卡必须清除残留零拷贝指针"
+            api_settings.contains("sk-ant-test-fixture"),
+            "共享副本目录必须承载第三方 API Key"
+        );
+        // D-021 AT1 红线：宿主默认目录零触碰（字节+mtime）。
+        assert_eq!(
+            host_creds_before,
+            {
+                let p = panel_home.join(".claude/.credentials.json");
+                (fs::read(&p).unwrap(), fs::metadata(&p).unwrap().modified().unwrap())
+            },
+            "宿主 .credentials.json 必须字节与 mtime 零改动"
+        );
+        assert!(
+            !panel_home.join(".claude/settings.json").exists(),
+            "宿主 settings.json 绝不被 ApiKey 卡激活创建"
         );
         assert!(kimi_pointer.exists(), "其他平台指针不受影响");
 
@@ -3402,6 +3448,7 @@ mod tests {
         };
         let creds_before = stamp(&home.join(".claude/.credentials.json"));
         let claude_json_before = stamp(&home.join(".claude.json"));
+        let host_settings_before = stamp(&home.join(".claude/settings.json"));
 
         // Herdr socket is never dialed by the profile/runtime-settings routes.
         let sock_path = tmp.path().join("unused.sock");
@@ -3415,6 +3462,13 @@ mod tests {
         )
         .unwrap();
         cfg.ensure_dirs().unwrap();
+        // D-021：ApiKey 卡激活/运行配置统一落盘唯一共享副本目录。
+        let shared_api_settings = cfg
+            .data_dir
+            .join("accounts")
+            .join("claude")
+            .join("account-api")
+            .join("settings.json");
         let crypto = CryptoService::load_or_create(&cfg.data_dir).unwrap();
         let db = Db::open(&cfg.db_path()).unwrap();
         let herdr = HerdrClient::with_socket(home.clone(), sock_path);
@@ -3454,7 +3508,8 @@ mod tests {
         let pid = created["id"].as_str().unwrap().to_string();
         assert!(!body.contains("sk-ant-rt-0001"));
 
-        // Activate it so the PUT path live-applies to ~/.claude/settings.json.
+        // Activate it so the PUT path live-applies to the shared replica dir
+        // `accounts/claude/account-api/settings.json` (D-021：宿主零触碰)。
         let (code, body) = http_req(
             addr,
             "POST",
@@ -3464,6 +3519,12 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200, "activate failed: {body}");
+        let act: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            act["defaultDir"].as_str(),
+            Some(shared_api_settings.parent().unwrap().to_str().unwrap()),
+            "ApiKey 卡激活必须指向共享副本目录"
+        );
 
         // Snapshot the encrypted payload for the untouched-payload assertion.
         let payload_before = {
@@ -3501,7 +3562,7 @@ mod tests {
         assert!(ids.contains(&"glm-5.4"));
 
         // PUT valid settings: persisted + live-applied to settings.json.
-        let put_body = r#"{"defaultModel":"claude-sonnet-4-5","defaultThinkingLevel":"max","subagentModel":"claude-haiku-4-5","subagentThinkingLevel":"inherit","autoCompactTriggerTokens":600000,"modelCompactOverrides":{"glm-5.4":200000}}"#;
+        let put_body = r#"{"defaultModel":"claude-sonnet-4-5","defaultThinkingLevel":"max","subagentModel":"claude-haiku-4-5","subagentThinkingLevel":"low","autoCompactTriggerTokens":600000,"modelCompactOverrides":{"glm-5.4":200000}}"#;
         let (code, body) = http_req(
             addr,
             "PUT",
@@ -3517,20 +3578,28 @@ mod tests {
         assert_eq!(put["runtimeSettings"]["modelCompactOverrides"]["glm-5.4"], 200_000);
 
         let settings: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            &fs::read_to_string(&shared_api_settings).unwrap(),
         )
         .unwrap();
         // Third-party API card: model routed through env.ANTHROPIC_MODEL.
         assert_eq!(settings["env"]["ANTHROPIC_MODEL"], "claude-sonnet-4-5");
-        assert_eq!(settings["effortLevel"], "max");
+        // D3：默认思考不再写顶层 effortLevel；max 仅经 env 生效。
+        assert!(settings.get("effortLevel").is_none());
         assert_eq!(settings["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "max");
         assert_eq!(settings["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-haiku-4-5");
-        assert_eq!(settings["env"]["CLAUDE_CODE_SUBAGENT_EFFORT"], "inherit");
+        assert_eq!(settings["env"]["CLAUDE_CODE_SUBAGENT_EFFORT"], "low");
         assert_eq!(settings["autoCompactWindow"], 600_000);
         assert_eq!(settings["modelSettings"]["glm-5.4"]["autoCompactWindow"], 200_000);
-        // Pre-existing keys survive the merge.
-        assert_eq!(settings["permissions"]["allow"][0], "Read");
+        // D-021 AT1 红线：D-017 骨架 seed_once_from_host 一次性收编宿主
+        // settings.json（用户偏好随副本继承，原「已存在键在合并后保留」语义
+        // 在共享副本上原样成立）；宿主文件本身字节+mtime 零改动。
         assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], "sk-ant-rt-0001");
+        assert_eq!(settings["permissions"]["allow"][0], "Read");
+        assert_eq!(
+            host_settings_before,
+            stamp(&home.join(".claude/settings.json")),
+            "宿主 settings.json 必须字节与 mtime 零改动"
+        );
 
         // AT2 red line: payload bytes and credential files are untouched.
         let row = db_assert.get_profile(&pid).unwrap().unwrap();
@@ -3550,7 +3619,7 @@ mod tests {
         assert_eq!(code, 200);
         let got: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(got["runtimeSettings"]["defaultThinkingLevel"], "max");
-        assert_eq!(got["runtimeSettings"]["subagentThinkingLevel"], "inherit");
+        assert_eq!(got["runtimeSettings"]["subagentThinkingLevel"], "low");
 
         // Validation gate: Claude autoCompactWindow below 100000 is a 400 and
         // must not change the stored settings.
@@ -3644,8 +3713,13 @@ mod tests {
             (bytes, mtime)
         };
         let creds_before = creds_stamp(&kimi_dir);
+        let host_config_before = {
+            let p = kimi_dir.join("config.toml");
+            (fs::read(&p).unwrap(), fs::metadata(&p).unwrap().modified().unwrap())
+        };
 
-        // 建 Kimi API 卡并激活（激活后 PUT 才落盘宿主 live 目录）。
+        // 建 Kimi API 卡并激活（D-021：激活/PUT 统一落盘唯一共享副本目录
+        // accounts/kimi/account-api，宿主 live 目录零触碰）。
         let (code, body) = http_req(
             addr,
             "POST",
@@ -3667,7 +3741,10 @@ mod tests {
         .await;
         assert_eq!(code, 200, "kimi activate failed: {body}");
 
-        // GET：capabilities.supported=true + 平台档位 + 只读回显宿主配置。
+        // GET：capabilities.supported=true + 平台档位 + 只读回显唯一共享副本
+        // 目录的 config.toml（D-021/C063：account-api/config.toml 由 D-017 骨架
+        // seed_once_from_host 收编宿主旧配置、再由激活合并 [providers.agent_panel]
+        // —— k3/high 旧值经副本原样回读，宿主目录全程零触碰）。
         let (code, body) = http_req(
             addr,
             "GET",
@@ -3688,7 +3765,12 @@ mod tests {
         assert_eq!(got["capabilities"]["thinkingLevels"].as_array().unwrap().len(), 3);
         assert_eq!(got["runtimeSettings"]["defaultModel"], "kimi-code/k3");
         assert_eq!(got["runtimeSettings"]["defaultThinkingLevel"], "high");
-        assert_eq!(got["runtimeSettings"]["modelThinkingLevels"]["kimi-code/k3"], "high");
+        assert!(
+            got["runtimeSettings"]
+                .get("modelThinkingLevels")
+                .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
+            "Kimi GET 应读时裁剪不支持的 modelThinkingLevels（089/C182）: {got}"
+        );
 
         // PUT：defaultModel + defaultThinkingLevel + modelThinkingLevels 纯写落盘。
         let put_body = r#"{"defaultModel":"kimi-code/k3","defaultThinkingLevel":"max","modelThinkingLevels":{"kimi-code/fast":"low"}}"#;
@@ -3704,23 +3786,46 @@ mod tests {
         let put: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(put["runtimeSettings"]["defaultModel"], "kimi-code/k3");
         assert_eq!(put["runtimeSettings"]["defaultThinkingLevel"], "max");
-        assert_eq!(put["runtimeSettings"]["modelThinkingLevels"]["kimi-code/fast"], "low");
+        assert!(
+            put["runtimeSettings"]
+                .get("modelThinkingLevels")
+                .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
+            "Kimi PUT 应存时清空不支持的 modelThinkingLevels（089/C182）: {put}"
+        );
 
-        // config.toml 落盘实证：default_model 不变、k3 同步 defaultThinkingLevel、
-        // fast 写入逐模型覆盖；activation 写入的 [providers.*] 原样保留。
-        let doc = fs::read_to_string(kimi_dir.join("config.toml"))
-            .unwrap()
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
+        // config.toml 落盘实证（D-021：唯一共享副本目录 account-api）：
+        // default_model 写入、全局 [thinking] effort=max 生效（全新副本无宿主旧
+        // [models] 表，既有红线：逐模型 default_effort 绝不新增表）、activation
+        // 写入的 [providers.*] 原样保留。
+        let doc = fs::read_to_string(
+            state
+                .config
+                .data_dir
+                .join("accounts")
+                .join("kimi")
+                .join("account-api")
+                .join("config.toml"),
+        )
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
         assert_eq!(doc["default_model"].as_str(), Some("kimi-code/k3"));
-        let k3 = doc["models"]["kimi-code/k3"].as_table().unwrap();
-        assert_eq!(k3["default_effort"].as_str(), Some("max"));
-        let fast = doc["models"]["kimi-code/fast"].as_table().unwrap();
-        assert_eq!(fast["default_effort"].as_str(), Some("low"));
+        let thinking = doc["thinking"].as_table().unwrap();
+        assert_eq!(thinking["effort"].as_str(), Some("max"));
+        assert_eq!(thinking["enabled"].as_bool(), Some(true));
         assert!(doc["providers"]["agent_panel"].is_table());
 
-        // AT2 红线：credentials/kimi-code.json 字节级零触碰（含 mtime）。
+        // AT2 红线：宿主 credentials/kimi-code.json 与 config.toml 字节级零触碰
+        // （含 mtime；宿主旧 [models] 表原样保留）。
         assert_eq!(creds_stamp(&kimi_dir), creds_before);
+        assert_eq!(
+            host_config_before,
+            {
+                let p = kimi_dir.join("config.toml");
+                (fs::read(&p).unwrap(), fs::metadata(&p).unwrap().modified().unwrap())
+            },
+            "宿主 ~/.kimi-code/config.toml 必须字节与 mtime 零改动"
+        );
 
         // GET 回读已持久化的运行配置。
         let (code, body) = http_req(
@@ -3734,7 +3839,12 @@ mod tests {
         assert_eq!(code, 200, "kimi get-after-put failed: {body}");
         let got: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(got["runtimeSettings"]["defaultThinkingLevel"], "max");
-        assert_eq!(got["runtimeSettings"]["modelThinkingLevels"]["kimi-code/fast"], "low");
+        assert!(
+            got["runtimeSettings"]
+                .get("modelThinkingLevels")
+                .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
+            "Kimi GET-after-PUT 应不保留不支持的 modelThinkingLevels（089/C183）: {got}"
+        );
 
         // 校验门禁：非法档位（白名单 low/high/max 之外）400。
         let (code, _) = http_req(
@@ -4019,6 +4129,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: crypto.encrypt_json(payload).unwrap().into_bytes(),
         }
@@ -4690,8 +4802,10 @@ mod tests {
             .unwrap()
             .encrypted_payload;
 
-        // PUT /runtime-settings：改全部 Codex 管辖字段 + Compact 窗口。
-        let put_body = r#"{"defaultModel":"gpt-5.1","defaultThinkingLevel":"medium","modelThinkingLevels":{"gpt-5.1-codex":"high","gpt-5.1":"low"},"subagentModel":"gpt-5-codex","subagentThinkingLevel":"medium","autoCompactTriggerTokens":150000}"#;
+        // PUT /runtime-settings（C175 / D3 互斥清理）：拆为两步——
+        // ① 先设全局 defaultThinkingLevel="medium" + 卡内列表 subagentModel="gpt-5.1" + Compact；
+        // ② 再清全局只设 modelThinkingLevels（与全局互斥），覆盖全部 Codex 管辖字段双向同步。
+        let put_body = r#"{"defaultModel":"gpt-5.1","defaultThinkingLevel":"medium","subagentModel":"gpt-5.1","subagentThinkingLevel":"medium","autoCompactTriggerTokens":150000}"#;
         let (code, body) = http_req(
             addr,
             "PUT",
@@ -4725,14 +4839,39 @@ mod tests {
         let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(detail["model"], "gpt-5.1");
         assert_eq!(detail["providerOptions"]["codexReasoningEffort"], "medium");
-        assert_eq!(detail["providerOptions"]["codexSubagentModel"], "gpt-5-codex");
+        assert_eq!(detail["providerOptions"]["codexSubagentModel"], "gpt-5.1");
         assert_eq!(
             detail["providerOptions"]["codexSubagentReasoningEffort"],
             "medium"
         );
-        let configs: serde_json::Value =
-            serde_json::from_str(detail["providerOptions"]["codexModelConfigs"].as_str().unwrap())
-                .unwrap();
+
+        // Step ②：清全局思考档位、只设逐模型 modelThinkingLevels（D3 互斥同步）。
+        let put_per_model_body = r#"{"defaultModel":"gpt-5.1","modelThinkingLevels":{"gpt-5.1-codex":"high","gpt-5.1":"low"},"subagentModel":"gpt-5.1","subagentThinkingLevel":"medium","autoCompactTriggerTokens":150000}"#;
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            &format!("/api/v1/profiles/{pid}/runtime-settings"),
+            Some("top-secret"),
+            Some(put_per_model_body),
+        )
+        .await;
+        assert_eq!(code, 200, "put per-model runtime settings failed: {body}");
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/profiles/{pid}"),
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "get detail (per-model) failed: {body}");
+        let detail_per_model: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let configs: serde_json::Value = serde_json::from_str(
+            detail_per_model["providerOptions"]["codexModelConfigs"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(configs[0]["id"], "gpt-5.1-codex");
         assert_eq!(configs[0]["defaultReasoningLevel"], "high");
         assert_eq!(configs[1]["defaultReasoningLevel"], "low");
@@ -4985,14 +5124,225 @@ mod tests {
             .iter()
             .map(|m| m["id"].as_str().unwrap())
             .collect();
-        assert!(ids.contains(&"gpt-5.1-codex-max"));
+        assert!(ids.contains(&"gpt-6.2-sol"));
+        assert!(ids.contains(&"gpt-6.2-astra"));
+    }
+
+    // 077 I-108：Claude 官方 OAuth 卡直读本地真源模型目录
+    // `<home>/.claude/cache/model-catalog/*-cc.json`（跳过 `*.badges.json`）。
+    // runtime-settings 与 refresh-models 双端点均精准返回 section="main" 的
+    // 4 个主模型（含 name/contextWindow/reasoningLevels；`overflow` 旧模型
+    // 与 badges 干扰文件绝不混入；effort 白名单过滤 bogus 并小写归一）；
+    // refresh 持久化 cached_models_json 且 source="claude-model-catalog"；
+    // 无 catalog 文件时安全回落旧内置表（official+host，离线 100% 兼容）。
+    // 全程零网络。RED 基线：旧内置模型/"Ai" 误报导致的预期失败。
+    #[tokio::test]
+    async fn claude_oauth_runtime_models_prefer_local_model_catalog_cache() {
+        let tmp = tempdir().unwrap();
+        let (addr, state) = s2_test_app(&tmp).await;
+        let home = tmp.path().join("home");
+        let catalog_dir = home.join(".claude").join("cache").join("model-catalog");
+        fs::create_dir_all(&catalog_dir).unwrap();
+        fs::write(
+            catalog_dir.join("test-cc.json"),
+            r#"{
+              "version": 2,
+              "fetchedAt": 1796007735277,
+              "catalog": {
+                "surface": "cc",
+                "config": {
+                  "id": "cc",
+                  "models": [
+                    {"id":"claude-opus-5-5","name":"Opus 5.5","section":"main","runtime":{"max_input_tokens":1000000,"effort_levels":["low","medium","high","xhigh","max","bogus"]}},
+                    {"id":"claude-sonnet-5-5","name":"Sonnet 5.5","section":"main","runtime":{"max_input_tokens":1000000}},
+                    {"id":"claude-fable-5-2","name":"Fable 5.2","section":"main"},
+                    {"id":"claude-haiku-5-5","name":"Haiku 5.5","section":"main","runtime":{"effort_levels":["HIGH","medium"]}},
+                    {"id":"claude-opus-4-5","section":"overflow","runtime":{"max_input_tokens":200000}}
+                  ]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        // 干扰文件：badges 变体必须被跳过，噪声模型绝不得混入。
+        fs::write(
+            catalog_dir.join("test-cc.badges.json"),
+            r#"{"catalog":{"config":{"models":[{"id":"badge-noise","section":"main"}]}}}"#,
+        )
+        .unwrap();
+
+        let oauth_payload = SecretPayload {
+            files: HashMap::from([(".credentials.json".to_string(), "{}".to_string())]),
+            ..Default::default()
+        };
+        state
+            .db
+            .insert_profile(&s2_legacy_row(
+                "claude-official",
+                AgentKind::Claude,
+                AuthKind::OAuth,
+                &oauth_payload,
+                &state.crypto,
+            ))
+            .unwrap();
+
+        // ① GET runtime-settings：精准返回 4 个 main 模型。
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/profiles/claude-official/runtime-settings",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "runtime-settings failed: {body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let models = got["availableModels"].as_array().unwrap();
+        assert_eq!(models.len(), 4, "必须恰为 4 个 main 模型: {got}");
+        let ids: Vec<&str> = models
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-2",
+                "claude-haiku-5-5"
+            ],
+            "main 四模型按序返回: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"claude-opus-4-5"),
+            "overflow 旧模型绝不得混入: {ids:?}"
+        );
+        assert!(!ids.contains(&"badge-noise"), "badges 干扰必须跳过: {ids:?}");
+        assert_eq!(models[0]["name"], "Opus 5.5");
+        assert_eq!(models[0]["contextWindow"], 1_000_000);
+        assert_eq!(
+            models[0]["reasoningLevels"],
+            json!(["low", "medium", "high", "xhigh"]),
+            "effort 白名单必须过滤 bogus 与逐模型 max"
+        );
+        assert_eq!(
+            models[3]["reasoningLevels"],
+            json!(["high", "medium"]),
+            "effort 必须小写归一"
+        );
+        assert!(
+            models[2]["reasoningLevels"].is_null(),
+            "无 effort_levels 时不得伪造档位"
+        );
+
+        // ② POST refresh-models：同样 4 个主模型 + source=claude-model-catalog。
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/claude-official/runtime-settings/refresh-models",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "refresh-models failed: {body}");
+        let res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(res["source"], "claude-model-catalog");
+        assert!(res["warning"].is_null());
+        let refreshed = res["models"].as_array().unwrap();
+        assert_eq!(refreshed.len(), 4, "refresh 必须同为 4 主模型: {res}");
+        assert_eq!(refreshed[0]["id"], "claude-opus-5-5");
+        assert_eq!(refreshed[0]["contextWindow"], 1_000_000);
+
+        // ③ 非空 catalog 刷新结果必须持久化 cached_models_json。
+        let persisted = state
+            .db
+            .get_profile_cached_models("claude-official")
+            .unwrap();
+        assert_eq!(
+            persisted.as_ref().map(|m| m.len()),
+            Some(4),
+            "非空 catalog 必须持久化 cached_models_json"
+        );
+
+        // ④ 无 catalog 文件的新卡：双端点安全回落旧内置表（离线 100% 兼容）。
+        fs::remove_file(catalog_dir.join("test-cc.json")).unwrap();
+        fs::remove_file(catalog_dir.join("test-cc.badges.json")).unwrap();
+        state
+            .db
+            .insert_profile(&s2_legacy_row(
+                "claude-offline",
+                AgentKind::Claude,
+                AuthKind::OAuth,
+                &oauth_payload,
+                &state.crypto,
+            ))
+            .unwrap();
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/profiles/claude-offline/runtime-settings",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "fallback runtime-settings failed: {body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let ids: Vec<&str> = got["availableModels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-2",
+                "claude-haiku-5-5",
+                "claude-fable-5-1",
+                "claude-haiku-4-5-20251001",
+                "claude-sonnet-5",
+                "claude-opus-5",
+                "claude-fable-5",
+                "claude-opus-4-8",
+                "claude-opus-4-7",
+                "claude-opus-4-6",
+                "claude-sonnet-4-6",
+            ],
+            "无 catalog 必须回落 TOML [models.fallback] 表: {ids:?}"
+        );
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/claude-offline/runtime-settings/refresh-models",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "fallback refresh failed: {body}");
+        let res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            res["source"], "official+host",
+            "无 catalog refresh 必须保持 official+host 兑底: {res}"
+        );
+        let ids: Vec<&str> = res["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            ids.contains(&"claude-opus-5-5"),
+            "回落模型必须含 TOML 兜底 claude-opus-5-5: {ids:?}"
+        );
     }
 
     // 035 C014 补轮（撤销 027 S2 ④，原 refresh_quotas_batch_skips_antigravity_
     // unless_named 改写）：refresh_quotas_batch 未点名时不再跳过 Antigravity ——
-    // S1 起 `fetch_profile_quota` 在入口把 Antigravity 短路到隐藏 tmux 监控会话
-    // 的 `/usage` 抓屏；legacy 卡（无 AGY_ACCOUNT_HOME）在确定性前置检查
-    // `resolve_account_home` 即失败（先于任何 tmux/OAuth 触碰，零网络），得到
+    // D1 起 `fetch_profile_quota` 在入口把 Antigravity 短路到官方
+    // `agy usage --json` CLI；legacy 卡（无 AGY_ACCOUNT_HOME）在确定性前置检查
+    // `resolve_account_home` 即失败（先于任何 agy/OAuth 触碰，零网络），得到
     // `supported=false` 的明确错误安全形态；显式点名时同样处理。
     #[tokio::test]
     async fn refresh_quotas_batch_includes_antigravity_via_tmux_monitor() {
@@ -5027,7 +5377,7 @@ mod tests {
             ))
             .unwrap();
 
-        // 未点名批量：Antigravity 不再被跳过，走 S1 tmux 监控短路 —— legacy 卡
+        // 未点名批量：Antigravity 不再被跳过，走 D1 官方 CLI 短路 —— legacy 卡
         // 在 resolve_account_home 即返回明确错误安全形态（supported=false、
         // planTier=null、windows 空，绝不触发 OAuth 刷新/网络）。
         let (code, body) = http_req(
@@ -5127,7 +5477,7 @@ mod tests {
         assert!(sub_home.starts_with(state.config.antigravity_accounts_dir()));
         let sub_app = sub_home.join(".gemini").join("antigravity-cli");
 
-        // GET ①：五档能力矩阵 + 精选兑底模型列表 + settings.json 只读回显。
+        // GET ①：TOML 真值能力矩阵 + 兜底模型列表 + settings.json 只读回显。
         let (code, body) = http_req(
             addr,
             "GET",
@@ -5141,10 +5491,10 @@ mod tests {
         assert_eq!(got["capabilities"]["supported"], true);
         assert_eq!(got["capabilities"]["supportsDefaultModel"], true);
         assert_eq!(got["capabilities"]["supportsGlobalThinking"], true);
-        assert_eq!(got["capabilities"]["supportsPerModelThinking"], true);
+        assert_eq!(got["capabilities"]["supportsPerModelThinking"], false);
         assert_eq!(
             got["capabilities"]["thinkingLevels"],
-            json!(["low", "medium", "high", "xhigh", "max"])
+            json!(["low", "medium", "high", "xhigh"])
         );
         assert_eq!(got["capabilities"]["supportsSubagentModel"], false);
         assert_eq!(got["capabilities"]["supportsSubagentThinking"], false);
@@ -5152,10 +5502,10 @@ mod tests {
         assert_eq!(got["capabilities"]["supportsAutoCompactTrigger"], true);
         assert_eq!(got["capabilities"]["supportsPerModelCompact"], false);
         assert_eq!(got["capabilities"]["supportsKeepRecentTokens"], false);
-        assert!(got["capabilities"]["note"]
+        assert!(got["capabilities"]["settingNotes"]["default_thinking"]
             .as_str()
             .unwrap()
-            .contains(".codinghub-env"));
+            .contains("model 展示名后缀"));
         let ids: Vec<&str> = got["availableModels"]
             .as_array()
             .unwrap()
@@ -5164,7 +5514,7 @@ mod tests {
             .collect();
         assert!(ids.contains(&"gemini-4-neon"));
         assert!(ids.contains(&"claude-sonnet-5-5"));
-        assert!(ids.contains(&"gpt-oss-120b"));
+        assert!(ids.contains(&"gemini-pro-orchestrator"));
         // 只读回显：副号目录 settings.json（宿主种子复制）已有 model 键。
         assert_eq!(got["runtimeSettings"]["defaultModel"], "seed-host-model");
 
@@ -5202,8 +5552,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings["model"], "claude-sonnet-4-5");
-        assert_eq!(settings["effort"], "high");
-        assert_eq!(settings["effortByBase"]["gemini-2.5-pro"], "low");
+        // D3：已废弃的 effort / effortByBase 保存时主动清理。
+        assert!(settings.get("effort").is_none());
+        assert!(settings.get("effortByBase").is_none());
         assert_eq!(settings["theme"], "dark");
         assert_eq!(settings["permissions"]["allow"][0], "Read");
         assert_eq!(settings["trustedWorkspaces"][0], "/proj/a");
@@ -5249,259 +5600,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(host_settings["model"], "gemini-2.5-pro");
-        assert_eq!(host_settings["effort"], "medium");
+        assert!(host_settings.get("effort").is_none());
         assert!(!host_app.join(".codinghub-env").exists());
         let sub_settings: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(sub_app.join("settings.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(sub_settings["model"], "claude-sonnet-4-5");
-        assert_eq!(sub_settings["effort"], "high");
+        assert!(sub_settings.get("effort").is_none());
     }
 
-    // 035 S2：监控管理路由 —— 响应字段与 AgyQuotaMonitorSession 1:1
-    // （camelCase，勿增减），独立 tmux socket 隔离（绝不触碰宿主真实会话），
-    // 未登录卡重启直接返回状态条目（不拉起、零网络），旧版卡 unavailable，
-    // 不存在的卡 404。
+    // D1（T307）：旧版隐藏额度监控管理路由已整体移除，API 落回 404。
     #[tokio::test]
-    async fn agy_quota_monitor_routes_field_contract() {
+    async fn d1_removed_agy_quota_monitor_routes_return_api_not_found() {
         let tmp = tempdir().unwrap();
-        let _sock = scoped_env(
-            crate::agy_quota_daemon::socket_env_test_lock(),
-            "AGENT_PANEL_AGY_TMUX_SOCKET",
-            "codinghub-quota-route-test",
-        );
-        let (addr, state) = s2_test_app(&tmp).await;
-        let home = tmp.path().join("home");
-        fs::create_dir_all(home.join(".gemini").join("antigravity-cli")).unwrap();
-
-        // 副号卡（目录存在但未登录）。
-        let (code, body) = http_req(
-            addr,
-            "POST",
-            "/api/v1/profiles/antigravity/accounts",
-            Some("top-secret"),
-            Some(r#"{"name":"副号B","mode":"isolated"}"#),
-        )
-        .await;
-        assert_eq!(code, 201, "{body}");
-        let sub_card: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let sub_pid = sub_card["profile"]["id"].as_str().unwrap().to_string();
-
-        // 旧版卡（无 AGY_ACCOUNT_HOME）→ unavailable。
-        state
-            .db
-            .insert_profile(&s2_legacy_row(
-                "agy-legacy",
-                AgentKind::Antigravity,
-                AuthKind::OAuth,
-                &SecretPayload::default(),
-                &state.crypto,
-            ))
-            .unwrap();
-
-        let (code, body) = http_req(
-            addr,
-            "GET",
-            "/api/v1/instances/agy-quota-monitors",
-            Some("top-secret"),
-            None,
-        )
-        .await;
-        assert_eq!(code, 200, "{body}");
-        let list: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
-        assert_eq!(list.len(), 2);
-        let allowed = [
-            "profileId",
-            "profileName",
-            "accountEmail",
-            "accountHome",
-            "isHostDefault",
-            "isActiveDefault",
-            "tmuxSocket",
-            "tmuxSession",
-            "tmuxWindow",
-            "tmuxPane",
-            "loggedIn",
-            "alive",
-            "pid",
-            "status",
-            "lastError",
-        ];
-        let required = [
-            "profileId",
-            "profileName",
-            "accountHome",
-            "isHostDefault",
-            "isActiveDefault",
-            "tmuxSocket",
-            "tmuxSession",
-            "tmuxWindow",
-            "loggedIn",
-            "alive",
-            "status",
-        ];
-        for entry in &list {
-            for key in required {
-                assert!(entry.get(key).is_some(), "missing {key}: {entry}");
-            }
-            for key in entry.as_object().unwrap().keys() {
-                assert!(allowed.contains(&key.as_str()), "unexpected key {key}");
-            }
-            // 064 S1（D-018）：tmuxSocket 必须等于四级树共享私有 socket
-            //（tmux_socket()；单测下经旧环境变量隔离）。
-            assert_eq!(
-                entry["tmuxSocket"],
-                crate::agy_quota_daemon::tmux_socket(),
-                "tmuxSocket 必须等于共享私有 socket"
-            );
-            // 四级坐标：session=quota、window=agy 恒定；pane 可选（未建 pane
-            // 时缺省，出现时必须为字符串）。
-            assert_eq!(entry["tmuxSession"], "quota");
-            assert_eq!(entry["tmuxWindow"], "agy");
+        let (addr, _state) = s2_test_app(&tmp).await;
+        for (method, path) in [
+            ("GET", "/api/v1/instances/agy-quota-monitors"),
+            (
+                "POST",
+                "/api/v1/instances/agy-quota-monitors/no-such-card/restart",
+            ),
+        ] {
+            let (code, body) = http_req(addr, method, path, Some("top-secret"), None).await;
+            // `/instances/agy-quota-monitors` 与既有 DELETE `/instances/{target}`
+            // 路径形状重合，旧 GET 路由移除后为 405；重启子路径则落 404。
             assert!(
-                entry.get("tmuxPane").is_none_or(|v| v.is_string()),
-                "tmuxPane 出现时必须为 pane id 字符串: {entry}"
+                code == 404 || code == 405,
+                "{method} {path}: code={code} body={body}"
             );
+            assert!(!body.contains("profileId"), "{method} {path}: {body}");
         }
-        let by_id = |list: &Vec<serde_json::Value>, id: &str| {
-            list.iter()
-                .find(|e| e["profileId"] == id)
-                .cloned()
-                .unwrap_or_else(|| panic!("entry {id} missing"))
-        };
-        let sub = by_id(&list, &sub_pid);
-        assert_eq!(sub["status"], "not_logged_in");
-        assert_eq!(sub["loggedIn"], false);
-        assert_eq!(sub["alive"], false);
-        assert_eq!(sub["isHostDefault"], false);
-        assert!(std::path::Path::new(sub["accountHome"].as_str().unwrap())
-            .starts_with(state.config.antigravity_accounts_dir()));
-        let legacy = by_id(&list, "agy-legacy");
-        // 064 S1（D-018）：两张不同 Agy 卡共用同一 CodingHub 私有 socket，且
-        // 均具备 tmuxWindow/tmuxPane 契约（tmuxPane 未建 pane 时可选缺省）。
-        assert_eq!(sub["tmuxSocket"], legacy["tmuxSocket"],
-            "两张不同 Agy 卡必须共用同一 tmuxSocket：{} vs {}",
-            sub["tmuxSocket"], legacy["tmuxSocket"]);
-        assert_eq!(sub["tmuxSocket"], crate::agy_quota_daemon::tmux_socket());
-        assert_eq!(sub["tmuxWindow"], "agy");
-        assert_eq!(legacy["tmuxWindow"], "agy");
-        assert_eq!(legacy["status"], "unavailable");
-        assert!(legacy["lastError"]
-            .as_str()
-            .unwrap()
-            .contains("AGY_ACCOUNT_HOME"));
-        assert_eq!(legacy["accountHome"], "");
-
-        // 重启未登录卡：直接返回当前状态条目（不拉起、零网络）。
-        let (code, body) = http_req(
-            addr,
-            "POST",
-            &format!("/api/v1/instances/agy-quota-monitors/{sub_pid}/restart"),
-            Some("top-secret"),
-            None,
-        )
-        .await;
-        assert_eq!(code, 200, "{body}");
-        let restarted: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(restarted["profileId"], sub_pid);
-        assert_eq!(restarted["status"], "not_logged_in");
-        for key in required {
-            assert!(restarted.get(key).is_some(), "missing {key}: {restarted}");
-        }
-
-        // 不存在的卡 → 404。
-        let (code, body) = http_req(
-            addr,
-            "POST",
-            "/api/v1/instances/agy-quota-monitors/no-such-card/restart",
-            Some("top-secret"),
-            None,
-        )
-        .await;
-        assert_eq!(code, 404, "{body}");
-        assert!(body.contains("不存在"));
-    }
-
-    // 064 S1 AT2：删卡四步序集成验证 —— 删卡后 tmux-quota-roster.json 中该
-    // 账号已被摘除（begin_profile_deletion 先摘名单 → 杀 pane → /proc 检查
-    // → 删目录与 DB），无关条目保留。socket 经旧环境变量隔离（共享测试锁），
-    // 全程零碰真实 codinghub / codinghub-quota-* tmux socket。
-    #[tokio::test]
-    async fn api_stage064_quota_roster_deletion_removes_before_stop() {
-        use crate::agy_quota_daemon::{QuotaRosterEntry, QuotaRosterFile};
-        let tmp = tempdir().unwrap();
-        let _sock = scoped_env(
-            crate::agy_quota_daemon::socket_env_test_lock(),
-            "AGENT_PANEL_AGY_TMUX_SOCKET",
-            "codinghub-quota-roster-del-test",
-        );
-        let (addr, state) = s2_test_app(&tmp).await;
-        let home = tmp.path().join("home");
-        fs::create_dir_all(home.join(".gemini").join("antigravity-cli")).unwrap();
-
-        // 副号卡（isolated）。
-        let (code, body) = http_req(
-            addr,
-            "POST",
-            "/api/v1/profiles/antigravity/accounts",
-            Some("top-secret"),
-            Some(r#"{"name":"删卡副号","mode":"isolated"}"#),
-        )
-        .await;
-        assert_eq!(code, 201, "{body}");
-        let card: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let pid = card["profile"]["id"].as_str().unwrap().to_string();
-        let account_home = card["accountHome"].as_str().unwrap().to_string();
-
-        // 预置热更新名单：含该卡 + 一条无关哨兵条目。
-        let roster = QuotaRosterFile {
-            version: 1,
-            updated_at: "2026-11-29T00:00:00+00:00".to_string(),
-            accounts: vec![
-                QuotaRosterEntry {
-                    agent: "antigravity".to_string(),
-                    profile_id: pid.clone(),
-                    id8: crate::agy_quota_daemon::profile_id8(&pid),
-                    account_home,
-                    is_host_default: false,
-                    enabled: true,
-                },
-                QuotaRosterEntry {
-                    agent: "antigravity".to_string(),
-                    profile_id: "other-card".to_string(),
-                    id8: "othercar".to_string(),
-                    account_home: "/tmp/other".to_string(),
-                    is_host_default: false,
-                    enabled: false,
-                },
-            ],
-        };
-        crate::agy_quota_daemon::save_quota_roster(&state.config.data_dir, &roster).unwrap();
-
-        // 删卡（四步序：摘名单 → 杀 pane → /proc 检查 → 删目录与 DB）。
-        let (code, body) = http_req(
-            addr,
-            "DELETE",
-            &format!("/api/v1/profiles/{pid}"),
-            Some("top-secret"),
-            None,
-        )
-        .await;
-        assert_eq!(code, 200, "{body}");
-
-        // 名单中该账号已被摘除，无关条目保留。
-        let after = crate::agy_quota_daemon::load_quota_roster(&state.config.data_dir);
-        assert!(
-            after.accounts.iter().all(|e| e.profile_id != pid),
-            "删卡后名单必须已摘除该账号: {:?}",
-            after.accounts
-        );
-        assert!(
-            after.accounts.iter().any(|e| e.profile_id == "other-card"),
-            "无关条目必须保留: {:?}",
-            after.accounts
-        );
     }
 
     // 035 S2：`agy models` 实时拉模 —— mock 二进制（AGENT_PANEL_AGY_MODELS_BIN）
@@ -5524,7 +5653,11 @@ mod tests {
         .unwrap();
         fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
         let mock_path = mock_bin.display().to_string();
-        let _bin = scoped_env(&AGY_MODELS_BIN_LOCK, "AGENT_PANEL_AGY_MODELS_BIN", &mock_path);
+        let _bin = scoped_env(
+            &super::profiles::AGY_MODELS_BIN_LOCK,
+            "AGENT_PANEL_AGY_MODELS_BIN",
+            &mock_path,
+        );
         let (addr, state) = s2_test_app(&tmp).await;
         let home = tmp.path().join("home");
         fs::create_dir_all(home.join(".gemini").join("antigravity-cli")).unwrap();
@@ -5571,8 +5704,12 @@ mod tests {
         assert!(!argv.contains("-p"));
         assert!(!argv.contains("--print"));
 
-        // mock 失败（非零退出）→ 回落内置精选列表 + warning，绝不 500。
-        fs::write(&mock_bin, "#!/bin/sh\nexit 3\n").unwrap();
+        // I-135 (C122-reply): 已有磁盘缓存后 mock 失败（非零退出）→ 保留既有缓存 + warning，绝不用内置旧表覆盖。
+        fs::write(
+            &mock_bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexit 3\n", args_path.display()),
+        )
+        .unwrap();
         let (code, body) = http_req(
             addr,
             "POST",
@@ -5583,7 +5720,9 @@ mod tests {
         .await;
         assert_eq!(code, 200, "{body}");
         let res: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(res["source"], "builtin");
+        assert_eq!(res["source"], "agy-disk-cache");
+        // C179 / R1-2（C184 批复）：命令失败降级保留本地缓存且附告警 -> isFallback=true。
+        assert_eq!(res["isFallback"], true);
         assert!(res["warning"].as_str().unwrap().contains("探测失败"));
         let ids: Vec<&str> = res["models"]
             .as_array()
@@ -5591,8 +5730,53 @@ mod tests {
             .iter()
             .map(|m| m["id"].as_str().unwrap())
             .collect();
-        assert!(ids.contains(&"gemini-4-neon"));
-        assert!(ids.contains(&"gpt-oss-120b"));
+        assert_eq!(
+            ids,
+            vec!["gemini-3.1-pro", "gemini-2.5-pro", "claude-sonnet-4-5"]
+        );
+        let argv = fs::read_to_string(&args_path).unwrap();
+        assert_eq!(argv, "models\n");
+
+        // 全新零缓存隔离 data_dir 下 mock 失败 → 回落内置精选列表（isFallback: true）+ warning，绝不 500。
+        let tmp_zero = tempdir().unwrap();
+        let (addr_zero, _state_zero) = s2_test_app(&tmp_zero).await;
+        let home_zero = tmp_zero.path().join("home");
+        fs::create_dir_all(home_zero.join(".gemini").join("antigravity-cli")).unwrap();
+        let (code, body) = http_req(
+            addr_zero,
+            "POST",
+            "/api/v1/profiles/antigravity/accounts",
+            Some("top-secret"),
+            Some(r#"{"name":"副号Zero","mode":"isolated"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let card_zero: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let pid_zero = card_zero["profile"]["id"].as_str().unwrap().to_string();
+        fs::write(&args_path, "").unwrap();
+        let (code, body) = http_req(
+            addr_zero,
+            "POST",
+            &format!("/api/v1/profiles/{pid_zero}/runtime-settings/refresh-models"),
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let res_zero: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(res_zero["source"], "builtin");
+        assert_eq!(res_zero["isFallback"], true);
+        assert!(res_zero["warning"].as_str().unwrap().contains("探测失败"));
+        let ids_zero: Vec<&str> = res_zero["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(ids_zero.contains(&"gemini-4-neon"));
+        assert!(ids_zero.contains(&"gemini-4-hydrogen"));
+        let argv_zero = fs::read_to_string(&args_path).unwrap();
+        assert_eq!(argv_zero, "models\n");
     }
 
     // 033 S2：D-015 合规账号目录全链路 —— 新建（零 token 入库、目录骨架）、
@@ -5601,13 +5785,6 @@ mod tests {
     #[tokio::test]
     async fn antigravity_accounts_create_activate_check_delete_lifecycle() {
         let tmp = tempdir().unwrap();
-        // 064 S1 隔离守卫：删卡会触发 stop_monitor_session（quota:agy 盘点），
-        // 必须用隔离 socket，绝不触碰宿主机真实 -L codinghub socket。
-        let _sock = scoped_env(
-            crate::agy_quota_daemon::socket_env_test_lock(),
-            "AGENT_PANEL_AGY_TMUX_SOCKET",
-            "codinghub-quota-agy-lifecycle-test",
-        );
         let (addr, state) = s2_test_app(&tmp).await;
         let home = tmp.path().join("home");
 
@@ -5776,12 +5953,6 @@ mod tests {
     #[tokio::test]
     async fn antigravity_accounts_nested_layout_host_default_and_isolated_end_to_end() {
         let tmp = tempdir().unwrap();
-        // 064 S1 隔离守卫：同上，删卡路径绝不触碰真实 -L codinghub socket。
-        let _sock = scoped_env(
-            crate::agy_quota_daemon::socket_env_test_lock(),
-            "AGENT_PANEL_AGY_TMUX_SOCKET",
-            "codinghub-quota-agy-nested-test",
-        );
         let (addr, state) = agy_nested_test_app(&tmp).await;
         let home = tmp.path().join("home");
 
@@ -6148,6 +6319,745 @@ mod tests {
         mock_server.abort();
     }
 
+    // D-021（T253）端到端：① 四平台 ApiKey 卡激活统一写入唯一共享副本目录
+    // `accounts/codex/account-api/`（随切随覆写、目录数恒为 1、指针同步），切回
+    // host_default OAuth 卡删指针交还宿主，全程宿主 ~/.codex 与 ~/.claude 字节
+    // + mtime 零触碰；② login-terminal 空 body 完全向后兼容；③ 独立场景：宿主
+    // 旧第三方 API 残留检测（hostApiRemnants + loginCommand 带
+    // CODEX_SHIM_BYPASS=1）、可选备份清理（非 API 偏好 100% 保留）与带 JSON 体
+    // 的登录终端自动清理。短占位 key，零真实凭据，零网络。
+    #[tokio::test]
+    async fn d021_shared_api_replica_preserves_host_oauth_and_cleans_remnants() {
+        // ---- 场景 1：共享副本目录 + 宿主 OAuth 零触碰 + 空 body 登录终端 ----
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        // 预置宿主真实 OAuth 布局：codex ChatGPT OAuth 双件套 + claude 全套。
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/auth.json"),
+            r#"{"tokens":{"access_token":"codex-oauth-access","refresh_token":"codex-oauth-refresh"},"auth_mode":"chatgpt"}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            "sandbox_mode = \"workspace-write\"\napproval_policy = \"never\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"claude-oauth-access","refreshToken":"claude-oauth-refresh"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"permissions":{"allow":["Read"]},"hooks":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"keep@test"}}"#,
+        )
+        .unwrap();
+        let stamp = |p: &std::path::Path| {
+            let bytes = fs::read(p).unwrap();
+            let mtime = fs::metadata(p).and_then(|m| m.modified()).unwrap();
+            (bytes, mtime)
+        };
+        let codex_auth_before = stamp(&home.join(".codex/auth.json"));
+        let codex_config_before = stamp(&home.join(".codex/config.toml"));
+        let claude_creds_before = stamp(&home.join(".claude/.credentials.json"));
+        let claude_settings_before = stamp(&home.join(".claude/settings.json"));
+        let claude_json_before = stamp(&home.join(".claude.json"));
+
+        let sock_path = tmp.path().join("herdr-d021.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = unix_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "address": "t9",
+                            "name": req["params"]["name"],
+                            "labels": req["params"]["labels"],
+                            "argv": req["params"]["argv"],
+                            "cwd": req["params"]["cwd"],
+                            "state": "live",
+                            "status": { "state": "idle" },
+                            "turn": 0
+                        }
+                    });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = AppConfig::resolve(
+            Some(data.clone()),
+            Some(home.clone()),
+            "127.0.0.1".into(),
+            0,
+            Some("top-secret".into()),
+            Vec::new(),
+        )
+        .unwrap();
+        cfg.ensure_dirs().unwrap();
+        let crypto = CryptoService::load_or_create(&cfg.data_dir).unwrap();
+        let db = Db::open(&cfg.db_path()).unwrap();
+        let herdr = HerdrClient::with_socket(home.clone(), sock_path);
+        let oauth = OAuthManager::new(db.clone(), crypto.clone());
+        let state = AppState {
+            config: cfg,
+            db,
+            crypto,
+            herdr,
+            oauth,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let shared_codex_dir = data.join("accounts").join("codex").join("account-api");
+        let codex_pointer = data.join("accounts").join("codex-default-dir");
+
+        // ① 建并激活 codex-api-1：默认指针写向 account-api，auth.json 落共享副本。
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            Some("top-secret"),
+            Some(r#"{"agent":"codex","name":"codex-api-1","apiKey":"test-key-073-1","baseUrl":"https://relay1.test/v1","model":"m-one"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create codex-api-1 failed: {body}");
+        let pid1 = serde_json::from_str::<serde_json::Value>(&body)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            &format!("/api/v1/profiles/{pid1}/activate"),
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "activate codex-api-1 failed: {body}");
+        let act: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(act["activated"], true);
+        assert_eq!(
+            act["defaultDir"].as_str(),
+            Some(shared_codex_dir.to_str().unwrap())
+        );
+        assert_eq!(
+            fs::read_to_string(&codex_pointer).unwrap().trim(),
+            shared_codex_dir.to_str().unwrap(),
+            "ApiKey 卡激活必须原子写默认指针指向 account-api"
+        );
+        let auth_now = fs::read_to_string(shared_codex_dir.join("auth.json")).unwrap();
+        assert!(auth_now.contains("test-key-073-1"));
+
+        // ② 建并激活 codex-api-2：覆写同一个 account-api（目录数恒为 1）。
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            Some("top-secret"),
+            Some(r#"{"agent":"codex","name":"codex-api-2","apiKey":"test-key-073-2","baseUrl":"https://relay2.test/v1","model":"m-two"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create codex-api-2 failed: {body}");
+        let pid2 = serde_json::from_str::<serde_json::Value>(&body)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            &format!("/api/v1/profiles/{pid2}/activate"),
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "activate codex-api-2 failed: {body}");
+        let act: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(act["defaultDir"].as_str(), Some(shared_codex_dir.to_str().unwrap()));
+        let auth_now = fs::read_to_string(shared_codex_dir.join("auth.json")).unwrap();
+        assert!(auth_now.contains("test-key-073-2"), "第二张卡必须覆写同一 account-api");
+        assert!(!auth_now.contains("test-key-073-1"), "旧卡内容必须被覆写");
+        let codex_accounts = fs::read_dir(data.join("accounts").join("codex")).unwrap();
+        let dir_entries: Vec<String> = codex_accounts
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec!["account-api".to_string()], "共享副本目录数恒为 1");
+        assert_eq!(fs::read_to_string(&codex_pointer).unwrap().trim(), shared_codex_dir.to_str().unwrap());
+
+        // ③ 切回 codex-host-oauth（host_default 零拷贝卡）：删指针交还宿主。
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/accounts",
+            Some("top-secret"),
+            Some(r#"{"agent":"codex","name":"codex-host-oauth","mode":"host_default"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create codex host card failed: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let host_pid = created["profile"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["isHostDefault"], true);
+        let remnants = created["hostApiRemnants"].as_array().unwrap();
+        assert!(
+            remnants.is_empty(),
+            "纯 OAuth 宿主（含 tokens.access_token）绝非第三方 API 残留: {remnants:?}"
+        );
+        let (code, _) = http_req(
+            addr,
+            "POST",
+            &format!("/api/v1/profiles/{host_pid}/activate"),
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(!codex_pointer.exists(), "切回 host_default 必须删指针交还宿主");
+
+        // ④ 全程红线：宿主 ~/.codex 与 ~/.claude 字节 + mtime 零改动。
+        assert_eq!(codex_auth_before, stamp(&home.join(".codex/auth.json")));
+        assert_eq!(codex_config_before, stamp(&home.join(".codex/config.toml")));
+        assert_eq!(claude_creds_before, stamp(&home.join(".claude/.credentials.json")));
+        assert_eq!(claude_settings_before, stamp(&home.join(".claude/settings.json")));
+        assert_eq!(claude_json_before, stamp(&home.join(".claude.json")));
+
+        // ⑤ login-terminal 空 body（无 Content-Type）完全向后兼容：200 +
+        // host_default 环境带 CODEX_SHIM_BYPASS=1，清理字段为 null。
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            &format!("/api/v1/profiles/{host_pid}/login-terminal"),
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "empty-body login-terminal failed: {body}");
+        let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["isHostDefault"], true);
+        assert!(view["loginCommand"]
+            .as_str()
+            .unwrap()
+            .contains("CODEX_SHIM_BYPASS=1 codex"));
+        assert!(view["cleanedHostApiRemnants"].is_null());
+        assert!(view["backupId"].is_null());
+
+        mock_server.abort();
+
+        // ---- 场景 2：宿主旧第三方 API 残留检测 + 备份清理 + 带 JSON 体登录终端 ----
+        let tmp2 = tempdir().unwrap();
+        let home2 = tmp2.path().join("home");
+        let data2 = tmp2.path().join("data");
+        let write_codex_remnants = |base: &std::path::Path| {
+            fs::create_dir_all(base.join(".codex")).unwrap();
+            fs::write(
+                base.join(".codex/auth.json"),
+                r#"{"OPENAI_API_KEY":"test-key-073-r"}"#,
+            )
+            .unwrap();
+            fs::write(
+                base.join(".codex/config.toml"),
+                "model_provider = \"custom-relay\"\nsandbox_mode = \"workspace-write\"\napproval_policy = \"never\"\n\n[model_providers.custom-relay]\nname = \"relay\"\nbase_url = \"https://relay.test/v1\"\nrequires_openai_auth = false\nexperimental_bearer_token = \"test-bearer-073\"\n",
+            )
+            .unwrap();
+            fs::write(
+                base.join(".codex/agent-panel-model-catalog.json"),
+                r#"{"models":[{"slug":"m-old"}]}"#,
+            )
+            .unwrap();
+        };
+        write_codex_remnants(&home2);
+
+        let sock2 = tmp2.path().join("herdr-d021-clean.sock");
+        let unix_listener2 = UnixListener::bind(&sock2).unwrap();
+        let mock_server2 = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = unix_listener2.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "address": "t8",
+                            "name": req["params"]["name"],
+                            "labels": req["params"]["labels"],
+                            "argv": req["params"]["argv"],
+                            "cwd": req["params"]["cwd"],
+                            "state": "live",
+                            "status": { "state": "idle" },
+                            "turn": 0
+                        }
+                    });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg2 = AppConfig::resolve(
+            Some(data2.clone()),
+            Some(home2.clone()),
+            "127.0.0.1".into(),
+            0,
+            Some("top-secret".into()),
+            Vec::new(),
+        )
+        .unwrap();
+        cfg2.ensure_dirs().unwrap();
+        let crypto2 = CryptoService::load_or_create(&cfg2.data_dir).unwrap();
+        let db2 = Db::open(&cfg2.db_path()).unwrap();
+        let herdr2 = HerdrClient::with_socket(home2.clone(), sock2);
+        let oauth2 = OAuthManager::new(db2.clone(), crypto2.clone());
+        let state2 = AppState {
+            config: cfg2,
+            db: db2,
+            crypto: crypto2,
+            herdr: herdr2,
+            oauth: oauth2,
+        };
+        let db_assert2 = state2.db.clone();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener2,
+                build_router(state2).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // ① 建宿主主号（host_default）：响应 hostApiRemnants 含 3 项残留 +
+        // loginCommand 带 CODEX_SHIM_BYPASS=1 codex。
+        let (code, body) = http_req(
+            addr2,
+            "POST",
+            "/api/v1/profiles/accounts",
+            Some("top-secret"),
+            Some(r#"{"agent":"codex","name":"宿主主号","mode":"host_default"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create host_default failed: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let host_pid2 = created["profile"]["id"].as_str().unwrap().to_string();
+        let remnants: Vec<String> = created["hostApiRemnants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        for expected in ["auth.json", "config.toml", "agent-panel-model-catalog.json"] {
+            assert!(
+                remnants.iter().any(|r| r == expected),
+                "hostApiRemnants 必须含 {expected}: {remnants:?}"
+            );
+        }
+        assert!(created["loginCommand"]
+            .as_str()
+            .unwrap()
+            .contains("CODEX_SHIM_BYPASS=1 codex"));
+
+        // ② 再建一张并带 cleanHostApiRemnants:true：备份入库、残留清除、
+        // 非 API 偏好（sandbox_mode / approval_policy）100% 保留。
+        let (code, body) = http_req(
+            addr2,
+            "POST",
+            "/api/v1/profiles/accounts",
+            Some("top-secret"),
+            Some(r#"{"agent":"codex","name":"宿主主号清理","mode":"host_default","cleanHostApiRemnants":true}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create with clean failed: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let remnants = created["hostApiRemnants"].as_array().unwrap();
+        assert!(remnants.is_empty(), "清理后 hostApiRemnants 必须为空: {remnants:?}");
+        assert!(
+            db_assert2
+                .list_backups()
+                .unwrap()
+                .iter()
+                .any(|b| b.reason == "clean_host_api_remnants"),
+            "清理前必须落盘备份并入库"
+        );
+        assert!(!home2.join(".codex/auth.json").exists(), "纯 API auth.json 必须删除");
+        assert!(
+            !home2.join(".codex/agent-panel-model-catalog.json").exists(),
+            "面板旧 catalog 必须删除"
+        );
+        let cleaned_config = fs::read_to_string(home2.join(".codex/config.toml")).unwrap();
+        assert!(!cleaned_config.contains("model_provider"));
+        assert!(!cleaned_config.contains("requires_openai_auth"));
+        assert!(!cleaned_config.contains("experimental_bearer_token"));
+        assert!(!cleaned_config.contains("model_providers"));
+        assert!(cleaned_config.contains("sandbox_mode"), "非 API 偏好必须保留");
+        assert!(cleaned_config.contains("approval_policy"), "非 API 偏好必须保留");
+
+        // ③ 重新预置残留 → 带 JSON 体的 login-terminal 自动备份清理：
+        // cleanedHostApiRemnants 回带 3 项 + backupId，宿主回归无残留。
+        write_codex_remnants(&home2);
+        let (code, body) = http_req(
+            addr2,
+            "POST",
+            &format!("/api/v1/profiles/{host_pid2}/login-terminal"),
+            Some("top-secret"),
+            Some(r#"{"cleanHostApiRemnants":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "clean login-terminal failed: {body}");
+        let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["isHostDefault"], true);
+        let cleaned: Vec<String> = view["cleanedHostApiRemnants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        for expected in ["auth.json", "config.toml", "agent-panel-model-catalog.json"] {
+            assert!(cleaned.iter().any(|r| r == expected), "cleaned 必须含 {expected}: {cleaned:?}");
+        }
+        assert!(!view["backupId"].as_str().unwrap().is_empty(), "清理备份必须入库并回带 id");
+        assert!(!home2.join(".codex/auth.json").exists());
+        assert!(!home2.join(".codex/agent-panel-model-catalog.json").exists());
+        let cleaned_config = fs::read_to_string(home2.join(".codex/config.toml")).unwrap();
+        assert!(cleaned_config.contains("sandbox_mode"));
+        assert!(cleaned_config.contains("approval_policy"));
+        assert!(!cleaned_config.contains("model_provider"));
+
+        mock_server2.abort();
+    }
+
+    // 074 S1 (T256)：内置宿主坑位卡端到端契约 —— reconcile 自动建卡后
+    // ① GET /profiles 回带 isHostDefault 与 hostApiRemnants（零密钥泄露）；
+    // ② DELETE builtin- 坑位卡被 400 守卫拒绝（库行零删除）；③ login-terminal
+    // 带 cleanHostApiRemnants 清理残留后 GET /profiles 不再回带残留。全隔
+    // 离：mkdtemp 假 HOME/假凭据 + 假 herdr socket + 注入式安装表，零真实
+    // HOME/凭据/CLI/进程/socket。
+    #[tokio::test]
+    async fn builtin_host_cards_metadata_delete_guard_and_login_clean_end_to_end() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        // Codex 宿主目录残留：纯第三方 API key auth.json（D-021 口径残留）。
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/auth.json"),
+            r#"{"OPENAI_API_KEY":"test-key-074-pure-api"}"#,
+        )
+        .unwrap();
+        // Claude 宿主目录假 OAuth 登录态 → 对账初检直接 valid。
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"fake-access-token-074","refreshToken":"fake-refresh-token-074"}}"#,
+        )
+        .unwrap();
+
+        // Mock herdr-core Unix socket server（仅 terminal.run 需要应答）。
+        let sock_path = tmp.path().join("herdr-074.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = unix_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let result = match req["method"].as_str().unwrap_or("") {
+                        "terminal.run" => json!({
+                            "address": "t1",
+                            "name": req["params"]["name"],
+                            "labels": req["params"]["labels"],
+                            "argv": req["params"]["argv"],
+                            "cwd": req["params"]["cwd"],
+                            "state": "live",
+                            "status": { "state": "idle" },
+                            "turn": 0
+                        }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                });
+            }
+        });
+
+        let (addr, state) = spawn_test_app(home.clone(), data, sock_path).await;
+
+        // 注入式安装表（codex + claude 已安装），驱动 reconcile 自动建卡。
+        let installed = |binary: &str| crate::models::CliStatus {
+            name: binary.to_string(),
+            binary: binary.to_string(),
+            installed: true,
+            path: None,
+            version: None,
+        };
+        let created = crate::api::system::reconcile_builtin_host_default_accounts(
+            &state.db,
+            &state.crypto,
+            &state.config,
+            &[installed("codex"), installed("claude")],
+        );
+        assert_eq!(
+            created, 2,
+            "reconcile 应自动建 codex/claude 两张内置坑位卡"
+        );
+
+        // ① GET /profiles 回带 isHostDefault 与 hostApiRemnants（零密钥泄露）。
+        let (code, body) = http_req(addr, "GET", "/api/v1/profiles", Some("top-secret"), None).await;
+        assert_eq!(code, 200, "list profiles failed: {body}");
+        let profiles: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let find = |id: &str, list: &serde_json::Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == json!(id))
+                .cloned()
+                .unwrap_or_else(|| panic!("profile {id} missing"))
+        };
+        let codex_card = find("builtin-host-codex", &profiles);
+        assert_eq!(codex_card["isHostDefault"], true);
+        let remnants: Vec<String> = codex_card["hostApiRemnants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(remnants, vec!["auth.json".to_string()]);
+        let claude_card = find("builtin-host-claude", &profiles);
+        assert_eq!(claude_card["isHostDefault"], true);
+        assert_eq!(
+            claude_card["lastCheckStatus"], "valid",
+            "宿主已登录初检直接 valid"
+        );
+        assert!(claude_card["hostApiRemnants"].is_null(), "无残留时字段省略");
+        // 单卡 GET 同样回带。
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/profiles/builtin-host-claude",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(detail["isHostDefault"], true);
+        // 零密钥泄露红线：响应体绝不出现假凭据字面。
+        assert!(!body.contains("fake-access-token-074"));
+
+        // ② DELETE builtin- 坑位卡 → 400 守卫拒绝，库行零删除。
+        for pid in ["builtin-host-codex", "builtin-host-claude"] {
+            let (code, body) = http_req(
+                addr,
+                "DELETE",
+                &format!("/api/v1/profiles/{pid}"),
+                Some("top-secret"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 400, "delete {pid} must be rejected: {body}");
+            let err: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                err["error"].as_str().unwrap().contains("不可删除"),
+                "guard message missing: {body}"
+            );
+        }
+        assert!(state.db.get_profile("builtin-host-codex").unwrap().is_some());
+
+        // ③ login-terminal 带 cleanHostApiRemnants 清理残留后不再回带。
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/builtin-host-codex/login-terminal",
+            Some("top-secret"),
+            Some(r#"{"cleanHostApiRemnants":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "login-terminal failed: {body}");
+        let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["isHostDefault"], true);
+        assert!(!home.join(".codex/auth.json").exists(), "残留必须被清理删除");
+        let (code, body) = http_req(addr, "GET", "/api/v1/profiles", Some("top-secret"), None).await;
+        assert_eq!(code, 200);
+        let profiles: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let codex_card = find("builtin-host-codex", &profiles);
+        assert!(
+            codex_card["hostApiRemnants"].is_null(),
+            "清理后不得再回带残留: {codex_card}"
+        );
+
+        mock_server.abort();
+    }
+
+    // 075 S1（T260/T261，I-106）：四个写路径端点 —— PUT /profiles/{id}（编辑卡片）、
+    // PUT /profiles/{id}/runtime-settings（运行配置）、POST /profiles/refresh-quotas
+    // （批量刷额度）、POST /profiles/{id}/quota（查额度）—— 返回的 ProfileSummary
+    // 必须经 annotate_host_default_metadata_* 运行态派生标注：内置宿主坑位卡
+    // （builtin-host-codex）恒 isHostDefault:true 且 hostApiRemnants（D-021 口径
+    // auth.json 纯第三方 API key 残留）不丢失。全程 mkdtemp 假 HOME + 合成短凭据
+    // （无 tokens → 查额度走离线安全降级 200）+ 注入式安装表，零网络零 herdr 连接。
+    #[tokio::test]
+    async fn host_default_metadata_preserved_across_update_runtime_and_quota_endpoints() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        // Codex 宿主目录残留：纯第三方 API key auth.json（D-021 口径残留；无
+        // tokens → fetch_codex_quota 离线短路 supported=false，零 OpenAI 网络）。
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/auth.json"),
+            r#"{"OPENAI_API_KEY":"test-key-075-offline-degrade"}"#,
+        )
+        .unwrap();
+
+        // 四端点零 terminal.run 调用：herdr socket 传占位路径（绝不连接）。
+        let (addr, state) =
+            spawn_test_app(home.clone(), data, tmp.path().join("unused-herdr-075.sock")).await;
+
+        // 注入式安装表（codex 已安装），驱动 reconcile 自动建内置坑位卡。
+        let installed = |binary: &str| crate::models::CliStatus {
+            name: binary.to_string(),
+            binary: binary.to_string(),
+            installed: true,
+            path: None,
+            version: None,
+        };
+        let created = crate::api::system::reconcile_builtin_host_default_accounts(
+            &state.db,
+            &state.crypto,
+            &state.config,
+            &[installed("codex")],
+        );
+        assert_eq!(created, 1, "reconcile 应自动建 builtin-host-codex 内置坑位卡");
+
+        // 先依次打满四个端点收集全部违规，再统一断言（缺失时一次性报出所有丢
+        // isHostDefault 的端点，证据完整；全绿时零违规）。
+        let mut violations: Vec<String> = Vec::new();
+        let remnants = json!(["auth.json"]);
+        let expect_host_default = |label: &str, v: &serde_json::Value, violations: &mut Vec<String>| {
+            if v["isHostDefault"] != json!(true) {
+                violations.push(format!(
+                    "{label} 缺 isHostDefault:true（I-106 根因）：{v}"
+                ));
+            }
+            if v["hostApiRemnants"] != remnants {
+                violations.push(format!(
+                    "{label} hostApiRemnants 未保留：{}",
+                    v["hostApiRemnants"]
+                ));
+            }
+        };
+
+        // ① PUT /profiles/{id}（改名编辑卡片）。
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/profiles/builtin-host-codex",
+            Some("top-secret"),
+            Some(r#"{"name":"Codex CLI 默认账号（075 改名）"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "① PUT update_profile 改名失败: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        expect_host_default("① PUT update_profile", &v, &mut violations);
+
+        // ② PUT /profiles/{id}/runtime-settings（运行配置）。
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            "/api/v1/profiles/builtin-host-codex/runtime-settings",
+            Some("top-secret"),
+            Some(r#"{"defaultThinkingLevel":"high"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "② PUT runtime-settings 失败: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        expect_host_default("② PUT runtime-settings", &v, &mut violations);
+
+        // ③ POST /profiles/refresh-quotas（批量刷额度，点名 builtin-host-codex）。
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/refresh-quotas",
+            Some("top-secret"),
+            Some(r#"{"profileIds":["builtin-host-codex"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "③ POST refresh_quotas_batch 失败: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let batch = v.as_array().expect("③ refresh_quotas_batch 应返回数组");
+        assert_eq!(
+            batch.len(),
+            1,
+            "③ 点名过滤应恰回 builtin-host-codex 一张卡: {v}"
+        );
+        assert_eq!(batch[0]["id"], json!("builtin-host-codex"), "③ 批量回卡 id 不符");
+        expect_host_default("③ POST refresh_quotas_batch", &batch[0], &mut violations);
+
+        // ④ POST /profiles/{id}/quota（查额度；无 tokens 离线安全降级 200）。
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/builtin-host-codex/quota",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "④ POST refresh_profile_quota 失败: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        expect_host_default("④ POST refresh_profile_quota", &v, &mut violations);
+
+        assert!(
+            violations.is_empty(),
+            "I-106 双根因回归：四端点 ProfileSummary 必须保真 isHostDefault/hostApiRemnants，违规 {} 项：{}",
+            violations.len(),
+            violations.join(" | ")
+        );
+    }
+
     // 028 S2 ①：Codex & Pi API 卡 enabledModels 双向增删同步——PUT /runtime-settings
     // 以 enabledModels 为权威（保留 1 个、删掉 1 个、新增 1 个，新模型设 "max"）：
     // DB encrypted_payload 字节不变；GET /profiles/{id} 的 codexModelConfigs /
@@ -6225,7 +7135,9 @@ mod tests {
             .collect();
         assert_eq!(enabled_ids, vec!["pi-keep", "pi-drop-1", "pi-default"]);
 
-        // 激活两张卡（各自 agent 的 active default），宿主文件由鉴权通道创建。
+        // 激活两张卡（各自 agent 的 active default）：D-021 —— Codex ApiKey 卡
+        // 统一写入唯一共享副本目录 accounts/codex/account-api（宿主 ~/.codex 零
+        // 触碰）；pi 非 D-021 平台，仍沿既有宿主鉴权通道创建。
         for pid in [&codex_pid, &pi_pid] {
             let (code, body) = http_req(
                 addr,
@@ -6237,6 +7149,20 @@ mod tests {
             .await;
             assert_eq!(code, 200, "activate {pid} failed: {body}");
         }
+        let codex_shared_dir = state
+            .config
+            .data_dir
+            .join("accounts")
+            .join("codex")
+            .join("account-api");
+        assert!(
+            codex_shared_dir.join("auth.json").is_file(),
+            "Codex ApiKey 激活必须写入共享副本目录 auth.json"
+        );
+        assert!(
+            !home.join(".codex").exists() || fs::read_dir(home.join(".codex")).unwrap().count() == 0,
+            "宿主 ~/.codex 绝不被 Codex ApiKey 卡激活写入"
+        );
 
         // 快照：encrypted_payload 字节 + auth.json 字节。
         let codex_payload_before = db_assert
@@ -6249,7 +7175,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .encrypted_payload;
-        let codex_auth_before = fs::read(home.join(".codex/auth.json")).unwrap();
+        let codex_auth_before = fs::read(codex_shared_dir.join("auth.json")).unwrap();
         let pi_auth_before = fs::read(home.join(".pi/agent/auth.json")).unwrap();
 
         // PUT /runtime-settings：传入 3 个模型 = 保留 m-keep（+默认 m-default）、
@@ -6387,10 +7313,10 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["m-default", "m-keep", "m-new"]);
 
-        // ③ 已激活：Codex 宿主 catalog 同步增删（m-keep 原条目字段保留、m-new
-        // 补 canonical 条目并带 max 档位、m-drop-1 消失），auth.json 未变。
+        // ③ 已激活：Codex 共享副本目录 catalog 同步增删（m-keep 原条目字段保留、
+        // m-new 补 canonical 条目并带 max 档位、m-drop-1 消失），auth.json 未变。
         let catalog: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(home.join(".codex/agent-panel-model-catalog.json")).unwrap(),
+            &fs::read_to_string(codex_shared_dir.join("agent-panel-model-catalog.json")).unwrap(),
         )
         .unwrap();
         let slugs: Vec<&str> = catalog["models"]
@@ -6405,7 +7331,7 @@ mod tests {
         assert_eq!(keep["context_window"], 400_000);
         assert_eq!(keep["input_modalities"], json!(["text", "image"]));
         assert_eq!(catalog["models"][2]["default_reasoning_level"], "max");
-        assert_eq!(fs::read(home.join(".codex/auth.json")).unwrap(), codex_auth_before);
+        assert_eq!(fs::read(codex_shared_dir.join("auth.json")).unwrap(), codex_auth_before);
 
         // Pi 宿主 models.json：models 数组同步增删，apiKey/baseUrl/api 未变，
         // auth.json 未变。
@@ -6436,8 +7362,8 @@ mod tests {
     // Stage-049（C033-A）：opencode 收口为官方鉴权（ApiKey 建卡 400）——
     // 其 HTTP 腿的「子代理键漂移」覆盖下沉为 extract/overlay 纯函数断言。
     // PUT /runtime-settings 零碰 encrypted_payload；GET /profiles/{id} 的
-    // model 与 providerOptions 完全同步；Claude autoCompactEnabled=false 写
-    // env.DISABLE_AUTO_COMPACT=1、true/缺省移除，鉴权文件全程零触碰。
+    // model 与 providerOptions 完全同步；Claude autoCompactEnabled 写顶层
+    // bool 并清理遗留 env.DISABLE_AUTO_COMPACT，鉴权文件全程零触碰。
     #[tokio::test]
     async fn multi_platform_api_card_subagent_and_model_sync_has_no_key_drift() {
         let tmp = tempdir().unwrap();
@@ -6687,7 +7613,7 @@ mod tests {
         .await;
         assert_eq!(code, 200, "grok detail failed: {body}");
         let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(detail["model"], "grok-default-2");
+        assert_eq!(detail["model"], "grok-default-model");
         assert_eq!(detail["providerOptions"]["grokSubagentModel"], "grok-sub-new");
         assert!(detail["providerOptions"].get("subagentModel").is_none());
 
@@ -6710,12 +7636,23 @@ mod tests {
         .await;
         assert_eq!(code, 200, "grok detail after clear failed: {body}");
         let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(detail["model"], "grok-default-2");
+        assert_eq!(detail["model"], "grok-default-model");
         assert!(detail["providerOptions"].get("grokSubagentModel").is_none());
         assert!(detail["providerOptions"].get("subagentModel").is_none());
         assert!(detail["providerOptions"].get("piSubagentModel").is_none());
 
-        // ⑥ Claude：激活后 autoCompactEnabled=false 写 env.DISABLE_AUTO_COMPACT=1。
+        // ⑥ Claude：激活后 autoCompactEnabled=false 写顶层 bool，并清理遗留
+        // env.DISABLE_AUTO_COMPACT（D-021：ApiKey 卡激活/PUT 统一写入唯一共享
+        // 副本目录 account-api/settings.json，宿主 .claude/ 与 .claude.json 零触碰）。
+        let creds_before = stamp(&home.join(".claude/.credentials.json"));
+        let claude_json_before = stamp(&home.join(".claude.json"));
+        let shared_api_settings = state
+            .config
+            .data_dir
+            .join("accounts")
+            .join("claude")
+            .join("account-api")
+            .join("settings.json");
         let (code, body) = http_req(
             addr,
             "POST",
@@ -6725,8 +7662,10 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200, "claude activate failed: {body}");
-        let creds_before = stamp(&home.join(".claude/.credentials.json"));
-        let claude_json_before = stamp(&home.join(".claude.json"));
+        assert!(
+            !home.join(".claude/settings.json").exists(),
+            "ApiKey 激活绝不创建宿主 settings.json"
+        );
 
         let (code, body) = http_req(
             addr,
@@ -6740,10 +7679,11 @@ mod tests {
         .await;
         assert_eq!(code, 200, "claude put failed: {body}");
         let settings: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            &fs::read_to_string(&shared_api_settings).unwrap(),
         )
         .unwrap();
-        assert_eq!(settings["env"]["DISABLE_AUTO_COMPACT"], "1");
+        assert_eq!(settings["autoCompactEnabled"], false);
+        assert!(settings["env"].get("DISABLE_AUTO_COMPACT").is_none());
         assert_eq!(settings["env"]["ANTHROPIC_MODEL"], "claude-sonnet-4-5");
         assert_eq!(settings["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-haiku-4-5");
         assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], "sk-ant-drift-000001");
@@ -6766,7 +7706,7 @@ mod tests {
         assert!(detail["providerOptions"].get("subagentModel").is_none());
         assert!(detail["providerOptions"].get("piSubagentModel").is_none());
 
-        // 能力门禁（契约修订 C007）：supportsAutoCompactToggle 保持 false，前端不暴露总开关。
+        // 088 S8 / D2.2：claude.toml compact_toggle support = full。
         let (code, body) = http_req(
             addr,
             "GET",
@@ -6777,10 +7717,10 @@ mod tests {
         .await;
         assert_eq!(code, 200, "claude runtime-settings failed: {body}");
         let got: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(got["capabilities"]["supportsAutoCompactToggle"], false);
+        assert_eq!(got["capabilities"]["supportsAutoCompactToggle"], true);
         assert_eq!(got["runtimeSettings"]["autoCompactEnabled"], false);
 
-        // Some(true) → env 标志移除，其余 env 键不动。
+        // Some(true) → 顶层 bool 翻转，其余 env 键不动。
         let (code, body) = http_req(
             addr,
             "PUT",
@@ -6793,13 +7733,14 @@ mod tests {
         .await;
         assert_eq!(code, 200, "claude put on failed: {body}");
         let settings: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            &fs::read_to_string(&shared_api_settings).unwrap(),
         )
         .unwrap();
+        assert_eq!(settings["autoCompactEnabled"], true);
         assert!(settings["env"].get("DISABLE_AUTO_COMPACT").is_none());
         assert_eq!(settings["env"]["ANTHROPIC_MODEL"], "claude-sonnet-4-5");
 
-        // 缺省（None）→ 仍保持移除。
+        // 缺省（None）→ 顶层用户值保留，遗留 env 仍保持移除。
         let (code, body) = http_req(
             addr,
             "PUT",
@@ -6812,12 +7753,14 @@ mod tests {
         .await;
         assert_eq!(code, 200, "claude put unset failed: {body}");
         let settings: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            &fs::read_to_string(&shared_api_settings).unwrap(),
         )
         .unwrap();
+        assert_eq!(settings["autoCompactEnabled"], true);
         assert!(settings["env"].get("DISABLE_AUTO_COMPACT").is_none());
 
-        // ⑦ 终态红线：三张卡 encrypted_payload 字节不变；鉴权文件零触碰。
+        // ⑦ 终态红线：三张卡 encrypted_payload 字节不变；鉴权文件零触碰
+        // （D-021 加强：宿主 settings.json 全程未被创建）。
         for agent in ["pi", "grok", "claude"] {
             assert_eq!(
                 db_assert
@@ -6831,13 +7774,14 @@ mod tests {
         }
         assert_eq!(creds_before, stamp(&home.join(".claude/.credentials.json")));
         assert_eq!(claude_json_before, stamp(&home.join(".claude.json")));
+        assert!(!home.join(".claude/settings.json").exists());
     }
 
-    // 028 S2 ②：Claude 逐模型 "max" 且映射槽位零触碰——API 卡 PUT 携带
-    // enabledModels 也被忽略/清空（不持久化），modelSettings["glm-4.7"].effortLevel
-    // 落盘，GET /profiles/{id} 的 4 个映射槽位与 settings.json 的槽位 env 完全未变。
+    // D3 后逐模型 max 非法：合法 high 落盘且映射槽位零触碰；API 卡 PUT 携带
+    // enabledModels 也被忽略/清空（不持久化），GET /profiles/{id} 的 4 个映射
+    // 槽位与 settings.json 的槽位 env 完全未变；max PUT 必须 400 且不改盘。
     #[tokio::test]
-    async fn claude_api_card_per_model_max_keeps_four_slots_untouched() {
+    async fn claude_api_card_per_model_high_effort_keeps_four_slots_and_rejects_max() {
         let tmp = tempdir().unwrap();
         let (addr, state) = s2_test_app(&tmp).await;
         let db_assert = state.db.clone();
@@ -6887,9 +7831,9 @@ mod tests {
             .unwrap()
             .encrypted_payload;
 
-        // PUT：额外模型 glm-4.7 设为 "max"；同时携带 enabledModels，Claude 必须
-        // 忽略并清空（绝不持久化无意义的快照）。
-        let put_body = r#"{"defaultModel":"claude-sonnet-4-5","modelThinkingLevels":{"glm-4.7":"max"},"enabledModels":[{"id":"glm-4.7"}]}"#;
+        // PUT：额外模型 glm-4.7 设为合法 "high"；同时携带 enabledModels，Claude
+        // 必须忽略并清空（绝不持久化无意义的快照）。
+        let put_body = r#"{"defaultModel":"claude-sonnet-4-5","modelThinkingLevels":{"glm-4.7":"high"},"enabledModels":[{"id":"glm-4.7"}]}"#;
         let (code, body) = http_req(
             addr,
             "PUT",
@@ -6900,19 +7844,33 @@ mod tests {
         .await;
         assert_eq!(code, 200, "put failed: {body}");
         let put: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(put["runtimeSettings"]["modelThinkingLevels"]["glm-4.7"], "max");
+        assert_eq!(
+            put["runtimeSettings"]["modelThinkingLevels"]["glm-4.7"],
+            "high"
+        );
         assert!(put["runtimeSettings"].get("enabledModels").is_none());
 
-        // 宿主 settings.json：逐模型 max 落盘；4 槽位 env 与激活时完全一致。
+        // 共享副本目录 settings.json（D-021）：逐模型 high 落盘；4 槽位 env 与
+        // 激活时完全一致；宿主 ~/.claude 零触碰（无 settings.json 创建）。
         let settings: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            &fs::read_to_string(
+                state
+                    .config
+                    .data_dir
+                    .join("accounts")
+                    .join("claude")
+                    .join("account-api")
+                    .join("settings.json"),
+            )
+            .unwrap(),
         )
         .unwrap();
-        assert_eq!(settings["modelSettings"]["glm-4.7"]["effortLevel"], "max");
+        assert_eq!(settings["modelSettings"]["glm-4.7"]["effortLevel"], "high");
         assert_eq!(settings["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "haiku-a");
         assert_eq!(settings["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "sonnet-a");
         assert_eq!(settings["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "opus-a");
         assert_eq!(settings["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "fable-a");
+        assert!(!home.join(".claude/settings.json").exists(), "宿主 settings.json 绝不被创建");
 
         // AT2：密文字节不变；GET /profiles/{id}：4 个映射槽位完全未变；
         // GET /runtime-settings：存储里没有 enabledModels。
@@ -6945,8 +7903,39 @@ mod tests {
         .await;
         assert_eq!(code, 200, "runtime-settings failed: {body}");
         let got: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(got["runtimeSettings"]["modelThinkingLevels"]["glm-4.7"], "max");
+        assert_eq!(
+            got["runtimeSettings"]["modelThinkingLevels"]["glm-4.7"],
+            "high"
+        );
         assert!(got["runtimeSettings"].get("enabledModels").is_none());
+
+        // D3：逐模型 max 不再是合法档位；PUT 必须 400 且不改动已落盘配置。
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            &format!("/api/v1/profiles/{pid}/runtime-settings"),
+            Some("top-secret"),
+            Some(r#"{"modelThinkingLevels":{"glm-4.7":"max"}}"#),
+        )
+        .await;
+        assert_eq!(code, 400, "per-model max must be rejected: {body}");
+        let settings_after: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(
+                state
+                    .config
+                    .data_dir
+                    .join("accounts")
+                    .join("claude")
+                    .join("account-api")
+                    .join("settings.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            settings_after["modelSettings"]["glm-4.7"]["effortLevel"],
+            "high"
+        );
     }
 
     // 030 S1 R1/R2：API 卡「清空不复活」——PUT /runtime-settings 空配置与
@@ -7350,8 +8339,8 @@ mod tests {
         };
         let settings_before = stamp(&agent_dir.join("settings.json"));
 
-        // ① 非 pi/omp agent（含未知串）→ 400。
-        for bad in ["claude", "nonsense"] {
+        // ① D4（088 S2）：omp 退出配置体系；其余非 pi agent（含未知串）→ 400。
+        for bad in ["omp", "claude", "nonsense"] {
             let (code, _) = http_req(
                 addr,
                 "GET",
@@ -7564,7 +8553,7 @@ mod tests {
         assert_eq!(pi["defaultEffort"], "high");
         assert_eq!(pi["models"][0]["defaultEffort"], "low");
 
-        // ⑨ OMP 独立目录空态：与 Pi 配置物理隔离，绝不读 .pi。
+        // ⑨ D4（088 S2）：omp 已退出配置体系，全局运行配置入口一律 400。
         let (code, body) = http_req(
             addr,
             "GET",
@@ -7573,29 +8562,24 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(code, 200, "{body}");
-        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(got["activeProviders"], json!([]));
-        assert_eq!(got["availableModels"], json!([]));
+        assert_eq!(code, 400, "{body}");
         assert!(
-            got["runtimeSettings"].get("enabledModels").is_none()
-                || got["runtimeSettings"]["enabledModels"].is_null()
+            body.contains("omp 已退出配置体系"),
+            "omp rejection must carry the D4 reason: {body}"
         );
     }
 
-    /// OMP 独立目录共存 + 换 Key 同步：omp 卡创建即写入 `.omp/agent/auth.json`
-    /// （`.pi` 零串写）；update_profile 换新 Key 刷新 auth.json（settings.json
-    /// 绝不出现）；未换 Key 的更新不重写 auth.json；Pi 卡同样受益且两目录
-    /// 互不影响。
+    /// D4（088 S2）：omp 配置入口全部拒止（创建即 400 且零写 `.omp`），
+    /// Pi 的「提交即接入 + 换 Key 同步」保持不变且绝不串写 omp 目录。
     #[tokio::test]
-    async fn pi_family_omp_isolated_dir_and_update_key_sync() {
+    async fn pi_family_omp_config_entries_rejected_but_pi_live_sync_keeps_working() {
         let tmp = tempdir().unwrap();
         let (addr, _state) = s2_test_app(&tmp).await;
         let home = tmp.path().join("home");
         let omp_dir = home.join(".omp").join("agent");
         let pi_dir = home.join(".pi").join("agent");
 
-        // ① OMP 卡提交即接入。
+        // ① OMP 卡创建 → 400 明确中文原因，`.omp` 目录零创建。
         let (code, body) = http_req(
             addr,
             "POST",
@@ -7604,60 +8588,15 @@ mod tests {
             Some(r#"{"agent":"omp","name":"OMP Kimi","apiKey":"sk-omp-kimi-1","providerOptions":{"piProviderId":"kimi-coding"}}"#),
         )
         .await;
-        assert_eq!(code, 201, "{body}");
-        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let omp_pid = created["id"].as_str().unwrap().to_string();
-        assert_eq!(created["piLiveEnabled"], true, "OMP 卡创建即生效");
-        let omp_auth: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(omp_dir.join("auth.json")).unwrap()).unwrap();
-        assert_eq!(omp_auth["kimi-coding"]["key"], "sk-omp-kimi-1");
-        assert!(!pi_dir.join("auth.json").exists(), "OMP 写入绝不串写 .pi");
+        assert_eq!(code, 400, "{body}");
         assert!(
-            !omp_dir.join("settings.json").exists(),
-            "settings.json 红线：接入绝不创建"
+            body.contains("omp 已退出配置体系"),
+            "omp rejection must carry the D4 reason: {body}"
         );
+        assert!(!omp_dir.join("auth.json").exists(), "omp 创建入口绝不写盘");
+        assert!(!pi_dir.join("auth.json").exists(), "OMP 拒绝路径绝不串写 .pi");
 
-        // ② 换 Key：update_profile 提供新 apiKey → auth.json 刷新。
-        let (code, body) = http_req(
-            addr,
-            "PUT",
-            &format!("/api/v1/profiles/{omp_pid}"),
-            Some("top-secret"),
-            Some(r#"{"apiKey":"sk-omp-kimi-2"}"#),
-        )
-        .await;
-        assert_eq!(code, 200, "{body}");
-        let updated: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(updated["piLiveEnabled"], true);
-        let omp_auth: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(omp_dir.join("auth.json")).unwrap()).unwrap();
-        assert_eq!(
-            omp_auth["kimi-coding"]["key"], "sk-omp-kimi-2",
-            "换 Key 同步 auth.json"
-        );
-        assert!(
-            !omp_dir.join("settings.json").exists(),
-            "换 Key 同步绝不动 settings.json"
-        );
-
-        // ③ 未换 Key 的更新（仅改 notes）→ auth.json 字节不动。
-        let before = fs::read(omp_dir.join("auth.json")).unwrap();
-        let (code, _) = http_req(
-            addr,
-            "PUT",
-            &format!("/api/v1/profiles/{omp_pid}"),
-            Some("top-secret"),
-            Some(r#"{"notes":"just-notes"}"#),
-        )
-        .await;
-        assert_eq!(code, 200);
-        assert_eq!(
-            fs::read(omp_dir.join("auth.json")).unwrap(),
-            before,
-            "未换 Key 不重写 auth.json"
-        );
-
-        // ④ Pi 卡同样受益：创建即生效 + 换 Key 同步，且与 OMP 目录互不影响。
+        // ② Pi 卡零退化：创建即生效 + 换 Key 同步，且与 OMP 目录互不影响。
         let (code, body) = http_req(
             addr,
             "POST",
@@ -7682,14 +8621,218 @@ mod tests {
         let pi_auth: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(pi_dir.join("auth.json")).unwrap()).unwrap();
         assert_eq!(pi_auth["deepseek"]["key"], "sk-pi-ds-2", "Pi 换 Key 同步");
-        let omp_auth_after: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(omp_dir.join("auth.json")).unwrap()).unwrap();
-        assert_eq!(omp_auth_after["kimi-coding"]["key"], "sk-omp-kimi-2");
-        assert!(
-            omp_auth_after.get("deepseek").is_none(),
-            "Pi 卡写入绝不串写 OMP 目录"
-        );
         assert!(!pi_dir.join("settings.json").exists());
+        assert!(
+            !omp_dir.exists(),
+            "Pi 卡写入绝不创建/串写 OMP 目录: {}",
+            omp_dir.display()
+        );
+    }
+
+    /// AT8（088 S2 / D4）：omp 配置路由全部 4xx + 明确中文原因且零写
+    /// `~/.omp/agent/`；历史档案仍可列表 / 激活（仅 DB 默认标记）/ 删除
+    /// （仅 DB 行）；运行时能力矩阵全 false；Pi 不受影响由全量回归覆盖。
+    #[tokio::test]
+    async fn omp_config_routes_rejected_and_legacy_data_preserved() {
+        let tmp = tempdir().unwrap();
+        let (addr, state) = s2_test_app(&tmp).await;
+        let home = tmp.path().join("home");
+        let agent_dir = home.join(".omp").join("agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        let files = [
+            (
+                "auth.json",
+                r#"{"kimi-coding":{"type":"api_key","key":"sk-omp-live"}}"#,
+            ),
+            (
+                "models.json",
+                r#"{"providers":{"kimi-coding":{"baseUrl":"https://api.kimi.com","apiKey":"sk-omp-live","models":[{"id":"kimi-k3"}]}}}"#,
+            ),
+            (
+                "settings.json",
+                r#"{"theme":"dark","defaultProvider":"kimi-coding","defaultModel":"kimi-k3"}"#,
+            ),
+            ("config.yml", "theme: dark\nmodel: kimi-k3\n"),
+        ];
+        for (name, content) in files.iter() {
+            fs::write(agent_dir.join(name), content).unwrap();
+        }
+        let stamp = |path: &std::path::Path| {
+            (
+                fs::read(path).unwrap(),
+                fs::metadata(path).and_then(|m| m.modified()).ok(),
+            )
+        };
+        let before: Vec<_> = files
+            .iter()
+            .map(|(name, _)| stamp(&agent_dir.join(name)))
+            .collect();
+
+        // 预置历史 omp 档案行（仅在 DB；文件为临时 `~/.omp/agent/` 夹具）。
+        let payload = SecretPayload {
+            api_key: Some("sk-omp-live".to_string()),
+            provider_options: HashMap::from([(
+                "piProviderId".to_string(),
+                "kimi-coding".to_string(),
+            )]),
+            ..Default::default()
+        };
+        let row = s2_legacy_row(
+            "omp-legacy",
+            AgentKind::Omp,
+            AuthKind::ApiKey,
+            &payload,
+            &state.crypto,
+        );
+        state.db.insert_profile(&row).unwrap();
+
+        // ① 所有配置写入口 / 刷新入口均 400 + 明确中文原因。
+        let cases: [(&str, &str, Option<&str>); 13] = [
+            (
+                "POST",
+                "/api/v1/profiles",
+                Some(r#"{"agent":"omp","name":"New OMP","apiKey":"sk-new"}"#),
+            ),
+            (
+                "POST",
+                "/api/v1/profiles/import-live",
+                Some(r#"{"agent":"omp","name":"Live OMP"}"#),
+            ),
+            (
+                "POST",
+                "/api/v1/profiles/import-oauth",
+                Some(r#"{"agent":"omp","name":"OAuth OMP","rawJson":"{\"kimi-coding\":{\"type\":\"api_key\",\"key\":\"sk-x\"}}"}"#),
+            ),
+            (
+                "PUT",
+                "/api/v1/profiles/omp-legacy",
+                Some(r#"{"notes":"edit"}"#),
+            ),
+            ("POST", "/api/v1/profiles/omp-legacy/pi-attach", None),
+            ("POST", "/api/v1/profiles/omp-legacy/pi-detach", None),
+            (
+                "PUT",
+                "/api/v1/profiles/omp-legacy/runtime-settings",
+                Some(r#"{"defaultModel":"kimi-k3"}"#),
+            ),
+            (
+                "POST",
+                "/api/v1/profiles/omp-legacy/runtime-settings/refresh-models",
+                None,
+            ),
+            ("GET", "/api/v1/agents/omp/global-runtime-settings", None),
+            (
+                "PUT",
+                "/api/v1/agents/omp/global-runtime-settings",
+                Some(r#"{"defaultModel":"kimi-k3"}"#),
+            ),
+            (
+                "POST",
+                "/api/v1/agents/omp/global-runtime-settings/refresh-models",
+                None,
+            ),
+            ("POST", "/api/v1/profiles/omp-legacy/quota", None),
+            ("POST", "/api/v1/profiles/omp-legacy/refresh-token", None),
+        ];
+        for (method, path, body) in cases {
+            let (code, resp) = http_req(addr, method, path, Some("top-secret"), body).await;
+            assert_eq!(code, 400, "{method} {path} must 400: {resp}");
+            assert!(
+                resp.contains("omp 已退出配置体系"),
+                "{method} {path} must carry the D4 reason: {resp}"
+            );
+        }
+
+        // ② D4 红线：所有配置拒止后 `~/.omp/agent/` 四文件字节 + mtime 原样。
+        for (idx, (name, _)) in files.iter().enumerate() {
+            assert_eq!(
+                stamp(&agent_dir.join(name)),
+                before[idx],
+                "{name} must stay byte + mtime identical"
+            );
+        }
+
+        // ③ GET /profiles 仍列出历史 omp 档案（只读展示）。
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/profiles?agent=omp",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == "omp-legacy"),
+            "历史 omp 档案必须仍可列出: {listed}"
+        );
+
+        // ④ R1-4 / AT8：GET 单卡 runtime-settings 对 omp 返回 400（退出配置体系），且绝不惰性写 DB。
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/profiles/omp-legacy/runtime-settings",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 400, "omp GET runtime-settings must 400: {body}");
+        assert!(
+            body.contains("omp 已退出配置体系"),
+            "omp GET runtime-settings must carry D4 reason: {body}"
+        );
+        assert!(
+            state
+                .db
+                .get_profile("omp-legacy")
+                .unwrap()
+                .unwrap()
+                .summary
+                .runtime_settings
+                .is_none(),
+            "omp GET runtime-settings 绝不惰性写 DB"
+        );
+
+        // ⑤ 激活：仅切 DB 默认标记（backupId null），磁盘零写。
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/omp-legacy/activate",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let activated: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(activated["activated"], true);
+        assert!(activated["backupId"].is_null(), "omp 激活零备份写盘");
+        let active = state.db.get_active_default(AgentKind::Omp).unwrap().unwrap();
+        assert_eq!(active.id, "omp-legacy");
+        for (idx, (name, _)) in files.iter().enumerate() {
+            assert_eq!(stamp(&agent_dir.join(name)), before[idx], "activate: {name}");
+        }
+
+        // ⑥ 删除：仅删 DB 行（跳过 Pi-family 磁盘级联），磁盘零写。
+        let (code, body) = http_req(
+            addr,
+            "DELETE",
+            "/api/v1/profiles/omp-legacy",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let deleted: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(deleted["deleted"], true);
+        assert!(state.db.get_profile("omp-legacy").unwrap().is_none());
+        for (idx, (name, _)) in files.iter().enumerate() {
+            assert_eq!(stamp(&agent_dir.join(name)), before[idx], "delete: {name}");
+        }
     }
 
     // ---- I-048 / 065 S2：独立非 Agent GitHub 鉴权端到端（mock loopback，全离线）----
@@ -8284,5 +9427,3086 @@ mod tests {
 
         // 15. DB 直读最终一致。
         assert!(state.db.list_github_accounts().unwrap().is_empty());
+    }
+
+    // ===================== 076 S1 (T262/T263/I-107)：五平台零拷贝检测/刷新重缓存与登出清残留 =====================
+
+    /// 构造零拷贝指针 payload（零 token 入库）：Antigravity 写 AGY_ACCOUNT_HOME，
+    /// 其余四家写 PANEL_ACCOUNT_DIR；宿主默认坑位传哨兵，独立副号传具体目录。
+    fn zero_copy_pointer_payload(agent: AgentKind, dir_value: &str) -> SecretPayload {
+        let mut payload = SecretPayload::default();
+        if agent == AgentKind::Antigravity {
+            payload.extra_env.insert(
+                crate::providers::antigravity::AGY_ACCOUNT_HOME_ENV.to_string(),
+                dir_value.to_string(),
+            );
+        } else {
+            payload.extra_env.insert(
+                crate::account_dirs::ACCOUNT_DIR_ENV.to_string(),
+                dir_value.to_string(),
+            );
+        }
+        payload
+    }
+
+    /// 预埋旧额度缓存残留形态：Starter Quota + 100% 窗口 + 旧账号邮箱
+    /// （登出/同目录换号后必须被彻底清干净的旧邮箱、旧套餐名、旧额度条）。
+    fn stale_quota_snapshot(account_email: &str, now: &str) -> crate::models::QuotaSnapshot {
+        crate::models::QuotaSnapshot {
+            supported: true,
+            plan_tier: Some("Starter Quota".to_string()),
+            account_email: Some(account_email.to_string()),
+            windows: vec![crate::models::QuotaWindow {
+                id: "five_hour".to_string(),
+                label: "5 小时会话".to_string(),
+                group: None,
+                remaining_percent: 100,
+                reset_at: Some(now.to_string()),
+                detail: None,
+            }],
+            is_forbidden: false,
+            error: None,
+            updated_at: now.to_string(),
+        }
+    }
+
+    /// 预埋一张带旧 quota + 旧 credential_hint 的零拷贝 OAuth 指针卡（零 token 入库）。
+    fn seed_stale_zero_copy_card(
+        state: &AppState,
+        id: &str,
+        agent: AgentKind,
+        dir_value: &str,
+        stale_email: &str,
+    ) {
+        let mut row = s2_legacy_row(
+            id,
+            agent,
+            AuthKind::OAuth,
+            &zero_copy_pointer_payload(agent, dir_value),
+            &state.crypto,
+        );
+        row.summary.credential_hint = Some(stale_email.to_string());
+        state.db.insert_profile(&row).unwrap();
+        state
+            .db
+            .update_quota(
+                id,
+                &stale_quota_snapshot(stale_email, "2025-01-01T00:00:00+00:00"),
+            )
+            .unwrap();
+    }
+
+    async fn fetch_card(addr: std::net::SocketAddr, id: &str) -> serde_json::Value {
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/profiles/{id}"),
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "GET profile {id} failed: {body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    /// I-107 四场景全离线覆盖（mkdtemp 假 HOME + 合成短凭据；全程零网络、
+    /// 零真实凭据、零删既有测试）：
+    /// ① 宿主默认坑位（antigravity）登出 → POST /check 清残留 quota 并重置
+    ///    「宿主主号（默认目录）」hint，isHostDefault 保持 true；
+    /// ② 宿主默认坑位（codex）登出 → 单卡 /quota 与批量 /refresh-quotas 双入口
+    ///    短路 fetch_profile_quota 返回 200 干净回卡（quota null + error 检测态）；
+    /// ③ claude 独立副号登出 → POST /check 清残留并重置「独立账号目录（待登录）」；
+    /// ④ antigravity 独立副号同目录换登（account-a → account-b）→ credential_hint
+    ///    更新为新邮箱且旧账号 quota 缓存被清空；全程 encrypted_payload 零改写。
+    #[test]
+    fn zero_copy_oauth_check_and_quota_refresh_clear_stale_cache_on_logout_and_switch() {
+        let tmp = tempdir().unwrap();
+        let _kr =
+            crate::keyring_store::test_support::use_fake_keyring(&tmp.path().join("fake-keyring"));
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (addr, state) = s2_test_app(&tmp).await;
+        let home = tmp.path().join("home");
+
+        // —— 预埋四张卡（三张登出态 + 一张登录态）——
+        seed_stale_zero_copy_card(
+            &state,
+            "builtin-host-antigravity",
+            AgentKind::Antigravity,
+            crate::providers::antigravity::HOST_DEFAULT_HOME_SENTINEL,
+            "old@example.com",
+        );
+        seed_stale_zero_copy_card(
+            &state,
+            "builtin-host-codex",
+            AgentKind::Codex,
+            crate::account_dirs::HOST_DEFAULT_DIR_SENTINEL,
+            "old-codex@example.com",
+        );
+        let claude_dir = home.join(".claude-work-sub");
+        fs::create_dir_all(&claude_dir).unwrap();
+        seed_stale_zero_copy_card(
+            &state,
+            "claude-work-sub",
+            AgentKind::Claude,
+            claude_dir.to_str().unwrap(),
+            "old@example.com",
+        );
+        let agy_dir = home.join("agy-account-a");
+        let agy_app = agy_dir.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&agy_app).unwrap();
+        seed_stale_zero_copy_card(
+            &state,
+            "agy-sub",
+            AgentKind::Antigravity,
+            agy_dir.to_str().unwrap(),
+            "account-a@example.com",
+        );
+        // agy 副号先落旧账号 a 的合成登录态（quota 残留与 account-a 对齐）。
+        fs::write(
+            agy_app.join("antigravity-oauth-token"),
+            r#"{"access_token":"synthetic-a","refresh_token":"synthetic-refresh-a","id_token_email":"account-a@example.com"}"#,
+        )
+        .unwrap();
+
+        // encrypted_payload 基线：四场景全程绝不可改写密文。
+        let payload_baseline = |state: &AppState, id: &str| {
+            state.db.get_profile(id).unwrap().unwrap().encrypted_payload
+        };
+        let baseline_agy_host = payload_baseline(&state, "builtin-host-antigravity");
+        let baseline_codex_host = payload_baseline(&state, "builtin-host-codex");
+        let baseline_claude_sub = payload_baseline(&state, "claude-work-sub");
+        let baseline_agy_sub = payload_baseline(&state, "agy-sub");
+
+        // —— 场景 ①：宿主默认坑位（antigravity）登出 → POST /check 清残留 ——
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/builtin-host-antigravity/check",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "① check failed: {body}");
+        let check: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(check["status"], "error", "① 登出态检查必须 error: {body}");
+        let card = fetch_card(addr, "builtin-host-antigravity").await;
+        assert!(card["quota"].is_null(), "① 登出后旧 quota 必须清空: {card}");
+        assert_eq!(
+            card["credentialHint"], "宿主主号（默认目录）",
+            "① 宿主默认坑位 hint 必须重置: {card}"
+        );
+        assert_eq!(card["isHostDefault"], true, "① isHostDefault 必须保持: {card}");
+        assert_eq!(card["lastCheckStatus"], "error", "① 检测态必须 error: {card}");
+
+        // —— 场景 ②：宿主默认坑位（codex）登出 → /quota 短路 200 干净回卡 ——
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/builtin-host-codex/quota",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "② 单卡 quota 必须短路 200: {body}");
+        let card = fetch_card(addr, "builtin-host-codex").await;
+        assert!(card["quota"].is_null(), "② 登出后旧 quota 必须清空: {card}");
+        assert_eq!(
+            card["credentialHint"], "宿主主号（默认目录）",
+            "② hint 必须重置: {card}"
+        );
+        assert_eq!(card["lastCheckStatus"], "error", "② 检测态必须 error: {card}");
+        assert_eq!(card["isHostDefault"], true, "② isHostDefault 必须保持: {card}");
+
+        // —— 场景 ②续：批量 /refresh-quotas 同样短路 200 干净回卡 ——
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/refresh-quotas",
+            Some("top-secret"),
+            Some(r#"{"profileIds":["builtin-host-codex"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "②批量 quota 必须短路 200: {body}");
+        let batch: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(batch.len(), 1, "② 点名过滤应恰回一张卡: {body}");
+        assert_eq!(batch[0]["id"], "builtin-host-codex", "②批量回卡 id 不符: {body}");
+        assert!(batch[0]["quota"].is_null(), "②批量登出后旧 quota 必须清空: {body}");
+        assert_eq!(
+            batch[0]["credentialHint"], "宿主主号（默认目录）",
+            "②批量 hint 必须重置: {body}"
+        );
+        assert_eq!(batch[0]["lastCheckStatus"], "error", "②批量检测态必须 error: {body}");
+        assert_eq!(batch[0]["isHostDefault"], true, "②批量 isHostDefault 必须保持: {body}");
+
+        // —— 场景 ③：claude 独立副号登出 → POST /check 清残留并重置 hint ——
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/claude-work-sub/check",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "③ check failed: {body}");
+        let check: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(check["status"], "error", "③ 登出态检查必须 error: {body}");
+        let card = fetch_card(addr, "claude-work-sub").await;
+        assert!(card["quota"].is_null(), "③ 登出后旧 quota 必须清空: {card}");
+        assert_eq!(
+            card["credentialHint"], "独立账号目录（待登录）",
+            "③ 独立副号 hint 必须重置: {card}"
+        );
+        assert!(
+            card["isHostDefault"] != json!(true),
+            "③ 独立副号绝非宿主默认: {card}"
+        );
+
+        // —— 场景 ④：agy 副号同目录换登（account-a → account-b）→ hint 更新且旧 quota 清空 ——
+        fs::write(
+            agy_app.join("antigravity-oauth-token"),
+            r#"{"access_token":"synthetic-b","refresh_token":"synthetic-refresh-b","id_token_email":"account-b@example.com"}"#,
+        )
+        .unwrap();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/agy-sub/check",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "④ check failed: {body}");
+        let check: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(check["status"], "valid", "④ 换登后检查必须 valid: {body}");
+        let card = fetch_card(addr, "agy-sub").await;
+        assert_eq!(
+            card["credentialHint"], "account-b@example.com",
+            "④ hint 必须更新为新邮箱: {card}"
+        );
+        assert!(
+            card["quota"].is_null(),
+            "④ 旧账号 account-a 的 quota 缓存必须清空: {card}"
+        );
+
+        // —— 全程不变式：encrypted_payload 零改写 + 零 token 入库 ——
+        assert_eq!(
+            payload_baseline(&state, "builtin-host-antigravity"),
+            baseline_agy_host,
+            "antigravity 坑位密文绝不可改"
+        );
+        assert_eq!(
+            payload_baseline(&state, "builtin-host-codex"),
+            baseline_codex_host,
+            "codex 坑位密文绝不可改"
+        );
+        assert_eq!(
+            payload_baseline(&state, "claude-work-sub"),
+            baseline_claude_sub,
+            "claude 副号密文绝不可改"
+        );
+        assert_eq!(
+            payload_baseline(&state, "agy-sub"),
+            baseline_agy_sub,
+            "agy 副号密文绝不可改"
+        );
+        for id in [
+            "builtin-host-antigravity",
+            "builtin-host-codex",
+            "claude-work-sub",
+            "agy-sub",
+        ] {
+            let card = fetch_card(addr, id).await;
+            assert!(
+                card["snapshotFiles"].as_array().unwrap().is_empty(),
+                "{id} 零拷贝指针卡必须零 token 入库: {card}"
+            );
+        }
+        });
+    }
+
+    #[tokio::test]
+    async fn api_system_engines_and_launch_full_access_follow_engines_json() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let work_dir = tmp.path().join("workspace");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let recorded_runs: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_runs_srv = recorded_runs.clone();
+        let sock_path = tmp.path().join("herdr-launch-s1.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let mock_cwd = work_dir.display().to_string();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = unix_listener.accept().await else {
+                    break;
+                };
+                let runs = recorded_runs_srv.clone();
+                let cwd_clone = mock_cwd.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "terminal.run" => {
+                            runs.lock().unwrap().push(req["params"].clone());
+                            let n = runs.lock().unwrap().len();
+                            json!({
+                                "address": format!("t{n}"),
+                                "name": req["params"]["name"],
+                                "labels": req["params"]["labels"],
+                                "argv": req["params"]["argv"],
+                                "cwd": cwd_clone,
+                                "state": "live",
+                                "status": { "state": "idle" },
+                                "turn": 0
+                            })
+                        }
+                        "terminal.list" => json!({ "terminals": [] }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = AppConfig::resolve(
+            Some(data.clone()),
+            Some(home.clone()),
+            "127.0.0.1".into(),
+            0,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        cfg.ensure_dirs().unwrap();
+        let crypto = CryptoService::load_or_create(&cfg.data_dir).unwrap();
+        let db = Db::open(&cfg.db_path()).unwrap();
+        let herdr = HerdrClient::with_socket(home, sock_path);
+        let oauth = OAuthManager::new(db.clone(), crypto.clone());
+        let state = AppState {
+            config: cfg.clone(),
+            db,
+            crypto,
+            herdr,
+            oauth,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // 1. GET /api/v1/system/engines returns metadata for all agents from engines.json
+        let (code, body) = http_req(addr, "GET", "/api/v1/system/engines", None, None).await;
+        assert_eq!(code, 200, "system/engines failed: {body}");
+        let sys_engines: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sys_engines["engines"]["claude"]["binary"], "claude");
+        assert_eq!(
+            sys_engines["engines"]["claude"]["fullAccessFlags"],
+            json!(["--dangerously-skip-permissions"])
+        );
+        assert_eq!(
+            sys_engines["engines"]["claude"]["fullAccessHint"],
+            "--dangerously-skip-permissions"
+        );
+        assert_eq!(sys_engines["engines"]["claude"]["supportsResume"], true);
+        assert_eq!(sys_engines["engines"]["antigravity"]["binary"], "agy");
+        assert_eq!(
+            sys_engines["engines"]["opencode"]["fullAccessHint"],
+            "--auto"
+        );
+        assert_eq!(
+            sys_engines["engines"]["omp"]["fullAccessHint"],
+            "--auto-approve"
+        );
+        assert_eq!(sys_engines["engines"]["gemini"]["supportsResume"], false);
+        assert_eq!(sys_engines["engines"]["gemini"]["fullAccessHint"], "");
+
+        // Create a Claude API key profile
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            None,
+            Some(r#"{"agent":"claude","name":"Launch Test","apiKey":"sk-ant-launch-1111"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create profile failed: {body}");
+        let pid = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Launch with fullAccess: true + extraArgs
+        let launch_full = json!({
+            "agent": "claude",
+            "profileId": pid,
+            "name": "cl-full",
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": true,
+            "extraArgs": ["--model", "sonnet"]
+        })
+        .to_string();
+        let (code, body) =
+            http_req(addr, "POST", "/api/v1/instances/launch", None, Some(&launch_full)).await;
+        assert_eq!(code, 201, "launch fullAccess=true failed: {body}");
+
+        // 3. Launch with fullAccess: false + extraArgs
+        let launch_std = json!({
+            "agent": "claude",
+            "profileId": pid,
+            "name": "cl-std",
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": false,
+            "extraArgs": ["--model", "haiku"]
+        })
+        .to_string();
+        let (code, body) =
+            http_req(addr, "POST", "/api/v1/instances/launch", None, Some(&launch_std)).await;
+        assert_eq!(code, 201, "launch fullAccess=false failed: {body}");
+
+        // 4. Launch with fullAccess omitted (defaults to true)
+        let launch_default = json!({
+            "agent": "claude",
+            "profileId": pid,
+            "name": "cl-default",
+            "cwd": work_dir.display().to_string()
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/launch",
+            None,
+            Some(&launch_default),
+        )
+        .await;
+        assert_eq!(code, 201, "launch default failed: {body}");
+
+        {
+            let runs = recorded_runs.lock().unwrap();
+            assert_eq!(runs.len(), 3);
+            assert_eq!(
+                runs[0]["argv"],
+                json!(["claude", "--dangerously-skip-permissions", "--model", "sonnet"])
+            );
+            assert_eq!(runs[1]["argv"], json!(["claude", "--model", "haiku"]));
+            assert_eq!(
+                runs[2]["argv"],
+                json!(["claude", "--dangerously-skip-permissions"])
+            );
+        }
+
+        // 5. Override data_dir/engines.json and verify both GET /system/engines and POST /instances/launch propagate
+        let override_json = json!({
+            "schemaVersion": 1,
+            "engines": {
+                "claude": {
+                    "kind": "herdrNative",
+                    "hcAgent": "claude-code",
+                    "binary": "claude-override",
+                    "fullAccessFlags": ["--override-flag", "1"],
+                    "sessionArg": { "kind": "flag", "flag": "--resume" },
+                    "launchCmd": {
+                        "standard": "{binary}",
+                        "fullAccess": "{binary} {fullAccessFlags}"
+                    },
+                    "resumeCmd": {
+                        "standard": "{binary} --resume {id}",
+                        "fullAccess": "{binary} {fullAccessFlags} --resume {id}"
+                    }
+                }
+            }
+        });
+        fs::write(
+            data.join("engines.json"),
+            serde_json::to_string_pretty(&override_json).unwrap(),
+        )
+        .unwrap();
+
+        let (code, body) = http_req(addr, "GET", "/api/v1/system/engines", None, None).await;
+        assert_eq!(code, 200);
+        let sys_override: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            sys_override["engines"]["claude"]["binary"],
+            "claude-override"
+        );
+        assert_eq!(
+            sys_override["engines"]["claude"]["fullAccessHint"],
+            "--override-flag 1"
+        );
+
+        let launch_ovr = json!({
+            "agent": "claude",
+            "profileId": pid,
+            "name": "cl-ovr",
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": true,
+            "extraArgs": ["--verbose"]
+        })
+        .to_string();
+        let (code, body) =
+            http_req(addr, "POST", "/api/v1/instances/launch", None, Some(&launch_ovr)).await;
+        assert_eq!(code, 201, "launch override failed: {body}");
+        {
+            let runs = recorded_runs.lock().unwrap();
+            assert_eq!(runs.len(), 4);
+            assert_eq!(
+                runs[3]["argv"],
+                json!(["claude-override", "--override-flag", "1", "--verbose"])
+            );
+        }
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_all_four_instance_endpoints_wrap_with_pane_launcher() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let work_dir = tmp.path().join("workspace");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let sock_path = tmp.path().join("herdr.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let mock_cwd = work_dir.display().to_string();
+        let recorded_runs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded_sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let restarted_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runs_srv = recorded_runs.clone();
+        let sends_srv = recorded_sends.clone();
+        let restarted_srv = restarted_live.clone();
+        let stopped_srv = stopped_live.clone();
+
+        let sid_running = "11111111-2222-3333-4444-555555555555";
+        let sid_resume_host = "22222222-3333-4444-5555-666666666666";
+        let sid_resume_iso = "33333333-4444-5555-6666-777777777777";
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = unix_listener.accept().await else {
+                    break;
+                };
+                let cwd_clone = mock_cwd.clone();
+                let runs_c = runs_srv.clone();
+                let sends_c = sends_srv.clone();
+                let restarted_c = restarted_srv.clone();
+                let stopped_c = stopped_srv.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "server.status" => json!({ "version": "0.2.0", "live": 1 }),
+                        "terminal.run" => {
+                            runs_c.lock().unwrap().push(req["params"].clone());
+                            json!({
+                                "address": "t-new",
+                                "name": req["params"]["name"],
+                                "labels": req["params"]["labels"],
+                                "argv": req["params"]["argv"],
+                                "cwd": cwd_clone,
+                                "state": "live",
+                                "pid": 90001,
+                                "foreground": { "pid": 90001, "argv": ["/bin/bash"] },
+                                "status": { "state": "idle" },
+                                "turn": 0
+                            })
+                        }
+                        "terminal.list" => json!({
+                            "terminals": [{
+                                "address": "t-codex",
+                                "name": "codex-live",
+                                "labels": { "agent_panel.agent": "codex", "agent_panel.session_id": sid_running },
+                                "argv": ["/bin/bash"],
+                                "cwd": cwd_clone,
+                                "state": "live",
+                                "pid": 90010,
+                                "foreground": { "pid": 90011, "argv": ["codex", "--remote", "unix:///tmp/codex-pane-x/codex.sock", "resume", sid_running] },
+                                "status": { "state": "idle" },
+                                "turn": 1
+                            }]
+                        }),
+                        "terminal.get" => {
+                            let target = req["params"]["terminal"].as_str().unwrap_or("");
+                            if target == "t-new" {
+                                json!({
+                                    "address": "t-new",
+                                    "name": "codex-new",
+                                    "labels": {},
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 90001,
+                                    "foreground": { "pid": 90001, "argv": ["/bin/bash"] },
+                                    "status": null,
+                                    "turn": 0
+                                })
+                            } else if restarted_c.load(std::sync::atomic::Ordering::SeqCst) {
+                                json!({
+                                    "address": "t-codex",
+                                    "name": "codex-live",
+                                    "labels": { "agent_panel.agent": "codex", "agent_panel.session_id": sid_running },
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 90010,
+                                    "foreground": { "pid": 90020, "argv": ["codex", "--remote", "unix:///tmp/codex-pane-r/codex.sock", "resume", sid_running] },
+                                    "status": { "state": "idle" },
+                                    "turn": 2
+                                })
+                            } else if stopped_c.load(std::sync::atomic::Ordering::SeqCst) {
+                                json!({
+                                    "address": "t-codex",
+                                    "name": "codex-live",
+                                    "labels": { "agent_panel.agent": "codex", "agent_panel.session_id": sid_running },
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 90010,
+                                    "foreground": { "pid": 90010, "argv": ["/bin/bash"] },
+                                    "status": null,
+                                    "turn": 1
+                                })
+                            } else {
+                                json!({
+                                    "address": "t-codex",
+                                    "name": "codex-live",
+                                    "labels": { "agent_panel.agent": "codex", "agent_panel.session_id": sid_running },
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 90010,
+                                    "foreground": { "pid": 90011, "argv": ["bash", "/opt/scripts/codex-pane-launch.sh", "codex", "--remote", "unix:///tmp/codex-pane-x/codex.sock", "resume", sid_running] },
+                                    "status": { "state": "idle" },
+                                    "turn": 1
+                                })
+                            }
+                        }
+                        "terminal.send" => {
+                            let text = req["params"]["text"].as_str().unwrap_or("");
+                            if req["params"]["terminal"].as_str() == Some("codex-live")
+                                && text.contains("run-session.sh")
+                            {
+                                stopped_c.store(false, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if req["params"]["terminal"].as_str() == Some("codex-live")
+                                && text.contains("codex-pane-launch.sh")
+                                && text.contains("resume")
+                            {
+                                stopped_c.store(false, std::sync::atomic::Ordering::SeqCst);
+                                restarted_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            sends_c.lock().unwrap().push(req["params"].clone());
+                            json!({ "status": "working", "turn": 2 })
+                        }
+                        "terminal.keys" => json!({ "status": "idle", "turn": 2 }),
+                        "terminal.set_labels" | "terminal.label" => json!({
+                            "address": "t-codex",
+                            "name": "codex-live",
+                            "labels": req["params"]["labels"],
+                            "argv": ["/bin/bash"],
+                            "cwd": cwd_clone,
+                            "state": "live",
+                            "status": { "state": "idle" },
+                            "turn": 1
+                        }),
+                        "terminal.interrupt" => {
+                            stopped_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "outcome": "stopped" })
+                        }
+                        "terminal.read" => json!({ "text": "› ", "complete": true, "how": "screen" }),
+                        "terminal.kill" => json!({ "address": "t-codex", "state": "finished" }),
+                        "terminal.rm" => json!({ "removed": "t-codex" }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = AppConfig::resolve(
+            Some(data.clone()),
+            Some(home.clone()),
+            "127.0.0.1".into(),
+            0,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        cfg.ensure_dirs().unwrap();
+        let crypto = CryptoService::load_or_create(&cfg.data_dir).unwrap();
+        let db = Db::open(&cfg.db_path()).unwrap();
+        let herdr = HerdrClient::with_socket(home, sock_path);
+        let oauth = OAuthManager::new(db.clone(), crypto.clone());
+        let state = AppState {
+            config: cfg.clone(),
+            db,
+            crypto,
+            herdr,
+            oauth,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let expected_launcher = crate::engines::resolve_pane_launcher_from_paths(
+            &cfg.data_dir,
+            &cfg.user_home,
+            AgentKind::Codex,
+        )
+        .expect("codex-pane-launch.sh must resolve")
+        .display()
+        .to_string();
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            None,
+            Some(r#"{"agent":"codex","name":"Codex Launch","apiKey":"sk-codex-test-1111"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create codex profile failed: {body}");
+        let pid = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. launch_instance
+        let launch_body = json!({
+            "agent": "codex",
+            "profileId": pid,
+            "name": "cdx-launch",
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": true
+        })
+        .to_string();
+        let (code, body) =
+            http_req(addr, "POST", "/api/v1/instances/launch", None, Some(&launch_body)).await;
+        assert_eq!(code, 201, "codex launch failed: {body}");
+        {
+            let runs = recorded_runs.lock().unwrap();
+            assert_eq!(
+                runs.last().unwrap()["argv"],
+                json!([
+                    expected_launcher,
+                    "codex",
+                    "--dangerously-bypass-approvals-and-sandbox"
+                ])
+            );
+        }
+
+        // 2a. resume_session (host-default, no profileId)
+        let resume_host_body = json!({
+            "agent": "codex",
+            "sessionId": sid_resume_host,
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": true
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            None,
+            Some(&resume_host_body),
+        )
+        .await;
+        assert_eq!(code, 201, "codex host resume failed: {body}");
+        {
+            let sends = recorded_sends.lock().unwrap();
+            let text = sends.last().unwrap()["text"].as_str().unwrap();
+            assert!(
+                text.contains(&format!(
+                    "'{expected_launcher}' 'codex' 'resume' '--dangerously-bypass-approvals-and-sandbox' '{sid_resume_host}'"
+                )),
+                "host resume send must wrap with launcher: {text}"
+            );
+        }
+
+        // 2b. resume_session (isolated, with profileId)
+        let resume_iso_body = json!({
+            "agent": "codex",
+            "sessionId": sid_resume_iso,
+            "profileId": pid,
+            "name": "cdx-iso-res",
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": true
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            None,
+            Some(&resume_iso_body),
+        )
+        .await;
+        assert_eq!(code, 201, "codex iso resume failed: {body}");
+        let iso_script = fs::read_to_string(
+            cfg.instances_dir()
+                .join("cdx-iso-res")
+                .join("run-session.sh"),
+        )
+        .unwrap();
+        assert!(
+            iso_script.contains(&format!(
+                "exec '{expected_launcher}' 'codex' 'resume' '--dangerously-bypass-approvals-and-sandbox' '{sid_resume_iso}'"
+            )),
+            "isolated resume run-session.sh must wrap with launcher:\n{iso_script}"
+        );
+
+        // 3. switch_instance_profile
+        let switch_body = json!({
+            "profileId": pid,
+            "sessionId": sid_running,
+            "fullAccess": true
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/codex-live/switch-profile",
+            None,
+            Some(&switch_body),
+        )
+        .await;
+        assert_eq!(code, 200, "codex switch failed: {body}");
+        let switch_script = fs::read_to_string(
+            cfg.instances_dir()
+                .join("codex-live")
+                .join("run-session.sh"),
+        )
+        .unwrap();
+        assert!(
+            switch_script.contains(&format!(
+                "exec '{expected_launcher}' 'codex' 'resume' '--dangerously-bypass-approvals-and-sandbox' '{sid_running}'"
+            )),
+            "switch-profile run-session.sh must wrap with launcher:\n{switch_script}"
+        );
+
+        // 4. restart_instance
+        let restart_body = json!({
+            "sessionId": sid_running,
+            "fullAccess": false
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/codex-live/restart",
+            None,
+            Some(&restart_body),
+        )
+        .await;
+        assert_eq!(code, 200, "codex restart failed: {body}");
+        {
+            let sends = recorded_sends.lock().unwrap();
+            let text = sends.last().unwrap()["text"].as_str().unwrap();
+            assert!(
+                text.contains(&format!(
+                    "'{expected_launcher}' 'codex' 'resume' '{sid_running}'"
+                )),
+                "restart send must wrap with launcher: {text}"
+            );
+        }
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn host_default_launch_and_resume_skip_isolated_dir_and_pass_runtime_flags() {
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let work_dir = tmp.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+
+        let host_codex_toml = "model = \"original-host-model\"\n";
+        fs::write(home.join(".codex/config.toml"), host_codex_toml).unwrap();
+        let host_agy_settings = "{\"model\":\"gemini-2.5-pro\"}\n";
+        fs::write(home.join(".gemini/antigravity-cli/settings.json"), host_agy_settings).unwrap();
+
+        let recorded_runs: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let runs_ref = recorded_runs.clone();
+        let sock_path = tmp.path().join("herdr-i137-hd.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let mock_cwd = work_dir.display().to_string();
+
+        let mock_server = tokio::spawn(async move {
+            let mut seq = 10u32;
+            loop {
+                let Ok((stream, _)) = unix_listener.accept().await else {
+                    break;
+                };
+                let runs_c = runs_ref.clone();
+                let cwd_clone = mock_cwd.clone();
+                seq += 1;
+                let addr_str = format!("t-hd-{seq}");
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "terminal.list" => json!({ "terminals": [] }),
+                        "terminal.run" => {
+                            runs_c.lock().unwrap().push(req["params"].clone());
+                            json!({
+                                "address": addr_str,
+                                "name": req["params"]["name"],
+                                "labels": req["params"]["labels"],
+                                "argv": req["params"]["argv"],
+                                "cwd": cwd_clone,
+                                "state": "live",
+                                "pid": 91000,
+                                "foreground": { "pid": 91001, "argv": req["params"]["argv"] },
+                                "status": { "state": "idle" },
+                                "turn": 0
+                            })
+                        }
+                        "terminal.get" => json!({
+                            "address": req["params"]["terminal"],
+                            "name": "hd-live",
+                            "labels": {},
+                            "argv": ["codex"],
+                            "cwd": cwd_clone,
+                            "state": "live",
+                            "pid": 91000,
+                            "foreground": { "pid": 91001, "argv": ["codex"] },
+                            "status": { "state": "idle" },
+                            "turn": 0
+                        }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let (addr, state) = spawn_test_app(home.clone(), data.clone(), sock_path).await;
+        let cli_status = |bin: &str| crate::models::CliStatus {
+            name: bin.to_string(),
+            binary: bin.to_string(),
+            installed: true,
+            path: None,
+            version: None,
+        };
+        let created = crate::api::system::reconcile_builtin_host_default_accounts(
+            &state.db,
+            &state.crypto,
+            &state.config,
+            &[cli_status("codex"), cli_status("agy")],
+        );
+        assert_eq!(created, 2);
+
+        state
+            .db
+            .update_runtime_settings(
+                "builtin-host-codex",
+                Some(&crate::models::ProfileRuntimeSettings {
+                    default_model: Some("gpt-5.3-codex".into()),
+                    default_thinking_level: Some("high".into()),
+                    auto_compact_trigger_tokens: Some(400_000),
+                    ..Default::default()
+                }),
+                "2026-12-03T00:00:00Z",
+            )
+            .unwrap();
+        state
+            .db
+            .update_runtime_settings(
+                "builtin-host-antigravity",
+                Some(&crate::models::ProfileRuntimeSettings {
+                    default_model: Some("gemini-2.5-pro".into()),
+                    default_thinking_level: Some("high".into()),
+                    ..Default::default()
+                }),
+                "2026-12-03T00:00:00Z",
+            )
+            .unwrap();
+        super::profiles::agy_disk_cache_write(
+            &data,
+            &[crate::models::RuntimeModelOption {
+                id: "gemini-2.5-pro".into(),
+                name: Some("Gemini 2.5 Pro".into()),
+                context_window: None,
+                reasoning_levels: Some(vec!["low".into(), "high".into()]),
+            }],
+        )
+        .unwrap();
+
+        let expected_launcher = crate::engines::resolve_pane_launcher_from_paths(
+            &state.config.data_dir,
+            &state.config.user_home,
+            AgentKind::Codex,
+        )
+        .expect("codex-pane-launch.sh must resolve")
+        .display()
+        .to_string();
+
+        // 1. Host-default codex launch_instance
+        let launch_codex = json!({
+            "agent": "codex",
+            "profileId": "builtin-host-codex",
+            "name": "hd-codex-launch",
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": true
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/launch",
+            Some("top-secret"),
+            Some(&launch_codex),
+        )
+        .await;
+        assert_eq!(code, 201, "codex host-default launch failed: {body}");
+        let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(view["profileDir"].is_null(), "host-default must omit profileDir: {view}");
+        assert!(!state.config.instances_dir().join("hd-codex-launch").exists());
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(
+                run["argv"],
+                json!([
+                    expected_launcher,
+                    "codex",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--model",
+                    "gpt-5.3-codex",
+                    "-c",
+                    "model_reasoning_effort=high",
+                    "-c",
+                    "model_auto_compact_token_limit=400000"
+                ])
+            );
+            assert!(run["labels"].get("agent_panel.instance_dir").is_none());
+            assert_eq!(run["env"]["CODEX_SHIM_BYPASS"], "1");
+            assert!(run["env"].get("CODEX_HOME").is_none());
+        }
+
+        // 2. Host-default codex resume_session
+        let sid_codex = "11111111-2222-3333-4444-555555555555";
+        let resume_codex = json!({
+            "agent": "codex",
+            "sessionId": sid_codex,
+            "profileId": "builtin-host-codex",
+            "name": "hd-codex-resume",
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": true
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            Some("top-secret"),
+            Some(&resume_codex),
+        )
+        .await;
+        assert_eq!(code, 201, "codex host-default resume failed: {body}");
+        let view_res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(view_res["profileDir"].is_null(), "host-default resume must omit profileDir: {view_res}");
+        assert!(!state.config.instances_dir().join("hd-codex-resume").exists());
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(
+                run["argv"],
+                json!([
+                    expected_launcher,
+                    "codex",
+                    "resume",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    sid_codex,
+                    "--model",
+                    "gpt-5.3-codex",
+                    "-c",
+                    "model_reasoning_effort=high",
+                    "-c",
+                    "model_auto_compact_token_limit=400000"
+                ])
+            );
+            assert!(run["labels"].get("agent_panel.instance_dir").is_none());
+        }
+
+        // 3. Host-default antigravity launch_instance + resume_session
+        let launch_agy = json!({
+            "agent": "antigravity",
+            "profileId": "builtin-host-antigravity",
+            "name": "hd-agy-launch",
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": true
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/launch",
+            Some("top-secret"),
+            Some(&launch_agy),
+        )
+        .await;
+        assert_eq!(code, 201, "agy host-default launch failed: {body}");
+        let view_agy_l: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(view_agy_l["profileDir"].is_null());
+        assert!(!state.config.instances_dir().join("hd-agy-launch").exists());
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(
+                run["argv"],
+                json!([
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "--model",
+                    "gemini-2.5-pro",
+                    "--effort",
+                    "high"
+                ])
+            );
+            assert_eq!(run["env"]["HOME"], home.display().to_string());
+            assert_eq!(run["env"]["AGY_SHIM_BYPASS"], "1");
+        }
+
+        let sid_agy = "22222222-2222-3333-4444-555555555555";
+        let resume_agy = json!({
+            "agent": "antigravity",
+            "sessionId": sid_agy,
+            "profileId": "builtin-host-antigravity",
+            "name": "hd-agy-resume",
+            "cwd": work_dir.display().to_string(),
+            "fullAccess": false
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            Some("top-secret"),
+            Some(&resume_agy),
+        )
+        .await;
+        assert_eq!(code, 201, "agy host-default resume failed: {body}");
+        let view_agy_r: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(view_agy_r["profileDir"].is_null());
+        assert!(!state.config.instances_dir().join("hd-agy-resume").exists());
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(
+                run["argv"],
+                json!([
+                    "agy",
+                    "--conversation",
+                    sid_agy,
+                    "--model",
+                    "gemini-2.5-pro",
+                    "--effort",
+                    "high"
+                ])
+            );
+        }
+
+        // Host config files must remain byte-identical (never overwritten on host-default launch/resume).
+        assert_eq!(
+            fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+            host_codex_toml
+        );
+        assert_eq!(
+            fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json")).unwrap(),
+            host_agy_settings
+        );
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn launch_and_resume_surface_fast_exit_errors_and_clean_up() {
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let work_dir = tmp.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let removed_terms: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rms_ref = removed_terms.clone();
+        let sock_path = tmp.path().join("herdr-fast-exit.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let mock_cwd = work_dir.display().to_string();
+
+        let mock_server = tokio::spawn(async move {
+            let mut seq = 0u32;
+            loop {
+                let Ok((stream, _)) = unix_listener.accept().await else {
+                    break;
+                };
+                let rms_c = rms_ref.clone();
+                let cwd_clone = mock_cwd.clone();
+                seq += 1;
+                let addr_str = format!("t-fail-{seq}");
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "terminal.list" => json!({ "terminals": [] }),
+                        "terminal.run" => json!({
+                            "address": addr_str,
+                            "name": req["params"]["name"],
+                            "labels": req["params"]["labels"],
+                            "argv": req["params"]["argv"],
+                            "cwd": cwd_clone,
+                            "state": "live",
+                            "pid": 92000,
+                            "status": { "state": "idle" },
+                            "turn": 0
+                        }),
+                        "terminal.get" => json!({
+                            "address": req["params"]["terminal"],
+                            "name": "fast-fail",
+                            "labels": {},
+                            "argv": ["codex"],
+                            "cwd": cwd_clone,
+                            "state": "finished",
+                            "exit_code": 2,
+                            "reason": "cli_error",
+                            "pid": 92000,
+                            "status": null,
+                            "turn": 0
+                        }),
+                        "terminal.read" => json!({
+                            "text": "error: unexpected argument '--bad-flag' found\nUsage: codex [OPTIONS]",
+                            "complete": true,
+                            "how": "screen"
+                        }),
+                        "terminal.rm" => {
+                            let target = req["params"]["terminal"].as_str().unwrap_or("").to_string();
+                            rms_c.lock().unwrap().push(target.clone());
+                            json!({ "removed": target })
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let (addr, state) = spawn_test_app(home, data, sock_path).await;
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            Some("top-secret"),
+            Some(r#"{"agent":"codex","name":"Codex FastExit","apiKey":"sk-codex-fast-exit"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let pid = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. launch_instance fast exit -> 400 + cleans up herdr terminal, DB record, and instance dir
+        let launch_body = json!({
+            "agent": "codex",
+            "profileId": pid,
+            "name": "fast-exit-launch",
+            "cwd": work_dir.display().to_string(),
+            "extraArgs": ["--bad-flag"]
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/launch",
+            Some("top-secret"),
+            Some(&launch_body),
+        )
+        .await;
+        assert_eq!(code, 400, "fast exit launch must return 400: {body}");
+        let err: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let msg = err["error"].as_str().unwrap();
+        assert!(msg.contains("退出码 2"), "missing exit code in error: {msg}");
+        assert!(
+            msg.contains("unexpected argument '--bad-flag'"),
+            "missing screen snippet in error: {msg}"
+        );
+        assert!(!state.config.instances_dir().join("fast-exit-launch").exists());
+        assert!(state.db.get_instance("fast-exit-launch").unwrap().is_none());
+
+        // 2. resume_session fast exit -> 400 + cleans up herdr terminal, DB record, and instance dir
+        let resume_body = json!({
+            "agent": "codex",
+            "sessionId": "33333333-2222-3333-4444-555555555555",
+            "profileId": pid,
+            "name": "fast-exit-resume",
+            "cwd": work_dir.display().to_string(),
+            "extraArgs": ["--bad-flag"]
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            Some("top-secret"),
+            Some(&resume_body),
+        )
+        .await;
+        assert_eq!(code, 400, "fast exit resume must return 400: {body}");
+        let err2: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let msg2 = err2["error"].as_str().unwrap();
+        assert!(msg2.contains("退出码 2"), "missing exit code in resume error: {msg2}");
+        assert!(
+            msg2.contains("unexpected argument '--bad-flag'"),
+            "missing screen snippet in resume error: {msg2}"
+        );
+        assert!(!state.config.instances_dir().join("fast-exit-resume").exists());
+        assert!(state.db.get_instance("fast-exit-resume").unwrap().is_none());
+        assert_eq!(removed_terms.lock().unwrap().len(), 2, "both failed terminals must be removed");
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn active_projects_endpoint_parses_codinghub_projects_file_readonly() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let projects_file = tmp.path().join("projects.json");
+        let proj_alpha = tmp.path().join("alpha");
+        let proj_beta = tmp.path().join("beta");
+        fs::create_dir_all(&proj_alpha).unwrap();
+        fs::create_dir_all(&proj_beta).unwrap();
+
+        let raw_json = serde_json::to_string_pretty(&json!({
+            "projects": [
+                { "dir": proj_alpha.display().to_string(), "name": "Alpha", "mode": "M" },
+                { "path": proj_beta.display().to_string(), "mode": "S" },
+                "~/gamma",
+                { "dir": proj_alpha.display().to_string(), "name": "Duplicate Alpha" }
+            ]
+        }))
+        .unwrap();
+        fs::write(&projects_file, &raw_json).unwrap();
+
+        let _env_guard = scoped_env(
+            &crate::sessions::PROJECTS_ENV_LOCK,
+            "CODINGHUB_PROJECTS_FILE",
+            &projects_file.display().to_string(),
+        );
+        let (addr, _state) =
+            spawn_test_app(home.clone(), data, tmp.path().join("unused-active-proj.sock")).await;
+
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/system/active-projects",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "GET /api/v1/system/active-projects failed: {body}");
+        let resp: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let projects = resp["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 3, "should dedupe duplicate paths: {resp}");
+        assert_eq!(projects[0]["path"], proj_alpha.display().to_string());
+        assert_eq!(projects[0]["name"], "Alpha");
+        assert_eq!(projects[0]["mode"], "M");
+        assert_eq!(projects[1]["path"], proj_beta.display().to_string());
+        assert!(projects[1].get("name").is_none());
+        assert_eq!(projects[1]["mode"], "S");
+        assert_eq!(projects[2]["path"], home.join("gamma").display().to_string());
+        assert!(projects[2].get("name").is_none());
+        assert!(projects[2].get("mode").is_none());
+
+        // Read-only invariant: projects.json bytes on disk must not change.
+        assert_eq!(fs::read_to_string(&projects_file).unwrap(), raw_json);
+    }
+
+    // D2 / AT6：subcli 子代理池接口（真实 tmux、随机隔离 socket、临时注册表与 meta）。
+    #[tokio::test]
+    async fn subcli_pool_endpoint_lists_panes_with_camel_case_fields() {
+        if which::which("tmux").is_err() {
+            eprintln!("skip: 本机未安装 tmux");
+            return;
+        }
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let project = tmp.path().join("alpha-project");
+        fs::create_dir_all(&project).unwrap();
+
+        let job = "alpha-20261205-001841-eeee";
+        let meta_dir = project.join("work/subcli/jobs").join(job);
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::write(
+            meta_dir.join("meta.json"),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({
+                    "job": job,
+                    "subcli": "subcli1",
+                    "parentName": "leader",
+                    "parentTerm": "t-fixture",
+                    "parentNativeId": "native-fixture",
+                    "cli": "pi",
+                    "model": "anthropic/claude-sonnet-4-5",
+                    "effort": "high",
+                    "role": "write",
+                    "status": "running",
+                    "title": "API 子代理池",
+                    "startedAt": "2026-12-05T00:18:41.000Z",
+                    "attempts": 1
+                }))
+                .unwrap()
+            ),
+        )
+        .unwrap();
+        let projects_file = tmp.path().join("projects.json");
+        fs::write(
+            &projects_file,
+            serde_json::to_string(&json!({
+                "projects": [{ "dir": project.display().to_string() }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let socket = crate::subcli_pool::test_support::TestTmuxSocket::new("p086-s5-api");
+
+        let _projects_env = scoped_env(
+            &crate::sessions::PROJECTS_ENV_LOCK,
+            "CODINGHUB_PROJECTS_FILE",
+            &projects_file.display().to_string(),
+        );
+        let _socket_env = scoped_env(
+            &crate::subcli_pool::test_support::TMUX_SOCKET_ENV_LOCK,
+            "CODINGHUB_SUBCLI_TMUX_SOCKET",
+            &socket.name,
+        );
+        let (addr, _state) =
+            spawn_test_app(home, data, tmp.path().join("unused-subcli-pool.sock")).await;
+
+        // 遵循路由原有鉴权：无 token 401，带 token 200。
+        let (code, _) = http_req(addr, "GET", "/api/v1/instances/subclis", None, None).await;
+        assert_eq!(code, 401);
+        // AT6：隔离 socket 上尚无 server 时，已鉴权请求必须返回 200 + []。
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/instances/subclis",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            code, 200,
+            "无 server 时 GET /api/v1/instances/subclis 必须 200: {body}"
+        );
+        let empty: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(empty, json!([]), "无 server 时响应必须为空数组: {body}");
+
+        let pane = socket.tmux_ok(&[
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            "subcli",
+            "-n",
+            "alpha-project/leader",
+            "--",
+            "sleep",
+            "60",
+        ]);
+        socket.tmux_ok(&["set-option", "-w", "-t", &pane, "automatic-rename", "off"]);
+        socket.tmux_ok(&["set-option", "-p", "-t", &pane, "@codinghub_job", job]);
+
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/instances/subclis",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "GET /api/v1/instances/subclis failed: {body}");
+        let entries: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 1, "subcli pane 必须列出: {body}");
+        let entry = &entries[0];
+        assert_eq!(entry["session"], "subcli");
+        assert_eq!(entry["window"], "alpha-project/leader");
+        assert_eq!(entry["paneId"], pane);
+        assert!(entry["panePid"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(entry["paneDead"], false);
+        assert_eq!(entry["job"], job);
+        assert_eq!(entry["metaFound"], true);
+        assert_eq!(entry["projectDir"], project.display().to_string());
+        assert_eq!(entry["projectName"], "alpha-project");
+        assert_eq!(entry["subcli"], "subcli1");
+        assert_eq!(entry["parentName"], "leader");
+        assert_eq!(entry["parentTerm"], "t-fixture");
+        assert_eq!(entry["parentNativeId"], "native-fixture");
+        assert_eq!(entry["cli"], "pi");
+        assert_eq!(entry["model"], "anthropic/claude-sonnet-4-5");
+        assert_eq!(entry["effort"], "high");
+        assert_eq!(entry["role"], "write");
+        assert_eq!(entry["status"], "running");
+        assert_eq!(entry["title"], "API 子代理池");
+        assert_eq!(entry["startedAt"], "2026-12-05T00:18:41.000Z");
+        assert_eq!(entry["attempts"], 1);
+        assert!(entry["reviewResumes"].is_null());
+        assert!(
+            entry.get("pane_id").is_none(),
+            "响应必须是 camelCase: {body}"
+        );
+        assert!(entry.get("meta_found").is_none());
+    }
+
+    #[tokio::test]
+    async fn sessions_endpoint_populates_profile_name_for_running_isolated_host_and_unknown() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let work_dir = tmp.path().join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // 1. Host Claude sessions (one running managed, one running unmanaged, one idle historical)
+        let cl_proj = home.join(".claude/projects/-tmp-proj");
+        fs::create_dir_all(&cl_proj).unwrap();
+        fs::write(
+            cl_proj.join("cl-running-0001.jsonl"),
+            format!(
+                "{{\"sessionId\":\"cl-running-0001\",\"cwd\":\"{}\",\"type\":\"user\",\"message\":{{\"content\":\"Running managed\"}}}}\n",
+                work_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cl_proj.join("cl-unmanaged-0002.jsonl"),
+            format!(
+                "{{\"sessionId\":\"cl-unmanaged-0002\",\"cwd\":\"{}\",\"type\":\"user\",\"message\":{{\"content\":\"Running unmanaged\"}}}}\n",
+                work_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cl_proj.join("cl-idle-0003.jsonl"),
+            format!(
+                "{{\"sessionId\":\"cl-idle-0003\",\"cwd\":\"{}\",\"type\":\"user\",\"message\":{{\"content\":\"Host idle\"}}}}\n",
+                work_dir.display()
+            ),
+        )
+        .unwrap();
+
+        // 2. Historical Pi session (non-zero-copy -> None)
+        let pi_dir = home.join(".pi/agent/sessions/p1");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::write(
+            pi_dir.join("2026-12-03_pi-hist-0004.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"pi-hist-0004\",\"cwd\":\"{}\"}}\n",
+                work_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let sock_path = tmp.path().join("herdr-i155.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let mock_cwd = work_dir.display().to_string();
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = unix_listener.accept().await else {
+                    break;
+                };
+                let cwd_clone = mock_cwd.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "terminal.list" => json!({
+                            "terminals": [
+                                {
+                                    "address": "t-managed",
+                                    "name": "inst-work-claude",
+                                    "labels": {
+                                        "agent_panel.managed": "true",
+                                        "agent_panel.agent": "claude",
+                                        "agent_panel.profile_name": "Work Claude Card",
+                                        "agent_panel.session_id": "cl-running-0001"
+                                    },
+                                    "argv": ["claude", "--resume", "cl-running-0001"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "status": { "state": "idle" },
+                                    "foreground": { "pid": 44001, "argv": ["claude", "--resume", "cl-running-0001"] }
+                                },
+                                {
+                                    "address": "t-unmanaged",
+                                    "name": "ext-claude-term",
+                                    "labels": {},
+                                    "argv": ["claude", "--resume", "cl-unmanaged-0002"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "status": { "state": "idle" },
+                                    "foreground": { "pid": 44002, "argv": ["claude", "--resume", "cl-unmanaged-0002"] }
+                                }
+                            ]
+                        }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let (addr, _state) = spawn_test_app(home.clone(), data, sock_path).await;
+
+        // Create isolated Codex zero-copy account (home/.codex does not exist -> real sessions/ dir)
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/accounts",
+            Some("top-secret"),
+            Some(r#"{"agent":"codex","name":"Codex Iso Card","mode":"isolated"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create codex isolated account failed: {body}");
+        let cx_iso_dir = std::path::PathBuf::from(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["accountDir"]
+                .as_str()
+                .unwrap(),
+        );
+        let cx_iso_day = cx_iso_dir.join("sessions/2026/12/03");
+        fs::create_dir_all(&cx_iso_day).unwrap();
+        fs::write(
+            cx_iso_day.join("rollout-2026-12-03-cx-iso-0005.jsonl"),
+            format!(
+                "{{\"timestamp\":\"2026-12-03T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"cx-iso-0005\",\"cwd\":\"{}\"}}}}\n",
+                work_dir.display()
+            ),
+        )
+        .unwrap();
+
+        // Create host-default Claude account + symlinked secondary Claude account (must NOT steal host sessions!)
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/accounts",
+            Some("top-secret"),
+            Some(r#"{"agent":"claude","name":"Claude Host Default","mode":"host_default"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create claude host_default failed: {body}");
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles/accounts",
+            Some("top-secret"),
+            Some(r#"{"agent":"claude","name":"Claude Symlink Sec","mode":"isolated"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create claude symlink sec failed: {body}");
+
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/sessions?limit=50",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "GET /api/v1/sessions failed: {body}");
+        let list: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        let find_sess = |sid: &str| {
+            list.iter()
+                .find(|s| s["sessionId"] == sid)
+                .unwrap_or_else(|| panic!("missing session {sid} in {list:?}"))
+                .clone()
+        };
+
+        let managed_cl = find_sess("cl-running-0001");
+        assert_eq!(managed_cl["runningInstanceName"], "inst-work-claude");
+        assert_eq!(
+            managed_cl["profileName"], "Work Claude Card",
+            "running instance Profile must override shared host disk dir"
+        );
+
+        let unmanaged_cl = find_sess("cl-unmanaged-0002");
+        assert_eq!(unmanaged_cl["runningInstanceName"], "ext-claude-term");
+        assert_eq!(
+            unmanaged_cl["profileName"], "宿主默认",
+            "external unmanaged terminal must keep disk-resolved 宿主默认"
+        );
+
+        let idle_cl = find_sess("cl-idle-0003");
+        assert_eq!(idle_cl["profileName"], "宿主默认");
+
+        let iso_cx = find_sess("cx-iso-0005");
+        assert_eq!(iso_cx["profileName"], "Codex Iso Card");
+
+        let hist_pi = find_sess("pi-hist-0004");
+        assert!(
+            hist_pi.get("profileName").is_none() || hist_pi["profileName"].is_null(),
+            "historical Pi session must omit profileName: {hist_pi:?}"
+        );
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn sessions_endpoint_reproduces_f4_three_same_time_codex_accounts_stay_none_and_handles_running_conflicts() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let work_dir = tmp.path().join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let live_terminals: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let live_srv = live_terminals.clone();
+        let sock_path = tmp.path().join("herdr-f4.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = unix_listener.accept().await else {
+                    break;
+                };
+                let terms_ref = live_srv.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "terminal.list" => {
+                            let terms = terms_ref.lock().unwrap().clone();
+                            json!({ "terminals": terms })
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let (addr, _state) = spawn_test_app(home.clone(), data, sock_path).await;
+
+        let mut iso_dirs = Vec::new();
+        for name in ["Codex Iso 1", "Codex Iso 2", "Codex Iso 3", "Codex Iso 4"] {
+            let payload = json!({
+                "agent": "codex",
+                "name": name,
+                "mode": "isolated"
+            })
+            .to_string();
+            let (code, body) = http_req(
+                addr,
+                "POST",
+                "/api/v1/profiles/accounts",
+                Some("top-secret"),
+                Some(&payload),
+            )
+            .await;
+            assert_eq!(code, 201, "create {name} failed: {body}");
+            let dir = std::path::PathBuf::from(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()["accountDir"]
+                    .as_str()
+                    .unwrap(),
+            );
+            iso_dirs.push(dir);
+        }
+
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let fixed_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_796_250_000);
+        let write_rollout = |dir: &std::path::Path| {
+            let p = dir.join(format!("sessions/2026/12/03/rollout-2026-12-03-{sid}.jsonl"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut f = fs::File::create(&p).unwrap();
+            writeln!(
+                f,
+                "{{\"timestamp\":\"2026-12-03T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid}\",\"cwd\":\"{}\"}}}}",
+                work_dir.display()
+            )
+            .unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(fixed_time).unwrap();
+        };
+
+        let fetch_profile = || async {
+            let (code, body) = http_req(
+                addr,
+                "GET",
+                "/api/v1/sessions?agent=codex&limit=50",
+                Some("top-secret"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "GET /api/v1/sessions failed: {body}");
+            let list: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+            let item = list
+                .into_iter()
+                .find(|s| s["sessionId"] == sid)
+                .expect("missing codex session");
+            item.get("profileName")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+
+        // 1. Only 1st isolated account has the session -> shows "Codex Iso 1"
+        write_rollout(&iso_dirs[0]);
+        assert_eq!(fetch_profile().await.as_deref(), Some("Codex Iso 1"));
+
+        // 2. 2nd isolated account has same-timestamp copy -> None
+        write_rollout(&iso_dirs[1]);
+        assert_eq!(fetch_profile().await, None);
+
+        // 3. 3rd isolated account has same-timestamp copy (R1 F4!) -> MUST stay None
+        write_rollout(&iso_dirs[2]);
+        assert_eq!(
+            fetch_profile().await,
+            None,
+            "F4: 3rd same-timestamp record must not overwrite conflict"
+        );
+
+        // 4. 4th isolated account has same-timestamp copy -> MUST stay None
+        write_rollout(&iso_dirs[3]);
+        assert_eq!(fetch_profile().await, None);
+
+        // 5. Running instance + history mixed cases:
+        // 5a. External unmanaged terminal (inst_profile_name = None) keeps historical conflict None
+        *live_terminals.lock().unwrap() = vec![json!({
+            "address": "t-ext",
+            "name": "ext-codex",
+            "labels": {},
+            "argv": ["codex", "resume", sid],
+            "cwd": work_dir.display().to_string(),
+            "state": "live",
+            "status": { "state": "idle" },
+            "foreground": { "pid": 51001, "argv": ["codex", "resume", sid] }
+        })];
+        assert_eq!(
+            fetch_profile().await,
+            None,
+            "unmanaged running terminal without profile must preserve historical conflict None"
+        );
+
+        // 5b. Single managed running terminal overrides historical disk conflict
+        *live_terminals.lock().unwrap() = vec![json!({
+            "address": "t-live-1",
+            "name": "inst-codex-1",
+            "labels": {
+                "agent_panel.managed": "true",
+                "agent_panel.agent": "codex",
+                "agent_panel.profile_name": "Codex Live Card",
+                "agent_panel.session_id": sid
+            },
+            "argv": ["codex", "resume", sid],
+            "cwd": work_dir.display().to_string(),
+            "state": "live",
+            "status": { "state": "idle" },
+            "foreground": { "pid": 51002, "argv": ["codex", "resume", sid] }
+        })];
+        assert_eq!(fetch_profile().await.as_deref(), Some("Codex Live Card"));
+
+        // 5c. Two live terminals bound to the same session with conflicting Profiles -> forced None
+        // Also test an unambiguous historical session conflicted by two running terminals!
+        let sid_unambig = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let p_unambig = iso_dirs[0].join(format!(
+            "sessions/2026/12/03/rollout-2026-12-03-{sid_unambig}.jsonl"
+        ));
+        let mut f_unambig = fs::File::create(&p_unambig).unwrap();
+        writeln!(
+            f_unambig,
+            "{{\"timestamp\":\"2026-12-03T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid_unambig}\",\"cwd\":\"{}\"}}}}",
+            work_dir.display()
+        )
+        .unwrap();
+        *live_terminals.lock().unwrap() = vec![
+            json!({
+                "address": "t-a",
+                "name": "inst-a",
+                "labels": {
+                    "agent_panel.managed": "true",
+                    "agent_panel.agent": "codex",
+                    "agent_panel.profile_name": "Codex Live A",
+                    "agent_panel.session_id": sid
+                },
+                "argv": ["codex", "resume", sid],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 51003, "argv": ["codex", "resume", sid] }
+            }),
+            json!({
+                "address": "t-b",
+                "name": "inst-b",
+                "labels": {
+                    "agent_panel.managed": "true",
+                    "agent_panel.agent": "codex",
+                    "agent_panel.profile_name": "Codex Live B",
+                    "agent_panel.session_id": sid
+                },
+                "argv": ["codex", "resume", sid],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 51004, "argv": ["codex", "resume", sid] }
+            }),
+            json!({
+                "address": "t-c",
+                "name": "inst-c",
+                "labels": {
+                    "agent_panel.managed": "true",
+                    "agent_panel.agent": "codex",
+                    "agent_panel.profile_name": "Codex Live C",
+                    "agent_panel.session_id": sid
+                },
+                "argv": ["codex", "resume", sid],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 51005, "argv": ["codex", "resume", sid] }
+            }),
+            json!({
+                "address": "t-u1",
+                "name": "inst-u1",
+                "labels": {
+                    "agent_panel.managed": "true",
+                    "agent_panel.agent": "codex",
+                    "agent_panel.profile_name": "Codex Unambig A",
+                    "agent_panel.session_id": sid_unambig
+                },
+                "argv": ["codex", "resume", sid_unambig],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 51006, "argv": ["codex", "resume", sid_unambig] }
+            }),
+            json!({
+                "address": "t-u2",
+                "name": "inst-u2",
+                "labels": {
+                    "agent_panel.managed": "true",
+                    "agent_panel.agent": "codex",
+                    "agent_panel.profile_name": "Codex Unambig B",
+                    "agent_panel.session_id": sid_unambig
+                },
+                "argv": ["codex", "resume", sid_unambig],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 51007, "argv": ["codex", "resume", sid_unambig] }
+            }),
+        ];
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/sessions?agent=codex&limit=50",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let list: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        let item_dup = list.iter().find(|s| s["sessionId"] == sid).unwrap();
+        assert!(
+            item_dup.get("profileName").is_none() || item_dup["profileName"].is_null(),
+            "conflicting live instances must force profileName=None: {item_dup}"
+        );
+        let item_unambig = list.iter().find(|s| s["sessionId"] == sid_unambig).unwrap();
+        assert!(
+            item_unambig.get("profileName").is_none() || item_unambig["profileName"].is_null(),
+            "conflicting live instances must override disk profile with None: {item_unambig}"
+        );
+
+        // 5d. Agreeing live terminals (including one with None + one with Profile, and two with same Profile)
+        // plus cross-map conflict (by_agent_sid vs by_sid)
+        let sid_cross = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+        let p_cross = iso_dirs[0].join(format!(
+            "sessions/2026/12/03/rollout-2026-12-03-{sid_cross}.jsonl"
+        ));
+        let mut f_cross = fs::File::create(&p_cross).unwrap();
+        writeln!(
+            f_cross,
+            "{{\"timestamp\":\"2026-12-03T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid_cross}\",\"cwd\":\"{}\"}}}}",
+            work_dir.display()
+        )
+        .unwrap();
+        *live_terminals.lock().unwrap() = vec![
+            json!({
+                "address": "t-same-1",
+                "name": "inst-same-1",
+                "labels": {},
+                "argv": ["codex", "resume", sid],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 52001, "argv": ["codex", "resume", sid] }
+            }),
+            json!({
+                "address": "t-same-2",
+                "name": "inst-same-2",
+                "labels": {
+                    "agent_panel.managed": "true",
+                    "agent_panel.agent": "codex",
+                    "agent_panel.profile_name": "Codex Same Card",
+                    "agent_panel.session_id": sid
+                },
+                "argv": ["codex", "resume", sid],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 52002, "argv": ["codex", "resume", sid] }
+            }),
+            json!({
+                "address": "t-same-3",
+                "name": "inst-same-3",
+                "labels": {
+                    "agent_panel.managed": "true",
+                    "agent_panel.agent": "codex",
+                    "agent_panel.profile_name": "Codex Same Card",
+                    "agent_panel.session_id": sid
+                },
+                "argv": ["codex", "resume", sid],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 52003, "argv": ["codex", "resume", sid] }
+            }),
+            json!({
+                "address": "t-cross-agent",
+                "name": "inst-cross-agent",
+                "labels": {
+                    "agent_panel.managed": "true",
+                    "agent_panel.agent": "codex",
+                    "agent_panel.profile_name": "Cross A",
+                    "agent_panel.session_id": sid_cross
+                },
+                "argv": ["codex", "resume", sid_cross],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 52004, "argv": ["codex", "resume", sid_cross] }
+            }),
+            json!({
+                "address": "t-cross-sid",
+                "name": "inst-cross-sid",
+                "labels": {
+                    "agent_panel.managed": "true",
+                    "agent_panel.profile_name": "Cross B",
+                    "agent_panel.session_id": sid_cross
+                },
+                "argv": ["custom-wrapper"],
+                "cwd": work_dir.display().to_string(),
+                "state": "live",
+                "status": { "state": "idle" },
+                "foreground": { "pid": 52005, "argv": ["custom-wrapper"] }
+            }),
+        ];
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/sessions?agent=codex&limit=50",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let list: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            list.iter().find(|s| s["sessionId"] == sid).unwrap()["profileName"],
+            "Codex Same Card"
+        );
+        let item_cross = list.iter().find(|s| s["sessionId"] == sid_cross).unwrap();
+        assert!(
+            item_cross.get("profileName").is_none() || item_cross["profileName"].is_null(),
+            "agent-map vs sid-map conflict must resolve to None: {item_cross}"
+        );
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_panel_paths_propagate_pane_full_access_env_and_preserve_explicit_restrictions() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let work_dir = tmp.path().join("workspace");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let sock_path = tmp.path().join("herdr-g1.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let mock_cwd = work_dir.display().to_string();
+        let recorded_runs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded_sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let stopped_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runs_srv = recorded_runs.clone();
+        let sends_srv = recorded_sends.clone();
+        let stopped_srv = stopped_live.clone();
+
+        let sid_running = "11111111-2222-3333-4444-555555555555";
+        let sid_bare_live = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+        let sid_resume_host = "22222222-3333-4444-5555-666666666666";
+        let sid_resume_hd_prof = "33333333-4444-5555-6666-777777777777";
+        let sid_resume_iso = "44444444-5555-6666-7777-888888888888";
+
+        let mock_server = tokio::spawn(async move {
+            let mut seq = 0u32;
+            loop {
+                let Ok((stream, _)) = unix_listener.accept().await else {
+                    break;
+                };
+                let cwd_clone = mock_cwd.clone();
+                let runs_c = runs_srv.clone();
+                let sends_c = sends_srv.clone();
+                let stopped_c = stopped_srv.clone();
+                seq += 1;
+                let addr_seq = format!("t-g1-{seq}");
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "terminal.run" => {
+                            runs_c.lock().unwrap().push(req["params"].clone());
+                            json!({
+                                "address": addr_seq,
+                                "name": req["params"]["name"],
+                                "labels": req["params"]["labels"],
+                                "argv": req["params"]["argv"],
+                                "cwd": cwd_clone,
+                                "state": "live",
+                                "pid": 93001,
+                                "foreground": { "pid": 93001, "argv": req["params"]["argv"] },
+                                "status": { "state": "idle" },
+                                "turn": 0
+                            })
+                        }
+                        "terminal.list" => json!({
+                            "terminals": [
+                                {
+                                    "address": "t-codex-g1",
+                                    "name": "codex-g1-live",
+                                    "labels": { "agent_panel.agent": "codex", "agent_panel.session_id": sid_running },
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 93010,
+                                    "foreground": { "pid": 93011, "argv": ["codex", "--remote", "unix:///tmp/codex-pane-g1/codex.sock", "resume", sid_running] },
+                                    "status": { "state": "idle" },
+                                    "turn": 1
+                                },
+                                {
+                                    "address": "t-codex-bare",
+                                    "name": "codex-g1-bare",
+                                    "labels": { "agent_panel.agent": "codex", "agent_panel.session_id": sid_bare_live },
+                                    "argv": ["codex", "resume", sid_bare_live],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 93020,
+                                    "foreground": { "pid": 93020, "argv": ["codex", "resume", sid_bare_live] },
+                                    "status": { "state": "idle" },
+                                    "turn": 1
+                                }
+                            ]
+                        }),
+                        "terminal.get" => {
+                            let target = req["params"]["terminal"].as_str().unwrap_or("");
+                            if target == "codex-g1-bare" || target == "t-codex-bare" {
+                                json!({
+                                    "address": "t-codex-bare",
+                                    "name": "codex-g1-bare",
+                                    "labels": { "agent_panel.agent": "codex", "agent_panel.session_id": sid_bare_live },
+                                    "argv": ["codex", "resume", sid_bare_live],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 93020,
+                                    "foreground": { "pid": 93020, "argv": ["codex", "resume", sid_bare_live] },
+                                    "status": { "state": "idle" },
+                                    "turn": 1
+                                })
+                            } else if target.starts_with("t-g1-") {
+                                json!({
+                                    "address": target,
+                                    "name": "g1-new",
+                                    "labels": {},
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 93001,
+                                    "foreground": { "pid": 93001, "argv": ["/bin/bash"] },
+                                    "status": { "state": "idle" },
+                                    "turn": 0
+                                })
+                            } else if stopped_c.load(std::sync::atomic::Ordering::SeqCst) {
+                                json!({
+                                    "address": "t-codex-g1",
+                                    "name": "codex-g1-live",
+                                    "labels": { "agent_panel.agent": "codex", "agent_panel.session_id": sid_running },
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 93010,
+                                    "foreground": { "pid": 93010, "argv": ["/bin/bash"] },
+                                    "status": null,
+                                    "turn": 1
+                                })
+                            } else {
+                                json!({
+                                    "address": "t-codex-g1",
+                                    "name": "codex-g1-live",
+                                    "labels": { "agent_panel.agent": "codex", "agent_panel.session_id": sid_running },
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_clone,
+                                    "state": "live",
+                                    "pid": 93010,
+                                    "foreground": { "pid": 93011, "argv": ["bash", "/opt/scripts/codex-pane-launch.sh", "codex", "--remote", "unix:///tmp/codex-pane-g1/codex.sock", "resume", sid_running] },
+                                    "status": { "state": "idle" },
+                                    "turn": 1
+                                })
+                            }
+                        }
+                        "terminal.send" => {
+                            let text = req["params"]["text"].as_str().unwrap_or("");
+                            if text.contains("codex-pane-launch.sh") {
+                                stopped_c.store(false, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            sends_c.lock().unwrap().push(req["params"].clone());
+                            json!({ "status": "working", "turn": 2 })
+                        }
+                        "terminal.keys" => json!({ "status": "idle", "turn": 2 }),
+                        "terminal.set_labels" | "terminal.label" => json!({
+                            "address": "t-codex-g1",
+                            "name": "codex-g1-live",
+                            "labels": req["params"]["labels"],
+                            "argv": ["/bin/bash"],
+                            "cwd": cwd_clone,
+                            "state": "live",
+                            "status": { "state": "idle" },
+                            "turn": 1
+                        }),
+                        "terminal.interrupt" => {
+                            stopped_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "outcome": "stopped" })
+                        }
+                        "terminal.read" => json!({ "text": "› ", "complete": true, "how": "screen" }),
+                        "terminal.kill" => json!({ "address": "t-codex-g1", "state": "finished" }),
+                        "terminal.rm" => json!({ "removed": "t-codex-g1" }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let (addr, state) = spawn_test_app(home, data.clone(), sock_path).await;
+        let cli_status = |bin: &str| crate::models::CliStatus {
+            name: bin.to_string(),
+            binary: bin.to_string(),
+            installed: true,
+            path: None,
+            version: None,
+        };
+        crate::api::system::reconcile_builtin_host_default_accounts(
+            &state.db,
+            &state.crypto,
+            &state.config,
+            &[cli_status("codex")],
+        );
+
+        let expected_launcher = crate::engines::resolve_pane_launcher_from_paths(
+            &state.config.data_dir,
+            &state.config.user_home,
+            AgentKind::Codex,
+        )
+        .expect("codex-pane-launch.sh must resolve")
+        .display()
+        .to_string();
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            Some("top-secret"),
+            Some(r#"{"agent":"codex","name":"Codex G1 Iso","apiKey":"sk-codex-g1"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create codex profile failed: {body}");
+        let pid_iso = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let default_fa = "--dangerously-bypass-approvals-and-sandbox";
+
+        // 1a. launch_instance (isolated) fullAccess=true
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/launch",
+            Some("top-secret"),
+            Some(&json!({
+                "agent": "codex",
+                "profileId": pid_iso,
+                "name": "g1-launch-fa",
+                "cwd": work_dir.display().to_string(),
+                "fullAccess": true
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(run["argv"], json!([expected_launcher, "codex", default_fa]));
+            assert_eq!(run["env"]["CODINGHUB_PANE_FULL_ACCESS_FLAGS"], default_fa);
+        }
+
+        // 1b. launch_instance (isolated) fullAccess=false + explicit -s/-a
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/launch",
+            Some("top-secret"),
+            Some(&json!({
+                "agent": "codex",
+                "profileId": pid_iso,
+                "name": "g1-launch-std",
+                "cwd": work_dir.display().to_string(),
+                "fullAccess": false,
+                "extraArgs": ["-s", "read-only", "-a", "on-request"]
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(
+                run["argv"],
+                json!([expected_launcher, "codex", "-s", "read-only", "-a", "on-request"])
+            );
+            assert_eq!(run["env"]["CODINGHUB_PANE_FULL_ACCESS_FLAGS"], default_fa);
+        }
+
+        // 1c. launch_instance (host-default profile) fullAccess=false + explicit -s/-a
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/launch",
+            Some("top-secret"),
+            Some(&json!({
+                "agent": "codex",
+                "profileId": "builtin-host-codex",
+                "name": "g1-hd-launch-std",
+                "cwd": work_dir.display().to_string(),
+                "fullAccess": false,
+                "extraArgs": ["-s", "read-only", "-a", "on-request"]
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(
+                run["argv"],
+                json!([expected_launcher, "codex", "-s", "read-only", "-a", "on-request"])
+            );
+            assert_eq!(run["env"]["CODINGHUB_PANE_FULL_ACCESS_FLAGS"], default_fa);
+        }
+
+        // 2a. resume_session (host-default without profileId) fullAccess=false + --sandbox/--ask-for-approval
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            Some("top-secret"),
+            Some(&json!({
+                "agent": "codex",
+                "sessionId": sid_resume_host,
+                "cwd": work_dir.display().to_string(),
+                "fullAccess": false,
+                "extraArgs": ["--sandbox", "read-only", "--ask-for-approval", "on-request"]
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        {
+            let sends = recorded_sends.lock().unwrap();
+            let text = sends.last().unwrap()["text"].as_str().unwrap();
+            let (before_launcher, after_launcher) = text
+                .split_once(&format!("'{expected_launcher}'"))
+                .expect("host resume must include pane launcher");
+            assert!(
+                before_launcher.contains(&format!("CODINGHUB_PANE_FULL_ACCESS_FLAGS='{default_fa}'")),
+                "host resume must pass CODINGHUB_PANE_FULL_ACCESS_FLAGS before launcher: {text}"
+            );
+            assert!(
+                after_launcher.starts_with(&format!(
+                    " 'codex' 'resume' '{sid_resume_host}' '--sandbox' 'read-only' '--ask-for-approval' 'on-request'"
+                )),
+                "host resume must preserve explicit sandbox/approval flags: {text}"
+            );
+            assert!(!after_launcher.contains(default_fa));
+        }
+
+        // 2b. resume_session (host-default WITH profileId) fullAccess=false + -c restrictions
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            Some("top-secret"),
+            Some(&json!({
+                "agent": "codex",
+                "sessionId": sid_resume_hd_prof,
+                "profileId": "builtin-host-codex",
+                "name": "g1-hd-prof-resume",
+                "cwd": work_dir.display().to_string(),
+                "fullAccess": false,
+                "extraArgs": ["-c", "approval_policy=\"on-request\"", "-c", "sandbox_mode=\"read-only\""]
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(
+                run["argv"],
+                json!([
+                    expected_launcher,
+                    "codex",
+                    "resume",
+                    sid_resume_hd_prof,
+                    "-c",
+                    "approval_policy=\"on-request\"",
+                    "-c",
+                    "sandbox_mode=\"read-only\""
+                ])
+            );
+            assert_eq!(run["env"]["CODINGHUB_PANE_FULL_ACCESS_FLAGS"], default_fa);
+        }
+
+        // 2c. resume_session (isolated WITH profileId) fullAccess=false + --sandbox/--ask-for-approval
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            Some("top-secret"),
+            Some(&json!({
+                "agent": "codex",
+                "sessionId": sid_resume_iso,
+                "profileId": pid_iso,
+                "name": "g1-iso-resume",
+                "cwd": work_dir.display().to_string(),
+                "fullAccess": false,
+                "extraArgs": ["--sandbox", "read-only", "--ask-for-approval", "on-request"]
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(run["env"]["CODINGHUB_PANE_FULL_ACCESS_FLAGS"], default_fa);
+        }
+        let iso_script = fs::read_to_string(
+            state
+                .config
+                .instances_dir()
+                .join("g1-iso-resume")
+                .join("run-session.sh"),
+        )
+        .unwrap();
+        assert!(
+            iso_script.contains(&format!(
+                "export CODINGHUB_PANE_FULL_ACCESS_FLAGS='{default_fa}'"
+            )),
+            "iso resume run-session.sh missing env:\n{iso_script}"
+        );
+        assert!(
+            iso_script.contains(&format!(
+                "exec '{expected_launcher}' 'codex' 'resume' '{sid_resume_iso}' '--sandbox' 'read-only' '--ask-for-approval' 'on-request'"
+            )),
+            "iso resume run-session.sh must preserve explicit flags without fullAccess:\n{iso_script}"
+        );
+
+        // 3. switch_instance_profile fullAccess=false
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/codex-g1-live/switch-profile",
+            Some("top-secret"),
+            Some(&json!({
+                "profileId": pid_iso,
+                "sessionId": sid_running,
+                "fullAccess": false
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let switch_script = fs::read_to_string(
+            state
+                .config
+                .instances_dir()
+                .join("codex-g1-live")
+                .join("run-session.sh"),
+        )
+        .unwrap();
+        assert!(
+            switch_script.contains(&format!(
+                "export CODINGHUB_PANE_FULL_ACCESS_FLAGS='{default_fa}'"
+            )),
+            "switch-profile run-session.sh missing env:\n{switch_script}"
+        );
+        assert!(
+            switch_script.contains(&format!(
+                "exec '{expected_launcher}' 'codex' 'resume' '{sid_running}'"
+            )),
+            "switch-profile run-session.sh must omit fullAccess:\n{switch_script}"
+        );
+        let switch_exec = switch_script
+            .lines()
+            .find(|l| l.starts_with("exec "))
+            .unwrap();
+        assert!(!switch_exec.contains(default_fa));
+
+        // 4. restart_instance fullAccess=false (shell reuse + non-shell rebuild)
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/codex-g1-live/restart",
+            Some("top-secret"),
+            Some(&json!({
+                "sessionId": sid_running,
+                "fullAccess": false
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        {
+            let sends = recorded_sends.lock().unwrap();
+            let text = sends.last().unwrap()["text"].as_str().unwrap();
+            let (before_launcher, after_launcher) = text
+                .split_once(&format!("'{expected_launcher}'"))
+                .expect("restart must include pane launcher");
+            assert!(
+                before_launcher.contains(&format!("CODINGHUB_PANE_FULL_ACCESS_FLAGS='{default_fa}'")),
+                "restart must pass CODINGHUB_PANE_FULL_ACCESS_FLAGS before launcher: {text}"
+            );
+            assert!(
+                after_launcher.starts_with(&format!(" 'codex' 'resume' '{sid_running}'")),
+                "restart must omit fullAccess in argv:\n{text}"
+            );
+            assert!(!after_launcher.contains(default_fa));
+        }
+
+        // 4b. Non-shell rebuild branches: switch_instance_profile + restart_instance on bare terminal
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/codex-g1-bare/switch-profile",
+            Some("top-secret"),
+            Some(&json!({
+                "profileId": pid_iso,
+                "sessionId": sid_bare_live,
+                "fullAccess": false
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200, "bare switch failed: {body}");
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(run["env"]["CODINGHUB_PANE_FULL_ACCESS_FLAGS"], default_fa);
+        }
+        let bare_switch_script = fs::read_to_string(
+            state
+                .config
+                .instances_dir()
+                .join("codex-g1-bare")
+                .join("run-session.sh"),
+        )
+        .unwrap();
+        assert!(bare_switch_script.contains(&format!(
+            "export CODINGHUB_PANE_FULL_ACCESS_FLAGS='{default_fa}'"
+        )));
+        assert!(bare_switch_script.contains(&format!(
+            "exec '{expected_launcher}' 'codex' 'resume' '{sid_bare_live}'"
+        )));
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/codex-g1-bare/restart",
+            Some("top-secret"),
+            Some(&json!({
+                "sessionId": sid_bare_live,
+                "fullAccess": false
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200, "bare restart failed: {body}");
+        {
+            let sends = recorded_sends.lock().unwrap();
+            let text = sends.last().unwrap()["text"].as_str().unwrap();
+            let (before_launcher, after_launcher) = text
+                .split_once(&format!("'{expected_launcher}'"))
+                .expect("bare restart must include pane launcher");
+            assert!(before_launcher.contains(&format!(
+                "CODINGHUB_PANE_FULL_ACCESS_FLAGS='{default_fa}'"
+            )));
+            assert!(after_launcher.starts_with(&format!(" 'codex' 'resume' '{sid_bare_live}'")));
+            assert!(!after_launcher.contains(default_fa));
+        }
+
+        // 5. Override data_dir/engines.json and verify CODINGHUB_PANE_FULL_ACCESS_FLAGS updates dynamically across ALL endpoints
+        let custom_fa = "--custom-codex-fa";
+        let override_json = json!({
+            "schemaVersion": 1,
+            "engines": {
+                "codex": {
+                    "kind": "herdrNative",
+                    "hcAgent": "codex",
+                    "paneLauncher": "codex-pane-launch.sh",
+                    "binary": "codex",
+                    "fullAccessFlags": [custom_fa],
+                    "sessionArg": { "kind": "subcommand", "word": "resume", "valueFlags": ["-s", "--sandbox", "-a", "--ask-for-approval", "-c", "--remote"] },
+                    "launchCmd": { "standard": "{binary}", "fullAccess": "{binary} {fullAccessFlags}" },
+                    "resumeCmd": { "standard": "{binary} resume {id}", "fullAccess": "{binary} resume {fullAccessFlags} {id}" }
+                }
+            }
+        });
+        fs::write(
+            data.join("engines.json"),
+            serde_json::to_string_pretty(&override_json).unwrap(),
+        )
+        .unwrap();
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/launch",
+            Some("top-secret"),
+            Some(&json!({
+                "agent": "codex",
+                "profileId": pid_iso,
+                "name": "g1-ovr-launch",
+                "cwd": work_dir.display().to_string(),
+                "fullAccess": false,
+                "extraArgs": ["-s", "read-only"]
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        {
+            let runs = recorded_runs.lock().unwrap();
+            let run = runs.last().unwrap();
+            assert_eq!(
+                run["argv"],
+                json!([expected_launcher, "codex", "-s", "read-only"])
+            );
+            assert_eq!(run["env"]["CODINGHUB_PANE_FULL_ACCESS_FLAGS"], custom_fa);
+        }
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            Some("top-secret"),
+            Some(&json!({
+                "agent": "codex",
+                "sessionId": "55555555-6666-7777-8888-999999999999",
+                "cwd": work_dir.display().to_string(),
+                "fullAccess": false,
+                "extraArgs": ["--sandbox", "read-only"]
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        {
+            let sends = recorded_sends.lock().unwrap();
+            let text = sends.last().unwrap()["text"].as_str().unwrap();
+            let (before_launcher, after_launcher) = text
+                .split_once(&format!("'{expected_launcher}'"))
+                .expect("override host resume must include pane launcher");
+            assert!(
+                before_launcher.contains(&format!("CODINGHUB_PANE_FULL_ACCESS_FLAGS='{custom_fa}'")),
+                "override host resume must pass updated env: {text}"
+            );
+            assert!(!text.contains(default_fa));
+            assert!(!after_launcher.contains(custom_fa));
+        }
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/resume",
+            Some("top-secret"),
+            Some(&json!({
+                "agent": "codex",
+                "sessionId": "77777777-8888-9999-aaaa-bbbbbbbbbbbb",
+                "profileId": pid_iso,
+                "name": "g1-ovr-iso-resume",
+                "cwd": work_dir.display().to_string(),
+                "fullAccess": false,
+                "extraArgs": ["-s", "read-only"]
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let ovr_iso_script = fs::read_to_string(
+            state
+                .config
+                .instances_dir()
+                .join("g1-ovr-iso-resume")
+                .join("run-session.sh"),
+        )
+        .unwrap();
+        assert!(ovr_iso_script.contains(&format!(
+            "export CODINGHUB_PANE_FULL_ACCESS_FLAGS='{custom_fa}'"
+        )));
+        assert!(!ovr_iso_script.contains(default_fa));
+        let ovr_iso_exec = ovr_iso_script
+            .lines()
+            .find(|l| l.starts_with("exec "))
+            .unwrap();
+        assert!(!ovr_iso_exec.contains(custom_fa));
+        assert!(ovr_iso_exec.contains("'-s' 'read-only'"));
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/codex-g1-live/switch-profile",
+            Some("top-secret"),
+            Some(&json!({
+                "profileId": pid_iso,
+                "sessionId": sid_running,
+                "fullAccess": false
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let ovr_switch_script = fs::read_to_string(
+            state
+                .config
+                .instances_dir()
+                .join("codex-g1-live")
+                .join("run-session.sh"),
+        )
+        .unwrap();
+        assert!(ovr_switch_script.contains(&format!(
+            "export CODINGHUB_PANE_FULL_ACCESS_FLAGS='{custom_fa}'"
+        )));
+        assert!(!ovr_switch_script.contains(default_fa));
+        let ovr_switch_exec = ovr_switch_script
+            .lines()
+            .find(|l| l.starts_with("exec "))
+            .unwrap();
+        assert!(!ovr_switch_exec.contains(custom_fa));
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/instances/codex-g1-live/restart",
+            Some("top-secret"),
+            Some(&json!({
+                "sessionId": sid_running,
+                "fullAccess": false
+            }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        {
+            let sends = recorded_sends.lock().unwrap();
+            let text = sends.last().unwrap()["text"].as_str().unwrap();
+            let (before_launcher, after_launcher) = text
+                .split_once(&format!("'{expected_launcher}'"))
+                .expect("override restart must include pane launcher");
+            assert!(before_launcher.contains(&format!("CODINGHUB_PANE_FULL_ACCESS_FLAGS='{custom_fa}'")));
+            assert!(!text.contains(default_fa));
+            assert!(!after_launcher.contains(custom_fa));
+        }
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn api_omp_providers_is_read_only_grouped_and_leak_free() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let omp_dir = home.join(".omp").join("agent");
+        fs::create_dir_all(&omp_dir).unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(omp_dir.join("agent.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE auth_credentials (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    credential_type TEXT,
+                    data TEXT,
+                    salt TEXT,
+                    disabled_cause TEXT,
+                    identity_key TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO auth_credentials (provider, credential_type, data, salt, disabled_cause, identity_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    "kimi-code",
+                    "oauth",
+                    concat!("sk-", "omp-secret-leak-test-9999"),
+                    "salt-omp-secret-leak-test-9999",
+                    Option::<String>::None,
+                    "identity-omp-secret-leak-test-9999"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO auth_credentials (provider, credential_type, data, salt, disabled_cause, identity_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    "zhipu-coding-plan",
+                    "api_key",
+                    concat!("sk-", "omp-secret-leak-test-9999"),
+                    "salt-omp-secret-leak-test-9999",
+                    Option::<String>::None,
+                    "identity-omp-secret-leak-test-9999"
+                ],
+            )
+            .unwrap();
+        }
+        fs::write(
+            omp_dir.join("models.yml"),
+            "providers:\n  zhipu-coding-plan:\n    name: 智谱 Coding Plan\n    apiKey: sk-yaml-secret-8888\n",
+        )
+        .unwrap();
+        fs::write(
+            omp_dir.join("auth.json"),
+            r#"{"kimi-code":{"type":"oauth","key":"sk-json-secret-7777"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            omp_dir.join("config.yml"),
+            "enabledModels:\n  - kimi-code/k3.1-pro\nmodelRoles:\n  default: kimi-code/k3.1-pro:high\n",
+        )
+        .unwrap();
+
+        let paths = [
+            omp_dir.join("agent.db"),
+            omp_dir.join("models.yml"),
+            omp_dir.join("auth.json"),
+            omp_dir.join("config.yml"),
+        ];
+        let before: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                (
+                    fs::read(path).unwrap(),
+                    fs::metadata(path).unwrap().modified().ok(),
+                )
+            })
+            .collect();
+
+        let cfg = AppConfig::resolve(
+            Some(data),
+            Some(home.clone()),
+            "127.0.0.1".into(),
+            0,
+            Some("top-secret".into()),
+            Vec::new(),
+        )
+        .unwrap();
+        cfg.ensure_dirs().unwrap();
+        let crypto = CryptoService::load_or_create(&cfg.data_dir).unwrap();
+        let db = Db::open(&cfg.db_path()).unwrap();
+        let herdr = HerdrClient::with_socket(home.clone(), tmp.path().join("missing.sock"));
+        let oauth = OAuthManager::new(db.clone(), crypto.clone());
+        let state = AppState {
+            config: cfg,
+            db,
+            crypto,
+            herdr,
+            oauth,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/agents/omp/providers",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let payload: Value = serde_json::from_str(&body).unwrap();
+        let providers = payload["providers"].as_array().unwrap();
+        let ids: Vec<_> = providers
+            .iter()
+            .map(|provider| provider["providerId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["kimi-code", "zhipu-coding-plan"]);
+        assert_eq!(providers[0]["authType"], "oauth");
+        assert_eq!(providers[0]["configuredModels"][0], "k3.1-pro");
+        assert_eq!(providers[1]["displayName"], "智谱 Coding Plan");
+        assert_eq!(payload["configSummary"]["defaultModel"], "k3.1-pro");
+        assert!(payload["warning"].is_null());
+
+        for secret in [
+            concat!("sk-", "omp-secret-leak-test-9999"),
+            "sk-yaml-secret-8888",
+            "sk-json-secret-7777",
+            "salt-omp-secret-leak-test-9999",
+            "identity-omp-secret-leak-test-9999",
+        ] {
+            assert!(!body.contains(secret), "response leaked {secret}: {body}");
+        }
+        assert!(!body.contains(&home.display().to_string()));
+
+        let after: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                (
+                    fs::read(path).unwrap(),
+                    fs::metadata(path).unwrap().modified().ok(),
+                )
+            })
+            .collect();
+        assert_eq!(before, after, "OMP source files must stay byte- and mtime-identical");
+
+        // 损坏 DB：仍 200 + 非空 warning，且不新增 WAL/SHM/journal 文件。
+        let before_entries: Vec<_> = fs::read_dir(&omp_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        fs::write(omp_dir.join("agent.db"), b"definitely not a sqlite database").unwrap();
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/agents/omp/providers",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let payload: Value = serde_json::from_str(&body).unwrap();
+        assert!(payload["warning"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(!body.contains(&home.display().to_string()));
+        let after_entries: Vec<_> = fs::read_dir(&omp_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let mut before_sorted = before_entries;
+        let mut after_sorted = after_entries;
+        before_sorted.sort();
+        after_sorted.sort();
+        assert_eq!(
+            before_sorted, after_sorted,
+            "corrupt DB read must not create SQLite sidecar files"
+        );
     }
 }

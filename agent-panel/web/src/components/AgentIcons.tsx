@@ -431,7 +431,10 @@ export function PiIcon({ size = 18, className = '' }: AgentIconProps) {
 }
 
 /**
- * OMP (oh-my-pi) vibrant coral-orange π + spark icon.
+ * OMP (oh-my-pi) official app icon.
+ * Source: can1357/oh-my-pi · packages/collab-web/public/favicon.svg
+ * (commit 8079c28c3803d6c5de5378ca884c9d178680f55c, MIT License — see NOTICE).
+ * 取自 omp 官方仓库 favicon.svg，未自行绘制。
  */
 export function OmpIcon({ size = 18, className = '' }: AgentIconProps) {
   const uid = useId().replace(/:/g, '');
@@ -441,33 +444,24 @@ export function OmpIcon({ size = 18, className = '' }: AgentIconProps) {
     <svg
       width={size}
       height={size}
-      viewBox="0 0 24 24"
+      viewBox="0 0 64 64"
       fill="none"
       className={`shrink-0 ${className}`.trim()}
       xmlns="http://www.w3.org/2000/svg"
       aria-hidden="true"
+      data-omp-icon="official-oh-my-pi"
     >
       <defs>
-        <linearGradient
-          id={gradId}
-          x1="0%"
-          y1="0%"
-          x2="100%"
-          y2="100%"
-          gradientUnits="objectBoundingBox"
-        >
-          <stop offset="0%" stopColor="#F97316" />
-          <stop offset="55%" stopColor="#EF4444" />
-          <stop offset="100%" stopColor="#F59E0B" />
+        <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#f84fcc" />
+          <stop offset="0.5" stopColor="#9362f4" />
+          <stop offset="1" stopColor="#00dbe4" />
         </linearGradient>
       </defs>
+      <rect width="64" height="64" rx="12" fill="#0f0a14" />
       <path
-        d="M3.4 11.2C4.1 9.5 5.4 8.6 7.4 8.6H15.6V10.7H13.1V17.1C13.1 18 13.5 18.5 14.3 18.5C14.8 18.5 15.2 18.3 15.6 18L16.3 19.7C15.5 20.3 14.5 20.6 13.5 20.6C11.6 20.6 10.7 19.4 10.7 17.3V10.7H8.2L7.4 17.1C7.1 19.1 6.3 20.2 5 20.6L3.9 19.2C4.7 18.6 5.2 17.6 5.4 16.2L6.1 10.7H5.2C4.6 10.7 4.2 11 3.8 11.6L3.4 11.2Z"
         fill={`url(#${gradId})`}
-      />
-      <path
-        d="M18.6 2.6L19.45 4.95L21.8 5.8L19.45 6.65L18.6 9L17.75 6.65L15.4 5.8L17.75 4.95L18.6 2.6Z"
-        fill={`url(#${gradId})`}
+        d="M10 14h45v9h-9v33h-9V23h-9v22h-9V23h-9z"
       />
     </svg>
   );

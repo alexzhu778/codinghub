@@ -1,0 +1,241 @@
+# CodingHub agent 定义文件样板（阶段 088 · D1.1 / D1.2）—— 一 agent 一份 TOML，文件名 = [identity].id。
+#
+# 这份文件就是变量字典：每个键的**含义 · 可填值 · 谁在用**都写在该键的行尾注释里（不另设 README）。
+# 读者：脚本侧 `scripts/config/toml.mjs`（解析）、`scripts/config/gen-engines.mjs`（由 [engine] 生成
+# `scripts/engines.json`）、`scripts/config/validate-agents.mjs`（校验）；面板侧 `agent-panel/src/agent_config.rs`。
+#
+# 语法子集（D1.3，fail-closed）：`#` 注释、空行、`[表头]`（分段可用引号包住含点或空格的键）、
+# `键 = 值`（键为裸键 [A-Za-z0-9_-]+ 或带引号键），值为基本串 "…"（仅支持 \" \\ \n \t \r \uXXXX）、
+# 字面串 '…'（不转义）、十进制整数（可带正负号、不得有前导零）、布尔 true / false、
+# 标量数组（可跨行、可带注释与尾逗号、可为空）。
+# 不支持（会报错）：内联表 {…}、[[数组表]]、浮点、日期时间、多行字符串、赋值里的点号键、嵌套数组、重复键 / 重复表。
+#
+# 编排约定：同一张表的**标量键必须写在其子表之前**（TOML 不允许回头给父表补键）。
+# 本样板自身必须是合法定义文件（供校验器当基准），因此只演示合法取值。
+
+schema_version = 1            # 必填，恒为 1（schema 变更时递增）。使用者：解析器与校验器、面板 agent_config.rs
+
+#### identity：这份文件描述谁
+
+[identity]
+id = "agy"                    # 必填，等于文件名（不含 .toml）；roster「引擎」列与 engines.json 的键都用它。使用者：脚本、面板、roster
+display_name = "Antigravity"  # 必填，面板与日志里的人读名字。使用者：面板
+panel_kind = "antigravity"    # 可选，面板内部类型名（AgentKind 的 serde 名，小写）；面板没有这个类型就不写。使用者：面板 agent_config.rs
+herdr_names = ["antigravity"] # 可选，herdr 报的 agent 名（engines.json 的 hcAgent + hcAgentAliases + aliases 去重）；没有就不写。使用者：I-191 前置判定与各处对照
+registry_order = 3            # 有 [engine] 时必填：在 engines.json 里的顺序（1 起，9 份内唯一）。使用者：gen-engines.mjs
+panel_config = true           # 必填：面板是否提供配置（omp = false，只在列表显示）。使用者：面板
+
+#### engine：整节 1:1 映射 engines.json 的同名条目
+
+# 可选节（grok 没有）。键名与 engines.json 完全相同（含 camelCase）；嵌套对象写成 [engine.a.b] 子表；
+# JSON null 一律省略不写。gen-engines.mjs 原样搬进 engines.json，脚本侧零改动消费。
+[engine]
+kind = "herdrNative"          # 例：引擎种类（herdrNative / customShell 等）。使用者：scripts/engines.mjs 等（经 engines.json）
+seat = true                   # 可选：是否允许作为项目席位（含初始化绑定与「换 Agent 重生」目标）。使用者：initializer/src/server.mjs / scripts/rotate.mjs 席位引擎清单
+hcAgent = "antigravity"       # 例：herdr 报的 agent 名。使用者：hc / watchdog / revive
+matchArgv = '\bagy\b'         # 例：从进程 argv 认引擎的正则；含反斜杠的串用字面串 '…'（反斜杠原样，不必双写）
+trustKeys = ["enter"]         # 例：信任确认框要按的键序列；标量数组可单行、可跨行、可带尾逗号；空数组写 []
+[engine.sessionStore]         # 例：嵌套对象的写法——子表；父表的标量键写在其前面
+type = "agyDb"                # 例：会话库类型。使用者：engines.mjs 的会话发现分支
+conversationsDir = "~/.gemini/antigravity-cli/conversations"  # 例：会话目录（家目录写 ~；隔离账号目录写 {account_home}/…）
+[engine.input.prompt]         # 例：二级子表（输入框识别规格的另一段）
+glyphs = [">"]                # 例：提示符字形
+prefix = '^\s*'               # 例：行首正则
+
+#### engine.mail：邮局投递段（阶段 092 S2 起）
+
+# [engine.mail]：通用活参数。旧字段（adapter / clear / foldChars / foldMarkers）保留兼容，S3 起交棒给 channels。
+# channels 按序尝试；每道的参数节只在 [engine.mail.channel.<通道名>] 里写，键必须落在该通道 meta.params 内。
+[engine.mail]                 # 例：邮局投递段；不写则无活动通道
+adapter = "pty"               # 例：旧版单通道适配器（兼容保留）
+clear = ["ctrl+u", "ctrl+u"]  # 例：旧版清框键序列（兼容保留）
+foldChars = 1023              # 例：旧版折叠行宽（兼容保留）
+foldMarkers = ["[paste #"]    # 例：旧版折叠占位标记（兼容保留）
+channels = ["watch", "editor"]   # 必填：按序尝试的通道名（非空、无重复）；不得引用 support = "no" 的道
+retryWaitMs = 3000            # 可选：全部通道失败后的重试等待毫秒数（正整数）
+maxFailRounds = 3             # 可选：连续失败轮数上限（正整数）
+unreadAlertMs = 1800000       # 可选：未读提醒间隔毫秒数（正整数）
+slashProbe = false            # 可选：是否在投递前做斜杠命令探测（布尔）
+
+[engine.mail.channel.watch]   # 例：每道一节，表名 = 通道名；键名/类型/范围必须与该通道 meta.params 一致
+enabled = true                # 例：是否启用本道（布尔；false 时该道跳过）
+ackTimeoutMs = 5000           # 例：入队回执判败时限毫秒（正整数，通道另有上下限）
+visibleTimeoutMs = 10000      # 例：可见性判败时限毫秒（正整数）
+pollMs = 100                  # 例：轮询间隔毫秒（通道另有上下限）
+heartbeatStaleMs = 30000      # 例：心跳过期阈值毫秒（通道另有上下限）
+notifyPattern = "^NEWMAIL"    # 例：通知行匹配正则
+
+[engine.mail.channel.editor]  # 例：第二道（meta.needs 含键入/读屏步骤，可承载 raw-command）
+enabled = true                # 例：是否启用本道
+ackTimeoutMs = 3000           # 例：入队回执判败时限毫秒
+visibleTimeoutMs = 10000      # 例：可见性判败时限毫秒
+hotkey = "ctrl+g"             # 例：唤起编辑器/包装脚本的热键
+submitKey = "enter"           # 例：提交键
+wrapperTimeoutSec = 10        # 例：包装脚本超时秒数（通道另有上下限）
+filePatterns = ["/tmp/example-editor-*/prompt.md"]   # 例：该道等待的文件模式（字符串数组）
+
+[engine.mail.channel.pty]     # 例：第三道兜底（读屏/键入；常规通道全失败时接住投信，也承载 raw-command）
+enabled = true                # 例：是否启用本道（布尔；启用时不得同时写 support = "no"）
+ackTimeoutMs = 15000          # 例：入队回执判败时限毫秒
+visibleTimeoutMs = 10000      # 例：可见性判败时限毫秒
+# 暂不使用本道时只写 support = "no"（见 [engine.rotate].rawCommandChannels 说明）。
+
+#### engine.rotate：会话内重生活参数（阶段 092 S5）
+
+# 7 家有重生能力的引擎各写一段。键均为活参数：rotate.mjs 读取后决定 /new 路径与 id 回读方式。
+[engine.rotate]
+supportsInPlaceNew = true      # 必填：该引擎是否支持会话内 /new（false 走退出再启动回退）。使用者：scripts/rotate.mjs
+newSessionCommand = "/new"     # 必填：/new 命令原文（不支持时写空串 ""）。使用者：scripts/rotate.mjs
+postNewCommandTemplate = ""    # 必填：/new 成功后补投命令模板（{effort} 替换为档位；无则写空串 ""）。使用者：scripts/rotate.mjs
+newIdSource = "screen_regex"   # 必填：新原生会话 id 读取方式（transcript_latest / rollout_or_status / conversations_latest / session_jsonl_latest / screen_regex / relaunch）。使用者：scripts/rotate.mjs
+newIdScreenRegex = 'Started a new session \(([^)\s]+)\)'   # 可选：newIdSource=screen_regex 时的屏显正则（第 1 捕获组为新 id）。使用者：scripts/rotate.mjs
+allowedEfforts = ["low", "medium", "high"]   # 必填：该引擎允许的思考档位集合（小写，非空、无重复）。使用者：engines.mjs 的 validateEngineEffort / buildModelEffortArgs
+preserveConfigYml = false       # 可选：启动带 --model 是否须保护用户 config.yml（omp 为 true）。使用者：engines.mjs 的 omp 防改写原语
+supportsCliModelFlag = true     # 可选：TUI 根命令是否接受 --model（opencode 为 false，构建参数时零输出）。使用者：engines.mjs 的 buildModelEffortArgs
+effortObservable = false        # 可选：在位 /new 后是否可从屏幕或会话记录稳定读出思考档位（true 时读不出档位亦判失败回退）。使用者：scripts/rotate.mjs
+rawCommandChannels = ["pty"]    # 可选：常规 mail.channels 均不接受 raw-command 时的键入类通道兜底（non-empty 字符串数组、无重复；只许 [engine.mail.channel.<名>] 中 needs 含 screen / keys / paste / typing 的通道，可标 support = "no"）。使用者：mail/steps/dispatch.mjs 的 resolveRawCommandFallbackChannels
+[engine.rotate.effortDisplayLabels]   # 可选：档位 → 官方显示名后缀（如 agy 的 High）；写展示名的引擎用
+low = "Low"                     # 例：low 档位的显示名后缀
+high = "High"                   # 例：high 档位的显示名后缀
+[engine.rotate.modelDisplayNames]     # 可选：基础模型 id → 官方显示名前缀（如 agy）；不在代码里写死
+"example-model" = "Example Model"   # 例：基础 slug 对应的官方显示名前缀
+
+#### runtime：运行设置能力表（9 节固定，缺一节即校验失败）
+
+# 9 个设置名固定为：default_model / default_thinking / per_model_thinking / subagent_model /
+# subagent_thinking / compact_toggle / compact_trigger / compact_keep_recent / compact_per_model。
+# 面板据 support 决定开放还是灰锁，据 write_* 决定写到哪个文件哪个键，据 levels_source / levels 决定给哪些档位。
+
+[runtime.default_model]
+support = "full"              # 必填：full | partial | no（full=前台开放；partial=开放但带说明；no=灰锁、不写任何文件）。使用者：面板
+scope = "global"              # support≠no 时必填：global | default_model_only | per_model | subagent_only。使用者：面板
+write_file = "~/.gemini/antigravity-cli/settings.json"   # support≠no 时必填：写到哪个文件（家目录写 ~；隔离账号目录写 {account_home}/…）。使用者：面板写入代码
+write_key = "model"           # support≠no 时必填：键路径（点号分层；<model> 为占位；成对写用 + 连接，如 defaultProvider+defaultModel；env / argv 格式写变量名或参数名）。使用者：面板写入代码
+write_format = "json"         # support≠no 时必填：json | toml | yaml | env | argv。使用者：面板写入代码
+precedence = "--model / --settings > settings 的 model > 账号默认"   # 可选：谁覆盖谁（参数 / 环境变量 / 配置 / 会话内切换 / 上次使用记录）。使用者：面板提示文案
+evidence = "R27 agy-opencode.md §6.1 agy·默认模型"   # 必填：证据出处（报告节名 / 官方文档 / 「未核查：沿用 087 面板声明」）。使用者：复核
+[runtime.default_model.auth.official]   # 可选：按鉴权类型覆盖上面任意字段；子表名只许 official | api_key。使用者：面板按卡片鉴权类型取生效值
+write_key = "model"           # 例：同一设置在不同鉴权类型下写到不同键
+[runtime.default_model.auth.api_key]
+write_key = "env.ANTHROPIC_MODEL"   # 例：第三方 API 卡改写到 env 块
+
+[runtime.default_thinking]
+support = "partial"           # partial：开放但需说明哪部分支持。使用者：面板
+partial_note = "档位编码在 model 展示名后缀 (Low|Medium|High|XHigh|Max)；effort 键无效"   # support=partial 时必填：面板经 setting_notes 带给前端提示。使用者：面板
+scope = "default_model_only"  # 作用范围：只对默认模型生效。使用者：面板
+levels_source = "fixed"       # 思考类设置（default_thinking / per_model_thinking / subagent_thinking）且 support≠no 时必填：fixed | per_model（按模型目录取档位）。使用者：面板
+levels = ["low", "medium", "high", "xhigh"]   # levels_source=fixed 时必填：可选档位（精确字符串、非空、无重复）。使用者：面板下拉
+write_file = "~/.gemini/antigravity-cli/settings.json"   # 写到哪个文件
+write_key = "model"           # 键路径（档位编码进展示名，所以与 default_model 同键）
+write_format = "json"         # json | toml | yaml | env | argv
+precedence = "--effort > settings 的 model 后缀 > 账号默认"   # 可选：谁覆盖谁
+evidence = "R27 agy-opencode.md §6.1 agy·默认思考等级"   # 必填：证据出处
+
+[runtime.per_model_thinking]
+support = "partial"           # 逐模型思考：示例为 partial（开放但带说明；full = 完全开放，no = 灰锁）
+partial_note = "部分引擎的逐模型思考只对自定义模型目录生效（官方账号卡灰锁）"   # support=partial 时必填：面板经 setting_notes 带给前端
+scope = "per_model"           # 作用范围：按模型
+levels_source = "fixed"       # fixed：本文件写死档位；per_model：档位随所选模型目录（[models.fallback] 的 levels）而定、本文件不写 levels
+levels = ["low", "medium", "high"]   # levels_source=fixed 时必填：可选档位（精确值、非空、无重复）
+write_file = "~/.pi/agent/settings.json"   # 写到哪个文件
+write_key = "modelThinkingLevels.<provider/modelId>"   # 键路径（<provider/modelId> 为模型键占位）
+write_format = "json"         # json | toml | yaml | env | argv
+precedence = "逐模型值压过全局默认；参数 / 环境变量再压过它"   # 可选：谁覆盖谁
+evidence = "R27 pi-omp.md §7.1 pi·逐模型思考"   # 必填：证据出处
+[runtime.per_model_thinking.auth.official]   # 可选：按鉴权类型覆盖本节任意字段（子表名只许 official | api_key）
+support = "no"                # 例：官方账号卡该设置灰锁（只写 support 即可）
+[runtime.per_model_thinking.auth.api_key]
+support = "partial"           # 例：第三方 API 卡开放但带说明（partial_note 见本节）
+
+[runtime.subagent_model]
+support = "partial"           # 子代理主模型：示例为 partial（个别引擎需额外扩展）
+partial_note = "个别引擎需要额外扩展（如 pi-subagents）才生效，未装时面板灰锁"   # support=partial 时必填
+scope = "subagent_only"       # 作用范围：仅子代理
+write_file = "~/.codex/config.toml"   # 写到哪个文件
+write_key = "agents.default_subagent_model"   # 键路径
+write_format = "toml"         # json | toml | yaml | env | argv
+precedence = "单次运行参数 > 按角色的覆盖 > 本节 > 继承主会话"   # 可选：谁覆盖谁
+evidence = "R27 claude-codex.md §5.1 Codex·subagent 模型"   # 必填：证据出处
+
+[runtime.subagent_thinking]
+support = "partial"           # 子代理思考档位：示例为 partial（部分代理不受管）
+partial_note = "个别引擎的 subagent 档位只对部分代理生效（如 claude 不含 fork / teammate）"   # support=partial 时必填
+scope = "subagent_only"       # 作用范围：仅 subagent
+levels_source = "fixed"       # fixed：本文件写死档位；per_model：按所选模型目录取档位
+levels = ["low", "high"]      # levels_source=fixed 时必填：该引擎 subagent 可选档位（精确值、非空、无重复）
+write_file = "~/.codex/config.toml"   # 写到哪个文件
+write_key = "agents.default_subagent_reasoning_effort"   # 键路径
+write_format = "toml"         # json | toml | yaml | env | argv
+precedence = "单次运行参数 > 按代理覆盖 > 本节 > 继承父会话"   # 可选：谁覆盖谁
+evidence = "R27 claude-codex.md §5.1 Codex·subagent 思考等级"   # 必填：证据出处
+
+[runtime.compact_toggle]
+support = "full"              # 自动 compact 开关：官方支持
+scope = "global"              # 作用范围：全局
+write_file = "~/.claude/settings.json"   # 写到哪个文件
+write_key = "autoCompactEnabled"   # 键路径（布尔值）
+write_format = "json"         # json | toml | yaml | env | argv
+precedence = "环境变量（如 DISABLE_AUTO_COMPACT）压过本开关；保存不得抹掉用户手设的 false"   # 可选：谁覆盖谁
+evidence = "R27 claude-codex.md §5.1 Claude·自动 compact 开关"   # 必填：证据出处
+
+[runtime.compact_trigger]
+support = "full"              # 触发阈值：官方支持
+scope = "global"              # 作用范围：全局
+value_format = "tokens_kmp"   # compact 数值类（compact_trigger / compact_keep_recent / compact_per_model）且 support≠no 时必填：tokens | percent | tokens_or_percent | tokens_kmp（支持 K / M / 百分比写法）
+min_tokens = 10000            # 可选：数值下限（面板 min_compact_tokens；低于它的输入直接拒绝）
+write_file = "~/.gemini/antigravity-cli/.codinghub-env"   # 写到哪个文件（env 格式落在环境变量文件）
+write_key = "AGY_CLI_AUTO_COMPACT_OVERRIDE"   # 键路径（env 格式写变量名）
+write_format = "env"          # json | toml | yaml | env | argv
+precedence = "调用方显式 export > .codinghub-env（经 shim）；直接调真二进制不生效"   # 可选：谁覆盖谁
+evidence = "R27 agy-opencode.md §6.1 agy·auto compact 触发阈值"   # 必填：证据出处
+
+[runtime.compact_keep_recent]
+support = "full"              # 保留最近 token 数：官方支持
+scope = "global"              # 作用范围：全局
+value_format = "tokens"       # 只接受整数 token
+min_tokens = 0                # 可选：数值下限（面板 min_compact_tokens；低于它的输入直接拒绝）
+write_file = "~/.pi/agent/settings.json"   # 写到哪个文件
+write_key = "compaction.keepRecentTokens"   # 键路径
+write_format = "json"         # json | toml | yaml | env | argv
+precedence = "逐模型覆盖 > 本键 > 引擎默认"   # 可选：谁覆盖谁
+evidence = "R27 pi-omp.md §7.1 pi·保留最近"   # 必填：证据出处
+
+[runtime.compact_per_model]
+support = "partial"           # 逐模型 compact 覆盖：示例为 partial（仅自定义模型目录）
+scope = "per_model"           # 作用范围：按模型
+partial_note = "部分引擎的逐模型覆盖只对自定义模型目录生效（官方账号卡灰锁）"   # support=partial 时必填
+value_format = "tokens"       # 只接受整数 token
+write_file = "~/.pi/agent/settings.json"   # 写到哪个文件
+write_key = "compaction.modelOverrides.<provider/modelId>.reserveTokens+keepRecentTokens"   # 键路径（成对写入用 + 连接）
+write_format = "json"         # json | toml | yaml | env | argv
+min_tokens = 0                # 可选：数值下限
+precedence = "逐模型值压过全局值；键必须是精确 provider/modelId"   # 可选：谁覆盖谁
+evidence = "R27 pi-omp.md §7.1 pi·逐模型 compact"   # 必填：证据出处
+[runtime.compact_per_model.auth.official]   # 可选：按鉴权类型覆盖本节任意字段（子表名只许 official | api_key）
+support = "no"                # 例：官方账号卡该设置灰锁
+[runtime.compact_per_model.auth.api_key]
+support = "partial"           # 例：第三方 API 卡开放但带说明
+
+#### models：模型列表怎么来（实时优先，兜底只在实时获取失败时用）
+
+[models]
+live_source = "command"       # 必填：command | api | cli_cache | none（none = 只用兜底表）。使用者：面板 agent_config.rs
+live_command = "agy models"   # live_source=command 时必填：官方只读列表命令（绝不发对话、不耗额度）。使用者：面板实时拉取
+live_parser = "agy-models-text"   # live_source≠none 时必填：面板代码里的解析器名。合法值：agy-models-text / omp-models-json / openai-models-api / anthropic-models-api / codex-model-catalog / opencode-models / pi-provider-models / claude-catalog-cache / kimi-config-toml / none（S1 审计增补后两者）。使用者：面板
+fallback_note = "账号 / 计划不同，模型集合会变；兜底表只在实时获取失败时用"   # 可选：兜底表说明
+[models.auth.official]        # 可选：按鉴权类型覆盖 live_source / live_command / live_parser（子表名只许 official | api_key）
+live_source = "command"       # 例：官方账号改走官方只读列表命令（另两种常见写法：cli_cache 读本机缓存、api 调上游 /models）
+live_command = "agy models"   # live_source=command 时的命令（官方只读列表命令，绝不发对话、不耗额度）
+live_parser = "agy-models-text"   # 该命令对应的解析器名
+[models.auth.api_key]
+live_source = "api"           # 第三方 API 卡：走 /v1/models
+live_parser = "anthropic-models-api"   # 第三方 API 卡用的解析器名
+
+[models.fallback."gemini-4-neon"]   # 兜底表：表名 = 模型 id（含点或斜杠时用引号包住）；只在实时获取失败时用
+order = 1                     # 必填：显示顺序（同一份文件内每个模型唯一）
+display = "Gemini 4 Neon"     # 必填：展示名
+levels = ["low", "medium", "high", "xhigh"]   # 可选：该模型可选思考档位
+default_level = "high"        # 可选：默认档位（须在 levels 内）
+[models.fallback."gemini-4-neon".labels]     # 可选：写展示名的引擎（agy）按档位给出官方展示名
+low = "Gemini 4 Neon (Low)"   # 档位 low 对应的官方展示名（写进 settings.json 的 model）
+high = "Gemini 4 Neon (High)" # 档位 high 对应的官方展示名

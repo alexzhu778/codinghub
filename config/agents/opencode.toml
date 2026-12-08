@@ -1,0 +1,328 @@
+# OpenCode（opencode）引擎定义 —— 阶段 088 轨道 2 · D1.1 / D1.2。
+# 各键的含义、可填值与使用者见同目录 `_sample.toml`（变量字典）。
+# 本文件：`[identity]` / `[engine]` 按 S15 定稿；`[runtime.*]` 与 `[models]` 为 S16 前的保守占位（全 no / none）。
+
+schema_version = 1
+
+[identity]
+id = "opencode"
+display_name = "OpenCode"
+panel_kind = "opencode"
+herdr_names = ["opencode"]
+registry_order = 7
+panel_config = true
+
+# [engine] 整节 1:1 映射 engines.json 的同名条目（键名与 engines.json 完全相同，供 gen-engines.mjs 原样搬运）。
+[engine]
+kind = "herdrNative"
+seat = true
+hcAgent = "opencode"
+binary = "opencode"
+matchArgv = '(?:^|[\s/])opencode(?:\s|$)'
+trustKeys = ["enter"]
+argvIdRegex = '(?:^|\s)(?:--session(?:=|\s+)|-s\s+)([A-Za-z0-9._-]+)'
+fullAccessFlags = ["--auto"]
+
+[engine.sessionStore]
+type = "sqlite"
+dbPath = "~/.local/share/opencode/opencode.db"
+table = "session_v2"
+idCol = "id"
+cwdCol = "directory"
+timeCol = "time_updated"
+whereSql = "parent_id IS NULL AND time_archived IS NULL"
+
+[engine.liveness]
+type = "procFdDb"
+dbPath = "~/.local/share/opencode/opencode.db"
+
+[engine.mail]
+channels = ["opencode-http", "opencode-plugin", "pty"]
+retryWaitMs = 3000
+maxFailRounds = 3
+unreadAlertMs = 1800000
+slashProbe = false
+
+[engine.mail.channel.opencode-http]
+enabled = true
+ackTimeoutMs = 8000
+followupAckTimeoutMs = 1000
+visibleTimeoutMs = 5000
+idleTimeoutMs = 30000
+username = "opencode"
+
+[engine.mail.channel.opencode-plugin]
+enabled = true
+ackTimeoutMs = 2000
+visibleTimeoutMs = 5000
+pollMs = 300
+pluginName = "codinghub-mail"
+
+[engine.mail.channel.pty]
+enabled = true
+ackTimeoutMs = 15000
+visibleTimeoutMs = 10000
+
+[engine.halfDeadRules]
+tailLines = 30
+patterns = []
+
+[engine.input]
+
+[engine.input.status]
+source = "herdr-7501"
+holdStates = ["blocked", "error"]
+allowUnreported = true
+
+[engine.input.prompt]
+glyphs = ["┃"]
+prefix = '^\s*'
+
+[engine.input.body]
+end = "blank"
+endPattern = '^\s*$'
+continuation = '^\s*┃\s*\S'
+footerPatterns = []
+stripLeft = '^\s*┃\s?'
+stripRight = '\s+$'
+maxRows = 200
+
+[engine.input.menu]
+rowPattern = '^PREFIX(?:GLYPH)\s*\d+[.)](?:\s|$)'
+
+[engine.input.placeholder]
+patterns = ["^ask anything.*$"]
+dropIfUnclearable = true
+
+[engine.input.clear]
+moveToEnd = []
+keys = ["ctrl+u", "backspace", "ctrl+u", "backspace", "ctrl+u"]
+maxRounds = 3
+
+[engine.input.paste]
+mode = "bracketed-no-enter"
+
+[engine.input.paste.collapsed]
+pattern = '^\[Pasted ~(?<lines>\d+) lines\]$'
+
+[engine.input.submit]
+keys = ["enter"]
+timeoutMs = 5000
+pollMs = 200
+
+[engine.input.read]
+source = "herdr-read"
+
+[engine.input.adapter]
+enabled = false
+dirEnv = "CODINGHUB_INPUT_ADAPTER_DIR"
+timeoutMs = 2000
+pollMs = 50
+
+[engine.sessionArg]
+kind = "flag"
+flag = "--session"
+aliases = ["-s"]
+
+[engine.launchCmd]
+standard = "{binary}"
+fullAccess = "{binary} {fullAccessFlags}"
+
+[engine.resumeCmd]
+standard = "{binary} --session {id}"
+fullAccess = "{binary} {fullAccessFlags} --session {id}"
+
+[engine.subcli]
+canSpawn = false
+canBeSubcli = true
+adapter = "opencode"
+run = ["run", "--standalone", "--format", "json", "--auto"]
+resume = ["run", "--standalone", "--format", "json", "--auto", "--session", "{sessionId}"]
+modelFlag = "--model"
+effortFormat = "hashVariant"
+agentFlag = "--agent"
+efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
+envPassthrough = [
+  "OPENCODE_API_KEY",
+  "OPENCODE_CONFIG_CONTENT",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+  "DEEPSEEK_API_KEY",
+  "OPENROUTER_API_KEY",
+  "MINIMAX_API_KEY",
+  "MOONSHOT_API_KEY",
+  "KIMI_API_KEY",
+  "ZAI_API_KEY",
+  "XAI_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+]
+
+[engine.subcli.tools]
+read = "read,grep,glob,list"
+write = "read,edit,write,patch,bash,shell,grep,glob,list"
+
+[engine.subcli.agents]
+read = "subcli-read"
+write = "subcli-write"
+
+[engine.subcli.env]
+OPENCODE_DISABLE_AUTOUPDATE = "1"
+
+[engine.subcli.errorPatterns]
+quota = [
+  '\b429\b',
+  "rate[_ -]?limit",
+  "too many requests",
+  "quota",
+  "insufficient_quota",
+  "billing",
+  "credit balance",
+]
+config = [
+  '\b(400|401|403|404)\b',
+  'provider\.no-route',
+  "model unavailable",
+  "invalid[_ -]?api[_ -]?key",
+  "invalid credential",
+  "unauthorized",
+  "authentication",
+  "no api key",
+]
+
+[runtime.default_model]
+support = "full"
+scope = "global"
+write_file = "~/.config/opencode/opencode.json"
+write_key = "model"
+write_format = "json"
+precedence = "会话已选模型 > agent model > 根 model > 最新可用模型；配置层：系统 / managed > 项目 .opencode > 项目根 > 全局"
+evidence = "R27 agy-opencode.md §6.1 opencode·默认模型"
+
+[runtime.default_thinking]
+support = "no"
+evidence = "R27 agy-opencode.md §6.1 opencode·默认思考等级（根 model 不保留 #variant）"
+
+[runtime.per_model_thinking]
+support = "partial"
+partial_note = "档位取决于 provider 包声明的 reasoning effort / variants；没有 catalog 推理信息的 provider 无档位可选"
+scope = "per_model"
+levels_source = "per_model"
+write_file = "~/.config/opencode/opencode.json"
+write_key = "provider.<provider>.models.<model>.variants"
+write_format = "json"
+precedence = "应用顺序：provider → model → 所选 variant；variants[] 可新增或覆盖同名 variant"
+evidence = "R27 agy-opencode.md §6.1 opencode·逐模型思考等级"
+
+[runtime.subagent_model]
+support = "full"
+scope = "subagent_only"
+write_file = "~/.config/opencode/opencode.json"
+write_key = "agent.explore.model+agent.general.model"
+write_format = "json"
+precedence = "调用时显式 model > agent model > 继承父会话模型；不再把 subagent 模型写进 small_model"
+evidence = "R27 agy-opencode.md §6.1 opencode·subagent 模型"
+
+[runtime.subagent_thinking]
+support = "full"
+scope = "subagent_only"
+levels_source = "per_model"
+write_file = "~/.config/opencode/opencode.json"
+write_key = "agent.<id>.variant"
+write_format = "json"
+precedence = "写 agent.<id>.variant（官方也接受 model#variant，本面板不用）；variant 只随该 agent 自己配置的模型生效；不再写 reasoningEffort"
+evidence = "R27 agy-opencode.md §6.1 opencode·subagent 思考等级"
+
+[runtime.compact_toggle]
+support = "full"
+scope = "global"
+write_file = "~/.config/opencode/opencode.json"
+write_key = "compaction.auto"
+write_format = "json"
+precedence = "手动 compact 不受影响"
+evidence = "R27 agy-opencode.md §6.1 opencode·auto compact 开关"
+
+[runtime.compact_trigger]
+support = "full"
+scope = "global"
+value_format = "tokens_or_percent"
+write_file = "~/.config/opencode/opencode.json"
+write_key = "compaction.buffer"
+write_format = "json"
+precedence = "优先百分比；触发点 = 窗口 − buffer；默认 \"15%\" 且至少 16k；token 数 ≥ 窗口时忽略"
+evidence = "R27 agy-opencode.md §6.1 opencode·auto compact 触发阈值"
+
+[runtime.compact_keep_recent]
+support = "full"
+scope = "global"
+value_format = "tokens"
+write_file = "~/.config/opencode/opencode.json"
+write_key = "compaction.keep.tokens"
+write_format = "json"
+precedence = "默认 15000"
+evidence = "R27 agy-opencode.md §6.1 opencode·keep recent tokens"
+
+[runtime.compact_per_model]
+support = "no"
+evidence = "R27 agy-opencode.md §6.1 opencode·逐模型 compact 覆盖（阈值不支持；仅 compaction.type 可按模型）"
+
+[models]
+live_source = "command"
+live_command = "opencode models"
+live_parser = "opencode-models"
+fallback_note = "命令每行 provider/model、不含 variant；兜底为当前免费模型，展示名用模型 id（R27 未取得官方展示名）"
+
+[models.auth.api_key]
+live_source = "api"
+live_parser = "openai-models-api"
+
+[models.fallback."opencode/big-pickle"]
+order = 1
+display = "big-pickle"
+
+[models.fallback."opencode/deepseek-v4.1-flash-free"]
+order = 2
+display = "deepseek-v4.1-flash-free"
+
+[models.fallback."opencode/flint-40b-free"]
+order = 3
+display = "flint-40b-free"
+
+[models.fallback."opencode/hy4-flash-free"]
+order = 4
+display = "hy4-flash-free"
+
+[models.fallback."opencode/iceman-free"]
+order = 5
+display = "iceman-free"
+
+[models.fallback."opencode/mimo-v2.6-flash-free"]
+order = 6
+display = "mimo-v2.6-flash-free"
+
+[models.fallback."opencode/nemotron-3.5-lightning-free"]
+order = 7
+display = "nemotron-3.5-lightning-free"
+
+[models.fallback."opencode/nemotron-3.5-super-vl-free"]
+order = 8
+display = "nemotron-3.5-super-vl-free"
+
+[models.fallback."opencode/seaglass-alpha-free"]
+order = 9
+display = "seaglass-alpha-free"
+
+[models.fallback."opencode/tidepool-alpha-free"]
+order = 10
+display = "tidepool-alpha-free"
+
+# 阶段 092 S5（C239）：TUI 根命令无 --model 参数；本段只登记重生活参数，modelFlag 行留给轨道 B 撤回。
+[engine.rotate]
+supportsInPlaceNew = false
+newSessionCommand = ""
+postNewCommandTemplate = ""
+newIdSource = "relaunch"
+allowedEfforts = ["low", "medium", "high", "max"]
+supportsCliModelFlag = false

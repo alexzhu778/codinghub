@@ -43,6 +43,7 @@ fi
 
 # First line of the pointer file names the secondary account HOME (trimmed).
 POINTER_FILE="${AGENT_PANEL_DATA_DIR:-$HOME/.agent-panel}/antigravity-default-home"
+SWITCHED=0
 if [[ -f "$POINTER_FILE" ]]; then
   TARGET_HOME="$(sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q}' "$POINTER_FILE")"
   if [[ -n "$TARGET_HOME" && -d "$TARGET_HOME" ]]; then
@@ -53,8 +54,17 @@ if [[ -f "$POINTER_FILE" ]]; then
       export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
       export DBUS_SESSION_BUS_ADDRESS="disabled:"
       export AGY_CLI_DISABLE_AUTO_UPDATE="true"
+      SWITCHED=1
     fi
   fi
+fi
+
+# Stage 099 / I-234: when no secondary-account switch happened (host HOME is
+# kept, AGY_SHIM_BYPASS handled above), a host-native 0600 file token means the
+# CLI must use its file backend. Set only FORCE_FILE=1: never disable DBus or
+# auto-update here, so host tooling and normal updates stay unaffected.
+if [[ "$SWITCHED" == 0 && -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
+  export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
 fi
 
 # Stage 035: whitelisted runtime override from the settled account HOME above

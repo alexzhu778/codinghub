@@ -128,6 +128,12 @@ export interface ProfileSummary {
   quota?: QuotaSnapshot | null;
   /** 每卡独立运行配置（S1 models.rs camelCase 线格式；未设置时为 null/缺省） */
   runtimeSettings?: ProfileRuntimeSettings | null;
+  /** 074/S1+S2：内置宿主默认坑位卡（后端运行态派生标注；缺省/undefined = 非内置卡，旧手动 host_default 卡不置位） */
+  isHostDefault?: boolean;
+  /** 074/S1+S2：宿主默认目录旧第三方 API 残留文件清单（仅 isHostDefault 卡由后端只读派生填充，非空时前端给一键清理登录） */
+  hostApiRemnants?: string[];
+  /** 089/S4：由 GET /api/v1/profiles 附带的运行设置能力矩阵（仅读展示；缺省视同全支持以兼容单卡更新回包） */
+  runtimeCapabilities?: AgentRuntimeCapabilities | null;
 }
 
 /** 每卡独立运行配置（后端 models.rs ProfileRuntimeSettings：Option → null，HashMap 缺省可空） */
@@ -141,7 +147,13 @@ export interface ProfileRuntimeSettings {
   autoCompactTriggerTokens?: number | null;
   autoCompactKeepRecentTokens?: number | null;
   modelCompactOverrides?: Record<string, number>;
-  /** S3：本卡启用模型列表（api_key 的 pi/omp/codex/opencode 卡保存时回写；claude 及官方鉴权卡恒为 null 不回写） */
+  /** 088/C158：符号化 Compact 触发表达式（如 "15%" / "800K" / "0.5M"；agy / opencode 优先于 tokens） */
+  autoCompactTriggerExpr?: string | null;
+  /** 088/C158：逐模型 keepRecentTokens 覆盖（Pi `compaction.modelOverrides.<provider/id>.keepRecentTokens`） */
+  modelKeepRecentOverrides?: Record<string, number>;
+  /** 088/C158：Claude 内置子代理（Explore/Plan）是否纳入 Subagent 模型覆写；null/undefined = 默认开启 */
+  subagentModelForce?: boolean | null;
+  /** S3：本卡启用模型列表（api_key 的 pi/codex/opencode 卡保存时回写；claude 及官方鉴权卡恒为 null 不回写） */
   enabledModels?: RuntimeModelOption[] | null;
 }
 
@@ -169,6 +181,8 @@ export interface AgentRuntimeCapabilities {
   supportsPerModelCompact: boolean;
   supportsKeepRecentTokens: boolean;
   minCompactTokens?: number | null;
+  /** 088 S8：逐设置 partial 说明（键为 TOML 设置名，如 default_thinking / subagent_model） */
+  settingNotes?: Record<string, string>;
   note?: string | null;
 }
 
@@ -178,10 +192,15 @@ export interface ProfileRuntimeSettingsResponse {
   capabilities: AgentRuntimeCapabilities;
   availableModels: RuntimeModelOption[];
   providerId?: string | null;
+  isFallback?: boolean | null;
+  cachedAt?: string | null;
+  staleModelWarning?: string | null;
+  suggestedModels?: string[];
 }
 
-/** GET /api/v1/agents/{agent}/global-runtime-settings 响应（049：Pi/OMP 全局运行配置；
- * agent 仅接受 'pi' | 'omp'；availableModels 仅含 activeProviders 已接入厂商模型且全带 <provider>/<model> 前缀） */
+/** GET /api/v1/agents/{agent}/global-runtime-settings 响应（049：Pi 全局运行配置；
+ * 088/D4：OMP 退出配置体系，agent 仅接受 'pi'；availableModels 仅含 activeProviders
+ * 已接入厂商模型且全带 <provider>/<model> 前缀） */
 export interface GlobalRuntimeSettingsResponse {
   runtimeSettings: ProfileRuntimeSettings;
   /** 全带 <provider_id>/<model_id> 前缀；无已接入厂商时为 [] */
@@ -274,7 +293,7 @@ export interface FetchModelsResponse {
   modelDetails?: FetchedModelDetail[];
 }
 
-/** Pi / OMP 七档思考等级键（三态映射：值 / null 不可用 / 缺省跟随默认） */
+/** Pi 七档思考等级键（三态映射：值 / null 不可用 / 缺省跟随默认） */
 export type ThinkingLevelKey =
   | 'off'
   | 'minimal'
@@ -284,7 +303,7 @@ export type ThinkingLevelKey =
   | 'xhigh'
   | 'max';
 
-/** Pi / OMP 模型级 compat 常用开关（透传 pi models.json 模型 compat 节点） */
+/** Pi 模型级 compat 常用开关（透传 pi models.json 模型 compat 节点） */
 export interface PiModelCompat {
   thinkingFormat?: 'zai' | 'deepseek' | 'openai' | 'anthropic' | 'google';
   supportsReasoningEffort?: boolean;
@@ -301,7 +320,7 @@ export interface PiModelCompat {
   supportsMidConvoToolAdditions?: boolean;
 }
 
-/** Pi / OMP / OpenCode / Kimi / Copilot 逐模型能力配置（providerOptions JSON 数组项） */
+/** Pi / OpenCode / Kimi / Copilot 逐模型能力配置（providerOptions JSON 数组项） */
 export interface PiModelConfig {
   id: string;
   name?: string;
@@ -406,15 +425,52 @@ export interface DiscoveredSession {
   runningInstanceAddress?: string | null;
   projectActive?: boolean;
   lifecycle?: 'rotating' | 'rotating_blocked' | string | null;
+  profileName?: string | null;
 }
 
 export interface LaunchInstanceRequest {
   agent: AgentKind;
-  profileId: string;
+  profileId?: string;
   name: string;
   cwd: string;
+  fullAccess?: boolean;
   extraArgs?: string[];
   initialPrompt?: string;
+}
+
+/** 090 S1：OMP 已录 API 只读条目（后端绝不返回密钥或宿主绝对路径）。 */
+export interface OmpProviderEntry {
+  providerId: string;
+  displayName: string;
+  authType: 'api_key' | 'oauth' | string;
+  sources: Array<'agent_db' | 'models_yml' | 'auth_json' | string>;
+  baseUrl?: string | null;
+  api?: string | null;
+  disabled: boolean;
+  configuredModels: string[];
+}
+
+export interface OmpConfigSummary {
+  defaultModel?: string | null;
+  modelRoles: Record<string, string>;
+  enabledModels: string[];
+}
+
+export interface OmpProvidersResponse {
+  providers: OmpProviderEntry[];
+  configSummary: OmpConfigSummary;
+  warning?: string | null;
+}
+
+export interface EngineLaunchMeta {
+  binary: string;
+  fullAccessFlags: string[];
+  fullAccessHint: string;
+  supportsResume: boolean;
+}
+
+export interface SystemEnginesResponse {
+  engines: Partial<Record<AgentKind, EngineLaunchMeta>>;
 }
 
 export interface ResumeSessionRequest {
@@ -529,6 +585,8 @@ export interface CreateZeroCopyAccountRequest {
   mode: ZeroCopyAccountMode;
   /** 首次收编：把宿主已有登录态导入独立副号目录（仅 isolated 模式有意义） */
   importHostCredentials?: boolean;
+  /** D-021（073）：host_default 时可选请求后端先备份并清理宿主旧第三方 API 残留（缺省零触碰宿主目录） */
+  cleanHostApiRemnants?: boolean;
   tags?: string[];
   notes?: string;
 }
@@ -544,14 +602,20 @@ export interface ZeroCopyAccountResponse {
   loginCommand?: string | null;
   /** 是否宿主默认账号（缺省按请求 mode 判定） */
   isHostDefault?: boolean;
+  /** D-021（073）：创建后检测到的宿主默认目录旧第三方 API 残留文件名（isolated 恒为空数组；后端未返回时容错 undefined） */
+  hostApiRemnants?: string[];
 }
 
 /** S4：POST /api/v1/profiles/{id}/login-terminal 响应（通用版；CLI 未安装 → 400；字段容错 undefined） */
-export interface AccountLoginTerminalResponse {
+export interface LaunchAccountLoginTerminalResponse {
   /** 拉起的原版 CLI 登录终端地址 */
   terminal?: string | null;
   /** 终端内执行的原版 CLI 登录命令 */
   loginCommand?: string | null;
+  /** D-021（073）：本次启动前实际备份并清理的宿主旧第三方 API 残留文件名（未清理时为空数组/缺省） */
+  cleanedHostApiRemnants?: string[];
+  /** D-021（073）：清理前落盘备份的记录 id（无清理时为 null/缺省） */
+  backupId?: string | null;
 }
 
 /** S4：GET/PUT /api/v1/system/account-manifests[/{agent}] 清单条目（account_dirs.rs AccountManifest camelCase 线格式） */
@@ -578,25 +642,35 @@ export interface AccountManifestsResponse {
   files?: Record<string, string>;
 }
 
-/** S3（035）：Antigravity 额度监控会话（tmux 隐藏守护；后端 S1 结构体 camelCase 线格式逐字段 1:1，后端未落地时前端容错为空数组） */
-export interface AgyQuotaMonitorSession {
-  profileId: string;
-  profileName: string;
-  accountEmail?: string;
-  accountHome: string;
-  isHostDefault: boolean;
-  isActiveDefault: boolean;
-  tmuxSocket: string;
-  tmuxSession: string;
-  loggedIn: boolean;
-  alive: boolean;
-  pid?: number;
-  status: 'running' | 'stopped' | 'not_logged_in' | 'unavailable';
-  lastError?: string;
-  /** 064/D-018：四级树 window 层（固定 "agy"，与 tmuxSession 组成 quota:agy）；后端未升级时缺省 */
-  tmuxWindow?: string;
-  /** 064/D-018：四级树 pane 层精确 ID（"%0" 等，@codinghub_account=<id8> 绑定）；未运行/后端未返回时缺省 */
-  tmuxPane?: string | null;
+/**
+ * D2/D3（D-034 第 6 点）：GET /api/v1/instances/subclis 的只读子代理池条目。
+ * 字段与后端 `SubcliPoolEntry` 的 camelCase 线格式一一对应；meta 缺失时除 tmux
+ * 字段外均为 null，`metaFound=false` 表示该 pane 未关联到任务 meta。
+ */
+export interface SubcliPoolEntry {
+  session: string;
+  window: string;
+  paneId: string;
+  panePid: number;
+  paneDead: boolean;
+  /** tmux `@codinghub_job` 标签原值；无标签时为空字符串。 */
+  job: string;
+  metaFound: boolean;
+  projectDir: string | null;
+  projectName: string | null;
+  subcli: string | null;
+  parentName: string | null;
+  parentTerm: string | null;
+  parentNativeId: string | null;
+  cli: string | null;
+  model: string | null;
+  effort: string | null;
+  role: string | null;
+  status: string | null;
+  title: string | null;
+  startedAt: string | null;
+  attempts: number | null;
+  reviewResumes: number | null;
 }
 
 export interface ImportOAuthProfileRequest {
@@ -701,4 +775,15 @@ export interface GitHubDeviceStatusResponse {
   status: 'pending' | 'completed' | 'failed' | 'expired';
   account?: GitHubAccountSummary | null;
   error?: string | null;
+}
+
+/** I-139 GET /api/v1/system/active-projects 响应 */
+export interface ActiveProjectEntry {
+  path: string;
+  name?: string | null;
+  mode?: string | null;
+}
+
+export interface ActiveProjectsResponse {
+  projects: ActiveProjectEntry[];
 }

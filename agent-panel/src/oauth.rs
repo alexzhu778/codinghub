@@ -222,12 +222,16 @@ impl OAuthManager {
                 })
             }
             AgentKind::Zcode | AgentKind::Devin | AgentKind::Muse | AgentKind::Pi
-            | AgentKind::Omp | AgentKind::Opencode => {
+            | AgentKind::Opencode => {
                 bail!(
                     "{} 暂不提供控制面浏览器 OAuth 登录，请使用「粘贴 OAuth 凭据导入」、「导入本机当前鉴权」或「新建 API 预设」。",
                     agent
                 )
             }
+            // D4（088 S2）：omp 已退出配置体系，不提供任何鉴权入口。
+            AgentKind::Omp => bail!(
+                "omp 已退出配置体系，仅保留历史档案展示与已有实例启动"
+            ),
         }
     }
 
@@ -1096,7 +1100,7 @@ pub fn parse_native_oauth_import(
             }
             bail!("Muse 凭据必须是 auth.json JSON 或 LLM_ 开头的 Key")
         }
-        AgentKind::Pi | AgentKind::Omp => {
+        AgentKind::Pi => {
             let val: Value = serde_json::from_str(trimmed)
                 .with_context(|| format!("{agent} auth.json 不是合法的 JSON 格式"))?;
             let obj = val
@@ -1111,6 +1115,10 @@ pub fn parse_native_oauth_import(
             payload.files.insert(PI_AUTH_KEY.to_string(), normalized);
             Ok((payload, hint))
         }
+        // D4（088 S2）：omp 已退出配置体系，拒绝任何 OAuth / auth.json 粘贴导入。
+        AgentKind::Omp => bail!(
+            "omp 已退出配置体系，仅保留历史档案展示与已有实例启动"
+        ),
         AgentKind::Opencode => {
             // Accept a plain JSON object or a JSONC document (comments stripped
             // before parsing); normalized JSON is stored as `opencode.json`.
@@ -1198,6 +1206,8 @@ pub fn save_oauth_profile(
         cached_models: None,
         pi_provider_id: None,
         pi_live_enabled: None,
+        is_host_default: None,
+        host_api_remnants: None,
     };
 
     let row = ProfileRow {
@@ -1407,19 +1417,20 @@ mod tests {
             .unwrap()
             .contains("muse_env_5678"));
 
-        // Pi & Omp
+        // Pi remains supported; D4（088 S2）omp exited the config system and
+        // rejects pasted auth.json imports.
         let (p_pi, _) = parse_native_oauth_import(
             AgentKind::Pi,
             r#"{"anthropic":{"type":"api_key","key":"sk-ant-123"}}"#,
         )
         .unwrap();
         assert!(p_pi.files.contains_key(PI_AUTH_KEY));
-        let (p_omp, _) = parse_native_oauth_import(
+        let err = parse_native_oauth_import(
             AgentKind::Omp,
             r#"{"openai":{"type":"api_key","key":"sk-oai-123"}}"#,
         )
-        .unwrap();
-        assert!(p_omp.files.contains_key(PI_AUTH_KEY));
+        .expect_err("omp auth.json import must be rejected");
+        assert!(err.to_string().contains("omp 已退出配置体系"));
     }
 
     #[tokio::test]

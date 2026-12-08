@@ -20,11 +20,9 @@ import { api, ApiError } from '../../api/client';
 import { AGENT_ORDER, AGENTS, formatDateTime } from '../../constants/agents';
 import type {
   AgentKind,
-  AntigravityAccountMode,
   AntigravityAccountResponse,
   ProfileSummary,
   StartOAuthResponse,
-  ZeroCopyAccountMode,
   ZeroCopyAccountResponse,
 } from '../../types/api';
 import { copyTextToClipboard } from '../../utils/clipboard';
@@ -41,15 +39,24 @@ interface OAuthLoginModalProps {
 
 // 063/D-017（T218）：五平台统一纯零拷贝向导——ModalTab 不再有 'zero_copy' 标签页，
 // 五家零拷贝平台独占渲染向导；OAUTH_AGENT_ORDER 收录零拷贝平台 + 其余支持凭据导入的平台
+// 088（S2-B/D4）：OMP 退出配置体系——OAuth 入口永久排除 omp（仅历史档案可展示）
 type ModalTab = 'web' | 'paste';
 
 const OAUTH_AGENT_ORDER: AgentKind[] = AGENT_ORDER.filter(
   (kind) =>
-    AGENTS[kind].supportsZeroCopyAccountDir === true ||
-    AGENTS[kind].supportsOAuthImport,
+    kind !== 'omp' &&
+    (AGENTS[kind].supportsZeroCopyAccountDir === true ||
+      AGENTS[kind].supportsOAuthImport),
 );
 
-const PASTE_HINTS: Record<AgentKind, { fileHint: string; placeholder: string }> = {
+/** initialAgent 若落入已退出配置的 omp / 不在候选列表的平台，回退到首个可用平台 */
+function resolveOAuthAgent(initial: AgentKind): AgentKind {
+  return OAUTH_AGENT_ORDER.includes(initial)
+    ? initial
+    : (OAUTH_AGENT_ORDER[0] ?? 'antigravity');
+}
+
+const PASTE_HINTS: Partial<Record<AgentKind, { fileHint: string; placeholder: string }>> = {
   antigravity: {
     fileHint: 'Antigravity 采用每账号独立目录 + 原版 agy 登录（零 token 拷贝），请使用上方向导',
     placeholder: '',
@@ -101,11 +108,6 @@ const PASTE_HINTS: Record<AgentKind, { fileHint: string; placeholder: string }> 
   },
   pi: {
     fileHint: '粘贴 ~/.pi/agent/auth.json（推荐直接新建 API 预设或导入本机快照）',
-    placeholder:
-      '{\n  "anthropic": { "type": "api_key", "key": "sk-ant-..." }\n}',
-  },
-  omp: {
-    fileHint: '粘贴 ~/.omp/agent/auth.json（推荐直接新建 API 预设或导入本机快照）',
     placeholder:
       '{\n  "anthropic": { "type": "api_key", "key": "sk-ant-..." }\n}',
   },
@@ -163,11 +165,6 @@ const NON_WEB_OAUTH_GUIDANCE: Partial<
     body: 'Pi (@mariozechner/pi-coding-agent) 以多厂商 API 预设（~/.pi/agent/models.json）与本机快照为主，建议关闭此弹窗后点击「新建 API 预设」或「导入本机当前鉴权」。',
     ctaLabel: '关闭并前往配置',
   },
-  omp: {
-    title: 'OMP (oh-my-pi) 属于 API-First 平台，无需 OAuth 网页登录',
-    body: 'OMP 以多厂商 API 预设（~/.omp/agent/models.json）与本机快照为主，建议关闭此弹窗后点击「新建 API 预设」或「导入本机当前鉴权」。',
-    ctaLabel: '关闭并前往配置',
-  },
   opencode: {
     title: 'OpenCode 属于 API-First 平台，无需 OAuth 网页登录',
     body: 'OpenCode CLI 以多厂商 provider 预设（~/.config/opencode/opencode.json(c)）为主，建议关闭此弹窗后点击「新建 API 预设」或「导入本机当前鉴权」。',
@@ -193,7 +190,7 @@ export function OAuthLoginModal({
   const t = useT();
 
   const [activeTab, setActiveTab] = useState<ModalTab>('web');
-  const [agent, setAgent] = useState<AgentKind>(initialAgent);
+  const [agent, setAgent] = useState<AgentKind>(() => resolveOAuthAgent(initialAgent));
 
   // Shared metadata inputs
   const [name, setName] = useState('');
@@ -213,16 +210,16 @@ export function OAuthLoginModal({
   const [rawJson, setRawJson] = useState('');
   const [importing, setImporting] = useState(false);
 
-  // Antigravity 合规账号向导 state（agent === 'antigravity' 时独占渲染；S4·D-015 方案 A1）
-  const [agyMode, setAgyMode] = useState<AntigravityAccountMode>('isolated');
+  // Antigravity 合规账号向导 state（agent === 'antigravity' 时独占渲染；S4·D-015 方案 A1；
+  // 074/S2：向导精简为纯独立副号——宿主主号绑定模式卡片移除，固定 mode: 'isolated' 创建）
   const [agyCreating, setAgyCreating] = useState(false);
   const [agyCreated, setAgyCreated] = useState<AntigravityAccountResponse | null>(null);
   const [agyLaunching, setAgyLaunching] = useState(false);
   const [agyCopiedCommand, setAgyCopiedCommand] = useState(false);
 
   // 零拷贝独立账号向导 state（S4·060/D-017：claude 全量接管渲染；codex/kimi/grok 作为
-  // 「独立账号目录（零拷贝 · 推荐）」标签页；走通用 /profiles/accounts + /login-terminal）
-  const [zcMode, setZcMode] = useState<ZeroCopyAccountMode>('isolated');
+  // 「独立账号目录（零拷贝 · 推荐）」标签页；走通用 /profiles/accounts + /login-terminal；
+  // 074/S2：向导精简为纯独立副号——固定 mode: 'isolated'，宿主默认目录已作为内置卡片自动呈现）
   const [zcImportHost, setZcImportHost] = useState(false);
   const [zcCreating, setZcCreating] = useState(false);
   const [zcCreated, setZcCreated] = useState<ZeroCopyAccountResponse | null>(null);
@@ -243,8 +240,10 @@ export function OAuthLoginModal({
   useEffect(() => {
     if (open) {
       // 063（T218）：仅支持凭据导入的平台（!supportsWebOAuth）默认落到「粘贴」标签
-      setActiveTab(AGENTS[initialAgent].supportsWebOAuth ? 'web' : 'paste');
-      setAgent(initialAgent);
+      // 088（S2-B/D4）：omp 已退出配置体系，回退到首个可用平台，绝不进入 omp 入口
+      const resolvedAgent = resolveOAuthAgent(initialAgent);
+      setActiveTab(AGENTS[resolvedAgent].supportsWebOAuth ? 'web' : 'paste');
+      setAgent(resolvedAgent);
       setName('');
       setTagsInput('oauth');
       setNotes('');
@@ -252,12 +251,10 @@ export function OAuthLoginModal({
       setCallbackInput('');
       setCopiedUrl(false);
       setCopiedCode(false);
-      setAgyMode('isolated');
       setAgyCreating(false);
       setAgyCreated(null);
       setAgyLaunching(false);
       setAgyCopiedCommand(false);
-      setZcMode('isolated');
       setZcImportHost(false);
       setZcCreating(false);
       setZcCreated(null);
@@ -292,17 +289,13 @@ export function OAuthLoginModal({
     zcCreating ||
     zcLaunching;
   const agentMeta = AGENTS[agent];
+  const pasteHint = PASTE_HINTS[agent];
   const isApiFirst = agentMeta.authStyle === 'api_first';
   const isAntigravity = agent === 'antigravity';
-  const agyHostDefault = agyCreated
-    ? (agyCreated.isHostDefault ?? agyMode === 'host_default')
-    : false;
   // 063/D-017（T218）：五家零拷贝平台（antigravity/claude/codex/kimi/grok）统一独占渲染
-  // 零拷贝账号向导——顶部旧「OAuth 网页登录 / 粘贴凭据」标签栏对五家不再渲染
+  // 零拷贝账号向导——顶部旧「OAuth 网页登录 / 粘贴凭据」标签栏对五家不再渲染；
+  // 074/S2：向导精简为纯独立副号（固定 mode: 'isolated'，创建结果恒非 host_default）
   const isZeroCopyAgent = agentMeta.supportsZeroCopyAccountDir === true;
-  const zcHostDefault = zcCreated
-    ? (zcCreated.isHostDefault ?? zcMode === 'host_default')
-    : false;
 
   const handleClose = () => {
     if (busy) return;
@@ -513,19 +506,17 @@ export function OAuthLoginModal({
     setErrorMsg(null);
     setAgyCreating(true);
     try {
+      // 074/S2：向导精简为纯独立副号——固定 mode: 'isolated'，宿主默认目录已作为内置卡片自动呈现
       const created = await api.createAntigravityAccount({
         name: name.trim(),
-        mode: agyMode,
+        mode: 'isolated',
         tags: parseTags(tagsInput),
         notes: notes.trim() || undefined,
       });
       setAgyCreated(created);
       onSuccess(created.profile);
-      const hostDefault = created.isHostDefault ?? agyMode === 'host_default';
       toast.success(
-        hostDefault
-          ? t('已绑定本机默认 Antigravity 账号')
-          : t('独立 Antigravity 副号已创建'),
+        t('独立 Antigravity 副号已创建'),
         `${AGENTS.antigravity.label} · ${created.profile?.name ?? name.trim()}`,
       );
     } catch (err) {
@@ -590,22 +581,19 @@ export function OAuthLoginModal({
     setErrorMsg(null);
     setZcCreating(true);
     try {
+      // 074/S2：向导精简为纯独立副号——固定 mode: 'isolated'，宿主默认目录已作为内置卡片自动呈现
       const created = await api.createZeroCopyAccount({
         agent,
         name: name.trim(),
-        mode: zcMode,
-        importHostCredentials:
-          zcMode === 'isolated' ? zcImportHost : undefined,
+        mode: 'isolated',
+        importHostCredentials: zcImportHost,
         tags: parseTags(tagsInput),
         notes: notes.trim() || undefined,
       });
       setZcCreated(created);
       onSuccess(created.profile);
-      const hostDefault = created.isHostDefault ?? zcMode === 'host_default';
       toast.success(
-        hostDefault
-          ? t('已绑定本机默认 {label} 账号', { label: agentMeta.label })
-          : t('独立 {label} 副号已创建', { label: agentMeta.label }),
+        t('独立 {label} 副号已创建', { label: agentMeta.label }),
         `${agentMeta.label} · ${created.profile?.name ?? name.trim()}`,
       );
     } catch (err) {
@@ -641,6 +629,7 @@ export function OAuthLoginModal({
     setErrorMsg(null);
     setZcLaunching(true);
     try {
+      // 074/S2：纯独立副号向导——无需 host_default 残留清理透传（宿主默认卡由账号库卡片一键清理登录承接）
       const res = await api.launchAccountLoginTerminal(profileId);
       toast.success(
         t('已启动原版 {binary} 登录终端', { binary: agentMeta.binary }),
@@ -669,15 +658,13 @@ export function OAuthLoginModal({
   // S4（060/D-017）：零拷贝独立账号向导渲染（claude 全量接管 + codex/kimi/grok 零拷贝标签页共用）
   const renderZeroCopyWizard = () =>
     zcCreated ? (
-      /* 向导成功面板：主号展示绑定结果；副号展示三件套（登录命令 / 登录终端 / 提示） */
+      /* 向导成功面板：纯独立副号展示三件套（登录命令 / 登录终端 / 提示） */
       <div className="space-y-4">
         <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
           <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="min-w-0">
             <div className="font-semibold">
-              {zcHostDefault
-                ? t('已绑定本机默认 {label} 账号', { label: agentMeta.label })
-                : t('独立 {label} 副号已创建', { label: agentMeta.label })}
+              {t('独立 {label} 副号已创建', { label: agentMeta.label })}
               {zcCreated.profile?.name ? ` · ${zcCreated.profile.name}` : ''}
             </div>
             {zcCreated.accountDir ? (
@@ -688,12 +675,7 @@ export function OAuthLoginModal({
           </div>
         </div>
 
-        {zcHostDefault ? (
-          <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-sky-800 dark:text-sky-200">
-            {t('该账号绑定宿主默认目录已有登录态，无独立登录步骤；如需刷新状态，回到鉴权卡片点击「检测」即可。')}
-          </div>
-        ) : (
-          <>
+        <>
             {/* ① 可一键复制的原版 CLI 登录命令 */}
             <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
@@ -755,8 +737,7 @@ export function OAuthLoginModal({
                 </li>
               </ul>
             </div>
-          </>
-        )}
+        </>
 
         <div className="flex justify-end pt-1">
           <button
@@ -773,67 +754,30 @@ export function OAuthLoginModal({
     ) : (
       /* 向导创建表单：模式二选一 + 首次导入宿主登录态 + 账号元数据 */
       <div className="space-y-4">
-        <div className="flex items-start gap-2.5 rounded-xl border border-violet-500/30 bg-violet-500/5 px-3.5 py-2.5 text-xs leading-relaxed text-violet-700 dark:text-violet-300">
-          <Info className="mt-0.5 h-4 w-4 shrink-0" />
+        {/* 074/S2：顶部蓝色信息条——宿主默认目录已作为内置卡片自动呈现，本向导仅用于新建独立副号 */}
+        <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-sky-800 dark:text-sky-200">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
           <span>
-            {t('{label} 采用零拷贝独立账号目录 + 原版 {binary} 官方登录：凭据仅保存在各账号自己的固定目录，面板不拷贝、不留存 token（I-094 合规，Claude 第三方 API Key 卡不受影响）。', { label: agentMeta.label, binary: agentMeta.binary })}
+            {t('宿主默认目录已作为内置卡片自动呈现（随 CLI 安装自动出现）；本向导用于新建独立副号（account-<id8>/ 隔离目录），创建后在原版 CLI 终端完成官方登录。')}
           </span>
         </div>
 
-        <div>
-          <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-            {t('账号模式（二选一）')}
-          </label>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <button
-              type="button"
-              onClick={() => setZcMode('host_default')}
-              className={`rounded-xl border px-3 py-2.5 text-left text-xs transition-colors ${
-                zcMode === 'host_default'
-                  ? 'border-indigo-500 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
-                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400'
-              }`}
-            >
-              <div className="font-semibold">{t('绑定宿主主号（宿主默认目录）')}</div>
-              <div className="mt-0.5 text-[11px] opacity-80">
-                {t('单号直接用，或作为多号的主号——直接复用原生目录已有官方登录态（{paths}，免重登、零拷贝），后续随时可追加独立副号无缝升级为多号', { paths: agentMeta.defaultAuthPaths })}
-              </div>
-            </button>
-            <button
-              type="button"
-              onClick={() => setZcMode('isolated')}
-              className={`rounded-xl border px-3 py-2.5 text-left text-xs transition-colors ${
-                zcMode === 'isolated'
-                  ? 'border-indigo-500 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
-                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400'
-              }`}
-            >
-              <div className="font-semibold">{t('新建独立副号（独立目录隔离）')}</div>
-              <div className="mt-0.5 text-[11px] opacity-80">
-                {t('用于「1 宿主主号 + N 独立副号」或「全部独立副号」多号并行——独立目录隔离凭据与配置、自动软链共享会话，创建后在原版 {binary} 终端完成官方登录', { binary: agentMeta.binary })}
-              </div>
-            </button>
-          </div>
-        </div>
-
-        {zcMode === 'isolated' ? (
-          <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600 transition-colors hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400 dark:hover:bg-slate-800">
-            <input
-              type="checkbox"
-              checked={zcImportHost}
-              onChange={(e) => setZcImportHost(e.target.checked)}
-              className="mt-0.5 h-3.5 w-3.5 accent-indigo-600"
-            />
-            <span>
-              <span className="font-semibold text-slate-700 dark:text-slate-300">
-                {t('首次导入宿主已有登录态（可选）')}
-              </span>
-              <span className="mt-0.5 block text-[11px] opacity-80">
-                {t('首次收编时把宿主 {paths} 复制进该副号目录并完成指纹净化，仅此一次；之后凭据由原版 CLI 自管续期。', { paths: agentMeta.defaultAuthPaths })}
-              </span>
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600 transition-colors hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400 dark:hover:bg-slate-800">
+          <input
+            type="checkbox"
+            checked={zcImportHost}
+            onChange={(e) => setZcImportHost(e.target.checked)}
+            className="mt-0.5 h-3.5 w-3.5 accent-indigo-600"
+          />
+          <span>
+            <span className="font-semibold text-slate-700 dark:text-slate-300">
+              {t('首次导入宿主已有登录态（可选）')}
             </span>
-          </label>
-        ) : null}
+            <span className="mt-0.5 block text-[11px] opacity-80">
+              {t('首次收编时把宿主 {paths} 复制进该副号目录并完成指纹净化，仅此一次；之后凭据由原版 CLI 自管续期。', { paths: agentMeta.defaultAuthPaths })}
+            </span>
+          </span>
+        </label>
 
         <div>
           <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -1003,7 +947,7 @@ export function OAuthLoginModal({
                 </span>
               ) : (
                 <span className="text-[11px] text-slate-400">
-                  {t('Pi / OMP 请使用「新建 API 预设」或「导入本机快照」')}
+                  {t('Pi 请使用「新建 API 预设」或「导入本机快照」')}
                 </span>
               )}
             </div>
@@ -1045,15 +989,13 @@ export function OAuthLoginModal({
 
           {/* S4：Antigravity 合规独立账号向导（旧网页 OAuth 与 Refresh Token/JSON 粘贴表单对该平台彻底移除） */}
           {isAntigravity ? (
-            agyCreated ? (              /* 向导成功面板：主号展示绑定结果；副号展示三件套（登录命令 / 登录终端 / 提示） */
+            agyCreated ? (              /* 向导成功面板：纯独立副号展示三件套（登录命令 / 登录终端 / 提示） */
               <div className="space-y-4">
                 <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
                   <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
                   <div className="min-w-0">
                     <div className="font-semibold">
-                      {agyHostDefault
-                        ? t('已绑定本机默认 Antigravity 账号')
-                        : t('独立 Antigravity 副号已创建')}
+                      {t('独立 Antigravity 副号已创建')}
                       {agyCreated.profile?.name
                         ? ` · ${agyCreated.profile.name}`
                         : ''}
@@ -1066,12 +1008,7 @@ export function OAuthLoginModal({
                   </div>
                 </div>
 
-                {agyHostDefault ? (
-                  <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-sky-800 dark:text-sky-200">
-                    该账号绑定宿主 HOME 已有登录态，无独立登录步骤；如需刷新邮箱，回到卡片点击「检测」即可。
-                  </div>
-                ) : (
-                  <>
+                <>
                     {/* ① 可一键复制的原生 agy 登录命令 */}
                     <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
                       <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
@@ -1133,8 +1070,7 @@ export function OAuthLoginModal({
                         </li>
                       </ul>
                     </div>
-                  </>
-                )}
+                </>
 
                 <div className="flex justify-end pt-1">
                   <button
@@ -1149,49 +1085,14 @@ export function OAuthLoginModal({
                 </div>
               </div>
             ) : (
-              /* 向导创建表单：模式二选一 + 账号元数据 */
+              /* 向导创建表单：纯独立副号 + 账号元数据（074/S2：移除旧二选一模式卡片） */
               <div className="space-y-4">
-                <div className="flex items-start gap-2.5 rounded-xl border border-violet-500/30 bg-violet-500/5 px-3.5 py-2.5 text-xs leading-relaxed text-violet-700 dark:text-violet-300">
-                  <Info className="mt-0.5 h-4 w-4 shrink-0" />
+                {/* 074/S2：顶部蓝色信息条——宿主默认目录已作为内置卡片自动呈现，本向导仅用于新建独立副号 */}
+                <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-sky-800 dark:text-sky-200">
+                  <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
                   <span>
-                    {t('Antigravity 采用每账号独立 HOME + 原版 {binary} 官方登录：零 token 拷贝、零伪造 OAuth，凭据仅保存在各账号自己的 HOME 目录。', { binary: 'agy' })}
+                    {t('宿主默认目录已作为内置卡片自动呈现（随 CLI 安装自动出现）；本向导用于新建独立副号（独立 HOME 隔离目录），创建后在原版 agy 终端完成官方登录。')}
                   </span>
-                </div>
-
-                <div>
-                  <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    {t('账号模式（二选一）')}
-                  </label>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <button
-                      type="button"
-                      onClick={() => setAgyMode('host_default')}
-                      className={`rounded-xl border px-3 py-2.5 text-left text-xs transition-colors ${
-                        agyMode === 'host_default'
-                          ? 'border-indigo-500 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
-                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400'
-                      }`}
-                    >
-                      <div className="font-semibold">{t('绑定宿主主号（宿主默认目录）')}</div>
-                      <div className="mt-0.5 text-[11px] opacity-80">
-                        {t('单号直接用，或作为多号的主号——直接复用宿主 HOME 已有官方登录态（免重登、零拷贝），后续随时可追加独立副号无缝升级为多号')}
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAgyMode('isolated')}
-                      className={`rounded-xl border px-3 py-2.5 text-left text-xs transition-colors ${
-                        agyMode === 'isolated'
-                          ? 'border-indigo-500 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
-                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400'
-                      }`}
-                    >
-                      <div className="font-semibold">{t('新建独立副号（独立目录隔离）')}</div>
-                      <div className="mt-0.5 text-[11px] opacity-80">
-                        {t('用于「1 宿主主号 + N 独立副号」或「全部独立副号」多号并行——独立 HOME 隔离凭据与配置，创建后在原版 agy 终端完成官方登录')}
-                      </div>
-                    </button>
-                  </div>
                 </div>
 
                 <div>
@@ -1714,7 +1615,7 @@ export function OAuthLoginModal({
               </div>
             )
           ) : isApiFirst ? (
-            /* TAB 2 API-first fallback notice if opened with pi/omp */
+            /* TAB 2 API-first fallback notice if opened with pi */
             <div className="space-y-4 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5">
               <div className="flex items-start gap-3">
                 <Info className="mt-0.5 h-5 w-5 shrink-0 text-amber-500" />
@@ -1742,14 +1643,14 @@ export function OAuthLoginModal({
             <form onSubmit={handleImportPaste} className="space-y-4">
               <div>
                   <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    {t(PASTE_HINTS[agent].fileHint)}{' '}
+                    {t(pasteHint?.fileHint ?? agentMeta.defaultAuthPaths)}{' '}
                     <span className="text-rose-500">*</span>
                   </label>
                   <textarea
                     rows={7}
                     value={rawJson}
                     onChange={(e) => setRawJson(e.target.value)}
-                    placeholder={PASTE_HINTS[agent].placeholder}
+                    placeholder={pasteHint?.placeholder ?? ''}
                     className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                   <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">

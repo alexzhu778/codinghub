@@ -8,17 +8,21 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { findProjectRoot, parseRoster } from './roster.mjs';
 import { readRegistry, registerProject } from './registry.mjs';
+import { assertNotInSubcli } from './identity.mjs';
+
+assertNotInSubcli('watchdog-start.mjs');
 
 const argv = process.argv;
 const rawRoot = argv.includes('--project-root')
   ? argv[argv.indexOf('--project-root') + 1]
-  : findProjectRoot(dirname(fileURLToPath(import.meta.url)));
+  : findProjectRoot(null);
 if (!rawRoot || !existsSync(rawRoot)) {
-  console.error('未找到项目根（ledger/roster.md）');
+  console.error('未找到项目根——请传 --project-root <dir>（或设置 CODINGHUB_PROJECT_ROOT）');
   process.exit(3);
 }
 const root = realpathSync(rawRoot);
-const roster = parseRoster(root);
+const roster = parseRoster(root, { defaultMode: 'M' });
+// 统一架构：缺 `mode:` 行时默认 M（旧 parseRoster 的 S 默认不再决定运行时模式）。
 if (roster.mode !== 'M' && roster.mode !== 'S') {
   console.error(`不支持的项目模式：${roster.mode}`);
   process.exit(3);

@@ -36,7 +36,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { arch as osArch, homedir, platform as osPlatform, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
@@ -74,6 +74,56 @@ const TEXT_EXT_RE = /\.(?:mjs|js|cjs|ts|tsx|rs|sh|json|toml|md|html|css|service|
 const PERSONAL_HOME_RE = /(?:^|[^A-Za-z0-9._-])\/(?:home|Users)\/(?!(?:demo|user|ubuntu|alice|bob|test)\b)[A-Za-z0-9._-]+/;
 // 当前运行环境真实家目录：交付文本零该字面（与通用正则互为双保险）
 const HOST_HOME = homedir();
+// 平台产物净度：私有项目名（历史项目名不得流进交付面；CHANGELOG.md 历史发行注记豁免）
+const PURITY_PRIVATE_PROJECT_RES = [/\bmacrdp\b/i, /\blinuxrdp\b/i];
+// 已清理的本机私有终端标识：按字符码构造，源码零明文隐私字面（正则扫描时按词边界匹配）
+const PURITY_PRIVATE_TERMINAL_IDS = [String.fromCharCode(116, 49, 100, 118), String.fromCharCode(116, 53, 119)];
+const PURITY_PRIVATE_TERMINAL_RE = new RegExp(
+  `(?:^|[^A-Za-z0-9._-])(?:${PURITY_PRIVATE_TERMINAL_IDS.join('|')})(?![A-Za-z0-9._-])`
+);
+// 本机私有账号（从真实家目录派生，源码不落账号明文）；文档示例名与常见系统/引擎名不参与本机账号拦截
+// （这些名字即便作为账号，仍有 homedir() / `/home/<user>` 两道路径门禁兜底）
+const PURITY_GENERIC_USERS = new Set([
+  'demo',
+  'user',
+  'ubuntu',
+  'alice',
+  'bob',
+  'test',
+  'root',
+  'admin',
+  'guest',
+  'runner',
+  'builder',
+  'node',
+  'pi',
+  'git',
+  'dev',
+  'staff',
+  'docker',
+  'vagrant',
+  'debian',
+  'fedora',
+  'centos',
+  'home',
+  'tmp',
+  'temp',
+  'work',
+  'workspace',
+  'sandbox',
+  'testenv',
+]);
+const HOST_USER = basename(HOST_HOME || '');
+const HOST_USER_RE =
+  HOST_USER && !PURITY_GENERIC_USERS.has(HOST_USER.toLowerCase())
+    ? new RegExp(`(?:^|[^A-Za-z0-9._-])${HOST_USER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9._-])`)
+    : null;
+// CHANGELOG.md 是历史发行注记，允许保留已经公开过的旧项目名/旧终端名；家目录与密钥仍全量扫描
+const PURITY_NAME_EXEMPT_FILES = new Set(['CHANGELOG.md']);
+// 平台脚手架三域零测试环境引用（开发态测试入口不得渗进模板/skill/交付脚本）
+const PURITY_SCAFFOLD_PREFIX_RE = /^(?:scripts\/|initializer\/templates\/|\.agents\/skills\/)/;
+const PURITY_DISCIPLINE_REPO = '.agents/skills/codinghub-discipline/SKILL.md';
+const PURITY_DISCIPLINE_TPL = 'initializer/templates/skills/codinghub-discipline/SKILL.md';
 
 function walkFiles(dir) {
   const out = [];
@@ -217,6 +267,116 @@ export function auditReleaseTarball(tarPath, { hostHome = homedir(), repoRoot = 
   }
 }
 
+// —— 交付文件清单选择（导出纯函数，供 test-stage079-package.mjs 断言真实清单；import 零副作用）——
+// 072·T251（I-105）：docs/screenshots/ 纳入离线包（双语 README 的 8 处图片引用离线可用）
+// 088 S17（D1.1）：config/（agent 定义 TOML）随包交付，面板与脚本都以它为真身
+const RELEASE_INCLUDE_PREFIXES = ['initializer/', 'scripts/', 'config/', '.agents/skills/', 'docs/screenshots/'];
+// T240：双语 GitHub 主页与 MIT LICENSE 一并纳入离线发行包
+const RELEASE_INCLUDE_EXACT = new Set(['CHANGELOG.md', 'README.md', 'README.zh-CN.md', 'LICENSE', 'install.sh', 'uninstall.sh']);
+// D-020：开发期测试与打包脚本自身（initializer/test-*、initializer/package-release.mjs）不进最终用户包，
+// 打包前 test-install-uninstall.sh 等回归照常在仓库执行（见 5b），只是不打入 .tar.gz
+const RELEASE_FORBIDDEN_RE =
+  /^(ledger\/|AGENTS\.md$|CLAUDE\.md$|ref\/|work\/|download\/|release\/|tests\/|initializer\/logs\/|\.ovis\/|agent-panel\/target\/|agent-panel\/web\/node_modules\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs|fullrun\.mjs)$/;
+
+// 088 S17（D1.1 / AT14）：agent 定义必须齐全（`_sample.toml` 变量字典 + 9 家运行设置表）
+const REQUIRED_CONFIG_AGENT_FILES = [
+  'config/agents/_sample.toml',
+  'config/agents/claude.toml',
+  'config/agents/codex.toml',
+  'config/agents/agy.toml',
+  'config/agents/zcode.toml',
+  'config/agents/pi.toml',
+  'config/agents/kimi.toml',
+  'config/agents/opencode.toml',
+  'config/agents/omp.toml',
+  'config/agents/grok.toml',
+];
+
+/**
+ * 从 `git ls-files` 的受控清单里选出交付文件（纯函数，无 I/O）。
+ * @param {string[]} tracked 受控文件相对路径
+ * @returns {string[]} 进包文件相对路径
+ */
+export function selectDeliverableFiles(tracked) {
+  const list = Array.isArray(tracked) ? tracked : [];
+  return list.filter((f) => {
+    if (typeof f !== 'string' || !f) return false;
+    if (RELEASE_FORBIDDEN_RE.test(f)) return false;
+    if (f.includes('.bak')) return false;
+    return RELEASE_INCLUDE_EXACT.has(f) || RELEASE_INCLUDE_PREFIXES.some((p) => f.startsWith(p));
+  });
+}
+
+/**
+ * 打包前交付净度门禁（纯函数，只读）：复核「平台产物 vs 项目私有」双向边界。
+ * - ① 开发期入口 `initializer/fullrun.mjs` 与 `tests/` 测试树不得进交付清单；
+ * - ② `scripts/**`、`initializer/templates/**`、`.agents/skills/**` 文本零 `tests/testenv` 引用；
+ * - ③ 文本零个人绝对家目录（含本机 homedir 双保险）、零私有项目名/本机私有账号/终端标识
+ *      （项目名与终端标识对 `CHANGELOG.md` 历史发行注记豁免；家目录仍全量扫描）；
+ * - ④ `codinghub-discipline/SKILL.md` 的 `.agents` 真身与模板副本必须逐字节一致。
+ * @param {string} repoRoot 交付源仓根
+ * @param {string[]} selected `selectDeliverableFiles()` 选出的进包相对路径
+ * @returns {{ok: boolean, violations: string[], scannedCount: number}}
+ */
+export function auditDeliverablePurity(repoRoot, selected) {
+  const root = resolve(String(repoRoot || ''));
+  const list = Array.isArray(selected) ? selected.filter((f) => typeof f === 'string' && f) : [];
+  const violations = [];
+  let scannedCount = 0;
+
+  for (const rel of list) {
+    // ① 开发期入口与测试树：不看内容，只看清单即可拦截
+    if (rel === 'initializer/fullrun.mjs' || rel.startsWith('tests/')) {
+      violations.push(`① 开发期入口/测试树进入交付清单：${rel}`);
+    }
+    if (!TEXT_EXT_RE.test(rel)) continue;
+    const full = join(root, rel);
+    if (!existsSync(full)) {
+      violations.push(`交付清单文件缺失：${rel}`);
+      continue;
+    }
+    scannedCount += 1;
+    const content = readFileSync(full, 'utf8');
+
+    // ② 平台脚手架三域不得引用开发态测试入口
+    if (PURITY_SCAFFOLD_PREFIX_RE.test(rel) && content.includes('tests/testenv')) {
+      violations.push(`② 脚手架文本引用测试环境入口 tests/testenv：${rel}`);
+    }
+
+    // ③ 个人绝对家目录（本机真实 home 全字面 + 通用 /home/<user>、/Users/<user> 双保险）
+    if (HOST_HOME && content.includes(HOST_HOME)) {
+      violations.push(`③ 文本含本机 homedir() 绝对路径：${rel}`);
+    } else if (PERSONAL_HOME_RE.test(content)) {
+      violations.push(`③ 文本含个人绝对家目录：${rel} → ${content.match(PERSONAL_HOME_RE)[0]}`);
+    }
+    // ③ 私有项目名 / 终端标识（CHANGELOG 历史发行注记豁免）；本机私有账号对全部文本一视同仁
+    if (!PURITY_NAME_EXEMPT_FILES.has(rel)) {
+      if (PURITY_PRIVATE_PROJECT_RES.some((re) => re.test(content))) {
+        violations.push(`③ 文本含私有项目名：${rel}`);
+      }
+      if (PURITY_PRIVATE_TERMINAL_RE.test(content)) {
+        violations.push(`③ 文本含本机私有终端标识：${rel}`);
+      }
+    }
+    if (HOST_USER_RE && HOST_USER_RE.test(content)) {
+      violations.push(`③ 文本含本机私有账号：${rel}`);
+    }
+  }
+
+  // ④ discipline skill 双副本逐字节一致（真身 = .agents，模板 = initializer/templates）
+  if (list.includes(PURITY_DISCIPLINE_REPO) && list.includes(PURITY_DISCIPLINE_TPL)) {
+    const livePath = join(root, PURITY_DISCIPLINE_REPO);
+    const tplPath = join(root, PURITY_DISCIPLINE_TPL);
+    if (!existsSync(livePath) || !existsSync(tplPath)) {
+      violations.push('④ discipline skill 双副本缺失，无法核对逐字节一致');
+    } else if (!readFileSync(livePath).equals(readFileSync(tplPath))) {
+      violations.push('④ discipline skill 真身与模板副本内容不一致（必须逐字节相同）');
+    }
+  }
+
+  return { ok: violations.length === 0, violations, scannedCount };
+}
+
 function main() {
   const cliArgs = new Set(process.argv.slice(2));
   const SKIP_PANEL = cliArgs.has('--no-panel') || process.env.CODINGHUB_SKIP_PANEL_BUILD === '1';
@@ -242,9 +402,7 @@ function main() {
 
   const commit = run('git', ['rev-parse', '--short', 'HEAD']).trim();
 
-  // 4. 从 HEAD 获取受控交付文件清单
-  // 072·T251（I-105）：docs/screenshots/ 纳入离线包（双语 README 的 8 处图片引用离线可用）
-  const INCLUDE_PREFIXES = ['initializer/', 'scripts/', '.agents/skills/', 'docs/screenshots/'];
+  // 4. 从 HEAD 获取受控交付文件清单（选择规则见 selectDeliverableFiles）
   // 8 张脱敏核心截图精确名单：第 4 步 files 清单与第 7 步 tar 回读双向校验齐备，缺任一张中止
   const REQUIRED_SCREENSHOTS = [
     'docs/screenshots/01-ovis-workspace.jpg',
@@ -257,18 +415,17 @@ function main() {
     'docs/screenshots/08-agent-instances-sessions.jpg',
   ];
   // T240：双语 GitHub 主页与 MIT LICENSE 一并纳入离线发行包
-  const INCLUDE_EXACT = new Set(['CHANGELOG.md', 'README.md', 'README.zh-CN.md', 'LICENSE', 'install.sh', 'uninstall.sh']);
   // D-020：开发期测试与打包脚本自身（initializer/test-*、initializer/package-release.mjs）不进最终用户包，
   // 打包前 test-install-uninstall.sh 等回归照常在仓库执行（见 5b），只是不打入 .tar.gz
-  const FORBIDDEN_RE =
-    /^(ledger\/|AGENTS\.md$|CLAUDE\.md$|ref\/|work\/|download\/|release\/|initializer\/logs\/|\.ovis\/|agent-panel\/target\/|agent-panel\/web\/node_modules\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs)$/;
-
   const tracked = run('git', ['ls-files', '-z']).split('\0').filter(Boolean);
-  const files = tracked.filter((f) => {
-    if (FORBIDDEN_RE.test(f)) return false;
-    if (f.includes('.bak')) return false;
-    return INCLUDE_EXACT.has(f) || INCLUDE_PREFIXES.some((p) => f.startsWith(p));
-  });
+  const files = selectDeliverableFiles(tracked);
+
+  // 4a. 打包前交付净度门禁（平台产物 vs 项目私有）：开发入口/测试树、测试环境引用、
+  //     个人路径/私有账号/项目名/终端标识、discipline skill 双副本分叉，任一命中即中止
+  const purity = auditDeliverablePurity(REPO_ROOT, files);
+  if (!purity.ok) {
+    fail(`交付净度门禁未通过（${purity.violations.length} 处）：\n- ${purity.violations.join('\n- ')}`);
+  }
 
   if (!files.includes('CHANGELOG.md')) fail('缺少 CHANGELOG.md');
   if (!files.includes('README.md') || !files.includes('README.zh-CN.md')) fail('缺少 README.md / README.zh-CN.md 双语主页');
@@ -281,6 +438,14 @@ function main() {
   // 072·T251（I-105）：8 张脱敏截图必须在受控清单中，缺任一张直接中止打包
   for (const shot of REQUIRED_SCREENSHOTS) {
     if (!files.includes(shot)) fail(`缺少脱敏截图 ${shot}（docs/screenshots/ 必须整体入包）`);
+  }
+  // 088 S17（D1.1 / AT14）：agent 定义必须整体进包——`_sample.toml` 变量字典 + 9 家运行设置表
+  for (const rel of REQUIRED_CONFIG_AGENT_FILES) {
+    if (!files.includes(rel)) fail(`缺少 agent 定义 ${rel}（config/agents/ 必须整体入包）`);
+  }
+  const configTomlCount = files.filter((f) => /^config\/agents\/[^/]+\.toml$/.test(f)).length;
+  if (configTomlCount !== REQUIRED_CONFIG_AGENT_FILES.length) {
+    fail(`config/agents/ 应有 ${REQUIRED_CONFIG_AGENT_FILES.length} 份 TOML（_sample + 9 家），实际 ${configTomlCount}`);
   }
   const bundledSource = join(HERE, 'templates', 'AGENTS.md.toolbox');
   const workspaceAgentsMd = join(WORKSPACE_ROOT, 'AGENTS.md');
@@ -303,7 +468,7 @@ function main() {
     /\bOVIS_TOKEN\s*[:=]\s*['"][^'"$]{8,}['"]/,
   ];
 
-  const panelTracked = tracked.filter((f) => f.startsWith('agent-panel/') && !FORBIDDEN_RE.test(f));
+  const panelTracked = tracked.filter((f) => f.startsWith('agent-panel/') && !RELEASE_FORBIDDEN_RE.test(f));
   const scanFiles = [...files, ...panelTracked];
 
   for (const rel of scanFiles) {
@@ -448,7 +613,7 @@ function main() {
   const tarEntries = run('tar', ['-tzf', outTar]).split('\n').filter(Boolean);
   for (const entry of tarEntries) {
     const rel = entry.replace(new RegExp(`^${pkgName}/`), '');
-    if (rel && FORBIDDEN_RE.test(rel)) {
+    if (rel && RELEASE_FORBIDDEN_RE.test(rel)) {
       rmSync(outTar, { force: true });
       fail(`产物回读校验失败，出现禁止入包路径：${entry}`);
     }
@@ -462,6 +627,13 @@ function main() {
     if (!tarEntries.includes(`${pkgName}/${shot}`)) {
       rmSync(outTar, { force: true });
       fail(`产物回读校验失败：缺少脱敏截图 ${shot}`);
+    }
+  }
+  // 088 S17（D1.1 / AT14）：回读断言 agent 定义 10 份 TOML（_sample + 9 家）全部打入
+  for (const rel of REQUIRED_CONFIG_AGENT_FILES) {
+    if (!tarEntries.includes(`${pkgName}/${rel}`)) {
+      rmSync(outTar, { force: true });
+      fail(`产物回读校验失败：缺少 agent 定义 ${rel}`);
     }
   }
 

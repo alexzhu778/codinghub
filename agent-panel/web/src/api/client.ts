@@ -1,10 +1,9 @@
 import type {
-  AccountLoginTerminalResponse,
   AccountManifest,
   AccountManifestsResponse,
   ActivateProfileResponse,
+  ActiveProjectsResponse,
   AgentKind,
-  AgyQuotaMonitorSession,
   AntigravityAccountResponse,
   AntigravityLoginTerminalResponse,
   CreateAntigravityAccountRequest,
@@ -24,7 +23,9 @@ import type {
   InstanceScreenResponse,
   InstanceView,
   LaunchInstanceRequest,
+  LaunchAccountLoginTerminalResponse,
   OAuthSessionResponse,
+  OmpProvidersResponse,
   OverviewResponse,
   PiAttachProfileResponse,
   PiDetachProfileResponse,
@@ -42,7 +43,9 @@ import type {
   StartGitHubDeviceFlowRequest,
   StartOAuthRequest,
   StartOAuthResponse,
+  SubcliPoolEntry,
   SwitchInstanceProfileRequest,
+  SystemEnginesResponse,
   TestEndpointRequest,
   TestEndpointResponse,
   FetchModelsResponse,
@@ -158,6 +161,10 @@ export const api = {
     return request<HealthResponse>('/api/v1/health');
   },
 
+  getSystemEngines(): Promise<SystemEnginesResponse> {
+    return request<SystemEnginesResponse>('/api/v1/system/engines');
+  },
+
   /** S2（037）：refresh=true 时请求 ?refresh=1 穿透后端 30s 缓存（仪表盘顶栏手动刷新用） */
   getOverview(options?: {
     skipUnauthorizedHandler?: boolean;
@@ -192,6 +199,11 @@ export const api = {
 
   getProfile(id: string): Promise<ProfileDetail> {
     return request<ProfileDetail>(`/api/v1/profiles/${encodeURIComponent(id)}`);
+  },
+
+  /** 090 S1：OMP 已录 API 只读汇总，用于分组展示（零密钥、零路径、零写入）。 */
+  listOmpProviders(): Promise<OmpProvidersResponse> {
+    return request<OmpProvidersResponse>('/api/v1/agents/omp/providers');
   },
 
   revealProfileKey(
@@ -291,12 +303,13 @@ export const api = {
     );
   },
 
-  /** S2：保存该卡独立运行配置（PUT 全量覆盖 Option 语义：null = 清除回默认） */
+  /** S2：保存该卡独立运行配置（PUT 全量覆盖 Option 语义：null = 清除回默认）；
+   * 088/S9-B：线格式契约同后端 handler——返回更新后的 ProfileSummary（非 runtimeSettings）。 */
   updateProfileRuntimeSettings(
     id: string,
     settings: ProfileRuntimeSettings,
-  ): Promise<ProfileRuntimeSettings> {
-    return request<ProfileRuntimeSettings>(
+  ): Promise<ProfileSummary> {
+    return request<ProfileSummary>(
       `/api/v1/profiles/${encodeURIComponent(id)}/runtime-settings`,
       {
         method: 'PUT',
@@ -312,32 +325,37 @@ export const api = {
     models: RuntimeModelOption[];
     source: string;
     warning?: string | null;
+    isFallback?: boolean | null;
+    cachedAt?: string | null;
   }> {
     return request<{
       models: RuntimeModelOption[];
       source: string;
       warning?: string | null;
+      isFallback?: boolean | null;
+      cachedAt?: string | null;
     }>(
       `/api/v1/profiles/${encodeURIComponent(id)}/runtime-settings/refresh-models`,
       { method: 'POST' },
     );
   },
 
-  /** 049：Pi/OMP 全局运行配置——读取全局配置 + 已接入厂商候选模型 + 能力矩阵
-   *（未保存过全局配置时后端只读回显 settings.json，enabledModels 恒空不自动灌入） */
+  /** 049：Pi 全局运行配置——读取全局配置 + 已接入厂商候选模型 + 能力矩阵
+   *（未保存过全局配置时后端只读回显 settings.json，enabledModels 恒空不自动灌入）
+   * 088（S2-B/D4）：OMP 退出配置体系，参数收窄为 'pi'。 */
   getGlobalRuntimeSettings(
-    agent: 'pi' | 'omp',
+    agent: 'pi',
   ): Promise<GlobalRuntimeSettingsResponse> {
     return request<GlobalRuntimeSettingsResponse>(
       `/api/v1/agents/${agent}/global-runtime-settings`,
     );
   },
 
-  /** 049：Pi/OMP 全局运行配置——保存（PUT 全量覆盖 Option 语义；
+  /** 049：Pi 全局运行配置——保存（PUT 全量覆盖 Option 语义；
    * enabledModels ≤ 10 超限后端返 400；只落全局 settings，绝不触碰 auth.json/models.json；
-   * 后端返回与 GET 同形响应） */
+   * 后端返回与 GET 同形响应。088（S2-B/D4）：参数收窄为 'pi'。 */
   updateGlobalRuntimeSettings(
-    agent: 'pi' | 'omp',
+    agent: 'pi',
     settings: ProfileRuntimeSettings,
   ): Promise<GlobalRuntimeSettingsResponse> {
     return request<GlobalRuntimeSettingsResponse>(
@@ -349,10 +367,11 @@ export const api = {
     );
   },
 
-  /** 049：Pi/OMP 全局运行配置——按当前已接入厂商刷新候选模型
-   *（返回形状沿 refreshProfileRuntimeModels；零未接入厂商模型） */
+  /** 049：Pi 全局运行配置——按当前已接入厂商刷新候选模型
+   *（返回形状沿 refreshProfileRuntimeModels；零未接入厂商模型）
+   * 088（S2-B/D4）：参数收窄为 'pi'。 */
   refreshGlobalRuntimeModels(
-    agent: 'pi' | 'omp',
+    agent: 'pi',
   ): Promise<{
     models: RuntimeModelOption[];
     source: string;
@@ -458,13 +477,22 @@ export const api = {
     });
   },
 
-  /** S4：按卡片固定目录拉起原版 CLI 交互登录终端（后端 CLI 未安装时返回 400） */
+  /** S4：按卡片固定目录拉起原版 CLI 交互登录终端（后端 CLI 未安装时返回 400）；
+   * D-021（073）：传入 opts 时发送 JSON body { cleanHostApiRemnants }（host_default 登录前自动备份清理宿主旧第三方 API 残留），未传时保持无 body 完全向后兼容 */
   launchAccountLoginTerminal(
     profileId: string,
-  ): Promise<AccountLoginTerminalResponse> {
-    return request<AccountLoginTerminalResponse>(
+    opts?: { cleanHostApiRemnants?: boolean },
+  ): Promise<LaunchAccountLoginTerminalResponse> {
+    return request<LaunchAccountLoginTerminalResponse>(
       `/api/v1/profiles/${encodeURIComponent(profileId)}/login-terminal`,
-      { method: 'POST' },
+      opts
+        ? {
+            method: 'POST',
+            body: JSON.stringify({
+              cleanHostApiRemnants: Boolean(opts.cleanHostApiRemnants),
+            }),
+          }
+        : { method: 'POST' },
     );
   },
 
@@ -499,19 +527,9 @@ export const api = {
     );
   },
 
-  /** S3（035）：Antigravity 额度监控会话列表（tmux 隐藏守护；后端未落地时调用方容错为空数组） */
-  listAgyQuotaMonitors(): Promise<AgyQuotaMonitorSession[]> {
-    return request<AgyQuotaMonitorSession[]>(
-      '/api/v1/instances/agy-quota-monitors',
-    );
-  },
-
-  /** S3（035）：按原账号重启 Antigravity 额度监控守护，返回更新后的会话 */
-  restartAgyQuotaMonitor(profileId: string): Promise<AgyQuotaMonitorSession> {
-    return request<AgyQuotaMonitorSession>(
-      `/api/v1/instances/agy-quota-monitors/${encodeURIComponent(profileId)}/restart`,
-      { method: 'POST' },
-    );
+  /** D2/D3（D-034 第 6 点）：只读 subcli 子代理池（无 server / 无 session 时后端返回空数组） */
+  listSubcliPool(): Promise<SubcliPoolEntry[]> {
+    return request<SubcliPoolEntry[]>('/api/v1/instances/subclis');
   },
 
   launchInstance(payload: LaunchInstanceRequest): Promise<InstanceView> {
@@ -694,5 +712,10 @@ export const api = {
       `/api/v1/github/oauth/${encodeURIComponent(sessionId)}`,
       { method: 'DELETE' },
     );
+  },
+
+  /** I-139: 只读获取 CodingHub 活跃项目列表 */
+  getActiveProjects(): Promise<ActiveProjectsResponse> {
+    return request<ActiveProjectsResponse>('/api/v1/system/active-projects');
   },
 };

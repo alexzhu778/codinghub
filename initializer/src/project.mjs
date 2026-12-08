@@ -15,6 +15,10 @@ export function readProject(dir) {
     fullAccess: roster.fullAccess,
     members: roster.members,
     roleDefs: roster.roleDefs,
+    subcliConfig: roster.subcliConfig,
+    subclis: roster.subclis,
+    // 阶段 098（T449）：透出既有 `## 席位环境`，/api/save 重新渲染 roster.md 时原样保留未改席位。
+    seatEnvs: roster.seatEnvs,
     files: {
       agentsMd: existsSync(join(dir, 'AGENTS.md')),
       claudeMd: existsSync(join(dir, 'CLAUDE.md')),

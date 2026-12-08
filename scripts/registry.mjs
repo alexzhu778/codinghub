@@ -15,7 +15,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { assertWritableRegistry, isRealRegistryPath, isTestMode } from './test-guard.mjs';
 
 const REGISTRY_VERSION = 2;
 const LOCK_TIMEOUT_MS = 5_000;
@@ -26,7 +27,8 @@ function sleepMs(ms) {
   Atomics.wait(SLEEP_BUF, 0, 0, ms);
 }
 
-function seedLegacyFileIfNeeded(targetPath, legacyPath) {
+function seedLegacyFileIfNeeded(targetPath, legacyPath, env = process.env) {
+  if (isTestMode(env) && isRealRegistryPath(targetPath, env)) return;
   if (existsSync(targetPath) || !existsSync(legacyPath)) return;
   try {
     mkdirSync(dirname(targetPath), { recursive: true });
@@ -93,6 +95,7 @@ function acquireLock(lockPath) {
 }
 
 export function withRegistryLock(fn, registryPath = getRegistryPath()) {
+  assertWritableRegistry(registryPath, 'registry.withRegistryLock');
   const release = acquireLock(`${registryPath}.lock`);
   try {
     return fn(registryPath);
@@ -101,9 +104,33 @@ export function withRegistryLock(fn, registryPath = getRegistryPath()) {
   }
 }
 
+/**
+ * I-218：注册表路径入口 fail-closed 校验（在取锁与写盘之前）。
+ * 只接受非空、绝对路径、无 NUL 与 `[object ` 片段的字符串；非法一律抛 TypeError，
+ * 避免 `{ root }` 对象被隐式转成 `[object Object]` 写进注册表。
+ */
+export function assertValidProjectDir(dir, opName) {
+  const op = typeof opName === 'string' && opName.trim() ? opName.trim() : 'registry';
+  if (typeof dir !== 'string') {
+    throw new TypeError(`${op}: 项目目录必须是字符串（收到 ${typeof dir}）`);
+  }
+  if (dir.trim() === '') {
+    throw new TypeError(`${op}: 项目目录不得为空`);
+  }
+  if (dir.includes('\0') || dir.includes('[object ')) {
+    throw new TypeError(`${op}: 项目目录含非法片段: ${dir.slice(0, 80)}`);
+  }
+  if (!isAbsolute(dir.trim())) {
+    throw new TypeError(`${op}: 项目目录必须是绝对路径（收到 ${dir.slice(0, 80)}）`);
+  }
+}
+
 function normalizeEntry(raw) {
-  if (!raw || typeof raw !== 'object' || !raw.dir) return null;
-  const dir = resolve(String(raw.dir));
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.dir !== 'string') return null;
+  const dirRaw = raw.dir.trim();
+  if (!dirRaw || dirRaw.includes('\0') || dirRaw.includes('[object ') || !isAbsolute(dirRaw)) return null;
+  const dir = resolve(dirRaw);
   const mode = raw.mode === 'S' || raw.mode === 'M' ? raw.mode : null;
   const time = typeof raw.time === 'string' && raw.time ? raw.time : nowTimeStr();
   const registeredAt = typeof raw.registeredAt === 'string' && raw.registeredAt ? raw.registeredAt : new Date().toISOString();
@@ -133,6 +160,7 @@ export function readRegistry(registryPath = getRegistryPath()) {
 }
 
 function writeRegistryAtomic(registryPath, data) {
+  assertWritableRegistry(registryPath, 'registry.writeRegistryAtomic');
   mkdirSync(dirname(registryPath), { recursive: true });
   const payload = {
     version: REGISTRY_VERSION,
@@ -146,7 +174,10 @@ function writeRegistryAtomic(registryPath, data) {
 
 /** 原子写入/更新项目到总台注册表（支持 S 与 M 模式）。 */
 export function registerProject(dir, opts = {}, registryPath = getRegistryPath()) {
-  const absDir = resolve(String(dir));
+  // I-218：参数校验必须在取锁与写盘之前（fail-closed，零落盘副作用）。
+  assertValidProjectDir(dir, 'registerProject');
+  assertWritableRegistry(registryPath, 'registry.registerProject');
+  const absDir = resolve(dir.trim());
   const mode = opts.mode === 'S' || opts.mode === 'M' ? opts.mode : null;
   const nowIso = new Date().toISOString();
   const time = opts.time || nowTimeStr();
@@ -170,7 +201,10 @@ export function registerProject(dir, opts = {}, registryPath = getRegistryPath()
 
 /** 原子从总台注册表移除指定项目。 */
 export function unregisterProject(dir, registryPath = getRegistryPath()) {
-  const absDir = resolve(String(dir));
+  // I-218：参数校验必须在取锁与写盘之前（fail-closed，零落盘副作用）。
+  assertValidProjectDir(dir, 'unregisterProject');
+  assertWritableRegistry(registryPath, 'registry.unregisterProject');
+  const absDir = resolve(dir.trim());
   return withRegistryLock((p) => {
     const data = readRegistry(p);
     const before = data.projects.length;

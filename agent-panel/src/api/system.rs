@@ -1,12 +1,16 @@
 use super::{ApiError, AppState};
+use crate::account_dirs::{
+    resolve_account_dir, ACCOUNT_DIR_ENV, HOST_DEFAULT_DIR_SENTINEL, ZERO_COPY_AGENTS,
+};
 use crate::backup;
-use crate::config::{detect_clis, is_agent_cli_installed};
+use crate::config::{detect_clis, is_agent_cli_installed, AppConfig};
 use crate::crypto::CryptoService;
-use crate::db::Db;
+use crate::db::{Db, ProfileRow};
 use crate::models::{
-    ActiveDefaultInfo, AgentKind, AuthKind, BackupRecord, CliStatus, HerdrStatus, NetworkInfo,
-    ProfileRuntimeSettings, ProfileSummary, RotateAgentCapability, RotateCapabilitiesResponse,
-    RotateModelCapability, RuntimeModelOption, SystemCounts, SystemOverview,
+    ActiveDefaultInfo, ActiveProjectsResponse, AgentKind, AuthKind, BackupRecord, CliStatus,
+    HerdrStatus, NetworkInfo, ProfileRuntimeSettings, ProfileSummary, RotateAgentCapability,
+    RotateCapabilitiesResponse, RotateModelCapability, RuntimeModelOption, SecretPayload,
+    SystemCounts, SystemOverview,
 };
 use crate::net_access::build_access_urls;
 use crate::providers::provider_for;
@@ -67,6 +71,183 @@ pub fn reconcile_uninstalled_active_defaults(db: &Db, clis: &[CliStatus]) -> usi
     cleared
 }
 
+/// 074 S1 (T256) / D-021 补记：五家零拷贝平台「内置宿主默认目录固定坑位」
+/// 的卡 id 前缀（如 `builtin-host-claude`）。内置坑位卡不可删除、由
+/// [`reconcile_builtin_host_default_accounts`] 幂等自动建卡。
+pub const BUILTIN_HOST_PROFILE_PREFIX: &str = "builtin-host-";
+
+/// True 当 id 是内置宿主坑位卡（[`BUILTIN_HOST_PROFILE_PREFIX`] 前缀）。
+/// 用户旧手动创建的主号卡（如 `kimi_or`）不命中，删除通道 100% 兼容。
+pub fn is_builtin_host_profile_id(id: &str) -> bool {
+    id.starts_with(BUILTIN_HOST_PROFILE_PREFIX)
+}
+
+/// 074 S1 (T256)：五家零拷贝平台「内置宿主默认目录固定坑位」幂等对账
+/// （纯本地零网络；调用点：`main.rs` 启动一次 + `overview` 手动
+/// `?refresh=1` 或首次缓存填充时）。对每一家 CLI 已安装的零拷贝平台，若库
+/// 内尚无任何绑定宿主默认目录的 OAuth 卡（内置坑位卡或用户已有主号卡如
+/// `kimi_or`），自动插入内置坑位卡 `builtin-host-<agent>`（零拷贝指针
+/// payload，凭据永不入库），随即执行 1 次纯本地初始检查回填实时登录态
+/// （宿主目录已登录直接 `valid`；缺目录仅给待登录引导，绝不报错崩溃）。
+/// 返回新插入坑位卡数。
+pub fn reconcile_builtin_host_default_accounts(
+    db: &Db,
+    crypto: &CryptoService,
+    config: &AppConfig,
+    clis: &[CliStatus],
+) -> usize {
+    let installed_by_binary: HashMap<String, bool> = clis
+        .iter()
+        .map(|cli| (cli.binary.to_lowercase(), cli.installed))
+        .collect();
+
+    let mut created = 0usize;
+    for agent in ZERO_COPY_AGENTS.iter().copied() {
+        let binary_key = agent.default_binary().to_lowercase();
+        // 未安装平台绝不自动建卡（含探测表缺行的情况，从严不建）。
+        if installed_by_binary.get(binary_key.as_str()).copied() != Some(true) {
+            continue;
+        }
+        let builtin_id = format!("{}{}", BUILTIN_HOST_PROFILE_PREFIX, agent.as_str());
+        let summaries = match db.list_profiles(Some(agent)) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    "074: list profiles for '{}' failed, skip builtin reconcile: {e}",
+                    agent.as_str()
+                );
+                continue;
+            }
+        };
+        // 幂等 + 兼容用户已有主号卡：任一 OAuth 卡命中内置坑位 id，或解密
+        // 后零 token 指针解析为宿主默认目录，即跳过建卡。
+        let has_host_default = summaries.iter().any(|p| {
+            p.auth_kind == AuthKind::OAuth
+                && (is_builtin_host_profile_id(&p.id)
+                    || db
+                        .get_profile(&p.id)
+                        .ok()
+                        .flatten()
+                        .and_then(|row| {
+                            let encoded = String::from_utf8_lossy(&row.encrypted_payload);
+                            crypto.decrypt_json::<SecretPayload>(&encoded).ok()
+                        })
+                        .and_then(|payload| {
+                            resolve_account_dir(agent, &payload, &config.user_home)
+                        })
+                        .map(|resolved| matches!(resolved, Ok((_, true))))
+                        .unwrap_or(false))
+        });
+        if has_host_default {
+            continue;
+        }
+        // 零拷贝宿主默认指针 payload：Antigravity 写 `AGY_ACCOUNT_HOME =
+        // __HOST_DEFAULT__`，其余四家写 `PANEL_ACCOUNT_DIR = __HOST_DEFAULT__`。
+        let mut payload = SecretPayload::default();
+        if agent == AgentKind::Antigravity {
+            payload.extra_env.insert(
+                crate::providers::antigravity::AGY_ACCOUNT_HOME_ENV.to_string(),
+                crate::providers::antigravity::HOST_DEFAULT_HOME_SENTINEL.to_string(),
+            );
+        } else {
+            payload.extra_env.insert(
+                ACCOUNT_DIR_ENV.to_string(),
+                HOST_DEFAULT_DIR_SENTINEL.to_string(),
+            );
+        }
+        let name = match agent {
+            AgentKind::Antigravity => "Antigravity 默认账号",
+            AgentKind::Claude => "Claude Code 默认账号",
+            AgentKind::Codex => "Codex CLI 默认账号",
+            AgentKind::Kimi => "Kimi CLI 默认账号",
+            _ => "Grok CLI 默认账号",
+        };
+        let encrypted = match crypto.encrypt_json(&payload) {
+            Ok(encoded) => encoded.into_bytes(),
+            Err(e) => {
+                tracing::warn!(
+                    "074: encrypt builtin host payload for '{}' failed: {e}",
+                    agent.as_str()
+                );
+                continue;
+            }
+        };
+        let now = Utc::now().to_rfc3339();
+        let summary = ProfileSummary {
+            id: builtin_id.clone(),
+            agent,
+            name: name.to_string(),
+            auth_kind: AuthKind::OAuth,
+            base_url: None,
+            model: None,
+            credential_hint: Some("宿主主号（默认目录）".to_string()),
+            tags: Vec::new(),
+            notes: None,
+            is_active_default: false,
+            created_at: now.clone(),
+            updated_at: now,
+            last_checked_at: None,
+            last_check_status: None,
+            last_check_message: None,
+            quota: None,
+            runtime_settings: None,
+            cached_models: None,
+            pi_provider_id: None,
+            pi_live_enabled: None,
+            is_host_default: None,
+            host_api_remnants: None,
+        };
+        if let Err(e) = db.insert_profile(&ProfileRow {
+            summary,
+            encrypted_payload: encrypted,
+        }) {
+            tracing::warn!(
+                "074: insert builtin host card '{}' failed: {e}",
+                builtin_id
+            );
+            continue;
+        }
+        created += 1;
+        // 纯本地零网络初始检查回填实时登录态（复用面板 user_home 通道；
+        // 缺目录返回待登录引导，绝不报错崩溃）。
+        let result =
+            crate::api::profiles::check_payload_with_panel_home(agent, &payload, &config.user_home);
+        if let Err(e) = db.update_check_result(
+            &builtin_id,
+            &result.checked_at,
+            &result.status,
+            &result.message,
+        ) {
+            tracing::warn!(
+                "074: backfill check result for '{}' failed: {e}",
+                builtin_id
+            );
+        }
+        // 初始检查若识别到账号邮箱（details.account，如 Claude），回填
+        // credential_hint（不改密文 payload；同 AGY check 回填范式）。
+        if let Some(email) = result
+            .details
+            .get("account")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(Some(mut fresh)) = db.get_profile(&builtin_id) {
+                if fresh.summary.credential_hint.as_deref() != Some(email) {
+                    fresh.summary.credential_hint = Some(email.to_string());
+                    fresh.summary.updated_at = Utc::now().to_rfc3339();
+                    let _ = db.update_profile(&fresh);
+                }
+            }
+        }
+        tracing::info!(
+            "074: agent '{}' CLI installed without a host-default OAuth card -> auto-inserted builtin pit '{}'",
+            agent.as_str(),
+            builtin_id
+        );
+    }
+    created
+}
+
 /// I-043: startup-time variant of [`reconcile_uninstalled_active_defaults`]
 /// that probes installation straight from `PATH` via
 /// [`crate::config::is_agent_cli_installed`] instead of a probed CLI table,
@@ -96,10 +277,11 @@ pub fn reconcile_uninstalled_active_defaults_from_path(db: &Db) -> usize {
 }
 
 /// Query parameters for `GET /system/overview`. `?refresh=1|true|yes`
-/// (case-insensitive) forces a fresh CLI probe through the 30s cache; any
-/// other value (including `0`, empty, or absent) serves from cache. The
-/// frontend seam calls `getOverview({ refresh: true })` which serializes to
-/// `?refresh=1`, so the accepted value set must not be narrowed.
+/// (case-insensitive) forces a fresh CLI probe through the permanent
+/// in-memory cache (074 S1: `Duration::MAX`); any other value (including
+/// `0`, empty, or absent) serves from cache with zero subprocess overhead.
+/// The frontend seam calls `getOverview({ refresh: true })` which serializes
+/// to `?refresh=1`, so the accepted value set must not be narrowed.
 #[derive(Debug, Default, Deserialize)]
 pub struct OverviewQuery {
     refresh: Option<String>,
@@ -116,8 +298,9 @@ impl OverviewQuery {
 
 /// Shared CLI-probe cache: `Some((probed_at, snapshot))` while a snapshot is
 /// cached. Probing spawns host CLI processes, so dashboard polling must not
-/// re-probe on every request; entries older than the TTL (30s, see
-/// [`detect_clis_cached`]) are stale and get re-probed.
+/// re-probe on every request; 074 S1: the TTL passed by
+/// [`detect_clis_cached`] is `Duration::MAX` (permanent in-memory cache —
+/// entries never expire, only an explicit `force_refresh` re-probes).
 struct CliCache(Mutex<Option<(Instant, Vec<CliStatus>)>>);
 
 /// Injectable cache logic: `now`/`ttl`/`probe_fn` are all parameters, so unit
@@ -148,13 +331,24 @@ fn cli_cache() -> &'static CliCache {
     CACHE.get_or_init(|| CliCache(Mutex::new(None)))
 }
 
-/// Cached wrapper around [`crate::config::detect_clis`] with a 30s TTL.
-/// `force_refresh` (from `?refresh=1`) probes through and repopulates.
+/// 074 S1：缓存当前是否已有快照（用于 overview 判定「首次缓存填充」）。
+fn cli_cache_has_snapshot() -> bool {
+    cli_cache()
+        .0
+        .lock()
+        .expect("CLI cache mutex poisoned")
+        .is_some()
+}
+
+/// Cached wrapper around [`crate::config::detect_clis`] with a permanent
+/// in-memory TTL (074 S1 / D-021 补记：`Duration::MAX`——进程启动/首次探测后
+/// 永不过期，平时切页/刷接口 0 ms 零子进程开销；仅 `force_refresh`（来自
+/// `?refresh=1` 的「↻ 检测」）穿透重探并回填快照。启动预热见 `main.rs`。
 pub fn detect_clis_cached(force_refresh: bool) -> Vec<CliStatus> {
     get_or_probe_with(
         cli_cache(),
         Instant::now(),
-        Duration::from_secs(30),
+        Duration::MAX,
         force_refresh,
         detect_clis,
     )
@@ -165,9 +359,29 @@ pub async fn overview(
     Query(query): Query<OverviewQuery>,
 ) -> Result<Json<SystemOverview>, ApiError> {
     let force_refresh = query.is_refresh();
+    // 074 S1：记录本次探测前缓存是否已有快照（用于「首次缓存填充」判定：
+    // 启动预热已填满时，普通请求不做坑位对账，仅 `?refresh=1` 触发）。
+    let cache_pre_filled = cli_cache_has_snapshot();
     let clis = tokio::task::spawn_blocking(move || detect_clis_cached(force_refresh))
         .await
         .map_err(|e| ApiError::internal(format!("CLI detection task failed: {e}")))?;
+
+    // I-043 + 074 S1：先归零已卸载平台的默认旗标；手动刷新（`?refresh=1`，
+    // 即侧栏「↻ 检测」）或首次缓存填充时，同步幂等对账内置宿主默认坑位
+    // （纯本地毫秒级）。随后再统计 profiles_total/profiles_by_agent，让
+    // 新建坑位卡计入总数。运行态门禁：cfg(test) 跳过，离线集成测试绝不
+    // 依赖宿主机 CLI 安装状态。
+    if !cfg!(test) {
+        reconcile_uninstalled_active_defaults(&state.db, &clis);
+        if force_refresh || !cache_pre_filled {
+            reconcile_builtin_host_default_accounts(
+                &state.db,
+                &state.crypto,
+                &state.config,
+                &clis,
+            );
+        }
+    }
 
     let socket_path = state.herdr.socket_path().display().to_string();
     let (herdr, running_instances) = match state.herdr.status().await {
@@ -223,14 +437,6 @@ pub async fn overview(
     .await
     .map_err(|e| ApiError::internal(format!("live detection task failed: {e}")))?;
 
-    // I-043: before assembling `active_defaults`, retire default flags whose
-    // agent CLI vanished from this host (flag-only; rows are never deleted).
-    // Runtime-gated: skipped under test so offline integration tests never
-    // depend on the host's CLI installation state.
-    if !cfg!(test) {
-        reconcile_uninstalled_active_defaults(&state.db, &clis);
-    }
-
     for agent in AgentKind::ALL {
         let active_profile = state.db.get_active_default(agent)?;
         let (detected_live, live_summary) = live_summaries
@@ -270,6 +476,13 @@ pub async fn overview(
     }))
 }
 
+pub async fn active_projects(
+    State(state): State<AppState>,
+) -> Result<Json<ActiveProjectsResponse>, ApiError> {
+    let projects = crate::sessions::read_active_project_entries(&state.config.user_home);
+    Ok(Json(ActiveProjectsResponse { projects }))
+}
+
 pub async fn list_backups(State(state): State<AppState>) -> Result<Json<Vec<BackupRecord>>, ApiError> {
     let backups = state.db.list_backups()?;
     Ok(Json(backups))
@@ -303,16 +516,68 @@ pub async fn restore_backup(
 // `cached_models_json` column, and (for Kimi) the host `config.toml`
 // `[models]` table.
 
-/// Fixed orchestration platforms in output order:
-/// `(agent, engine, label, supports_effort_cli)` — `kimi` takes no effort
-/// CLI flag, so its `supportsEffortCli` is `false`.
-const ROTATE_PLATFORMS: &[(AgentKind, &str, &str, bool)] = &[
-    (AgentKind::Claude, "claude", "Claude Code", true),
-    (AgentKind::Codex, "codex", "Codex CLI", true),
-    (AgentKind::Antigravity, "agy", "Antigravity", true),
-    (AgentKind::Pi, "pi", "Pi", true),
-    (AgentKind::Kimi, "kimi", "Kimi Code", false),
-];
+/// C231 / I-215: the rotate ("换 Agent 重生") candidate list is generated from
+/// configuration instead of a hard-coded platform array:
+/// `scripts/engines.json` — whose `seat` field `gen-engines.mjs` copies from
+/// `config/agents/*.toml` — decides who may be a seat engine, and the
+/// definition files supply `display_name`, `registry_order`, and whether the
+/// CLI exposes an effort flag/format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RotatePlatform {
+    agent: AgentKind,
+    engine: String,
+    label: String,
+    supports_effort_cli: bool,
+}
+
+/// Build the rotate candidate list from the active engine registry + agent
+/// definitions. Engines with `seat = false` (zcode) or without a panel
+/// `AgentKind` mapping never become candidates; entries are ordered by the
+/// definition files' `registry_order` (ties broken by engine id).
+fn rotate_platforms_for_paths(data_dir: &FsPath, user_home: &FsPath) -> Vec<RotatePlatform> {
+    let table = crate::engines::load_for_paths(data_dir, user_home)
+        .unwrap_or_else(|_| crate::engines::load_default());
+    let mut ordered: Vec<(i64, String, RotatePlatform)> = Vec::new();
+    for spec in table.seat_specs() {
+        let Ok(agent) = spec.id.parse::<AgentKind>() else {
+            continue;
+        };
+        let meta = crate::agent_config::load_agent_config(&spec.id, data_dir, user_home);
+        // The definition file stays the seat authority (`engines.json` is
+        // generated from it): a seat-less definition is never a candidate.
+        if !meta.is_seat_engine() {
+            continue;
+        }
+        let supports_effort_cli = meta.declares_effort_cli() || spec.effort_flag.is_some();
+        ordered.push((
+            meta.registry_order.unwrap_or(i64::MAX),
+            spec.id.clone(),
+            RotatePlatform {
+                agent,
+                engine: spec.id.clone(),
+                label: meta.display_name.clone(),
+                supports_effort_cli,
+            },
+        ));
+    }
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ordered
+        .into_iter()
+        .map(|(_, _, platform)| platform)
+        .collect()
+}
+
+/// D-044: omp left the panel configuration system (`panel_config = false`) and
+/// usually has no DB card, so a real host installation exposes the read-only
+/// host-default rotate entry. The probe is strict (`~/.omp/agent` must contain
+/// a real host trace) so empty/isolated homes never grow a phantom entry.
+fn omp_host_agent_dir_present(user_home: &FsPath) -> bool {
+    let agent_dir = user_home.join(".omp").join("agent");
+    ["config.yml", "auth.json", "agent.db"]
+        .iter()
+        .any(|name| agent_dir.join(name).is_file())
+}
+
 
 /// Install gate for the double filter. I-043-style runtime gating: under
 /// `cargo test` it short-circuits to `true` so offline integration tests
@@ -327,21 +592,21 @@ fn rotate_cli_installed(agent: AgentKind) -> bool {
 }
 
 fn rotate_model_from_option(
-    agent: AgentKind,
+    caps: &crate::models::AgentRuntimeCapabilities,
     option: &RuntimeModelOption,
     rt_settings: Option<&ProfileRuntimeSettings>,
 ) -> RotateModelCapability {
     // I-051：`Some(levels)` 逐字采用（空 `Some([])` 仍是「无思考档位」，如
     // Antigravity Orchestrator）；`None`（未知）才回落平台档位：优先逐模型
-    // 档位，空则全局档位。
+    // 档位，空则全局档位。Stage-088 S8: the ladder itself now comes from the
+    // card-auth-aware TOML capability matrix.
     let efforts = match option.reasoning_levels.as_ref() {
         Some(levels) => levels.clone(),
         None => {
-            let caps = crate::api::profiles::runtime_capabilities(agent);
             if !caps.per_model_thinking_levels.is_empty() {
-                caps.per_model_thinking_levels
+                caps.per_model_thinking_levels.clone()
             } else {
-                caps.thinking_levels
+                caps.thinking_levels.clone()
             }
         }
     };
@@ -370,6 +635,7 @@ fn rotate_model_from_option(
 /// host `config.toml` per-model `default_effort` — still readable at snapshot
 /// time — is overlaid beneath the card's own runtime overrides.
 fn kimi_rotate_models(
+    caps: &crate::models::AgentRuntimeCapabilities,
     user_home: &FsPath,
     resolved: Vec<RuntimeModelOption>,
     rt_settings: Option<&ProfileRuntimeSettings>,
@@ -387,7 +653,7 @@ fn kimi_rotate_models(
     resolved
         .into_iter()
         .map(|option| {
-            let mut capability = rotate_model_from_option(AgentKind::Kimi, &option, rt_settings);
+            let mut capability = rotate_model_from_option(caps, &option, rt_settings);
             if capability.default_effort.is_none() {
                 if let Some(effort) = default_efforts.get(&option.id) {
                     capability.default_effort = Some(effort.clone());
@@ -398,7 +664,7 @@ fn kimi_rotate_models(
         .collect()
 }
 
-/// 邮箱 token 判定（与 `agy_quota_daemon::contains_email_token` 同一定义）：
+/// 邮箱 token 判定（与 `agy_usage::contains_email_token` 同一定义）：
 /// 空白分隔 token 含 `@` 且两侧均非空（形如 `非空白@非空白`）。
 fn is_email_token(token: &str) -> bool {
     match token.split_once('@') {
@@ -489,7 +755,12 @@ pub fn build_rotate_capabilities_response_with_data_dir(
     cli_installed: &dyn Fn(AgentKind) -> bool,
 ) -> anyhow::Result<RotateCapabilitiesResponse> {
     let mut agents = Vec::new();
-    for (agent, engine, label, supports_effort_cli) in ROTATE_PLATFORMS.iter().copied() {
+    let resolve_data_dir = data_dir.unwrap_or_else(|| FsPath::new(""));
+    for platform in rotate_platforms_for_paths(resolve_data_dir, user_home) {
+        let agent = platform.agent;
+        let engine = platform.engine;
+        let label = platform.label;
+        let supports_effort_cli = platform.supports_effort_cli;
         if !cli_installed(agent) {
             continue;
         }
@@ -507,54 +778,129 @@ pub fn build_rotate_capabilities_response_with_data_dir(
                 crypto,
                 user_home,
                 data_dir,
-                engine,
-                label,
+                &engine,
+                &label,
                 supports_effort_cli,
             )? {
                 agents.push(capability);
             }
             continue;
         }
-        let Some(summary) = db.get_active_default(agent)? else {
+        let active_default = db.get_active_default(agent)?;
+        // D-044: omp left the panel configuration system, so it typically has
+        // no DB card; a real host installation still qualifies as a rotate
+        // target and is emitted as the read-only host-default entry. The host
+        // trace probe keeps empty/isolated homes (unit-test tempdirs included)
+        // completely free of phantom omp entries.
+        if active_default.is_none()
+            && agent == AgentKind::Omp
+            && omp_host_agent_dir_present(user_home)
+        {
+            agents.push(RotateAgentCapability {
+                agent,
+                engine,
+                label,
+                binary: agent.default_binary().to_string(),
+                installed: true,
+                profile_id: Some("builtin-host-omp".to_string()),
+                profile_name: Some("OMP 宿主机默认".to_string()),
+                auth_kind: "host".to_string(),
+                default_model: None,
+                default_effort: None,
+                supports_effort_cli,
+                models: Vec::new(),
+            });
+            continue;
+        }
+        let Some(summary) = active_default else {
             continue;
         };
+        let profile_name = sanitize_rotate_profile_name(&summary.name, &label);
         let rt_settings = summary.runtime_settings.clone();
+        // Stage-088 S8: the rotation ladder is auth-kind aware; Pi additionally
+        // observes the read-only pi-subagents probe.
+        let pi_subagents_installed = (agent == AgentKind::Pi).then(|| {
+            crate::providers::pi::detect_pi_subagents_in_agent_dir(
+                &crate::providers::pi::pi_family_dir(user_home, AgentKind::Pi),
+            )
+            .installed
+        });
+        let capabilities = crate::api::profiles::runtime_capabilities_for_paths(
+            agent,
+            Some(summary.auth_kind),
+            pi_subagents_installed,
+            data_dir.unwrap_or_else(|| FsPath::new("")),
+            user_home,
+        );
         // I-051：模型来源单一同源 —— 走与 GET runtime-settings 相同的共享
         // 解析链（ApiKey 卡绝不跌落官方精选；Kimi 卡保留宿主 config.toml
         // 逐模型 default_effort）。单卡链失败（如解密失败）按卡降级为空
         // 模型列表，绝不拖垮整个快照/端点（best-effort 语义不变）。
         let models = match db.get_profile(&summary.id)? {
             Some(row) => {
-                let resolved = crate::api::profiles::resolve_profile_available_models_with(
-                    db, crypto, user_home, &row,
+                let resolved = crate::api::profiles::resolve_profile_available_models_with_data_dir(
+                    db,
+                    crypto,
+                    user_home,
+                    data_dir,
+                    &row,
                 )
                 .unwrap_or_default();
                 match agent {
                     AgentKind::Kimi => {
-                        kimi_rotate_models(user_home, resolved, rt_settings.as_ref())
+                        kimi_rotate_models(&capabilities, user_home, resolved, rt_settings.as_ref())
                     }
                     _ => resolved
                         .iter()
-                        .map(|option| rotate_model_from_option(agent, option, rt_settings.as_ref()))
+                        .map(|option| {
+                            rotate_model_from_option(&capabilities, option, rt_settings.as_ref())
+                        })
                         .collect(),
                 }
             }
             None => Vec::new(),
         };
+        // I-135: stop injecting obsolete/invalid Antigravity model names into rotate-capabilities.
+        let effective_default_model = if agent == AgentKind::Antigravity {
+            summary
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .filter(|m| {
+                    crate::api::profiles::is_agy_model_valid_in_cache(
+                        data_dir,
+                        &summary.id,
+                        summary.cached_models.as_deref(),
+                        m,
+                    )
+                })
+                .map(str::to_string)
+        } else {
+            summary.model.clone()
+        };
+        let effective_default_effort = if agent == AgentKind::Antigravity
+            && effective_default_model.is_none()
+            && summary.model.as_deref().is_some_and(|m| !m.trim().is_empty())
+        {
+            None
+        } else {
+            summary
+                .runtime_settings
+                .as_ref()
+                .and_then(|settings| settings.default_thinking_level.clone())
+        };
         agents.push(RotateAgentCapability {
             agent,
-            engine: engine.to_string(),
-            label: label.to_string(),
+            engine,
+            label,
             binary: agent.default_binary().to_string(),
             installed: true,
             profile_id: Some(summary.id.clone()),
-            profile_name: Some(sanitize_rotate_profile_name(&summary.name, label)),
+            profile_name: Some(profile_name),
             auth_kind: summary.auth_kind.as_str().to_string(),
-            default_model: summary.model.clone(),
-            default_effort: summary
-                .runtime_settings
-                .as_ref()
-                .and_then(|settings| settings.default_thinking_level.clone()),
+            default_model: effective_default_model,
+            default_effort: effective_default_effort,
             supports_effort_cli,
             models,
         });
@@ -570,6 +916,7 @@ pub fn build_rotate_capabilities_response_with_data_dir(
 /// the qualified id first, then the bare id (the card's runtime overrides
 /// may be stored under either spelling).
 fn pi_rotate_model_capability(
+    caps: &crate::models::AgentRuntimeCapabilities,
     option: &RuntimeModelOption,
     provider_id: &str,
     rt_settings: Option<&ProfileRuntimeSettings>,
@@ -587,7 +934,7 @@ fn pi_rotate_model_capability(
     // Efforts reuse the shared rotation rules (Some(levels) verbatim; None
     // falls back to the Pi platform ladder).
     let mut capability = rotate_model_from_option(
-        AgentKind::Pi,
+        caps,
         &RuntimeModelOption {
             id: qualified_id.clone(),
             ..option.clone()
@@ -672,6 +1019,17 @@ fn build_pi_rotate_capability(
     }
 
     let first = &cards[0];
+    let pi_subagents_installed = crate::providers::pi::detect_pi_subagents_in_agent_dir(
+        &crate::providers::pi::pi_family_dir(user_home, AgentKind::Pi),
+    )
+    .installed;
+    let capabilities = crate::api::profiles::runtime_capabilities_for_paths(
+        AgentKind::Pi,
+        Some(first.auth_kind),
+        Some(pi_subagents_installed),
+        data_dir.unwrap_or_else(|| FsPath::new("")),
+        user_home,
+    );
     // Stage-049: with a saved global Pi config, models come STRICTLY from its
     // enabled_models (capped at MAX_GLOBAL_ENABLED_MODELS), filtered to
     // providers still live per the shared annotate judgment; an empty enabled
@@ -704,7 +1062,8 @@ fn build_pi_rotate_capability(
             if !live_providers.contains(provider_id) {
                 continue;
             }
-            let capability = pi_rotate_model_capability(&option, provider_id, Some(&global));
+            let capability =
+                pi_rotate_model_capability(&capabilities, &option, provider_id, Some(&global));
             if models.iter().any(|existing| existing.id == capability.id) {
                 continue;
             }
@@ -737,7 +1096,12 @@ fn build_pi_rotate_capability(
         let provider_id = card.pi_provider_id.clone().unwrap_or_default();
         for option in resolved {
             let capability =
-                pi_rotate_model_capability(&option, &provider_id, card.runtime_settings.as_ref());
+                pi_rotate_model_capability(
+                    &capabilities,
+                    &option,
+                    &provider_id,
+                    card.runtime_settings.as_ref(),
+                );
             if models.iter().any(|existing| existing.id == capability.id) {
                 continue;
             }
@@ -804,6 +1168,15 @@ pub fn write_rotate_capabilities_snapshot(state: &AppState) -> anyhow::Result<()
 pub async fn rotate_capabilities(
     State(state): State<AppState>,
 ) -> Result<Json<RotateCapabilitiesResponse>, ApiError> {
+    // I-135: trigger background agy models refresh when disk cache is missing/stale.
+    #[cfg(not(test))]
+    {
+        let disk_stale = crate::api::profiles::agy_disk_cache_read(&state.config.data_dir)
+            .is_none_or(|d| crate::api::profiles::agy_cache_is_stale(Some(&d.cached_at)));
+        if disk_stale && is_agent_cli_installed(AgentKind::Antigravity) {
+            crate::api::profiles::spawn_agy_models_startup_refresh(state.clone());
+        }
+    }
     let db = state.db.clone();
     let crypto = state.crypto.clone();
     let user_home = state.config.user_home.clone();
@@ -855,6 +1228,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: b"encrypted".to_vec(),
         }
@@ -949,6 +1324,240 @@ mod tests {
                 agent.as_str()
             );
         }
+    }
+
+    // ---- 074 S1 (T256)：Duration::MAX 永久缓存语义 + 内置宿主坑位对账 ----
+
+    // 注入式环境：临时 HOME/DATA + 独立 CryptoService + 空库（mkdtemp 全隔
+    // 离，绝不触真实 HOME/凭据；探测表全注入，零宿主机 CLI 依赖）。
+    fn reconcile_env() -> (tempfile::TempDir, Db, CryptoService, AppConfig) {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        let config = AppConfig::resolve(
+            Some(data),
+            Some(home),
+            "127.0.0.1".to_string(),
+            0,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        config.ensure_dirs().unwrap();
+        let crypto = CryptoService::load_or_create(&config.data_dir).unwrap();
+        let db = Db::open(&config.db_path()).unwrap();
+        (tmp, db, crypto, config)
+    }
+
+    // 用户旧手动创建的零拷贝主号卡（如 kimi_or）：OAuth + 指定
+    // PANEL_ACCOUNT_DIR 指针（可为 __HOST_DEFAULT__）。
+    fn zero_copy_host_row(
+        crypto: &CryptoService,
+        id: &str,
+        agent: AgentKind,
+        panel_account_dir: &str,
+    ) -> ProfileRow {
+        let mut payload = SecretPayload::default();
+        payload.extra_env.insert(
+            ACCOUNT_DIR_ENV.to_string(),
+            panel_account_dir.to_string(),
+        );
+        let encrypted = crypto.encrypt_json(&payload).unwrap();
+        let now = Utc::now().to_rfc3339();
+        ProfileRow {
+            summary: ProfileSummary {
+                id: id.to_string(),
+                agent,
+                name: format!("{id} name"),
+                auth_kind: AuthKind::OAuth,
+                base_url: None,
+                model: None,
+                credential_hint: None,
+                tags: vec![],
+                notes: None,
+                is_active_default: false,
+                created_at: now.clone(),
+                updated_at: now,
+                last_checked_at: None,
+                last_check_status: None,
+                last_check_message: None,
+                quota: None,
+                runtime_settings: None,
+                cached_models: None,
+                pi_provider_id: None,
+                pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
+            },
+            encrypted_payload: encrypted.into_bytes(),
+        }
+    }
+
+    // 074 契约 AT1②：未安装平台绝不自动建卡（探测表显式 false 与缺行均
+    // 不建）；零库零副作用。
+    #[test]
+    fn reconcile_builtin_skips_uninstalled_agents() {
+        let (_tmp, db, crypto, config) = reconcile_env();
+
+        let created = reconcile_builtin_host_default_accounts(
+            &db,
+            &crypto,
+            &config,
+            &[cli("claude", false)],
+        );
+        assert_eq!(created, 0);
+        assert!(db
+            .list_profiles(Some(AgentKind::Claude))
+            .unwrap()
+            .is_empty());
+
+        // 探测表缺行（更从严）同样不建。
+        let created = reconcile_builtin_host_default_accounts(&db, &crypto, &config, &[]);
+        assert_eq!(created, 0);
+        assert!(db
+            .list_profiles(Some(AgentKind::Claude))
+            .unwrap()
+            .is_empty());
+    }
+
+    // 074 契约 AT1②：已安装且无主号平台自动建 builtin-host-<agent> 并本地
+    // 初检：宿主目录已有凭据直接 valid；缺目录给待登录引导绝不报错崩溃；
+    // AGY 走 AGY_ACCOUNT_HOME 哨兵，其余四家走 PANEL_ACCOUNT_DIR 哨兵。
+    #[test]
+    fn reconcile_builtin_creates_cards_with_local_first_check() {
+        let (_tmp, db, crypto, config) = reconcile_env();
+        // Claude 宿主目录预置假 OAuth 凭据结构（纯合成、零真实凭据）。
+        let claude_dir = config.user_home.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"fake-access-token-074","refreshToken":"fake-refresh-token-074"}}"#,
+        )
+        .unwrap();
+        // Codex 宿主目录缺失 → 初检有结论但绝不报错。
+
+        let clis = [cli("agy", true), cli("claude", true), cli("codex", true)];
+        let created = reconcile_builtin_host_default_accounts(&db, &crypto, &config, &clis);
+        assert_eq!(created, 3);
+
+        let claude_rows = db.list_profiles(Some(AgentKind::Claude)).unwrap();
+        assert_eq!(claude_rows.len(), 1);
+        assert_eq!(claude_rows[0].id, "builtin-host-claude");
+        assert_eq!(claude_rows[0].auth_kind, AuthKind::OAuth);
+        assert_eq!(
+            claude_rows[0].credential_hint.as_deref(),
+            Some("宿主主号（默认目录）")
+        );
+        assert_eq!(claude_rows[0].last_check_status.as_deref(), Some("valid"));
+
+        let codex_rows = db.list_profiles(Some(AgentKind::Codex)).unwrap();
+        assert_eq!(codex_rows.len(), 1);
+        assert_eq!(codex_rows[0].id, "builtin-host-codex");
+        assert!(codex_rows[0].last_check_status.is_some(), "缺目录仍有初检结论");
+
+        // 零拷贝指针 payload：四平台 PANEL_ACCOUNT_DIR = __HOST_DEFAULT__。
+        let codex_row = db.get_profile("builtin-host-codex").unwrap().unwrap();
+        let payload: SecretPayload = crypto
+            .decrypt_json(&String::from_utf8(codex_row.encrypted_payload).unwrap())
+            .unwrap();
+        assert_eq!(
+            payload.extra_env.get(ACCOUNT_DIR_ENV).map(String::as_str),
+            Some(HOST_DEFAULT_DIR_SENTINEL)
+        );
+        // AGY 专属：AGY_ACCOUNT_HOME = __HOST_DEFAULT__。
+        let agy_row = db
+            .get_profile("builtin-host-antigravity")
+            .unwrap()
+            .unwrap();
+        let agy_payload: SecretPayload = crypto
+            .decrypt_json(&String::from_utf8(agy_row.encrypted_payload).unwrap())
+            .unwrap();
+        assert_eq!(
+            agy_payload
+                .extra_env
+                .get(crate::providers::antigravity::AGY_ACCOUNT_HOME_ENV)
+                .map(String::as_str),
+            Some(crate::providers::antigravity::HOST_DEFAULT_HOME_SENTINEL)
+        );
+    }
+
+    // 074 契约 AT1③：幂等 —— 重复对账不重复建卡，首建后恒 0 新增。
+    #[test]
+    fn reconcile_builtin_is_idempotent() {
+        let (_tmp, db, crypto, config) = reconcile_env();
+        let clis = [cli("codex", true)];
+
+        let first = reconcile_builtin_host_default_accounts(&db, &crypto, &config, &clis);
+        assert_eq!(first, 1);
+        let second = reconcile_builtin_host_default_accounts(&db, &crypto, &config, &clis);
+        assert_eq!(second, 0, "重复对账不得重复建卡");
+        assert_eq!(db.list_profiles(Some(AgentKind::Codex)).unwrap().len(), 1);
+    }
+
+    // 074 契约 AT1④：已有用户旧手动主号卡（如 kimi_or，非 builtin- 前缀、
+    // 指针指向宿主默认目录）的平台绝不重复建卡。
+    #[test]
+    fn reconcile_builtin_skips_legacy_manual_host_default_card() {
+        let (_tmp, db, crypto, config) = reconcile_env();
+        db.insert_profile(&zero_copy_host_row(
+            &crypto,
+            "kimi_or",
+            AgentKind::Kimi,
+            HOST_DEFAULT_DIR_SENTINEL,
+        ))
+        .unwrap();
+
+        let clis = [cli("kimi", true)];
+        let created = reconcile_builtin_host_default_accounts(&db, &crypto, &config, &clis);
+        assert_eq!(created, 0, "已有宿主主号卡的平台不得再建内置坑位卡");
+        let rows = db.list_profiles(Some(AgentKind::Kimi)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "kimi_or");
+    }
+
+    // 074 S1 契约①：detect_clis_cached 改传 Duration::MAX 永久缓存后，注入
+    // 相同 ttl 验证：普通调用无论过多久（此处推迡 1 年，远超旧 30s TTL）恒
+    // 命中缓存不重探；仅 force_refresh == true 穿透重探一次。
+    #[test]
+    fn get_or_probe_with_max_ttl_never_expires_until_forced() {
+        let cache = CliCache(Mutex::new(None));
+        let calls = Cell::new(0usize);
+        let t0 = Instant::now();
+
+        let first = get_or_probe_with(&cache, t0, Duration::MAX, false, || {
+            calls.set(calls.get() + 1);
+            vec![cli("claude", true)]
+        });
+        let a_year_later = get_or_probe_with(
+            &cache,
+            t0 + Duration::from_secs(365 * 24 * 3600),
+            Duration::MAX,
+            false,
+            || {
+                calls.set(calls.get() + 1);
+                vec![cli("claude", false)]
+            },
+        );
+        assert_eq!(
+            calls.get(),
+            1,
+            "Duration::MAX 缓存在非 force 下永不过期（1 年后仍命中）"
+        );
+        assert_eq!(snapshot_key(&a_year_later), snapshot_key(&first));
+
+        let forced = get_or_probe_with(
+            &cache,
+            t0 + Duration::from_secs(365 * 24 * 3600) + Duration::from_secs(1),
+            Duration::MAX,
+            true,
+            || {
+                calls.set(calls.get() + 1);
+                vec![cli("codex", true)]
+            },
+        );
+        assert_eq!(calls.get(), 2, "仅 force_refresh == true 穿透重探");
+        assert_eq!(snapshot_key(&forced), snapshot_key(&[cli("codex", true)]));
     }
 
     // S1 契约⑥④：TTL（30s）内第二次调用命中缓存，probe_fn 恰好被调 1 次
@@ -1128,6 +1737,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: b"encrypted".to_vec(),
         }
@@ -1220,6 +1831,133 @@ mod tests {
         assert_eq!(kimi.engine, "kimi");
         assert_eq!(kimi.binary, "kimi");
         assert!(!kimi.supports_effort_cli);
+    }
+
+    // C231 / I-215：换 Agent 重生候选清单由配置动态生成（engines.json 的
+    // seat 由 config/agents/*.toml 生成），不再是写死五家。含开源三家
+    // （pi / omp / opencode），排除 seat = false 的 zcode 与无 [engine] 的 grok。
+    #[test]
+    fn rotate_capabilities_platforms_are_generated_from_config_seat_flags() {
+        let platforms = rotate_platforms_for_paths(FsPath::new(""), FsPath::new(""));
+        let engines: Vec<&str> = platforms.iter().map(|p| p.engine.as_str()).collect();
+        assert_eq!(
+            engines,
+            vec!["claude", "codex", "agy", "pi", "kimi", "opencode", "omp"],
+            "seat engines must follow registry_order and contain all open-source three"
+        );
+        assert!(!engines.contains(&"zcode"), "zcode has seat = false");
+        assert!(!engines.contains(&"grok"), "grok has no [engine] seat");
+        // AgentKind mapping and labels (claude keeps the historical label).
+        let claude = platforms
+            .iter()
+            .find(|p| p.engine == "claude")
+            .unwrap();
+        assert_eq!(claude.agent, AgentKind::Claude);
+        assert_eq!(claude.label, "Claude Code");
+        assert!(claude.supports_effort_cli);
+        // Kimi declares no effort flag; opencode's effort surface is
+        // `[engine.subcli].effortFormat = "hashVariant"`.
+        let kimi = platforms.iter().find(|p| p.engine == "kimi").unwrap();
+        assert!(!kimi.supports_effort_cli);
+        let opencode = platforms.iter().find(|p| p.engine == "opencode").unwrap();
+        assert!(opencode.supports_effort_cli);
+        let omp = platforms.iter().find(|p| p.engine == "omp").unwrap();
+        assert!(omp.supports_effort_cli);
+    }
+
+    // C231：激活 opencode 默认卡后，换 Agent 重生清单正常输出 opencode 条目
+    // （引擎 / 展示名 / 模型与档位均来自解析结果）。
+    #[test]
+    fn rotate_capabilities_opencode_default_card_is_seat_target() {
+        let tmp = tempdir().unwrap();
+        let state = rotate_test_state(&tmp);
+        state
+            .db
+            .insert_profile(&rotate_profile_row("opencode-def", AgentKind::Opencode))
+            .unwrap();
+        state
+            .db
+            .set_profile_cached_models(
+                "opencode-def",
+                Some(&[crate::models::RuntimeModelOption {
+                    id: "opencode-glm-5".into(),
+                    name: Some("GLM 5".into()),
+                    context_window: None,
+                    reasoning_levels: Some(vec!["low".into(), "high".into()]),
+                }]),
+            )
+            .unwrap();
+        state
+            .db
+            .set_active_default(AgentKind::Opencode, "opencode-def", TEST_STAMP)
+            .unwrap();
+
+        let all = |_: AgentKind| true;
+        let response = build_rotate_capabilities_response(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            &all,
+        )
+        .unwrap();
+        let opencode = response
+            .agents
+            .iter()
+            .find(|a| a.agent == AgentKind::Opencode)
+            .expect("opencode 默认卡激活后必须出现在换 Agent 重生清单");
+        assert_eq!(opencode.engine, "opencode");
+        assert_eq!(opencode.label, "OpenCode");
+        assert_eq!(opencode.binary, "opencode");
+        assert!(opencode.installed);
+        assert!(opencode.supports_effort_cli);
+        assert_eq!(opencode.profile_id.as_deref(), Some("opencode-def"));
+        assert_eq!(opencode.auth_kind, "api_key");
+        assert_eq!(opencode.models.len(), 1);
+        assert_eq!(opencode.models[0].id, "opencode-glm-5");
+        assert_eq!(opencode.models[0].efforts, vec!["low", "high"]);
+    }
+
+    // C231：omp 已退出面板配置体系，DB 中通常无卡；真实宿主痕迹
+    // （~/.omp/agent/{config.yml,auth.json,agent.db}）存在时输出宿主默认
+    // 换 Agent 条目，空 home（既有单测 tempdir）绝不产生幻影条目。
+    #[test]
+    fn rotate_capabilities_omp_host_config_without_db_card_is_seat_target() {
+        let tmp = tempdir().unwrap();
+        let state = rotate_test_state(&tmp);
+        let only_omp = |agent: AgentKind| agent == AgentKind::Omp;
+
+        // 无宿主痕迹 + 无 DB 卡 → 不出现。
+        let response = build_rotate_capabilities_response(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            &only_omp,
+        )
+        .unwrap();
+        assert!(response.agents.is_empty(), "空 home 不得出现幻影 omp 条目");
+
+        // 写入真实宿主痕迹（config.yml），仍无 DB 卡 → 宿主默认条目。
+        let omp_dir = state.config.user_home.join(".omp").join("agent");
+        std::fs::create_dir_all(&omp_dir).unwrap();
+        std::fs::write(omp_dir.join("config.yml"), "model: omp-host\n").unwrap();
+        let response = build_rotate_capabilities_response(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            &only_omp,
+        )
+        .unwrap();
+        assert_eq!(response.agents.len(), 1);
+        let omp = &response.agents[0];
+        assert_eq!(omp.agent, AgentKind::Omp);
+        assert_eq!(omp.engine, "omp");
+        assert_eq!(omp.binary, "omp");
+        assert!(omp.installed);
+        assert_eq!(omp.profile_id.as_deref(), Some("builtin-host-omp"));
+        assert_eq!(omp.profile_name.as_deref(), Some("OMP 宿主机默认"));
+        assert_eq!(omp.auth_kind, "host");
+        assert!(omp.supports_effort_cli);
+        assert!(omp.models.is_empty());
     }
 
     // 模型来源优先级：cached_models_json 持久化缓存优先，未命中回落官方
@@ -1572,7 +2310,21 @@ mod tests {
             context_window: None,
             reasoning_levels: Some(vec![]),
         };
-        let cap = rotate_model_from_option(AgentKind::Antigravity, &orchestrator, None);
+        let agy_caps = crate::api::profiles::runtime_capabilities_for_paths(
+            AgentKind::Antigravity,
+            None,
+            None,
+            FsPath::new(""),
+            FsPath::new(""),
+        );
+        let kimi_caps = crate::api::profiles::runtime_capabilities_for_paths(
+            AgentKind::Kimi,
+            None,
+            None,
+            FsPath::new(""),
+            FsPath::new(""),
+        );
+        let cap = rotate_model_from_option(&agy_caps, &orchestrator, None);
         assert!(cap.efforts.is_empty(), "Some([]) 必须严格保持 []");
         assert_eq!(cap.default_effort, None);
 
@@ -1582,18 +2334,12 @@ mod tests {
             context_window: None,
             reasoning_levels: None,
         };
-        // Kimi：None → runtime_capabilities(Kimi).per_model_thinking_levels。
-        let cap = rotate_model_from_option(AgentKind::Kimi, &unknown, None);
+        // Kimi：None → TOML per_model_thinking_levels（fixed ["low","high","max"]）。
+        let cap = rotate_model_from_option(&kimi_caps, &unknown, None);
         assert_eq!(cap.efforts, vec!["low", "high", "max"]);
-        // Antigravity：None → 五档逐模型阶梯。
-        let cap = rotate_model_from_option(AgentKind::Antigravity, &unknown, None);
-        assert_eq!(
-            cap.efforts,
-            crate::providers::antigravity::AGY_RUNTIME_THINKING_LEVELS
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>()
-        );
+        // Antigravity：None → TOML default_thinking 阶（per_model 并集 4 档）。
+        let cap = rotate_model_from_option(&agy_caps, &unknown, None);
+        assert_eq!(cap.efforts, vec!["low", "medium", "high", "xhigh"]);
 
         // rt_settings.modelThinkingLevels 覆盖 defaultEffort（忽略大小写）。
         let mut model_thinking_levels = std::collections::HashMap::new();
@@ -1602,7 +2348,7 @@ mod tests {
             model_thinking_levels,
             ..Default::default()
         };
-        let cap = rotate_model_from_option(AgentKind::Kimi, &unknown, Some(&settings));
+        let cap = rotate_model_from_option(&kimi_caps, &unknown, Some(&settings));
         assert_eq!(cap.efforts, vec!["low", "high", "max"]);
         assert_eq!(cap.default_effort.as_deref(), Some("high"));
     }

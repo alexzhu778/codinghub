@@ -26,8 +26,11 @@ import { api, ApiError } from '../api/client';
 import { AGENT_ORDER, AGENTS, formatDateTime } from '../constants/agents';
 import type {
   AgentKind,
+  AgentRuntimeCapabilities,
   CliStatus,
   GlobalRuntimeSettingsResponse,
+  OmpProviderEntry,
+  OmpProvidersResponse,
   ProfileRuntimeSettings,
   ProfileSummary,
 } from '../types/api';
@@ -53,7 +56,10 @@ import { translateText, useT } from '../i18n';
 
 interface ProfilesPageProps {
   initialFilter?: AgentKind | 'all';
-  onLaunchWithProfile: (agent: AgentKind, profileId: string) => void;
+  /** 090/S2：profileId 可缺省——OMP 分组级「多开」走宿主 ~/.omp/agent/ 直启（免 DB Profile） */
+  onLaunchWithProfile: (agent: AgentKind, profileId?: string) => void;
+  /** 074/S2：侧栏「↻ 检测」修订号（递增 = 重扫完成）→ 静默重拉 profiles，新内置宿主卡即刻呈现 */
+  cliScanRevision?: number;
 }
 
 type ViewMode = 'card' | 'table';
@@ -100,8 +106,10 @@ function supportsFileRuntimeSettings(agent: AgentKind): boolean {
 }
 
 /**
- * 非空判定：9 字段全空视为「未配置」（运行配置页签绿点与引导按钮共用）。
+ * 非空判定：12 字段全空视为「未配置」（运行配置页签绿点与引导按钮共用）。
  * Y7（030·S3）：enabledModels 不再计入——仅同步启用列表不代表实质调优参数已配置。
+ * 089/S4：补入 autoCompactTriggerExpr / subagentModelForce / modelKeepRecentOverrides，
+ * 避免仅设置符号化触发上限（如 "20%"）时摘要区不渲染。
  */
 function hasConfiguredRuntimeSettings(
   s: ProfileSummary['runtimeSettings'],
@@ -116,7 +124,10 @@ function hasConfiguredRuntimeSettings(
       s.autoCompactEnabled != null ||
       s.autoCompactTriggerTokens != null ||
       s.autoCompactKeepRecentTokens != null ||
-      (s.modelCompactOverrides && Object.keys(s.modelCompactOverrides).length > 0),
+      (s.modelCompactOverrides && Object.keys(s.modelCompactOverrides).length > 0) ||
+      Boolean(s.autoCompactTriggerExpr?.trim()) ||
+      s.subagentModelForce != null ||
+      Boolean(s.modelKeepRecentOverrides && Object.keys(s.modelKeepRecentOverrides).length > 0),
   );
 }
 
@@ -127,46 +138,94 @@ function formatCompactTokens(tokens: number): string {
   return String(tokens);
 }
 
-/** S3 契约四项摘要：默认主模型(+默认思考) / 逐模型思考明细 / Subagent / 自动 Compact 触发上限(+例外明细) */
+/** S3 契约四项摘要：默认主模型(+默认思考) / 逐模型思考明细 / Subagent / 自动 Compact 触发上限(+例外明细)
+ * 089/S4：传入 caps（GET /api/v1/profiles 附带能力矩阵）时逐项按能力判定；
+ * caps 缺省/字段缺省一律按「支持」展示，兼容单卡更新回包无能力矩阵的旧线格式。 */
 function buildRuntimeSummaryItems(
   s: ProfileRuntimeSettings | null | undefined,
+  caps?: AgentRuntimeCapabilities | null,
 ): { label: string; value: string; multiline?: boolean }[] {
   if (!s) return [];
+  const notSupported = translateText('不支持');
   // 默认主模型 + 默认思考等级同行拼接（如 glm-5.4 · max；全无 = CLI 默认）
-  const modelParts = [s.defaultModel, s.defaultThinkingLevel].filter(
-    (v): v is string => Boolean(v),
+  const modelUnsupported = Boolean(
+    caps && !caps.supportsDefaultModel && !caps.supportsGlobalThinking,
   );
+  const modelParts = [
+    caps?.supportsDefaultModel !== false ? s.defaultModel : null,
+    caps?.supportsGlobalThinking !== false ? s.defaultThinkingLevel : null,
+  ].filter((v): v is string => Boolean(v));
   const perModelEntries = Object.entries(s.modelThinkingLevels ?? {});
-  const perModelValue =
-    perModelEntries.length > 0
+  const perModelUnsupported = Boolean(caps && !caps.supportsPerModelThinking);
+  const perModelValue = perModelUnsupported
+    ? notSupported
+    : perModelEntries.length > 0
       ? perModelEntries.map(([id, lv]) => (lv ? `${id}: ${lv}` : id)).join(' · ')
       : translateText('跟随全局');
-  const subagentParts = [s.subagentModel, s.subagentThinkingLevel].filter(
-    (v): v is string => Boolean(v),
+  const subagentUnsupported = Boolean(
+    caps && !caps.supportsSubagentModel && !caps.supportsSubagentThinking,
   );
-  // 全局触发上限（600K / CLI 默认）+ modelCompactOverrides 非空时顺带展示例外明细
-  const compactValue = [
-    s.autoCompactTriggerTokens != null
-      ? formatCompactTokens(s.autoCompactTriggerTokens)
-      : translateText('CLI 默认'),
-    ...Object.entries(s.modelCompactOverrides ?? {}).map(
-      ([id, tokens]) => translateText('例外 {id}: {tokens}', { id, tokens: formatCompactTokens(tokens) }),
-    ),
-  ].join(' · ');
+  const subagentParts = [
+    caps?.supportsSubagentModel !== false ? s.subagentModel : null,
+    caps?.supportsSubagentThinking !== false ? s.subagentThinkingLevel : null,
+  ].filter((v): v is string => Boolean(v));
+  // 全局触发上限（符号化表达式优先，其次 600K / CLI 默认）+ modelCompactOverrides 非空时顺带展示例外明细
+  const compactUnsupported = Boolean(
+    caps && !caps.supportsAutoCompactTrigger && !caps.supportsPerModelCompact,
+  );
+  const compactTriggerExpr = s.autoCompactTriggerExpr?.trim();
+  const compactParts: string[] = [];
+  if (caps?.supportsAutoCompactTrigger !== false) {
+    compactParts.push(
+      compactTriggerExpr
+        ? compactTriggerExpr
+        : s.autoCompactTriggerTokens != null
+          ? formatCompactTokens(s.autoCompactTriggerTokens)
+          : translateText('CLI 默认'),
+    );
+  }
+  if (caps?.supportsPerModelCompact !== false) {
+    compactParts.push(
+      ...Object.entries(s.modelCompactOverrides ?? {}).map(([id, tokens]) =>
+        translateText('例外 {id}: {tokens}', { id, tokens: formatCompactTokens(tokens) }),
+      ),
+    );
+  }
+  const compactValue = compactUnsupported ? notSupported : compactParts.join(' · ');
   return [
-    { label: translateText('默认主模型'), value: modelParts.length > 0 ? modelParts.join(' · ') : translateText('CLI 默认') },
-    { label: translateText('逐模型思考'), value: perModelValue, multiline: perModelEntries.length > 0 },
+    {
+      label: translateText('默认主模型'),
+      value: modelUnsupported
+        ? notSupported
+        : modelParts.length > 0
+          ? modelParts.join(' · ')
+          : translateText('CLI 默认'),
+    },
+    {
+      label: translateText('逐模型思考'),
+      value: perModelValue,
+      multiline: !perModelUnsupported && perModelEntries.length > 0,
+    },
     {
       label: 'Subagent',
-      value: subagentParts.length > 0 ? subagentParts.join(' · ') : translateText('自动选择'),
+      value: subagentUnsupported
+        ? notSupported
+        : subagentParts.length > 0
+          ? subagentParts.join(' · ')
+          : translateText('自动选择'),
     },
-    { label: translateText('自动 Compact 触发上限'), value: compactValue, multiline: compactValue.includes(' · ') },
+    {
+      label: translateText('自动 Compact 触发上限'),
+      value: compactValue,
+      multiline: !compactUnsupported && compactValue.includes(' · '),
+    },
   ];
 }
 
 export function ProfilesPage({
   initialFilter = 'all',
   onLaunchWithProfile,
+  cliScanRevision,
 }: ProfilesPageProps) {
   const toast = useToast();
   const t = useT();
@@ -177,6 +236,10 @@ export function ProfilesPage({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [refreshingBatch, setRefreshingBatch] = useState(false);
+  const refreshingBatchRef = useRef(false);
+  // D3：单卡额度刷新按 profile.id 独立跟踪，后发的不同卡请求不会提前清掉前一张卡的加载态。
+  const [quotaBusyIds, setQuotaBusyIds] = useState<Set<string>>(() => new Set());
+  const quotaBusyIdsRef = useRef<Set<string>>(new Set());
 
   const [oauthOpen, setOAuthOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -189,22 +252,22 @@ export function ProfilesPage({
   const [cardTabs, setCardTabs] = useState<Record<string, CardTab>>({});
   /** S4：当前打开运行配置弹窗的卡片（null = 弹窗关闭） */
   const [runtimeProfile, setRuntimeProfile] = useState<ProfileSummary | null>(null);
-  /** 049：当前打开全局运行配置弹窗的 agent（null = 关闭）；Pi/OMP 页签顶部唯一全局入口 */
-  const [globalRuntimeAgent, setGlobalRuntimeAgent] = useState<'pi' | 'omp' | null>(null);
-  /** I-074（052）：Pi/OMP 全局运行配置摘要（常驻卡展示；静默加载，失败置 null 绝不弹 toast） */
-  const [piFamilyRuntimeData, setPiFamilyRuntimeData] = useState<{
-    pi: GlobalRuntimeSettingsResponse | null;
-    omp: GlobalRuntimeSettingsResponse | null;
-  }>({ pi: null, omp: null });
-  const [piFamilyRuntimeLoading, setPiFamilyRuntimeLoading] = useState<{
-    pi: boolean;
-    omp: boolean;
-  }>({ pi: false, omp: false });
+  /** 049：当前打开全局运行配置弹窗的 agent（null = 关闭）；088/D4：OMP 退出后仅剩 Pi 全局入口 */
+  const [globalRuntimeAgent, setGlobalRuntimeAgent] = useState<'pi' | null>(null);
+  /** I-074（052）：Pi 全局运行配置摘要（常驻卡展示；静默加载，失败置 null 绝不弹 toast） */
+  const [piGlobalRuntimeData, setPiGlobalRuntimeData] =
+    useState<GlobalRuntimeSettingsResponse | null>(null);
+  const [piGlobalRuntimeLoading, setPiGlobalRuntimeLoading] = useState(false);
   /** I-041：二进制名(小写) → 本机是否安装（overview.clis 投影）；null = 总览不可用，视为全部已安装不误锁 */
   const [installedByBinary, setInstalledByBinary] = useState<Map<
     string,
     boolean
   > | null>(null);
+  /** 090/S2：OMP 已录 API 只读汇总（S1 接口；零密钥、零宿主绝对路径、零写入） */
+  const [ompProvidersData, setOmpProvidersData] =
+    useState<OmpProvidersResponse | null>(null);
+  const [ompProvidersLoading, setOmpProvidersLoading] = useState(false);
+  const [ompProvidersError, setOmpProvidersError] = useState<string | null>(null);
 
   useEffect(() => {
     setFilterAgent(initialFilter);
@@ -228,24 +291,61 @@ export function ProfilesPage({
     loadProfiles();
   }, [loadProfiles]);
 
-  /** I-074（052）：静默刷新 Pi/OMP 两份全局运行配置摘要（并发独立，失败置 null 零 toast） */
-  const refreshPiFamilyRuntime = useCallback(async () => {
-    setPiFamilyRuntimeLoading({ pi: true, omp: true });
-    const [piResult, ompResult] = await Promise.allSettled([
-      api.getGlobalRuntimeSettings('pi'),
-      api.getGlobalRuntimeSettings('omp'),
-    ]);
-    setPiFamilyRuntimeData({
-      pi: piResult.status === 'fulfilled' ? piResult.value : null,
-      omp: ompResult.status === 'fulfilled' ? ompResult.value : null,
-    });
-    setPiFamilyRuntimeLoading({ pi: false, omp: false });
+  /** 090/S2：拉取 OMP 已录 API 只读汇总（S1 `GET /api/v1/agents/omp/providers`）。
+   * silent=true 时静默刷新（不弹成功 toast，失败仍提示），分组「刷新」按钮传 false 给出轻提示。 */
+  const loadOmpProviders = useCallback(
+    async (silent = false) => {
+      setOmpProvidersLoading(true);
+      try {
+        const data = await api.listOmpProviders();
+        setOmpProvidersData(data);
+        setOmpProvidersError(null);
+        if (!silent) {
+          toast.success(
+            t('OMP 已录 API 已刷新'),
+            t('当前 {count} 个已录 API', {
+              count: data.providers?.length ?? 0,
+            }),
+          );
+        }
+      } catch (err) {
+        const msg =
+          err instanceof ApiError ? err.message : t('加载 OMP 已录 API 失败');
+        setOmpProvidersError(msg);
+        // 不把后端错误原文渲染到页面（避免偶然回显宿主路径）；统一走翻译后的通用文案
+        if (!silent) {
+          toast.error(t('刷新失败'), t('加载 OMP 已录 API 失败'));
+        }
+      } finally {
+        setOmpProvidersLoading(false);
+      }
+    },
+    [toast, t],
+  );
+
+  // 090/S2：挂载及切到「全部平台 / OMP」页签时自动静默加载一次（切页不重复弹 toast）
+  useEffect(() => {
+    if (filterAgent !== 'all' && filterAgent !== 'omp') return;
+    void loadOmpProviders(true);
+  }, [filterAgent, loadOmpProviders]);
+
+  /** I-074（052）：静默刷新 Pi 全局运行配置摘要（失败置 null 零 toast）
+   * 088（S2-B/D4）：OMP 退出配置体系，不再拉取 omp 全局配置。 */
+  const refreshPiGlobalRuntime = useCallback(async () => {
+    setPiGlobalRuntimeLoading(true);
+    try {
+      setPiGlobalRuntimeData(await api.getGlobalRuntimeSettings('pi'));
+    } catch {
+      setPiGlobalRuntimeData(null);
+    } finally {
+      setPiGlobalRuntimeLoading(false);
+    }
   }, []);
 
-  // I-074（052）：首次挂载静默拉取 Pi/OMP 全局运行配置摘要（常驻卡展示）
+  // I-074（052）：首次挂载静默拉取 Pi 全局运行配置摘要（常驻卡展示）
   useEffect(() => {
-    void refreshPiFamilyRuntime();
-  }, [refreshPiFamilyRuntime]);
+    void refreshPiGlobalRuntime();
+  }, [refreshPiGlobalRuntime]);
 
   /** 042/S2：静默同步本机 CLI 安装态（不触碰 setLoading、不重排列表，绝不引发滚动回顶）。
    * forceRefresh=true 穿透后端 30s CLI 探测缓存；失败静默保留原 Map（含 null 回落不误锁按钮） */
@@ -290,9 +390,10 @@ export function ProfilesPage({
 
   /** S4：运行配置保存成功后的静默刷新（不闪全页 loading，仅就地更新 profiles） */
   const refreshProfilesQuietly = useCallback(async () => {
-    // I-074（052）：Pi/OMP 卡新建/编辑/复制/删除/接入/移出、全局弹窗保存等
-    // 沿用本刷新入口的时机，顺带静默刷新两份全局运行配置摘要
-    void refreshPiFamilyRuntime();
+    // I-074（052）：Pi 卡新建/编辑/复制/删除/接入/移出、全局弹窗保存等
+    // 沿用本刷新入口的时机，顺带静默刷新 Pi 全局运行配置摘要
+    //（088/D4：OMP 退出配置体系，不再刷新 omp 摘要）
+    void refreshPiGlobalRuntime();
     try {
       const list = await api.listProfiles(filterAgent);
       // 049：ZCode 收口——与 loadProfiles 同源过滤
@@ -301,7 +402,16 @@ export function ProfilesPage({
       const msg = err instanceof ApiError ? err.message : t('刷新鉴权列表失败');
       toast.error(t('刷新失败'), msg);
     }
-  }, [filterAgent, toast]);
+  }, [filterAgent, toast, refreshPiGlobalRuntime]);
+
+  // 074/S2：侧栏「↻ 检测」完成（cliScanRevision 递增）→ 静默重拉 profiles（不闪加载屏、不重排滚动），
+  // 新自动建出的内置宿主默认卡即刻呈现；初始挂载不重复拉（loadProfiles 已拉过）
+  const lastScanRevRef = useRef(cliScanRevision);
+  useEffect(() => {
+    if (cliScanRevision === lastScanRevRef.current) return;
+    lastScanRevRef.current = cliScanRevision;
+    void refreshProfilesQuietly();
+  }, [cliScanRevision, refreshProfilesQuietly]);
 
   const updateProfileInList = (updated: ProfileSummary) => {
     setProfiles((prev) =>
@@ -310,6 +420,7 @@ export function ProfilesPage({
   };
 
   const handleBatchRefreshQuotas = async () => {
+    if (refreshingBatchRef.current) return;
     // 042/S2：顶栏「刷新当前配额」顺带静默穿透探测 CLI 安装态（新装 CLI 免 F5 解锁；失败静默不干扰配额刷新）
     void syncInstalledClis(true);
     const quotaProfiles = profiles.filter((p) => canQueryProfileQuota(p));
@@ -317,6 +428,7 @@ export function ProfilesPage({
       toast.info(t('当前可见账号均不支持远程配额查询'));
       return;
     }
+    refreshingBatchRef.current = true;
     setRefreshingBatch(true);
     try {
       const updated = await api.refreshAllQuotas({
@@ -333,20 +445,44 @@ export function ProfilesPage({
       const msg = err instanceof ApiError ? err.message : t('批量刷新配额失败');
       toast.error(t('刷新配额失败'), msg);
     } finally {
+      refreshingBatchRef.current = false;
       setRefreshingBatch(false);
     }
   };
 
   const handleRefreshQuota = async (profile: ProfileSummary) => {
+    if (
+      quotaBusyIdsRef.current.has(profile.id) ||
+      refreshingBatchRef.current
+    ) {
+      return;
+    }
     // 042/S2：卡片/表格单卡「刷新」顺带静默穿透探测 CLI 安装态（失败静默、不触碰 busy 态）
     void syncInstalledClis(true);
-    setBusyId(profile.id);
-    setBusyAction('quota');
+    quotaBusyIdsRef.current.add(profile.id);
+    setQuotaBusyIds((prev) => {
+      const next = new Set(prev);
+      next.add(profile.id);
+      return next;
+    });
     try {
       const updated = await api.refreshProfileQuota(profile.id);
       updateProfileInList(updated);
       if (updated.quota?.error && !updated.quota?.windows.length) {
         toast.warning(t('配额查询提示 · {name}', { name: profile.name }), updated.quota.error);
+      } else if (
+        // 076 S1 (I-107)：已登出短路清缓存回卡（quota null + error 检测态）不误报绿色成功；
+        // 注意此处用 updated.lastCheckStatus，不干扰 test-stage075 的 profile.lastCheckStatus 计数。
+        !updated.quota &&
+        updated.lastCheckStatus &&
+        updated.lastCheckStatus !== 'valid' &&
+        updated.lastCheckStatus !== 'ok' &&
+        updated.lastCheckStatus !== 'warning'
+      ) {
+        toast.warning(
+          t('配额查询提示 · {name}', { name: profile.name }),
+          updated.lastCheckMessage || undefined,
+        );
       } else {
         toast.success(t('已更新配额 · {name}', { name: profile.name }));
       }
@@ -354,21 +490,65 @@ export function ProfilesPage({
       const msg = err instanceof ApiError ? err.message : t('查询配额失败');
       toast.error(t('查询配额失败'), msg);
     } finally {
+      quotaBusyIdsRef.current.delete(profile.id);
+      setQuotaBusyIds((prev) => {
+        const next = new Set(prev);
+        next.delete(profile.id);
+        return next;
+      });
+    }
+  };
+
+  /** D-021（073/S3）：五平台零拷贝 OAuth 卡未通过登录检测 → 从卡片重新拉起原版 CLI 登录终端
+   *（antigravity 走专属 agy 终端，其余四家走通用 login-terminal；CLI 未安装由后端 400） */
+  const handleRelaunchLoginTerminal = async (profile: ProfileSummary) => {
+    setBusyId(profile.id);
+    setBusyAction('login-terminal');
+    try {
+      const meta = AGENTS[profile.agent];
+      const res =
+        profile.agent === 'antigravity'
+          ? await api.launchAntigravityLoginTerminal(profile.id)
+          : await api.launchAccountLoginTerminal(profile.id);
+      toast.success(
+        t('已启动原版 {binary} 登录终端 · {name}', { binary: meta.binary, name: profile.name }),
+        res.terminal || res.loginCommand || undefined,
+      );
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : t('拉起登录终端失败');
+      toast.error(t('启动登录终端失败'), msg);
+    } finally {
       setBusyId(null);
       setBusyAction(null);
     }
   };
 
-  /** S4：Antigravity 副号未完成登录时，从卡片重新拉起原版 agy 登录终端（CLI 未安装由后端 400） */
-  const handleLaunchAgyLoginTerminal = async (profile: ProfileSummary) => {
+  /** 074/S2（D-021 补记）：内置宿主默认卡一键「清理旧 API 残留并登录」——
+   * 先备份清理宿主目录旧第三方 API 残留，再拉起原版 CLI 登录终端；成功后 Toast 提示并静默刷新卡片 */
+  const handleCleanHostRemnantsAndLogin = async (profile: ProfileSummary) => {
     setBusyId(profile.id);
-    setBusyAction('agy-terminal');
+    setBusyAction('host-clean-login');
     try {
-      const res = await api.launchAntigravityLoginTerminal(profile.id);
-      toast.success(
-        t('已启动原版 agy 登录终端 · {name}', { name: profile.name }),
-        res.terminal || res.loginCommand || undefined,
-      );
+      const res = await api.launchAccountLoginTerminal(profile.id, {
+        cleanHostApiRemnants: true,
+      });
+      const cleaned = res.cleanedHostApiRemnants ?? [];
+      if (cleaned.length > 0) {
+        toast.success(
+          t('已自动备份并清理 {count} 项宿主旧第三方 API 残留', { count: cleaned.length }),
+          t('已拉起原版 {binary} 登录终端，请在弹出的终端中完成官方登录', {
+            binary: AGENTS[profile.agent].binary,
+          }),
+        );
+      } else {
+        toast.success(
+          t('已启动原版 {binary} 登录终端 · {name}', {
+            binary: AGENTS[profile.agent].binary,
+            name: profile.name,
+          }),
+        );
+      }
+      await refreshProfilesQuietly();
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : t('拉起登录终端失败');
       toast.error(t('启动登录终端失败'), msg);
@@ -481,22 +661,52 @@ export function ProfilesPage({
 
   // S2（037）：与仪表盘同源的分区/分组/排序（filterAgent 先过滤、AGENT_ORDER 平台序、
   // 组内稳定序、空组不输出）；卡片视图双分区与表格视图行源均取自本调用
-  const { authGroups, apiGroups, flatOrdered } = partitionAndGroupProfiles(
+  const { authGroups, apiGroups } = partitionAndGroupProfiles(
     profiles,
     filterAgent,
   );
+  // 090/S2（C188）：DB 历史 omp 档案保留在库、不删不改，但不混排进卡片视图分组（表格视图仍只读展示）
+  const cardAuthGroups = authGroups.filter((group) => group.agent !== 'omp');
+  const cardApiGroups = apiGroups.filter((group) => group.agent !== 'omp');
+  // 074/S2：内置宿主默认卡在同平台官方 OAuth 卡片中置顶排第一（稳定排序，不打乱既有默认/名称序；
+  // 表格视图行源 flatOrdered 同步重建，卡片视图与表格视图同序）
+  const sortHostDefaultFirst = (groups: ProfileAgentGroup[]) =>
+    groups.map((group) => ({
+      ...group,
+      items: [...group.items].sort(
+        (a, b) =>
+          Number(b.isHostDefault === true) - Number(a.isHostDefault === true),
+      ),
+    }));
+  const hostFirstAuthGroups = sortHostDefaultFirst(cardAuthGroups);
+  // 表格视图行源：保留历史 DB omp 行（只读展示），卡片视图分组已排除 omp
+  const hostFirstFlatOrdered = [
+    ...sortHostDefaultFirst(authGroups),
+    ...apiGroups,
+  ].flatMap((group) => group.items);
 
-  // I-074（052）：Pi/OMP 分组在匹配筛选（'all'/pi/omp）时永远存在——0 张 API 卡也不
+  // I-074（052）：Pi 分组在匹配筛选（'all'/pi）时永远存在——0 张 API 卡也不
   // 坍缩为空态，供常驻「全局运行配置」卡固定网格第一张；合成空组不进 flatOrdered
-  //（表格视图行源不变）
-  const piFamilyApiGroups: ProfileAgentGroup[] = [...apiGroups];
-  if (filterAgent === 'all' || filterAgent === 'pi' || filterAgent === 'omp') {
-    for (const kind of ['pi', 'omp'] as const) {
-      if (filterAgent !== 'all' && filterAgent !== kind) continue;
-      if (!piFamilyApiGroups.some((group) => group.agent === kind)) {
-        piFamilyApiGroups.push({ agent: kind, items: [] });
-      }
+  //（表格视图行源不变）。088（S2-B/D4）：OMP 退出配置体系，不再合成 omp 空组/常驻卡。
+  // 090/S2（C188）：OMP 分组位常驻（filter all/omp）——即使 DB 中 0 条 omp 档案、
+  // `ompProvidersData.providers` 为空，也照常渲染分组块以提供「刷新」与唯一分组级「多开」。
+  const piFamilyApiGroups: ProfileAgentGroup[] = [...cardApiGroups];
+  if (filterAgent === 'all' || filterAgent === 'pi') {
+    if (!piFamilyApiGroups.some((group) => group.agent === 'pi')) {
+      piFamilyApiGroups.push({ agent: 'pi', items: [] });
     }
+  }
+  if (
+    (filterAgent === 'all' || filterAgent === 'omp') &&
+    !piFamilyApiGroups.some((group) => group.agent === 'omp')
+  ) {
+    piFamilyApiGroups.push({ agent: 'omp', items: [] });
+  }
+  if (
+    filterAgent === 'all' ||
+    filterAgent === 'pi' ||
+    filterAgent === 'omp'
+  ) {
     piFamilyApiGroups.sort(
       (a, b) => AGENT_ORDER.indexOf(a.agent) - AGENT_ORDER.indexOf(b.agent),
     );
@@ -506,7 +716,10 @@ export function ProfilesPage({
   const isApiFirstSelected = selectedMeta?.authStyle === 'api_first';
   // 063/D-017（T218）：五家零拷贝平台页签——顶部主按钮收口为「新建 / 绑定账号」，隐藏旧快照导入
   const isZeroCopySelected = selectedMeta?.supportsZeroCopyAccountDir === true;
-  const canCreateApiPreset = selectedMeta === null || selectedMeta.supportsApiPreset;
+  // 088（S2-B/D4）：OMP 退出配置体系，不再提供新建 API 预设入口
+  const canCreateApiPreset =
+    filterAgent !== 'omp' &&
+    (selectedMeta === null || selectedMeta.supportsApiPreset);
   const isNonWebOAuthSelected =
     selectedMeta !== null &&
     !selectedMeta.supportsWebOAuth &&
@@ -516,7 +729,7 @@ export function ProfilesPage({
     selectedMeta !== null && !hasQuotaCapableInView;
 
   const defaultModalAgent: AgentKind =
-    filterAgent === 'all' ? 'claude' : filterAgent;
+    filterAgent === 'all' || filterAgent === 'omp' ? 'claude' : filterAgent;
   // 063（T218）：零拷贝平台（或支持凭据导入平台）页签点击顶栏按钮时精准锁定当前平台，
   // 不再回落 antigravity；all 视图与其余平台保持既有默认
   const oauthModalAgent: AgentKind =
@@ -529,23 +742,28 @@ export function ProfilesPage({
 
   /** S2（037）：单卡完整渲染（原卡片视图 map 回调 1:1 抽取，全部按钮/页签/状态/交互零改动） */
   const renderProfileCard = (profile: ProfileSummary) => {
-    const isBusy = busyId === profile.id;
+    const isBusy = busyId === profile.id || quotaBusyIds.has(profile.id);
     const agentInstalled = isAgentInstalled(profile.agent);
     const notInstalledHint = t('本机未安装 {binary}，仅保留预设，安装后即可启用', {
       binary: AGENTS[profile.agent].binary,
     });
     const checkStatus = profile.lastCheckStatus;
+    // 074/S2：内置宿主默认卡宿主目录旧第三方 API 残留清单（后端只读派生；非空 → 琥珀提示 + 一键清理登录）
+    const hostRemnants = profile.hostApiRemnants ?? [];
     const canQueryQuota = canQueryProfileQuota(profile);
-    // 049/C033-2A：所有 Pi/OMP 卡（api_key/live_snapshot/oauth）运行配置收口到唯一全局弹窗——
+    // 049/C033-2A：所有 Pi 卡（api_key/live_snapshot/oauth）运行配置收口到唯一全局弹窗——
     // 页签强制 primary，运行配置页签不渲染；isPiFamilyApiKey 继续限定 使用中/启用 的隐藏
-    const isPiFamily = profile.agent === 'pi' || profile.agent === 'omp';
+    const isPiFamily = profile.agent === 'pi';
     const isPiFamilyApiKey = isPiFamily && profile.authKind === 'api_key';
-    const activeTab = isPiFamily
-      ? 'primary'
-      : (cardTabs[profile.id] ?? 'primary');
-    // 049：Pi 家族接入/移出标题中的 agent 目录（OMP = ~/.omp/agent，Pi = ~/.pi/agent）
-    const piFamilyDirLabel =
-      profile.agent === 'omp' ? '~/.omp/agent/auth.json' : '~/.pi/agent/auth.json';
+    // 088（S2-B/D4）：OMP 退出配置体系——历史 omp 卡强制 primary（无运行配置页签），
+    // 仅保留展示/检测/设为默认/多开/删除，隐藏编辑/运行设置/接入移出/配额/复制等配置操作
+    const isOmpRetired = profile.agent === 'omp';
+    const activeTab =
+      isPiFamily || isOmpRetired
+        ? 'primary'
+        : (cardTabs[profile.id] ?? 'primary');
+    // 049：Pi 家族接入/移出标题中的 agent 目录（088/D4：omp 已退出配置，仅剩 pi）
+    const piFamilyDirLabel = '~/.pi/agent/auth.json';
     const runtimeSupported = supportsFileRuntimeSettings(profile.agent);
     const hasRuntimeConfig = hasConfiguredRuntimeSettings(
       profile.runtimeSettings,
@@ -573,10 +791,11 @@ export function ProfilesPage({
         )}
         <div>
           {/* S4 Card Top Tab Bar：左页签 + 右动作按钮，位于原徽章行上方（细分割线隔开）；
-              049/C033-2A：所有 Pi/OMP 卡页签强制 primary，运行配置页签不渲染（仅留静态类型标签） */}
+              049/C033-2A：所有 Pi 卡页签强制 primary，运行配置页签不渲染（仅留静态类型标签）；
+              088/D4：OMP 退出配置体系，历史 omp 卡同样只留静态类型标签 */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200/60 pb-2.5 dark:border-slate-800/80">
             <div className="flex items-center gap-1">
-              {!isPiFamily ? (
+              {!isPiFamily && !isOmpRetired ? (
                 <>
                   <button
                     type="button"
@@ -625,7 +844,9 @@ export function ProfilesPage({
             </div>
 
             <div className="flex items-center gap-1">
-              {activeTab === 'primary' && profile.authKind === 'api_key' ? (
+              {activeTab === 'primary' &&
+              profile.authKind === 'api_key' &&
+              !isOmpRetired ? (
                 <button
                   type="button"
                   disabled={isBusy}
@@ -641,42 +862,48 @@ export function ProfilesPage({
                   {t('复制预设')}
                 </button>
               ) : null}
-              <button
-                type="button"
-                disabled={
-                  isBusy || (activeTab === 'runtime' && !runtimeSupported)
-                }
-                onClick={() => {
-                  if (activeTab === 'runtime') {
-                    setRuntimeProfile(profile);
-                  } else {
-                    setCloningProfile(null);
-                    setEditingProfile(profile);
-                    setFormOpen(true);
+              {/* 088（S2-B/D4）：OMP 历史卡隐藏编辑/运行设置入口（仅保留展示与启动已有实例） */}
+              {!isOmpRetired ? (
+                <button
+                  type="button"
+                  disabled={
+                    isBusy || (activeTab === 'runtime' && !runtimeSupported)
                   }
-                }}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                title={
-                  activeTab === 'runtime'
-                    ? runtimeSupported
-                      ? t('编辑运行配置')
-                      : t('{label} 不支持文件级运行配置', { label: AGENTS[profile.agent].label })
-                    : t('编辑鉴权 / API 连接')
-                }
-              >
-                <Edit3 className="h-3.5 w-3.5" />
-                {t('编辑')}
-              </button>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => setDeletingProfile(profile)}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 transition-colors hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-40 dark:text-slate-400"
-                title={t('删除整张卡片（跨页签共用）')}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                {t('删除')}
-              </button>
+                  onClick={() => {
+                    if (activeTab === 'runtime') {
+                      setRuntimeProfile(profile);
+                    } else {
+                      setCloningProfile(null);
+                      setEditingProfile(profile);
+                      setFormOpen(true);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  title={
+                    activeTab === 'runtime'
+                      ? runtimeSupported
+                        ? t('编辑运行配置')
+                        : t('{label} 不支持文件级运行配置', { label: AGENTS[profile.agent].label })
+                      : t('编辑鉴权 / API 连接')
+                  }
+                >
+                  <Edit3 className="h-3.5 w-3.5" />
+                  {t('编辑')}
+                </button>
+              ) : null}
+              {/* 074/S2：内置宿主默认坑位卡隐藏删除按钮（与后端 400 守卫双保险，系统内置固定坑位不可删） */}
+              {profile.isHostDefault !== true ? (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => setDeletingProfile(profile)}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-500 transition-colors hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-40 dark:text-slate-400"
+                  title={t('删除整张卡片（跨页签共用）')}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {t('删除')}
+                </button>
+              ) : null}
             </div>
           </div>
 
@@ -701,7 +928,7 @@ export function ProfilesPage({
                   </span>
                 ) : null}
                 {/* 049：Pi/OMP API 卡隐藏「使用中」徽标（生效态以已接入绿标呈现） */}
-                {profile.isActiveDefault && !isPiFamilyApiKey ? (
+                {profile.isActiveDefault && !isPiFamilyApiKey && !isOmpRetired ? (
                   <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                     <Sparkles className="h-3 w-3" />
                     {t('使用中')}
@@ -717,9 +944,17 @@ export function ProfilesPage({
           {/* Title & Account Details */}
           <div className="mt-3">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                {profile.name}
-              </h3>
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <h3 className="truncate text-base font-semibold text-slate-900 dark:text-slate-100">
+                  {profile.name}
+                </h3>
+                {/* 074/S2：内置宿主默认坑位卡「默认目录」徽章（sky 色系） */}
+                {profile.isHostDefault === true ? (
+                  <span className="inline-flex shrink-0 items-center rounded-md border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300">
+                    {t('默认目录')}
+                  </span>
+                ) : null}
+              </div>
               {titleEmail ? (
                 <span className="truncate font-mono text-xs text-slate-500 dark:text-slate-400">
                   {titleEmail}
@@ -809,22 +1044,79 @@ export function ProfilesPage({
             </div>
           ) : null}
 
-          {/* S4：Antigravity 副号新建后尚未通过检测 → 引导重新拉起登录终端 / 点「检测」 */}
-          {profile.agent === 'antigravity' &&
-          !(checkStatus === 'valid' || checkStatus === 'ok') ? (
+          {/* D-021（073/S3）：五家零拷贝平台 OAuth 卡未通过登录检测 → 引导重新拉起登录终端 / 点「检测」
+              （074/S2：内置宿主默认坑位卡走下方专属残留清理/登录区块，不重复渲染本引导） */}
+          {AGENTS[profile.agent].supportsZeroCopyAccountDir &&
+          profile.authKind === 'oauth' &&
+          profile.isHostDefault !== true &&
+          profile.lastCheckStatus !== 'valid' &&
+          profile.lastCheckStatus !== 'warning' &&
+          profile.lastCheckStatus !== 'ok' ? (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-500/30 bg-violet-500/5 px-3 py-2.5 text-xs text-violet-700 dark:border-violet-400/30 dark:bg-violet-500/10 dark:text-violet-300">
               <span className="min-w-0 flex-1 leading-relaxed">
-                {t('该 Antigravity 账号尚未通过登录检测：可重新拉起原版 agy 登录终端完成官方授权，完成后点击「检测」刷新邮箱。')}
+                {t('该 {label} 账号尚未通过登录检测：可重新拉起原版 {binary} 登录终端完成官方授权，完成后点击「检测」刷新状态。', { label: AGENTS[profile.agent].label, binary: AGENTS[profile.agent].binary })}
               </span>
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={() => handleLaunchAgyLoginTerminal(profile)}
+                onClick={() => handleRelaunchLoginTerminal(profile)}
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 disabled:opacity-50 dark:text-violet-300"
               >
                 <Terminal className="h-3.5 w-3.5" />
                 {t('重新拉起登录终端')}
               </button>
+            </div>
+          ) : null}
+
+          {/* 074/S2：内置宿主默认坑位卡专属区块——琥珀色宿主旧第三方 API 残留提示 + 一键「清理旧 API 残留并登录」；
+              未通过登录检测时直接展示「启动原版 {binary} 登录终端」按钮（与后端 400 守卫/元数据派生双保险）
+              088/D4：OMP 历史卡隐藏该写配置区块（仅保留展示与已有实例启动） */}
+          {profile.isHostDefault === true && !isOmpRetired ? (
+            <div className="mt-3 space-y-2">
+              {hostRemnants.length > 0 ? (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-800 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-200">
+                  <div className="flex items-start gap-2 font-semibold">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{t('检测到宿主默认目录存在旧第三方 API 残留：')}</span>
+                  </div>
+                  <ul className="mt-1.5 list-disc space-y-0.5 pl-4 font-mono text-[11px]">
+                    {hostRemnants.map((file) => (
+                      <li key={file}>{file}</li>
+                    ))}
+                  </ul>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => handleCleanHostRemnantsAndLogin(profile)}
+                    className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-200"
+                  >
+                    {isBusy && busyAction === 'host-clean-login' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Terminal className="h-3.5 w-3.5" />
+                    )}
+                    {t('清理旧 API 残留并登录')}
+                  </button>
+                </div>
+              ) : null}
+              {profile.lastCheckStatus !== 'valid' &&
+              profile.lastCheckStatus !== 'warning' &&
+              profile.lastCheckStatus !== 'ok' ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-500/30 bg-violet-500/5 px-3 py-2.5 text-xs text-violet-700 dark:border-violet-400/30 dark:bg-violet-500/10 dark:text-violet-300">
+                  <span className="min-w-0 flex-1 leading-relaxed">
+                    {t('宿主默认目录尚未通过登录检测：拉起原版 {binary} 登录终端完成官方授权，完成后点击「检测」刷新状态。', { binary: AGENTS[profile.agent].binary })}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => handleRelaunchLoginTerminal(profile)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-500/20 disabled:opacity-50 dark:text-violet-300"
+                  >
+                    <Terminal className="h-3.5 w-3.5" />
+                    {t('启动原版 {binary} 登录终端', { binary: AGENTS[profile.agent].binary })}
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
             </>
@@ -854,7 +1146,10 @@ export function ProfilesPage({
           ) : (
             /* 运行配置页签：四项运行配置摘要键值对 */
             <div className="mt-3 space-y-1.5 rounded-xl border border-sky-200/60 bg-sky-50/55 p-3 text-xs dark:border-slate-800/80 dark:bg-slate-950/70">
-              {buildRuntimeSummaryItems(profile.runtimeSettings).map(
+              {buildRuntimeSummaryItems(
+                profile.runtimeSettings,
+                profile.runtimeCapabilities,
+              ).map(
                 (item) => (
                   <div
                     key={item.label}
@@ -885,12 +1180,12 @@ export function ProfilesPage({
             {canQueryQuota ? (
               <button
                 type="button"
-                disabled={isBusy}
+                disabled={isBusy || refreshingBatch}
                 onClick={() => handleRefreshQuota(profile)}
                 title={t('刷新配额')}
                 className="inline-flex items-center gap-1 rounded-lg border border-sky-200/80 bg-white/85 px-2 py-1 text-[11px] whitespace-nowrap font-medium text-slate-700 transition-colors hover:bg-white disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
               >
-                {isBusy && busyAction === 'quota' ? (
+                {quotaBusyIds.has(profile.id) ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
                 ) : (
                   <Gauge className="h-3 w-3 text-indigo-500" />
@@ -919,7 +1214,9 @@ export function ProfilesPage({
               type="button"
               disabled={isBusy || !agentInstalled}
               onClick={() =>
-                onLaunchWithProfile(profile.agent, profile.id)
+                profile.agent === 'omp'
+                  ? onLaunchWithProfile('omp')
+                  : onLaunchWithProfile(profile.agent, profile.id)
               }
               title={agentInstalled ? undefined : notInstalledHint}
               className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 text-[11px] whitespace-nowrap font-medium text-indigo-600 transition-colors hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
@@ -967,8 +1264,9 @@ export function ProfilesPage({
               )
             ) : null}
 
-            {/* 049：Pi/OMP API 卡隐藏「启用(设为默认)」按钮（生效 = 接入，运行配置收口到全局弹窗） */}
-            {!isPiFamilyApiKey ? (
+            {/* 049：Pi/OMP API 卡隐藏「启用(设为默认)」按钮（生效 = 接入，运行配置收口到全局弹窗）；
+                090/S2（C188）：历史 omp 卡同样隐藏（否则误导为可切换生效配置） */}
+            {!isPiFamilyApiKey && !isOmpRetired ? (
               <button
                 type="button"
                 disabled={isBusy || profile.isActiveDefault || !agentInstalled}
@@ -989,22 +1287,184 @@ export function ProfilesPage({
     );
   };
 
-  /** I-074（052）：常驻「全局运行配置」卡（Pi/OMP API 分组网格第一张固定渲染） */
-  const renderPiFamilyGlobalCard = (agent: 'pi' | 'omp') => (
+  /** I-074（052）：常驻 Pi「全局运行配置」卡（API 分组网格第一张固定渲染）
+   * 088（S2-B/D4）：OMP 退出配置体系，本卡仅服务 pi。 */
+  const renderPiGlobalRuntimeCard = () => (
     <PiGlobalRuntimeCard
-      agent={agent}
-      title={`⚙️ ${AGENTS[agent].shortLabel} 全局运行配置`}
-      data={piFamilyRuntimeData[agent]}
-      loading={piFamilyRuntimeLoading[agent]}
-      onOpenEdit={() => setGlobalRuntimeAgent(agent)}
+      agent="pi"
+      title={`⚙️ ${AGENTS.pi.shortLabel} 全局运行配置`}
+      data={piGlobalRuntimeData}
+      loading={piGlobalRuntimeLoading}
+      onOpenEdit={() => setGlobalRuntimeAgent('pi')}
     />
   );
+
+  /** 090/S2：OMP 已录 API 来源标签（后端枚举 → 只读文件标签，不回显宿主路径/密钥） */
+  const ompSourceLabel = (source: string): string => {
+    if (source === 'agent_db') return 'agent.db';
+    if (source === 'models_yml') return 'models.yml';
+    if (source === 'auth_json') return 'auth.json';
+    return 'OMP';
+  };
+
+  /** 090/S2：OMP 单张只读 provider 卡（绝无启用/使用中/多开/编辑/复制/删除/接入等动作按钮） */
+  const renderOmpProviderCard = (entry: OmpProviderEntry) => (
+    <div
+      key={entry.providerId}
+      data-testid="omp-provider-card"
+      data-provider-id={entry.providerId}
+      className="flex flex-col justify-between rounded-xl border border-sky-200/60 bg-sky-50/55 p-3.5 dark:border-slate-800 dark:bg-slate-950/60"
+    >
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <h3 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {entry.displayName}
+          </h3>
+          <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:border-amber-400/30 dark:text-amber-300">
+            {entry.authType === 'oauth' ? 'OAuth' : 'API Key'}
+          </span>
+          {entry.disabled ? (
+            <span className="rounded-md border border-slate-400/40 bg-slate-500/10 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300">
+              {t('已停用')}
+            </span>
+          ) : null}
+        </div>
+        <div className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+          {entry.providerId}
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          {(entry.sources ?? []).map((source) => (
+            <span
+              key={source}
+              className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+            >
+              {ompSourceLabel(source)}
+            </span>
+          ))}
+        </div>
+        {entry.baseUrl ? (
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="shrink-0 text-slate-600 dark:text-slate-400">
+              Base URL
+            </span>
+            <span className="truncate font-mono text-slate-700 dark:text-slate-300">
+              {entry.baseUrl}
+            </span>
+          </div>
+        ) : null}
+        {(entry.configuredModels ?? []).length > 0 ? (
+          <div className="text-[11px] text-slate-600 dark:text-slate-400">
+            <span>{t('已录模型')}</span>
+            <div className="mt-1 flex flex-wrap gap-1">
+              {(entry.configuredModels ?? []).map((model) => (
+                <span
+                  key={model}
+                  className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 ring-1 ring-sky-200/60 dark:bg-slate-900 dark:text-slate-300 dark:ring-0"
+                >
+                  {model}
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+      <div className="mt-3 border-t border-sky-200/60 pt-2 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+        {t('多 API 同时生效 · 只读同步')}
+      </div>
+    </div>
+  );
+
+  /** 090/S2：OMP 专属只读分组——单一「刷新」+ 唯一分组级「多开」，卡片区无任何配置动作 */
+  const renderOmpGroup = () => {
+    const ompInstalled = isAgentInstalled('omp');
+    const notInstalledHint = t('本机未安装 {binary}，仅保留预设，安装后即可启用', {
+      binary: AGENTS.omp.binary,
+    });
+    const ompProviders = ompProvidersData?.providers ?? [];
+    const defaultModel = ompProvidersData?.configSummary?.defaultModel?.trim();
+
+    return (
+      <div data-testid="omp-group" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-sky-200/70 bg-sky-50/75 dark:border-slate-800 dark:bg-slate-950">
+              <AgentBrandIcon agent="omp" size={20} />
+            </span>
+            <AgentBadge agent="omp" />
+            <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+              {t('{count} 个已录 API', { count: ompProviders.length })}
+            </span>
+            {defaultModel ? (
+              <span className="rounded-full border border-sky-200/70 bg-sky-50/70 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+                {t('默认模型：{model}', { model: defaultModel })}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="omp-refresh-btn"
+              disabled={ompProvidersLoading}
+              onClick={() => void loadOmpProviders(false)}
+              title={t('从宿主 ~/.omp/agent/ 只读同步已录 API')}
+              className="inline-flex items-center gap-1 rounded-md border border-sky-200/80 bg-white/85 px-2 py-1 text-[11px] whitespace-nowrap font-medium text-slate-700 transition-colors hover:bg-white disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${ompProvidersLoading ? 'animate-spin' : ''}`}
+              />
+              {t('刷新')}
+            </button>
+            <button
+              type="button"
+              data-testid="omp-launch-btn"
+              disabled={!ompInstalled}
+              onClick={() => onLaunchWithProfile('omp')}
+              title={ompInstalled ? undefined : notInstalledHint}
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-[11px] whitespace-nowrap font-medium text-indigo-600 transition-colors hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
+            >
+              <Rocket className="h-3 w-3" />
+              {t('多开')}
+            </button>
+          </div>
+        </div>
+
+        {ompProvidersData?.warning ? (
+          <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-800 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-200">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{ompProvidersData.warning}</span>
+          </div>
+        ) : null}
+        {ompProvidersError ? (
+          <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2.5 text-xs leading-relaxed text-rose-700 dark:border-rose-400/30 dark:bg-rose-500/10 dark:text-rose-300">
+            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{t('加载 OMP 已录 API 失败')}</span>
+          </div>
+        ) : null}
+
+        {ompProviders.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-sky-200/80 bg-sky-50/55 px-4 py-5 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+            {ompProvidersLoading
+              ? t('正在同步 OMP 已录 API...')
+              : t('尚未在 ~/.omp/agent/ 检测到已录 API，请在 omp CLI 中录入后点击「刷新」同步。')}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {ompProviders.map((entry) => renderOmpProviderCard(entry))}
+          </div>
+        )}
+
+        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+          {t('OMP 使用宿主 ~/.omp/agent/ 中已录入的全部 API，多厂商同时生效；本分组为只读同步，卡片区不提供任何配置或切换动作。')}
+        </p>
+      </div>
+    );
+  };
 
   /**
    * S2（037）：双分区渲染（与仪表盘同构）：分区标题头（含数量徽标）
    * → 逐平台分组头（AgentBrandIcon + 平台名 + 数量）→ 组内完整功能卡片 grid。
-   * I-074（052）：showPiFamilyGlobalCard=true（仅第三方 API 接入分区）时，Pi/OMP
-   * 分组网格第一张固定渲染常驻「全局运行配置」卡。
+   * I-074（052）：showPiFamilyGlobalCard=true（仅第三方 API 接入分区）时，Pi
+   * 分组网格第一张固定渲染常驻「全局运行配置」卡（088/D4：omp 不再挂载）。
    */
   const renderAgentPartition = (
     title: string,
@@ -1028,7 +1488,14 @@ export function ProfilesPage({
               {title}
             </h2>
             <span className="rounded-full border border-sky-200/70 bg-sky-50/70 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-              {groups.reduce((total, group) => total + group.items.length, 0)}{' '}
+              {groups.reduce(
+                (total, group) =>
+                  total +
+                  (group.agent === 'omp'
+                    ? (ompProvidersData?.providers?.length ?? 0)
+                    : group.items.length),
+                0,
+              )}{' '}
               {t('个账户')}
             </span>
           </div>
@@ -1037,8 +1504,12 @@ export function ProfilesPage({
           </span>
         </div>
         <div className="mt-4 space-y-5">
-          {groups.map((group) => (
-            <div key={group.agent} className="space-y-3">
+          {groups.map((group) =>
+            group.agent === 'omp' ? (
+              /* 090/S2：OMP 专属只读分组（刷新 + 唯一分组级多开；卡片区无任何配置动作） */
+              <div key={group.agent}>{renderOmpGroup()}</div>
+            ) : (
+              <div key={group.agent} className="space-y-3">
               <div className="flex items-center gap-2">
                 <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-sky-200/70 bg-sky-50/75 dark:border-slate-800 dark:bg-slate-950">
                   <AgentBrandIcon agent={group.agent} size={20} />
@@ -1049,15 +1520,16 @@ export function ProfilesPage({
                 </span>
               </div>
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
-                {/* I-074（052）：Pi/OMP 网格第一张固定渲染常驻「全局运行配置」卡（API 卡片依次排在其后） */}
-                {showPiFamilyGlobalCard &&
-                (group.agent === 'pi' || group.agent === 'omp')
-                  ? renderPiFamilyGlobalCard(group.agent)
+                {/* I-074（052）：Pi 网格第一张固定渲染常驻「全局运行配置」卡（API 卡片依次排在其后）
+                    088/D4：OMP 退出配置体系，omp 分组不再挂载全局运行配置卡 */}
+                {showPiFamilyGlobalCard && group.agent === 'pi'
+                  ? renderPiGlobalRuntimeCard()
                   : null}
                 {group.items.map((profile) => renderProfileCard(profile))}
               </div>
             </div>
-          ))}
+            ),
+          )}
         </div>
       </section>
     );
@@ -1086,7 +1558,8 @@ export function ProfilesPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {!isApiFirstSelected ? (
+          {/* 088（S2-B/D4）：OMP 已退出配置体系，页签不再提供 OAuth / 导入 / 新建入口 */}
+          {!isApiFirstSelected && filterAgent !== 'omp' ? (
             <button
               type="button"
               onClick={() => setOAuthOpen(true)}
@@ -1110,8 +1583,9 @@ export function ProfilesPage({
             </button>
           ) : null}
 
-          {/* 063/D-017（T218）：五家零拷贝平台页签不再提供「导入本机当前鉴权」旧快照入口 */}
-          {!isZeroCopySelected ? (
+          {/* 063/D-017（T218）：五家零拷贝平台页签不再提供「导入本机当前鉴权」旧快照入口；
+              088/D4：OMP 退出配置体系，omp 页签同样不提供导入入口 */}
+          {!isZeroCopySelected && filterAgent !== 'omp' ? (
             <button
               type="button"
               onClick={() => setImportOpen(true)}
@@ -1281,7 +1755,7 @@ export function ProfilesPage({
                 t('官方 OAuth 账号与本机登录态快照，支持按需刷新配额'),
                 Globe,
                 'border-violet-500/35 bg-violet-500/10 text-violet-600 dark:text-violet-300',
-                authGroups,
+                hostFirstAuthGroups,
               )
             : null}
           {piFamilyApiGroups.length > 0
@@ -1311,19 +1785,21 @@ export function ProfilesPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-sky-100/90 dark:divide-slate-800/80">
-                {flatOrdered.map((profile) => {
-                  const isBusy = busyId === profile.id;
+                {hostFirstFlatOrdered.map((profile) => {
+                  const isBusy =
+                    busyId === profile.id || quotaBusyIds.has(profile.id);
                   const agentInstalled = isAgentInstalled(profile.agent);
                   const notInstalledHint = t('本机未安装 {binary}，仅保留预设，安装后即可启用', {
                     binary: AGENTS[profile.agent].binary,
                   });
                   const canQueryQuota = canQueryProfileQuota(profile);
-                  // 049/C033-2A：所有 Pi/OMP 卡隐藏单卡运行配置 ⚙️；
+                  // 049/C033-2A：所有 Pi 卡隐藏单卡运行配置 ⚙️；
                   // isPiFamilyApiKey 继续限定 使用中徽标/启用按钮 的隐藏（仅 api_key）
-                  const isPiFamily =
-                    profile.agent === 'pi' || profile.agent === 'omp';
+                  const isPiFamily = profile.agent === 'pi';
                   const isPiFamilyApiKey =
                     isPiFamily && profile.authKind === 'api_key';
+                  // 088（S2-B/D4）：OMP 历史卡隐藏编辑/复制/运行设置/配额等配置操作
+                  const isOmpRetired = profile.agent === 'omp';
                   const updatedStr =
                     formatQuotaUpdatedAt(profile.quota?.updatedAt) ||
                     formatDateTime(profile.updatedAt);
@@ -1344,10 +1820,16 @@ export function ProfilesPage({
                             {profile.name}
                           </span>
                           {/* 049：Pi/OMP API 卡隐藏「使用中」徽标（生效态以已接入绿标呈现） */}
-                          {profile.isActiveDefault && !isPiFamilyApiKey ? (
+                          {profile.isActiveDefault && !isPiFamilyApiKey && !isOmpRetired ? (
                             <span className="inline-flex items-center gap-0.5 rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
                               <Sparkles className="h-2.5 w-2.5" />
                               {t('使用中')}
+                            </span>
+                          ) : null}
+                          {/* 074/S2：内置宿主默认坑位卡「默认目录」徽章（sky 色系） */}
+                          {profile.isHostDefault === true ? (
+                            <span className="inline-flex items-center rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300">
+                              {t('默认目录')}
                             </span>
                           ) : null}
                         </div>
@@ -1433,12 +1915,12 @@ export function ProfilesPage({
                           {canQueryQuota ? (
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || refreshingBatch}
                               onClick={() => handleRefreshQuota(profile)}
                               title={t('刷新配额')}
                               className="inline-flex items-center gap-1 rounded-md border border-sky-200/80 bg-white/85 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-white disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                             >
-                              {isBusy && busyAction === 'quota' ? (
+                              {quotaBusyIds.has(profile.id) ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               ) : (
                                 <Gauge className="h-3 w-3 text-indigo-500" />
@@ -1461,7 +1943,9 @@ export function ProfilesPage({
                             type="button"
                             disabled={isBusy || !agentInstalled}
                             onClick={() =>
-                              onLaunchWithProfile(profile.agent, profile.id)
+                              profile.agent === 'omp'
+                                ? onLaunchWithProfile('omp')
+                                : onLaunchWithProfile(profile.agent, profile.id)
                             }
                             title={
                               agentInstalled
@@ -1473,8 +1957,9 @@ export function ProfilesPage({
                             <Rocket className="h-3.5 w-3.5" />
                           </button>
 
-                          {/* 049：Pi/OMP API 卡隐藏「启用(设为默认)」按钮（生效 = 接入，与卡片视图同源） */}
-                          {!isPiFamilyApiKey ? (
+                          {/* 049：Pi/OMP API 卡隐藏「启用(设为默认)」按钮（生效 = 接入，与卡片视图同源）；
+                              090/S2（C188）：历史 omp 行同样隐藏 */}
+                          {!isPiFamilyApiKey && !isOmpRetired ? (
                             <button
                               type="button"
                               disabled={isBusy || profile.isActiveDefault || !agentInstalled}
@@ -1490,7 +1975,7 @@ export function ProfilesPage({
                             </button>
                           ) : null}
 
-                          {profile.authKind === 'api_key' ? (
+                          {profile.authKind === 'api_key' && !isOmpRetired ? (
                             <button
                               type="button"
                               disabled={isBusy}
@@ -1507,8 +1992,9 @@ export function ProfilesPage({
                           ) : null}
 
                           {/* S4：运行配置快捷入口（打开 RuntimeSettingsModal）；
-                              049/C033-2A：所有 Pi/OMP 卡（含快照/OAuth）收口到唯一全局运行配置弹窗，单卡 ⚙️ 不再展示 */}
-                          {!isPiFamily ? (
+                              049/C033-2A：所有 Pi 卡（含快照/OAuth）收口到唯一全局运行配置弹窗，单卡 ⚙️ 不再展示；
+                              088/D4：OMP 退出配置体系，历史 omp 卡同样不展示 */}
+                          {!isPiFamily && !isOmpRetired ? (
                             <button
                               type="button"
                               disabled={isBusy}
@@ -1520,29 +2006,35 @@ export function ProfilesPage({
                             </button>
                           ) : null}
 
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => {
-                              setCloningProfile(null);
-                              setEditingProfile(profile);
-                              setFormOpen(true);
-                            }}
-                            title={t('编辑')}
-                            className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </button>
+                          {/* 088（S2-B/D4）：OMP 历史卡隐藏编辑入口 */}
+                          {!isOmpRetired ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setCloningProfile(null);
+                                setEditingProfile(profile);
+                                setFormOpen(true);
+                              }}
+                              title={t('编辑')}
+                              className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                            </button>
+                          ) : null}
 
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => setDeletingProfile(profile)}
-                            title={t('删除')}
-                            className="rounded-md p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          {/* 074/S2：内置宿主默认坑位卡隐藏删除按钮（与后端 400 守卫双保险，系统内置固定坑位不可删） */}
+                          {profile.isHostDefault !== true ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setDeletingProfile(profile)}
+                              title={t('删除')}
+                              className="rounded-md p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          ) : null}
                         </div>
                       </td>
                     </tr>

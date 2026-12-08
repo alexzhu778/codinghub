@@ -77,6 +77,7 @@ impl AgentKind {
     /// Whether the platform accepts third-party API preset injection ("新建 API 预设").
     /// `zcode` / `devin` / `antigravity` / `gemini` / `opencode` only support official
     /// auth / live-snapshot login (stage-049: opencode 收口为官方鉴权).
+    /// D4（088 S2）：`omp` 已退出配置体系，仅保留历史档案展示与已有实例启动。
     pub fn supports_api_preset(&self) -> bool {
         !matches!(
             self,
@@ -85,6 +86,7 @@ impl AgentKind {
                 | AgentKind::Antigravity
                 | AgentKind::Gemini
                 | AgentKind::Opencode
+                | AgentKind::Omp
         )
     }
 }
@@ -206,35 +208,6 @@ pub struct QuotaSnapshot {
     pub updated_at: String,
 }
 
-/// 阶段 035 S1：Antigravity 隐藏 tmux 额度监控会话的运行状态条目。
-/// 064 S1（D-018）：`tmux_socket`/`tmux_session` 语义升级为 CodingHub 私有
-/// 四级树前两级（`-L codinghub` → session `quota`），并新增第三/四级坐标
-/// `tmux_window`（恒 `"agy"`）与可选 `tmux_pane`（`"%0"` 等，未建 pane 时
-/// 缺省）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgyQuotaMonitorSession {
-    pub profile_id: String,
-    pub profile_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_email: Option<String>,
-    pub account_home: String,
-    pub is_host_default: bool,
-    pub is_active_default: bool,
-    pub tmux_socket: String,
-    pub tmux_session: String,
-    pub tmux_window: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tmux_pane: Option<String>,
-    pub logged_in: bool,
-    pub alive: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-    pub status: String, // "running" | "stopped" | "not_logged_in" | "unavailable"
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefreshQuotasRequest {
@@ -259,6 +232,23 @@ pub struct ProfileRuntimeSettings {
     pub auto_compact_keep_recent_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub model_compact_overrides: HashMap<String, u64>,
+    /// Stage-088 (C158): symbolic compact trigger expression such as `"80%"`,
+    /// `"800K"`, `"0.5M"` or a plain numeric string. Consumed by `agy` and
+    /// `opencode`; legacy archives without this field deserialize to `None`
+    /// and keep using `auto_compact_trigger_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_trigger_expr: Option<String>,
+    /// Stage-088 (C158): per-model `keepRecentTokens` overrides, keyed by
+    /// provider-qualified model id for Pi's
+    /// `compaction.modelOverrides.<provider/id>.keepRecentTokens`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub model_keep_recent_overrides: HashMap<String, u64>,
+    /// Stage-088 (C158): Claude "include built-in subagents" switch
+    /// (`CLAUDE_CODE_SUBAGENT_MODEL_FORCE`). `None` means "not explicitly
+    /// overridden" and is treated as enabled — see
+    /// [`Self::effective_subagent_model_force`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_model_force: Option<bool>,
     /// Stage-028 S1: authoritative enabled-model list (order-sensitive).
     /// `None` keeps the provider's model catalog untouched (stage-027
     /// behavior); `Some(vec)` rebuilds the third-party catalog in place.
@@ -278,7 +268,16 @@ impl ProfileRuntimeSettings {
             && self.auto_compact_trigger_tokens.is_none()
             && self.auto_compact_keep_recent_tokens.is_none()
             && self.model_compact_overrides.is_empty()
+            && self.auto_compact_trigger_expr.is_none()
+            && self.model_keep_recent_overrides.is_empty()
+            && self.subagent_model_force.is_none()
             && self.enabled_models.is_none()
+    }
+
+    /// Claude's built-in subagents are included unless explicitly disabled:
+    /// a missing `subagentModelForce` reads back as `true`.
+    pub fn effective_subagent_model_force(&self) -> bool {
+        self.subagent_model_force.unwrap_or(true)
     }
 }
 
@@ -372,6 +371,10 @@ pub struct AgentRuntimeCapabilities {
     pub supports_keep_recent_tokens: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_compact_tokens: Option<u64>,
+    /// Stage-088 S8 / D2.2: per-setting `partial_note` hints, keyed by the
+    /// TOML setting name (`default_thinking`, `subagent_model`, …).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub setting_notes: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -386,6 +389,14 @@ pub struct ProfileRuntimeSettingsResponse {
     #[serde(default)]
     pub available_models: Vec<RuntimeModelOption>,
     pub capabilities: AgentRuntimeCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_fallback: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_model_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_models: Vec<String>,
 }
 
 /// Stage-049: response for the Pi-family global runtime-settings endpoints
@@ -402,6 +413,22 @@ pub struct GlobalRuntimeSettingsResponse {
     pub capabilities: AgentRuntimeCapabilities,
     pub active_providers: Vec<String>,
     pub max_enabled_models: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveProjectEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveProjectsResponse {
+    pub projects: Vec<ActiveProjectEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +469,18 @@ pub struct ProfileSummary {
     pub pi_provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_live_enabled: Option<bool>,
+    /// 074 S1 (T256) / D-021 补记：运行态派生的宿主默认目录标注。非 DB 字段
+    /// （零迁移、写路径恒默认 `None`），读路径统一由
+    /// `api::profiles::annotate_host_default_metadata_one` 实时重算：仅五家
+    /// 零拷贝平台的 OAuth 卡在命中内置坑位 id（`builtin-host-*`）或解密零
+    /// token 指针解析为宿主默认目录时为 `Some(true)`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_host_default: Option<bool>,
+    /// 074 S1：运行态派生的宿主默认目录旧第三方 API 残留清单（D-021 口径
+    /// `inspect_host_api_remnants`，纯只读零网络）。仅当 `is_host_default ==
+    /// Some(true)` 且残留非空时填充；绝不含任何密钥内容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_api_remnants: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -707,8 +746,25 @@ pub struct LaunchInstanceRequest {
     pub profile_id: String,
     pub name: String,
     pub cwd: String,
+    #[serde(default = "default_true")]
+    pub full_access: bool,
     pub extra_args: Option<Vec<String>>,
     pub initial_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineLaunchMeta {
+    pub binary: String,
+    pub full_access_flags: Vec<String>,
+    pub full_access_hint: String,
+    pub supports_resume: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemEnginesResponse {
+    pub engines: HashMap<AgentKind, EngineLaunchMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -730,6 +786,10 @@ pub struct DiscoveredSession {
     /// 会话新生（rotate）对外状态：`rotating` / `rotating_blocked`，正常态为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<String>,
+    /// 鉴权 Profile 名称（I-155）：运行中会话取所在实例的 Profile；历史会话按零拷贝
+    /// 账号目录反查，宿主默认登录为 "宿主默认"，无法确定或非零拷贝平台为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -775,6 +835,35 @@ impl Default for RestartInstanceRequest {
             full_access: true,
         }
     }
+}
+
+/// D2：subcli 子代理池的只读聚合条目（tmux 字段 + 按任务号关联的 meta 字段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubcliPoolEntry {
+    pub session: String,
+    pub window: String,
+    pub pane_id: String,
+    pub pane_pid: u32,
+    pub pane_dead: bool,
+    /// tmux `@codinghub_job` 标签原值；无标签时为空字符串。
+    pub job: String,
+    pub meta_found: bool,
+    pub project_dir: Option<String>,
+    pub project_name: Option<String>,
+    pub subcli: Option<String>,
+    pub parent_name: Option<String>,
+    pub parent_term: Option<String>,
+    pub parent_native_id: Option<String>,
+    pub cli: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub role: Option<String>,
+    pub status: Option<String>,
+    pub title: Option<String>,
+    pub started_at: Option<String>,
+    pub attempts: Option<u64>,
+    pub review_resumes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -955,6 +1044,10 @@ mod tests {
                 thinking_levels: vec!["low".into(), "medium".into(), "high".into()],
                 ..Default::default()
             },
+            is_fallback: None,
+            cached_at: None,
+            stale_model_warning: None,
+            suggested_models: Vec::new(),
         };
         let response_json = serde_json::to_value(&response).unwrap();
         assert_eq!(response_json["availableModels"][0]["id"], "gpt-5");
@@ -1011,5 +1104,95 @@ mod tests {
         let back: ProfileRuntimeSettings = serde_json::from_value(json).unwrap();
         assert_eq!(back, with_models);
         assert_eq!(back.enabled_models, with_models.enabled_models);
+    }
+
+    // Stage-088 S2b：旧存档（stage-026 S2/S3 时代）没有任何新字段，必须照旧
+    // 反序列化成功：新字段全部落到默认值，且「包括内置子代理」缺省视为开启。
+    #[test]
+    fn profile_runtime_settings_legacy_archive_without_stage_088_fields() {
+        let legacy_json = r#"{
+            "defaultModel": "gpt-5",
+            "autoCompactTriggerTokens": 600000,
+            "modelCompactOverrides": {"small-model": 120000}
+        }"#;
+        let parsed: ProfileRuntimeSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.default_model.as_deref(), Some("gpt-5"));
+        // Legacy integer trigger keeps deserializing into the old field.
+        assert_eq!(parsed.auto_compact_trigger_tokens, Some(600_000));
+        assert_eq!(
+            parsed.model_compact_overrides.get("small-model"),
+            Some(&120_000)
+        );
+        // Stage-088 fields default in.
+        assert!(parsed.auto_compact_trigger_expr.is_none());
+        assert!(parsed.model_keep_recent_overrides.is_empty());
+        assert!(parsed.subagent_model_force.is_none());
+        // Missing `subagentModelForce` = include built-in subagents.
+        assert!(parsed.effective_subagent_model_force());
+        assert!(!parsed.is_empty());
+    }
+
+    // Stage-088 S2b：新字段的 camelCase 序列化 / 反序列化往返，且三字段各自
+    // 都能让 `is_empty()` 变为 false；default 实例的 stage-088 键全部省略。
+    #[test]
+    fn profile_runtime_settings_stage_088_fields_roundtrip() {
+        let json = r#"{
+            "autoCompactTriggerExpr": "80%",
+            "modelKeepRecentOverrides": {"zai-coding-global/glm-5.4": 20000},
+            "subagentModelForce": false
+        }"#;
+        let parsed: ProfileRuntimeSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.auto_compact_trigger_expr.as_deref(), Some("80%"));
+        assert_eq!(
+            parsed
+                .model_keep_recent_overrides
+                .get("zai-coding-global/glm-5.4"),
+            Some(&20_000)
+        );
+        assert_eq!(parsed.subagent_model_force, Some(false));
+        assert!(!parsed.effective_subagent_model_force());
+        assert!(!parsed.is_empty());
+
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(value["autoCompactTriggerExpr"], "80%");
+        assert_eq!(
+            value["modelKeepRecentOverrides"]["zai-coding-global/glm-5.4"],
+            20_000
+        );
+        assert_eq!(value["subagentModelForce"], false);
+        let back: ProfileRuntimeSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(back, parsed);
+
+        let expr_only = ProfileRuntimeSettings {
+            auto_compact_trigger_expr: Some("800K".into()),
+            ..Default::default()
+        };
+        assert!(!expr_only.is_empty());
+        let keep_only = ProfileRuntimeSettings {
+            model_keep_recent_overrides: HashMap::from([("gpt-5".to_string(), 5_000)]),
+            ..Default::default()
+        };
+        assert!(!keep_only.is_empty());
+        let force_only = ProfileRuntimeSettings {
+            subagent_model_force: Some(true),
+            ..Default::default()
+        };
+        assert!(!force_only.is_empty());
+        assert!(force_only.effective_subagent_model_force());
+
+        // The default instance carries no stage-088 settings at all: every new
+        // key is omitted from the wire, so a default archive adds nothing new.
+        // (Pre-existing stage-026 `Option` fields keep their frozen `null`
+        // representation, hence the object is not literally empty.)
+        let default = ProfileRuntimeSettings::default();
+        assert!(default.is_empty());
+        let default_json = serde_json::to_value(&default).unwrap();
+        let default_obj = default_json.as_object().unwrap();
+        assert!(default_obj.get("autoCompactTriggerExpr").is_none());
+        assert!(default_obj.get("modelKeepRecentOverrides").is_none());
+        assert!(default_obj.get("subagentModelForce").is_none());
+        let default_back: ProfileRuntimeSettings = serde_json::from_value(default_json).unwrap();
+        assert_eq!(default_back, ProfileRuntimeSettings::default());
+        assert!(default_back.is_empty());
     }
 }

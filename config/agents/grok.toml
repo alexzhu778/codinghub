@@ -1,0 +1,69 @@
+# Grok CLI（grok）引擎定义 —— 阶段 088 轨道 2 · D1.1 / D1.2。
+# 各键的含义、可填值与使用者见同目录 `_sample.toml`（变量字典）。
+# 本文件：`[identity]` / `[engine]` 按 S15 定稿；`[runtime.*]` 与 `[models]` 为 S16 前的保守占位（全 no / none）。
+
+schema_version = 1
+
+[identity]
+id = "grok"
+display_name = "Grok CLI"
+panel_kind = "grok"
+panel_config = true
+
+[runtime.default_model]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.default_thinking]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.per_model_thinking]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.subagent_model]
+support = "full"
+scope = "subagent_only"
+write_file = "~/.grok/config.toml"
+write_key = "subagents.models.explore"
+write_format = "toml"
+precedence = "仅 explore 槽位；[subagents] 下其它键与其它槽位保持不动"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.subagent_thinking]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.compact_toggle]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.compact_trigger]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.compact_keep_recent]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.compact_per_model]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[models]
+live_source = "none"
+live_parser = "none"
+fallback_note = "087 面板仅回显兜底两个模型；不读实时目录"
+
+[models.auth.api_key]
+live_source = "api"
+live_parser = "openai-models-api"
+
+[models.fallback."grok-4.7"]
+order = 1
+display = "grok-4.7"
+
+[models.fallback."grok-4"]
+order = 2
+display = "grok-4"

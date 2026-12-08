@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, setUnauthorizedHandler } from './api/client';
-import type { AgentKind } from './types/api';
+import { api, ApiError, setUnauthorizedHandler } from './api/client';
+import type { AgentKind, CliStatus } from './types/api';
+import { AGENT_ORDER, AGENTS } from './constants/agents';
+import { useT } from './i18n';
 import { AuthTokenModal } from './components/AuthTokenModal';
 import { LaunchInstanceModal } from './components/modals/LaunchInstanceModal';
 import { Sidebar, type NavTab } from './components/Sidebar';
-import { ToastProvider } from './components/Toast';
+import { ToastProvider, useToast } from './components/Toast';
 import { InstancesPage } from './pages/InstancesPage';
 import { GitHubAccountsPage } from './pages/GitHubAccountsPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -29,10 +31,21 @@ function AppContent() {
   const [theme, setTheme] = useState<'dark' | 'light'>(getInitialTheme);
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [profileFilter, setProfileFilter] = useState<AgentKind | 'all'>('all');
+  const t = useT();
+  const toast = useToast();
 
   const [herdrConnected, setHerdrConnected] = useState<boolean | null>(null);
   const [authEnabled, setAuthEnabled] = useState<boolean | null>(null);
   const [version, setVersion] = useState('0.2.0');
+
+  // 074/S2：侧栏安装态徽章数据源——平台 → 本机 CLI 是否安装（undefined = 未探测/探测中，灰点占位）；
+  // 挂载静默拉一次总览（读后端永久内存缓存 0ms）填充；「↻ 检测」手动重扫后更新并递增 cliScanRevision
+  // 触发 Overview/Profiles 轻量重拉 profiles（新自动建出的内置宿主卡即刻呈现）。
+  const [cliInstalledMap, setCliInstalledMap] = useState<
+    Partial<Record<AgentKind, boolean>>
+  >({});
+  const [cliScanning, setCliScanning] = useState(false);
+  const [cliScanRevision, setCliScanRevision] = useState(0);
 
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [tokenRevision, setTokenRevision] = useState(0);
@@ -89,6 +102,59 @@ function AppContent() {
     if (ver) setVersion(ver);
   }, []);
 
+  /** 074/S2：overview.clis → cliInstalledMap 投影（按 AGENTS[kind].binary 小写 / name 匹配，与各页 findCli 同源规则） */
+  const applyCliInstalledMap = useCallback((clis: CliStatus[]) => {
+    const next: Partial<Record<AgentKind, boolean>> = {};
+    for (const kind of AGENT_ORDER) {
+      const binary = AGENTS[kind].binary.toLowerCase();
+      const cli = clis.find(
+        (c) =>
+          c.name.toLowerCase() === kind || c.binary.toLowerCase() === binary,
+      );
+      if (cli) next[kind] = cli.installed;
+    }
+    setCliInstalledMap(next);
+  }, []);
+
+  // 074/S2：挂载静默拉一次总览填充侧栏安装徽章映射（后端启动已预热永久缓存，0ms 秒回）；
+  // 失败静默——侧栏维持灰点占位，页面自身总览请求会经 onOverviewSync 复用补齐
+  useEffect(() => {
+    api
+      .getOverview()
+      .then((data) => applyCliInstalledMap(data.clis))
+      .catch(() => {
+        // 静默失败：不弹 toast，由页面自身请求兜底
+      });
+  }, [applyCliInstalledMap]);
+
+  /** 074/S2：侧栏「↻ 检测」——手动重扫本机 Agent CLI 安装态（防重入；唯一重探入口，零后台轮询） */
+  const handleScanClis = useCallback(async () => {
+    if (cliScanning) return;
+    setCliScanning(true);
+    try {
+      const data = await api.getOverview({ refresh: true });
+      applyCliInstalledMap(data.clis);
+      setHerdrConnected(data.herdr.connected);
+      if (data.version) setVersion(data.version);
+      // 递增修订号：Overview/Profiles 静默轻拉 profiles，即刻呈现新自动建出的内置宿主卡
+      setCliScanRevision((r) => r + 1);
+    } catch (err) {
+      const msg =
+        err instanceof ApiError ? err.message : t('无法获取系统总览数据');
+      toast.error(t('加载总览失败'), msg);
+    } finally {
+      setCliScanning(false);
+    }
+  }, [applyCliInstalledMap, cliScanning, t, toast]);
+
+  /** 074/S2：OverviewPage 路 B 总览到货后复用同一份 clis 更新侧栏徽章（免重复请求） */
+  const handleOverviewSync = useCallback(
+    (clis: CliStatus[]) => {
+      applyCliInstalledMap(clis);
+    },
+    [applyCliInstalledMap],
+  );
+
   const handleNavigateProfiles = useCallback((agent: AgentKind) => {
     setProfileFilter(agent);
     setActiveTab('profiles');
@@ -117,6 +183,9 @@ function AppContent() {
         version={version}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        cliInstalledMap={cliInstalledMap}
+        cliScanning={cliScanning}
+        onScanClis={handleScanClis}
       />
 
       <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 lg:px-8">
@@ -128,6 +197,8 @@ function AppContent() {
                 handleOpenLaunchModal(agent, profileId)
               }
               onHealthSync={handleHealthSync}
+              onOverviewSync={handleOverviewSync}
+              cliScanRevision={cliScanRevision}
             />
           ) : activeTab === 'profiles' ? (
             <ProfilesPage
@@ -135,6 +206,7 @@ function AppContent() {
               onLaunchWithProfile={(agent, profileId) =>
                 handleOpenLaunchModal(agent, profileId)
               }
+              cliScanRevision={cliScanRevision}
             />
           ) : activeTab === 'instances' ? (
             <InstancesPage

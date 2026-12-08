@@ -103,7 +103,7 @@ impl AppConfig {
 
     /// D-017：五平台统一声明式账号目录根（`accounts/`）。
     // S3（api/profiles 激活与建号接线）将调用；接线前以 allow(dead_code)
-    // 保持零新增 warning，范式同 `agy_quota_daemon.rs`。
+    // 保持零新增 warning，范式同 `agy_usage.rs`。
     #[allow(dead_code)]
     pub fn accounts_root_dir(&self) -> PathBuf {
         self.data_dir.join("accounts")
@@ -136,6 +136,20 @@ impl AppConfig {
                 .accounts_root_dir()
                 .join(format!("{}-default-dir", other.as_str())),
         }
+    }
+
+    /// D-021：零拷贝平台统一的第三方 API 共享副本目录（Shared API Replica）。
+    /// 支持第三方 API Key 的四平台（Claude/Codex/Kimi/Grok）激活任意
+    /// `AuthKind::ApiKey` 卡时，全部 API 覆盖统一落盘到这唯一一份
+    /// `<data_dir>/accounts/<agent>/account-api/`（随切随覆写、绝不产生 N 个
+    /// 目录），宿主默认目录（`~/.claude/`、`~/.codex/`、`~/.kimi-code/`、
+    /// `~/.grok/`）字节与 mtime 零触碰；`Antigravity` 仅保留统一路径约定
+    /// （`antigravity-accounts/account-api`），不解锁其纯 OAuth 禁 API 注入。
+    // S2（api/profiles 激活接线）将调用；接线前以 allow(dead_code) 保持零新增
+    // warning，范式同 `agent_accounts_dir`。
+    #[allow(dead_code)]
+    pub fn agent_api_shared_dir(&self, agent: AgentKind) -> PathBuf {
+        self.agent_accounts_dir(agent).join("account-api")
     }
 
     /// Clear any configured access token when `--no-auth` / `AGENT_PANEL_NO_AUTH=1` is set.
@@ -243,18 +257,31 @@ pub fn is_agent_cli_installed(agent: AgentKind) -> bool {
 pub fn resolve_cli_binary(binary: &str) -> Option<PathBuf> {
     match which::which(binary) {
         Ok(path) => Some(path),
-        Err(_) => kimi_bundled_binary(binary, &resolve_user_home().ok()?),
+        Err(_) => {
+            let home = resolve_user_home().ok()?;
+            kimi_bundled_binary(binary, &home).or_else(|| opencode_bundled_binary(binary, &home))
+        }
     }
 }
 
 /// Kimi Code v2 fallback: `<home>/.kimi-code/bin/kimi` when it exists as a
-/// non-directory file with an executable bit. Non-kimi binaries never use a
-/// fallback (keeps the other 14 entries PATH-only).
+/// non-directory file with an executable bit. Non-kimi binaries never use this
+/// fallback.
 fn kimi_bundled_binary(binary: &str, home: &Path) -> Option<PathBuf> {
     if binary != "kimi" {
         return None;
     }
     let candidate = home.join(".kimi-code/bin/kimi");
+    path_is_executable(&candidate).then_some(candidate)
+}
+
+/// OpenCode standalone installer fallback: `<home>/.opencode/bin/opencode`
+/// when `opencode` is absent from PATH (I-117).
+fn opencode_bundled_binary(binary: &str, home: &Path) -> Option<PathBuf> {
+    if binary != "opencode" {
+        return None;
+    }
+    let candidate = home.join(".opencode/bin/opencode");
     path_is_executable(&candidate).then_some(candidate)
 }
 
@@ -437,6 +464,33 @@ mod tests {
         assert_eq!(kimi_bundled_binary("kimi", home), None);
     }
 
+    #[test]
+    fn opencode_bundled_binary_fallback_checks_existence_and_exec_bit() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+
+        assert_eq!(opencode_bundled_binary("opencode", home), None);
+        assert_eq!(opencode_bundled_binary("claude", home), None);
+
+        let bin_dir = home.join(".opencode/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("opencode");
+
+        fs::write(&bin, "#!/bin/sh\necho opencode\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(opencode_bundled_binary("opencode", home), None);
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(opencode_bundled_binary("opencode", home), Some(bin.clone()));
+
+        fs::remove_file(&bin).unwrap();
+        fs::create_dir(&bin).unwrap();
+        assert_eq!(opencode_bundled_binary("opencode", home), None);
+    }
+
     // I-047: the probe deadline is relaxed to 3500ms for the Kimi Code v2
     // bundled binary (contract-fixed constant).
     #[test]
@@ -534,5 +588,40 @@ mod tests {
                     .join(format!("{}-default-dir", agent.as_str()))
             );
         }
+    }
+
+    // D-021 (stage 073 S1): the unified shared API replica dir stays
+    // `<data_dir>/accounts/<agent>/account-api` for the four API-capable
+    // zero-copy platforms, while Antigravity only keeps the uniform path
+    // convention under its legacy `antigravity-accounts/` root (API injection
+    // stays locked out there).
+    #[test]
+    fn agent_api_shared_dir_layout_matches_d021_contract() {
+        let tmp = tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let cfg = AppConfig::resolve(
+            Some(data.clone()),
+            Some(home),
+            "127.0.0.1".into(),
+            7890,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+        for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Kimi, AgentKind::Grok] {
+            assert_eq!(
+                cfg.agent_api_shared_dir(agent),
+                data
+                    .join("accounts")
+                    .join(agent.as_str())
+                    .join("account-api")
+            );
+        }
+        assert_eq!(
+            cfg.agent_api_shared_dir(AgentKind::Antigravity),
+            data.join("antigravity-accounts").join("account-api")
+        );
     }
 }

@@ -102,6 +102,20 @@ pub struct HerdrTerminal {
     pub foreground: Option<Value>,
 }
 
+/// Detailed terminal view returned by `terminal.get`, preserving optional exit metadata
+/// (`exit_code`, `signal`, `reason`) when a process finishes right after launch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HerdrTerminalDetails {
+    #[serde(flatten)]
+    pub terminal: HerdrTerminal,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 impl HerdrTerminal {
     pub fn status_word(&self) -> Option<String> {
         match &self.status {
@@ -400,6 +414,13 @@ impl HerdrClient {
             .call("terminal.get", json!({ "terminal": target }))
             .await?;
         serde_json::from_value(res).context("failed to parse terminal.get response")
+    }
+
+    pub async fn get_terminal_details(&self, target: &str) -> Result<HerdrTerminalDetails> {
+        let res = self
+            .call("terminal.get", json!({ "terminal": target }))
+            .await?;
+        serde_json::from_value(res).context("failed to parse terminal.get details response")
     }
 
     pub async fn run_terminal(&self, params: RunTerminalParams) -> Result<HerdrTerminal> {

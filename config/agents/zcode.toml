@@ -1,0 +1,119 @@
+# ZCode（zcode）引擎定义 —— 阶段 088 轨道 2 · D1.1 / D1.2。
+# 各键的含义、可填值与使用者见同目录 `_sample.toml`（变量字典）。
+# 本文件：`[identity]` / `[engine]` 按 S15 定稿；`[runtime.*]` 与 `[models]` 为 S16 前的保守占位（全 no / none）。
+
+schema_version = 1
+
+[identity]
+id = "zcode"
+display_name = "ZCode"
+panel_kind = "zcode"
+registry_order = 4
+panel_config = true
+
+# [engine] 整节 1:1 映射 engines.json 的同名条目（键名与 engines.json 完全相同，供 gen-engines.mjs 原样搬运）。
+[engine]
+kind = "customShell"
+seat = false
+matchArgv = '(?:^|[\s/])(zcode(?:\.cjs)?|zcode-cli)(?:\s|$)'
+trustKeys = ["enter"]
+argvIdRegex = '--resume\s+(sess_[A-Za-z0-9._-]+)'
+binary = "zcode"
+fullAccessFlags = ["--mode", "yolo"]
+
+[engine.sessionStore]
+type = "sqlite"
+dbPath = "~/.zcode/cli/db/db.sqlite"
+table = "session"
+idCol = "id"
+cwdCol = "directory"
+timeCol = "time_updated"
+whereSql = "time_deleted IS NULL AND parent_id IS NULL AND (task_type IS NULL OR task_type = 'interactive')"
+
+[engine.liveness]
+type = "sqlitePresence"
+dbPath = "~/.zcode/cli/db/db.sqlite"
+table = "session_runtime_presence"
+sessionCol = "session_id"
+pidCol = "process_id"
+
+[engine.halfDeadRules]
+tailLines = 30
+patterns = []
+
+[engine.sessionArg]
+kind = "flag"
+flag = "--resume"
+
+[engine.launchCmd]
+standard = "{binary}"
+fullAccess = "{binary} {fullAccessFlags}"
+
+[engine.resumeCmd]
+standard = "{binary} --resume {id}"
+fullAccess = "{binary} {fullAccessFlags} --resume {id}"
+
+[engine.screenRules]
+tailLines = 35
+blocked = [
+  'Approval required:|Allow once|Allow always|Approve\?|Permission requested|需要审批|允许一次|始终允许|\[y/N\]|\(y/n\)',
+  "Enter submits, Tab edits, Esc declines|Enter answers, s skips",
+  'model setup required|需要配置模型|Set Up Coding Plan|配置 Coding Plan|Waiting for (?:BigModel|Z\.AI) authorization|等待 (?:BigModel|Z\.AI) 授权|No available models|没有可用模型',
+  "Do you trust|Trust this (?:folder|workspace|project|directory)|信任此工作区",
+]
+working = [
+  'esc to interrupt|Type to queue input|输入内容会排队|Thinking\.\.\.|正在思考|思考中\.\.\.|Queueing input|Agent is still responding|Calling model|正在调用模型|Compressing context|正在压缩上下文|Retrying model stream|正在重试模型流|Starting ZCode|正在启动 ZCode|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]',
+]
+idle = [
+  'Type a prompt|输入提示词|(?:^|\n)\s*[❯>›]\s*$',
+]
+
+[engine.inputGuard]
+tailLines = 8
+safePatterns = ["Type a prompt", "输入提示词", "Type to queue input", "输入内容会排队"]
+clearDraftKeys = ["ctrl+u"]
+
+[engine.subcli]
+canSpawn = false
+canBeSubcli = false
+
+[runtime.default_model]
+support = "no"
+evidence = "087 面板 unsupported_runtime_capabilities(zcode)：无运行设置声明，面板全灰锁"
+
+[runtime.default_thinking]
+support = "no"
+evidence = "087 面板 unsupported_runtime_capabilities(zcode)：无运行设置声明，面板全灰锁"
+
+[runtime.per_model_thinking]
+support = "no"
+evidence = "087 面板 unsupported_runtime_capabilities(zcode)：无运行设置声明，面板全灰锁"
+
+[runtime.subagent_model]
+support = "no"
+evidence = "087 面板 unsupported_runtime_capabilities(zcode)：无运行设置声明，面板全灰锁"
+
+[runtime.subagent_thinking]
+support = "no"
+evidence = "087 面板 unsupported_runtime_capabilities(zcode)：无运行设置声明，面板全灰锁"
+
+[runtime.compact_toggle]
+support = "no"
+evidence = "087 面板 unsupported_runtime_capabilities(zcode)：无运行设置声明，面板全灰锁"
+
+[runtime.compact_trigger]
+support = "no"
+evidence = "087 面板 unsupported_runtime_capabilities(zcode)：无运行设置声明，面板全灰锁"
+
+[runtime.compact_keep_recent]
+support = "no"
+evidence = "087 面板 unsupported_runtime_capabilities(zcode)：无运行设置声明，面板全灰锁"
+
+[runtime.compact_per_model]
+support = "no"
+evidence = "087 面板 unsupported_runtime_capabilities(zcode)：无运行设置声明，面板全灰锁"
+
+[models]
+live_source = "none"
+live_parser = "none"
+fallback_note = "087 面板无 zcode 模型声明；不设兜底表"

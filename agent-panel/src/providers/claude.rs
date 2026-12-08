@@ -1,6 +1,8 @@
 use super::{
-    decode_snapshot_bytes, encode_snapshot_bytes, format_expiry_status, inspect_jwt, mask_secret,
-    now_iso, validate_api_key_basic, write_snapshot_file, AgentProvider, RuntimeApplyContext,
+    copy_path_materialized, decode_snapshot_bytes, encode_snapshot_bytes,
+    ensure_empty_dir_materialized, ensure_empty_file_materialized, format_expiry_status,
+    inspect_jwt, mask_secret, now_iso, validate_api_key_basic, write_snapshot_file, AgentProvider,
+    IsolatedDirOptions, RuntimeApplyContext,
 };
 use crate::backup::atomic_write_file;
 use crate::models::{AgentKind, ProfileCheckResult, ProfileRuntimeSettings, SecretPayload};
@@ -50,17 +52,17 @@ pub(crate) fn panel_data_dir_for_account_dir(
     effective_account_data_dir(user_home)
 }
 
-/// Claude Code effort ladder (`settings.json` `effortLevel` / Zod
-/// `modelSettings.<model>.effortLevel`, Claude 2.1.329 schema). `max` is
-/// valid both as the global effort and inside per-model `modelSettings`
-/// entries (stage-028 S1 unlocked per-model `max`).
-pub const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-/// Global-effort ladder is the same five levels (`effortLevel` +
-/// `CLAUDE_CODE_EFFORT_LEVEL`).
+/// Per-model effort ladder written to
+/// `modelSettings.<model>.effortLevel` (D3 claude). `max` is deliberately
+/// excluded: it may only reach Claude through `env.CLAUDE_CODE_EFFORT_LEVEL`,
+/// because it locks every model to max.
+pub const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
+/// Default/global effort ladder. `max` stays valid here, but it is applied
+/// only via `env.CLAUDE_CODE_EFFORT_LEVEL` — never as a `modelSettings` key.
 pub const CLAUDE_GLOBAL_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-/// `env.CLAUDE_CODE_SUBAGENT_EFFORT` accepts the effort ladder plus `inherit`.
-pub const CLAUDE_SUBAGENT_EFFORT_LEVELS: &[&str] =
-    &["low", "medium", "high", "xhigh", "max", "inherit"];
+/// `env.CLAUDE_CODE_SUBAGENT_EFFORT` accepts the effort ladder. `inherit` is
+/// no longer a selectable level: clearing the key means inherit.
+pub const CLAUDE_SUBAGENT_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Claude rejects `autoCompactWindow` values below this floor.
 pub const CLAUDE_MIN_COMPACT_WINDOW: u64 = 100_000;
 
@@ -402,6 +404,112 @@ impl ClaudeProvider {
         serde_json::to_vec_pretty(&root).context("failed to serialize Claude settings.json")
     }
 
+    /// Stage-094 (S4a)：隔离目录身份/配置文件写入（API 卡分支共用）。凭据仅
+    /// 来自卡片 payload（绝不从宿主复制），`.claude.json` 与 `settings.json`
+    /// 均为真实文件。
+    fn write_isolated_identity_files(
+        instance_dir: &Path,
+        user_home: &Path,
+        payload: &SecretPayload,
+    ) -> Result<()> {
+        if let Some(creds_raw) = payload.files.get(CREDENTIALS_KEY) {
+            write_snapshot_file(&instance_dir.join(".credentials.json"), creds_raw, true)?;
+        }
+
+        // I-094 / D-017 S3 返工：隔离目录 `.claude.json` 无论卡片带不带
+        // OAUTH_ACCOUNT_KEY snippet 都读取宿主 `~/.claude.json` 模板并净化：
+        // 带 snippet → strip=false（宿主 oauthAccount 随即被卡片自己的 snippet
+        // 覆盖）并写入 hasCompletedOnboarding；无 snippet → strip=true 连宿主
+        // oauthAccount 一并剥离，仅保留 theme/projects 等非身份偏好；宿主无
+        // 模板或净化后为空对象时不造文件。
+        let oauth_account = payload
+            .files
+            .get(OAUTH_ACCOUNT_KEY)
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|snippet| snippet.get("oauthAccount").cloned());
+        if let Some(oauth_account) = oauth_account {
+            // Preserve host's trusted project dialogs and UI/terminal preferences from ~/.claude.json
+            let mut root = user_home
+                .join(".claude.json")
+                .exists()
+                .then(|| fs::read(user_home.join(".claude.json")).ok())
+                .flatten()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            // 宿主模板绝不能把 userID 等身份指纹带进副号隔离目录；oauthAccount
+            // 无需在此剥离——下面即用卡片自己的 snippet 覆盖宿主值。
+            crate::account_dirs::sanitize_claude_json_value(&mut root, false);
+            if let Some(obj) = root.as_object_mut() {
+                obj.insert("oauthAccount".to_string(), oauth_account);
+                obj.insert("hasCompletedOnboarding".to_string(), Value::Bool(true));
+            }
+            let content = serde_json::to_vec_pretty(&root)?;
+            atomic_write_file(&instance_dir.join(".claude.json"), &content, true)?;
+        } else {
+            let template = user_home.join(".claude.json");
+            if template.is_file() {
+                let mut root = fs::read(&template)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .filter(Value::is_object);
+                if let Some(root) = root.as_mut() {
+                    // 无 snippet：连宿主 oauthAccount 一并剥离（I-094 副号绝不
+                    // 共享宿主登录态/身份指纹）。
+                    crate::account_dirs::sanitize_claude_json_value(root, true);
+                    if root.as_object().is_some_and(|o| !o.is_empty()) {
+                        let content = serde_json::to_vec_pretty(root)?;
+                        atomic_write_file(&instance_dir.join(".claude.json"), &content, true)?;
+                    }
+                }
+            }
+        }
+
+        let base_settings_path = Self::resolve_live_settings_path(user_home);
+        let base_bytes = if base_settings_path.exists() {
+            fs::read(&base_settings_path).ok()
+        } else {
+            None
+        };
+        let merged = Self::merge_settings_json(base_bytes.as_deref(), payload, true)?;
+        atomic_write_file(&instance_dir.join("settings.json"), &merged, false)?;
+        Ok(())
+    }
+
+    /// Stage-094 (S4a)：两种隔离目录布局共用的启动环境。
+    fn build_isolated_env(
+        instance_dir: &Path,
+        payload: &SecretPayload,
+    ) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            instance_dir.display().to_string(),
+        );
+        // Prevent `--resume` from reconnecting to the host's primary Claude supervisor daemon.
+        env.insert(
+            "CLAUDE_CODE_DISABLE_AGENT_VIEW".to_string(),
+            "1".to_string(),
+        );
+        if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            let trimmed = api_key.trim().to_string();
+            if Self::is_auth_token_mode(payload) {
+                env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), trimmed);
+            } else {
+                env.insert("ANTHROPIC_API_KEY".to_string(), trimmed);
+            }
+        }
+        for (k, v) in Self::collect_claude_env_pairs(payload) {
+            env.insert(k, v);
+        }
+        for (k, v) in &payload.extra_env {
+            if !k.trim().is_empty() {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+        env
+    }
+
     fn effort_level_in(level: &str, ladder: &[&str]) -> bool {
         ladder
             .iter()
@@ -455,12 +563,26 @@ impl ClaudeProvider {
         else {
             return;
         };
+        // D3 claude: the default thinking level lands in the default model's
+        // per-model key, so exempt it from cleanup even when there is no
+        // explicit model_thinking_levels entry. `max` is env-only and never
+        // keeps a modelSettings effort key.
+        let default_model = settings
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let default_plain_effort = settings
+            .default_thinking_level
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|level| Self::effort_level_in(level, CLAUDE_EFFORT_LEVELS));
         let entries: Vec<String> = model_settings.keys().cloned().collect();
         for model in entries {
-            let keep_effort = settings
-                .model_thinking_levels
-                .keys()
-                .any(|k| k.trim() == model);
+            let keep_effort = settings.model_thinking_levels.iter().any(|(k, v)| {
+                k.trim() == model && Self::effort_level_in(v.trim(), CLAUDE_EFFORT_LEVELS)
+            }) || (default_plain_effort
+                && default_model.is_some_and(|default| default == model));
             let keep_compact = settings
                 .model_compact_overrides
                 .keys()
@@ -536,28 +658,35 @@ impl ClaudeProvider {
             }
         }
 
-        // default_thinking_level: `max` needs the env fallback for older
-        // Claude builds; the plain ladder only sets `effortLevel`.
+        // D3 claude: default thinking is stored under the default model's
+        // per-model key, never as top-level `effortLevel` (legacy key always
+        // removed). `max` is env-only because it locks every model.
+        obj.remove("effortLevel");
         match settings
             .default_thinking_level
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some("max") => {
-                obj.insert("effortLevel".to_string(), Value::String("max".to_string()));
+            Some(level) if level.eq_ignore_ascii_case("max") => {
                 Self::env_map_or_create(obj).insert(
                     "CLAUDE_CODE_EFFORT_LEVEL".to_string(),
                     Value::String("max".to_string()),
                 );
             }
             Some(level) if Self::effort_level_in(level, CLAUDE_EFFORT_LEVELS) => {
-                obj.insert(
-                    "effortLevel".to_string(),
-                    Value::String(level.to_ascii_lowercase()),
-                );
                 if let Some(env) = Self::env_map_mut(obj) {
                     env.remove("CLAUDE_CODE_EFFORT_LEVEL");
+                }
+                // An explicit model_thinking_levels entry for the same model
+                // is written below and therefore wins over this default.
+                if let Some(model) = default_model {
+                    Self::upsert_model_setting(
+                        obj,
+                        model,
+                        "effortLevel",
+                        Value::String(level.to_ascii_lowercase()),
+                    );
                 }
             }
             Some(_) => {
@@ -565,7 +694,6 @@ impl ClaudeProvider {
                 // with 400 before persisting.
             }
             None => {
-                obj.remove("effortLevel");
                 if let Some(env) = Self::env_map_mut(obj) {
                     env.remove("CLAUDE_CODE_EFFORT_LEVEL");
                 }
@@ -587,7 +715,11 @@ impl ClaudeProvider {
             );
         }
 
-        // Subagent model / effort env slots: cleared when the setting is unset.
+        // Subagent model + "include built-in subagents" switch (D3 claude).
+        // Force defaults to enabled, so Explore/Plan also use the configured
+        // model; disabling it clears the force flag so only the main-session
+        // override remains.
+        let force_builtin_subagents = settings.effective_subagent_model_force();
         match settings
             .subagent_model
             .as_deref()
@@ -595,23 +727,40 @@ impl ClaudeProvider {
             .filter(|s| !s.is_empty())
         {
             Some(model) => {
-                Self::env_map_or_create(obj).insert(
+                let env = Self::env_map_or_create(obj);
+                env.insert(
                     "CLAUDE_CODE_SUBAGENT_MODEL".to_string(),
                     Value::String(model.to_string()),
                 );
+                if force_builtin_subagents {
+                    env.insert(
+                        "CLAUDE_CODE_SUBAGENT_MODEL_FORCE".to_string(),
+                        Value::String("1".to_string()),
+                    );
+                } else {
+                    env.remove("CLAUDE_CODE_SUBAGENT_MODEL_FORCE");
+                }
             }
             None => {
                 if let Some(env) = Self::env_map_mut(obj) {
                     env.remove("CLAUDE_CODE_SUBAGENT_MODEL");
+                    env.remove("CLAUDE_CODE_SUBAGENT_MODEL_FORCE");
                 }
             }
         }
+        // Subagent thinking: `inherit`/unset clear the env key; the ladder is
+        // written verbatim (lowercase) otherwise.
         match settings
             .subagent_thinking_level
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            Some(level) if level.eq_ignore_ascii_case("inherit") => {
+                if let Some(env) = Self::env_map_mut(obj) {
+                    env.remove("CLAUDE_CODE_SUBAGENT_EFFORT");
+                }
+            }
             Some(level) if Self::effort_level_in(level, CLAUDE_SUBAGENT_EFFORT_LEVELS) => {
                 Self::env_map_or_create(obj).insert(
                     "CLAUDE_CODE_SUBAGENT_EFFORT".to_string(),
@@ -626,21 +775,14 @@ impl ClaudeProvider {
             }
         }
 
-        // Auto-compact master switch: `Some(false)` writes the disable flag
-        // into `env`; `Some(true)`/`None` remove it again. Env-only — this
-        // pure-config channel never touches credential files.
-        match settings.auto_compact_enabled {
-            Some(false) => {
-                Self::env_map_or_create(obj).insert(
-                    "DISABLE_AUTO_COMPACT".to_string(),
-                    Value::String("1".to_string()),
-                );
-            }
-            Some(true) | None => {
-                if let Some(env) = Self::env_map_mut(obj) {
-                    env.remove("DISABLE_AUTO_COMPACT");
-                }
-            }
+        // Auto-compact master switch (D3 claude): top-level
+        // `autoCompactEnabled` bool; the legacy env flag is always cleared.
+        // `None` leaves a user-provided top-level value untouched.
+        if let Some(env) = Self::env_map_mut(obj) {
+            env.remove("DISABLE_AUTO_COMPACT");
+        }
+        if let Some(enabled) = settings.auto_compact_enabled {
+            obj.insert("autoCompactEnabled".to_string(), Value::Bool(enabled));
         }
 
         // Compaction windows: values below Claude's 100000 floor are ignored
@@ -753,6 +895,40 @@ impl ClaudeProvider {
             return Self::check_account_dir_creds(&dir, details, checked_at);
         }
         self.check_payload(payload)
+    }
+
+    /// D-021：仅在 `claude_dir` 内写 `settings.json`（及可选 `.credentials.json`
+    /// 快照），严禁触碰 `user_home/.claude.json` 或宿主 `~/.claude/`。宿主默认
+    /// 通道（`apply_to_default`，另保留旧快照 `.claude.json` oauthAccount 兼容
+    /// 分支）与单一共享 API 副本目录通道（S2 接线 `accounts/claude/api-shared`）
+    /// 共用本核心逻辑。
+    pub(crate) fn apply_to_dir(
+        &self,
+        claude_dir: &Path,
+        payload: &SecretPayload,
+    ) -> Result<Vec<PathBuf>> {
+        let mut touched = Vec::new();
+        fs::create_dir_all(claude_dir)
+            .with_context(|| format!("failed to create {}", claude_dir.display()))?;
+
+        if let Some(creds_raw) = payload.files.get(CREDENTIALS_KEY) {
+            let creds_path = claude_dir.join(".credentials.json");
+            write_snapshot_file(&creds_path, creds_raw, true)?;
+            touched.push(creds_path);
+        }
+
+        let settings_path = claude_dir.join("settings.json");
+        let existing_bytes = if settings_path.exists() {
+            Some(fs::read(&settings_path)?)
+        } else {
+            None
+        };
+        // Strip old auth env keys so switching between API key and OAuth snapshot is clean
+        let updated_settings = Self::merge_settings_json(existing_bytes.as_deref(), payload, true)?;
+        atomic_write_file(&settings_path, &updated_settings, false)?;
+        touched.push(settings_path);
+
+        Ok(touched)
     }
 
 }
@@ -877,17 +1053,10 @@ impl AgentProvider for ClaudeProvider {
     }
 
     fn apply_to_default(&self, user_home: &Path, payload: &SecretPayload) -> Result<Vec<PathBuf>> {
-        let mut touched = Vec::new();
-        let claude_dir = user_home.join(".claude");
-        fs::create_dir_all(&claude_dir)
-            .with_context(|| format!("failed to create {}", claude_dir.display()))?;
+        let mut touched = self.apply_to_dir(&user_home.join(".claude"), payload)?;
 
-        if let Some(creds_raw) = payload.files.get(CREDENTIALS_KEY) {
-            let creds_path = claude_dir.join(".credentials.json");
-            write_snapshot_file(&creds_path, creds_raw, true)?;
-            touched.push(creds_path);
-        }
-
+        // 旧快照的 `.claude.json` oauthAccount 兼容分支：仅宿主默认通道保留
+        // （共享副本目录/副号通道严禁触碰 `user_home/.claude.json`）。
         if let Some(oauth_snippet_raw) = payload.files.get(OAUTH_ACCOUNT_KEY) {
             if let Ok(snippet) = serde_json::from_str::<Value>(oauth_snippet_raw) {
                 if let Some(oauth_account) = snippet.get("oauthAccount") {
@@ -907,17 +1076,6 @@ impl AgentProvider for ClaudeProvider {
                 }
             }
         }
-
-        let settings_path = claude_dir.join("settings.json");
-        let existing_bytes = if settings_path.exists() {
-            Some(fs::read(&settings_path)?)
-        } else {
-            None
-        };
-        // Strip old auth env keys so switching between API key and OAuth snapshot is clean
-        let updated_settings = Self::merge_settings_json(existing_bytes.as_deref(), payload, true)?;
-        atomic_write_file(&settings_path, &updated_settings, false)?;
-        touched.push(settings_path);
 
         Ok(touched)
     }
@@ -966,67 +1124,7 @@ impl AgentProvider for ClaudeProvider {
         fs::create_dir_all(instance_dir)
             .with_context(|| format!("failed to create {}", instance_dir.display()))?;
 
-        if let Some(creds_raw) = payload.files.get(CREDENTIALS_KEY) {
-            write_snapshot_file(&instance_dir.join(".credentials.json"), creds_raw, true)?;
-        }
-
-        // I-094 / D-017 S3 返工：隔离目录 `.claude.json` 无论卡片带不带
-        // OAUTH_ACCOUNT_KEY snippet 都读取宿主 `~/.claude.json` 模板并净化：
-        // 带 snippet → strip=false（宿主 oauthAccount 随即被卡片自己的 snippet
-        // 覆盖）并写入 hasCompletedOnboarding；无 snippet → strip=true 连宿主
-        // oauthAccount 一并剥离，仅保留 theme/projects 等非身份偏好；宿主无
-        // 模板或净化后为空对象时不造文件。
-        let oauth_account = payload
-            .files
-            .get(OAUTH_ACCOUNT_KEY)
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .and_then(|snippet| snippet.get("oauthAccount").cloned());
-        if let Some(oauth_account) = oauth_account {
-            // Preserve host's trusted project dialogs and UI/terminal preferences from ~/.claude.json
-            let mut root = user_home
-                .join(".claude.json")
-                .exists()
-                .then(|| fs::read(user_home.join(".claude.json")).ok())
-                .flatten()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}));
-            // 宿主模板绝不能把 userID 等身份指纹带进副号隔离目录；oauthAccount
-            // 无需在此剥离——下面即用卡片自己的 snippet 覆盖宿主值。
-            crate::account_dirs::sanitize_claude_json_value(&mut root, false);
-            if let Some(obj) = root.as_object_mut() {
-                obj.insert("oauthAccount".to_string(), oauth_account);
-                obj.insert("hasCompletedOnboarding".to_string(), Value::Bool(true));
-            }
-            let content = serde_json::to_vec_pretty(&root)?;
-            atomic_write_file(&instance_dir.join(".claude.json"), &content, true)?;
-        } else {
-            let template = user_home.join(".claude.json");
-            if template.is_file() {
-                let mut root = fs::read(&template)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .filter(Value::is_object);
-                if let Some(root) = root.as_mut() {
-                    // 无 snippet：连宿主 oauthAccount 一并剥离（I-094 副号绝不
-                    // 共享宿主登录态/身份指纹）。
-                    crate::account_dirs::sanitize_claude_json_value(root, true);
-                    if root.as_object().is_some_and(|o| !o.is_empty()) {
-                        let content = serde_json::to_vec_pretty(root)?;
-                        atomic_write_file(&instance_dir.join(".claude.json"), &content, true)?;
-                    }
-                }
-            }
-        }
-
-        let base_settings_path = Self::resolve_live_settings_path(user_home);
-        let base_bytes = if base_settings_path.exists() {
-            fs::read(&base_settings_path).ok()
-        } else {
-            None
-        };
-        let merged = Self::merge_settings_json(base_bytes.as_deref(), payload, true)?;
-        atomic_write_file(&instance_dir.join("settings.json"), &merged, false)?;
+        Self::write_isolated_identity_files(instance_dir, user_home, payload)?;
 
         // Shallow isolation: share conversation history & session metadata via symlinks.
         let host_claude_dir = user_home.join(".claude");
@@ -1034,34 +1132,81 @@ impl AgentProvider for ClaudeProvider {
             super::symlink_if_target_exists(&host_claude_dir.join(item), &instance_dir.join(item))?;
         }
 
-        let mut env = HashMap::new();
-        env.insert(
-            "CLAUDE_CONFIG_DIR".to_string(),
-            instance_dir.display().to_string(),
-        );
-        // Prevent `--resume` from reconnecting to the host's primary Claude supervisor daemon.
-        env.insert(
-            "CLAUDE_CODE_DISABLE_AGENT_VIEW".to_string(),
-            "1".to_string(),
-        );
-        if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-            let trimmed = api_key.trim().to_string();
-            if Self::is_auth_token_mode(payload) {
-                env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), trimmed);
-            } else {
-                env.insert("ANTHROPIC_API_KEY".to_string(), trimmed);
-            }
-        }
-        for (k, v) in Self::collect_claude_env_pairs(payload) {
-            env.insert(k, v);
-        }
-        for (k, v) in &payload.extra_env {
-            if !k.trim().is_empty() {
-                env.insert(k.clone(), v.clone());
-            }
+        Ok(Self::build_isolated_env(instance_dir, payload))
+    }
+
+    /// Stage-094 (S4a): `full_copy == true` keeps the zero-copy account-card
+    /// branch (with a materialized account skeleton) and turns the API-card /
+    /// isolated-dir branch into a real copy: session data starts empty, config
+    /// artifacts are materialized, and no symlink into `~/.claude` is created.
+    fn prepare_isolated_dir_with_options(
+        &self,
+        instance_dir: &Path,
+        user_home: &Path,
+        payload: &SecretPayload,
+        options: IsolatedDirOptions,
+    ) -> Result<HashMap<String, String>> {
+        if !options.full_copy {
+            return self.prepare_isolated_dir(instance_dir, user_home, payload);
         }
 
-        Ok(env)
+        if let Some(resolved) =
+            crate::account_dirs::resolve_account_dir(AgentKind::Claude, payload, user_home)
+        {
+            let (account_dir, is_host_default) = resolved?;
+            let data_dir = panel_data_dir_for_account_dir(AgentKind::Claude, &account_dir, user_home);
+            if !is_host_default {
+                crate::account_dirs::ensure_account_dir_full_copy_skeleton(
+                    AgentKind::Claude,
+                    &account_dir,
+                    user_home,
+                    &data_dir,
+                )?;
+            }
+            let mut env = HashMap::new();
+            for (k, v) in crate::account_dirs::build_account_launch_env(
+                AgentKind::Claude,
+                &account_dir,
+                is_host_default,
+                &data_dir,
+            ) {
+                env.insert(k, v);
+            }
+            for (k, v) in &payload.extra_env {
+                let kt = k.trim();
+                if !kt.is_empty() && kt != crate::account_dirs::ACCOUNT_DIR_ENV {
+                    env.insert(kt.to_string(), v.clone());
+                }
+            }
+            return Ok(env);
+        }
+
+        fs::create_dir_all(instance_dir)
+            .with_context(|| format!("failed to create {}", instance_dir.display()))?;
+
+        Self::write_isolated_identity_files(instance_dir, user_home, payload)?;
+
+        // 会话数据类：建空不复制（先摘旧软链，绝不镜像宿主历史）。
+        for item in [
+            "projects",
+            "todos",
+            "shell-snapshots",
+            "sessions",
+            "session-env",
+            "file-history",
+        ] {
+            ensure_empty_dir_materialized(&instance_dir.join(item))?;
+        }
+        ensure_empty_file_materialized(&instance_dir.join("history.jsonl"))?;
+
+        // 非凭据配置类：从宿主实体复制为真实文件/目录（凭据保护词在复制器内
+        // 统一跳过，绝不复制 `.credentials.json` 或任何凭据文件）。
+        let host_claude_dir = user_home.join(".claude");
+        for item in ["CLAUDE.md", "skills", "agents", "plugins"] {
+            copy_path_materialized(&host_claude_dir.join(item), &instance_dir.join(item))?;
+        }
+
+        Ok(Self::build_isolated_env(instance_dir, payload))
     }
 
     fn detect_live_summary(&self, user_home: &Path) -> (bool, String) {
@@ -1858,6 +2003,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let touched = ClaudeProvider
             .apply_runtime_settings_only(&home, &third_party, &ctx)
@@ -1870,13 +2016,19 @@ mod tests {
         assert_eq!(val["permissions"]["allow"][0], "Read");
         assert_eq!(val["env"]["ANTHROPIC_MODEL"], "glm-5.4");
         assert!(val.get("model").is_none());
-        assert_eq!(val["effortLevel"], "xhigh");
+        assert!(
+            val.get("effortLevel").is_none(),
+            "default_thinking_level 不再写顶层 effortLevel"
+        );
         assert!(val["env"].get("CLAUDE_CODE_EFFORT_LEVEL").is_none());
+        // Explicit per-model value wins over the default thinking level.
         assert_eq!(val["modelSettings"]["glm-5.4"]["effortLevel"], "high");
         // Invalid effort values must not create a modelSettings entry.
         assert!(val["modelSettings"].get("glm-5.3").is_none());
         assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-haiku-4-5");
-        assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_EFFORT"], "inherit");
+        // Force defaults to enabled; `inherit` clears the effort env key.
+        assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"], "1");
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_EFFORT").is_none());
         assert_eq!(val["autoCompactWindow"], 600_000);
         assert_eq!(
             val["modelSettings"]["glm-5.4"]["autoCompactWindow"],
@@ -1894,6 +2046,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         ClaudeProvider
             .apply_runtime_settings_only(&home, &official, &ctx_official)
@@ -1903,9 +2056,14 @@ mod tests {
                 .unwrap();
         assert_eq!(val["model"], "claude-sonnet-4-5");
         assert!(val["env"].get("ANTHROPIC_MODEL").is_none());
-        assert_eq!(val["effortLevel"], "max");
+        // max is env-only and never lands in top-level effortLevel or
+        // modelSettings; stale per-model effort entries are cleaned up.
+        assert!(val.get("effortLevel").is_none());
         assert_eq!(val["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "max");
+        assert!(val.get("modelSettings").is_none());
         assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_EFFORT"], "low");
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_MODEL").is_none());
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_MODEL_FORCE").is_none());
 
         // Plain-ladder effort removes the env fallback; unset settings clear
         // both slots plus the compaction window.
@@ -1923,6 +2081,7 @@ mod tests {
         assert!(val["env"].get("CLAUDE_CODE_EFFORT_LEVEL").is_none());
         assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_EFFORT").is_none());
         assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_MODEL").is_none());
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_MODEL_FORCE").is_none());
         assert!(val.get("autoCompactWindow").is_none());
     }
 
@@ -1941,6 +2100,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
 
         // Thinking level kept for glm-5.4 but its compact override was
@@ -2029,6 +2189,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         ClaudeProvider
             .apply_runtime_settings_only(&home, &settings, &ctx)
@@ -2080,11 +2241,13 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         ClaudeProvider
             .apply_runtime_settings_to_isolated_dir(
                 &inst_dir,
                 &ProfileRuntimeSettings {
+                    default_model: Some("claude-sonnet-4-5".into()),
                     default_thinking_level: Some("medium".into()),
                     ..Default::default()
                 },
@@ -2094,24 +2257,28 @@ mod tests {
         let val: Value =
             serde_json::from_str(&fs::read_to_string(inst_dir.join("settings.json")).unwrap())
                 .unwrap();
-        assert_eq!(val["effortLevel"], "medium");
+        assert!(val.get("effortLevel").is_none());
+        assert!(val["env"].get("CLAUDE_CODE_EFFORT_LEVEL").is_none());
+        assert_eq!(
+            val["modelSettings"]["claude-sonnet-4-5"]["effortLevel"],
+            "medium"
+        );
         assert!(!inst_dir.join(".credentials.json").exists());
         assert!(!inst_dir.join(".claude.json").exists());
     }
 
     #[test]
-    fn claude_runtime_settings_per_model_max_effort_writes_model_settings() {
-        // Stage-028 S1: "max" joined the per-model ladder — `modelThinkingLevels`
-        // entries with "max" must land in modelSettings.<model>.effortLevel,
-        // while non-ladder values stay rejected (locked by
-        // claude_runtime_settings_official_vs_third_party_and_effort_rules).
+    fn claude_runtime_settings_per_model_max_effort_is_ignored_and_stale_key_cleaned() {
+        // D3 claude: per-model "max" is never persisted into modelSettings
+        // (max only locks every model via env.CLAUDE_CODE_EFFORT_LEVEL), and
+        // stale effort keys written by older builds are cleaned up.
         let tmp = tempdir().unwrap();
         let home = tmp.path().join("home");
         let claude_dir = home.join(".claude");
         fs::create_dir_all(&claude_dir).unwrap();
         fs::write(
             claude_dir.join("settings.json"),
-            r#"{"modelSettings":{"glm-5.4":{"effortLevel":"high"}}}"#,
+            r#"{"modelSettings":{"glm-5.4":{"effortLevel":"high"},"GLM-5.3":{"effortLevel":"max"}}}"#,
         )
         .unwrap();
         let settings = ProfileRuntimeSettings {
@@ -2119,6 +2286,7 @@ mod tests {
                 ("glm-5.4".to_string(), "max".to_string()),
                 ("GLM-5.3".to_string(), "MAX".to_string()),
                 ("glm-keep".to_string(), "not-a-level".to_string()),
+                ("glm-valid".to_string(), "HIGH".to_string()),
             ]),
             ..Default::default()
         };
@@ -2126,6 +2294,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         ClaudeProvider
             .apply_runtime_settings_only(&home, &settings, &ctx)
@@ -2133,35 +2302,332 @@ mod tests {
         let val: Value =
             serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
                 .unwrap();
-        assert_eq!(val["modelSettings"]["glm-5.4"]["effortLevel"], "max");
-        // Case-insensitive ladder match, normalized to lowercase on write.
-        assert_eq!(val["modelSettings"]["GLM-5.3"]["effortLevel"], "max");
-        // Non-ladder values still never create a modelSettings entry.
+        // No modelSettings entry keeps "max"; stale keys collapse away.
+        assert!(val["modelSettings"].get("glm-5.4").is_none());
+        assert!(val["modelSettings"].get("GLM-5.3").is_none());
         assert!(val["modelSettings"].get("glm-keep").is_none());
+        assert!(!val.to_string().contains("\"max\""));
+        // Only the valid plain ladder value is written, lowercased.
+        assert_eq!(val["modelSettings"]["glm-valid"]["effortLevel"], "high");
+        assert!(val.get("effortLevel").is_none());
+        assert!(val["env"].get("CLAUDE_CODE_EFFORT_LEVEL").is_none());
     }
 
     #[test]
-    fn claude_runtime_settings_auto_compact_toggle_writes_and_clears_env_only() {
-        // Stage-029 S1: the auto-compact master switch is env-only —
-        // Some(false) writes env.DISABLE_AUTO_COMPACT="1", Some(true)/None
-        // remove it; other env keys and credential files stay untouched.
+    fn claude_effort_ladder_constants_match_d3_contract() {
+        assert_eq!(
+            CLAUDE_EFFORT_LEVELS.to_vec(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert!(!CLAUDE_EFFORT_LEVELS
+            .iter()
+            .any(|level| level.eq_ignore_ascii_case("max")));
+        assert_eq!(
+            CLAUDE_GLOBAL_EFFORT_LEVELS.to_vec(),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert!(!CLAUDE_SUBAGENT_EFFORT_LEVELS
+            .iter()
+            .any(|level| level.eq_ignore_ascii_case("inherit")));
+        assert!(CLAUDE_SUBAGENT_EFFORT_LEVELS.contains(&"max"));
+    }
+
+    #[test]
+    fn claude_runtime_settings_default_thinking_uses_default_model_key_and_cleans_legacy_keys() {
+        // D3 claude: default thinking is written to
+        // modelSettings.<default model>.effortLevel, never to top-level
+        // effortLevel; the default-model entry is exempt from cleanup.
         let tmp = tempdir().unwrap();
         let home = tmp.path().join("home");
         let claude_dir = home.join(".claude");
         fs::create_dir_all(&claude_dir).unwrap();
         fs::write(
             claude_dir.join("settings.json"),
-            r#"{"env":{"CUSTOM_KEEP":"yes"},"permissions":{"allow":["Read"]}}"#,
+            r#"{"effortLevel":"low","env":{"CLAUDE_CODE_EFFORT_LEVEL":"low","KEEP_ME":"yes"},"modelSettings":{"default-model":{"effortLevel":"high","customVendorKey":"keep-me"},"stale-model":{"effortLevel":"low"}}}"#,
+        )
+        .unwrap();
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+
+        let touched = ClaudeProvider
+            .apply_runtime_settings_only(
+                &home,
+                &ProfileRuntimeSettings {
+                    default_model: Some("default-model".into()),
+                    default_thinking_level: Some("medium".into()),
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(touched, vec![claude_dir.join("settings.json")]);
+        let val: Value =
+            serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert!(val.get("effortLevel").is_none());
+        assert!(val["env"].get("CLAUDE_CODE_EFFORT_LEVEL").is_none());
+        assert_eq!(val["env"]["KEEP_ME"], "yes");
+        // Written by default_thinking_level and kept by cleanup even though
+        // model_thinking_levels has no entry for this model.
+        assert_eq!(
+            val["modelSettings"]["default-model"]["effortLevel"],
+            "medium"
+        );
+        assert_eq!(
+            val["modelSettings"]["default-model"]["customVendorKey"],
+            "keep-me"
+        );
+        // Models absent from the snapshot lose stale effort keys.
+        assert!(val["modelSettings"].get("stale-model").is_none());
+
+        // An explicit per-model value wins over the default thinking level.
+        ClaudeProvider
+            .apply_runtime_settings_only(
+                &home,
+                &ProfileRuntimeSettings {
+                    default_model: Some("default-model".into()),
+                    default_thinking_level: Some("medium".into()),
+                    model_thinking_levels: HashMap::from([(
+                        "default-model".to_string(),
+                        "xhigh".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .unwrap();
+        let val: Value =
+            serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            val["modelSettings"]["default-model"]["effortLevel"],
+            "xhigh"
+        );
+
+        // None clears the legacy top-level/env keys and the default-model
+        // effort key (unknown vendor keys survive).
+        ClaudeProvider
+            .apply_runtime_settings_only(&home, &ProfileRuntimeSettings::default(), &ctx)
+            .unwrap();
+        let val: Value =
+            serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert!(val.get("effortLevel").is_none());
+        assert!(val["env"].get("CLAUDE_CODE_EFFORT_LEVEL").is_none());
+        assert!(val["modelSettings"]["default-model"]
+            .get("effortLevel")
+            .is_none());
+        assert_eq!(
+            val["modelSettings"]["default-model"]["customVendorKey"],
+            "keep-me"
+        );
+    }
+
+    #[test]
+    fn claude_runtime_settings_default_thinking_max_is_env_only_and_clears_model_settings() {
+        // D3 claude: max may only be expressed through
+        // env.CLAUDE_CODE_EFFORT_LEVEL (it locks every model); top-level
+        // effortLevel and per-model effort keys must not persist it.
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"effortLevel":"high","env":{"CLAUDE_CODE_EFFORT_LEVEL":"high","KEEP_ME":"yes"},"modelSettings":{"default-model":{"effortLevel":"high","customVendorKey":"keep-me"},"other-model":{"effortLevel":"low"}}}"#,
         )
         .unwrap();
         let ctx = RuntimeApplyContext {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        let touched = ClaudeProvider
+            .apply_runtime_settings_only(
+                &home,
+                &ProfileRuntimeSettings {
+                    default_model: Some("default-model".into()),
+                    default_thinking_level: Some("max".into()),
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(touched, vec![claude_dir.join("settings.json")]);
+        let val: Value =
+            serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert!(val.get("effortLevel").is_none());
+        assert_eq!(val["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "max");
+        assert_eq!(val["env"]["KEEP_ME"], "yes");
+        assert!(val["modelSettings"]["default-model"]
+            .get("effortLevel")
+            .is_none());
+        assert!(val["modelSettings"].get("other-model").is_none());
+        assert!(!val["modelSettings"].to_string().contains("max"));
+        assert_eq!(
+            val["modelSettings"]["default-model"]["customVendorKey"],
+            "keep-me"
+        );
+    }
+
+    #[test]
+    fn claude_runtime_settings_subagent_model_force_defaults_on_and_can_be_disabled() {
+        // D3 claude: the "include built-in subagents" switch defaults to on
+        // and writes CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1 next to the model;
+        // Some(false) removes only the force flag, None removes both keys.
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"env":{"CLAUDE_CODE_SUBAGENT_MODEL":"stale","CLAUDE_CODE_SUBAGENT_MODEL_FORCE":"0","CLAUDE_CODE_SUBAGENT_EFFORT":"low","KEEP_ME":"yes"}}"#,
+        )
+        .unwrap();
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        let apply = |settings: ProfileRuntimeSettings| {
+            let touched = ClaudeProvider
+                .apply_runtime_settings_only(&home, &settings, &ctx)
+                .unwrap();
+            assert_eq!(touched, vec![claude_dir.join("settings.json")]);
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(claude_dir.join("settings.json")).unwrap(),
+            )
+            .unwrap()
         };
 
-        // Some(false): the disable flag lands in env; neighbours survive.
-        ClaudeProvider
+        // subagentModelForce unset -> effective true (default on).
+        let val = apply(ProfileRuntimeSettings {
+            subagent_model: Some("claude-haiku-4-5".into()),
+            subagent_thinking_level: Some("low".into()),
+            ..Default::default()
+        });
+        assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-haiku-4-5");
+        assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"], "1");
+        assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_EFFORT"], "low");
+        assert_eq!(val["env"]["KEEP_ME"], "yes");
+
+        // Explicit false -> built-in subagents follow the main session model.
+        let val = apply(ProfileRuntimeSettings {
+            subagent_model: Some("claude-sonnet-4-5".into()),
+            subagent_model_force: Some(false),
+            subagent_thinking_level: Some("low".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            val["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
+            "claude-sonnet-4-5"
+        );
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_MODEL_FORCE").is_none());
+
+        // Explicit true -> force flag comes back.
+        let val = apply(ProfileRuntimeSettings {
+            subagent_model: Some("claude-opus-4-5".into()),
+            subagent_model_force: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "claude-opus-4-5");
+        assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"], "1");
+
+        // No subagent model -> both env keys are removed.
+        let val = apply(ProfileRuntimeSettings::default());
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_MODEL").is_none());
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_MODEL_FORCE").is_none());
+        assert_eq!(val["env"]["KEEP_ME"], "yes");
+    }
+
+    #[test]
+    fn claude_runtime_settings_subagent_effort_inherit_clears_env_and_max_writes_env() {
+        // D3 claude: `inherit`/None clear env.CLAUDE_CODE_SUBAGENT_EFFORT;
+        // max is a legal subagent effort and is written to env.
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"env":{"CLAUDE_CODE_SUBAGENT_EFFORT":"low","KEEP_ME":"yes"}}"#,
+        )
+        .unwrap();
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        let apply = |settings: ProfileRuntimeSettings| {
+            let touched = ClaudeProvider
+                .apply_runtime_settings_only(&home, &settings, &ctx)
+                .unwrap();
+            assert_eq!(touched, vec![claude_dir.join("settings.json")]);
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(claude_dir.join("settings.json")).unwrap(),
+            )
+            .unwrap()
+        };
+
+        let val = apply(ProfileRuntimeSettings {
+            subagent_thinking_level: Some("inherit".into()),
+            ..Default::default()
+        });
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_EFFORT").is_none());
+        assert_eq!(val["env"]["KEEP_ME"], "yes");
+
+        let val = apply(ProfileRuntimeSettings {
+            subagent_thinking_level: Some("max".into()),
+            ..Default::default()
+        });
+        assert_eq!(val["env"]["CLAUDE_CODE_SUBAGENT_EFFORT"], "max");
+
+        let val = apply(ProfileRuntimeSettings {
+            subagent_thinking_level: Some("INHERIT".into()),
+            ..Default::default()
+        });
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_EFFORT").is_none());
+
+        let val = apply(ProfileRuntimeSettings {
+            subagent_thinking_level: None,
+            ..Default::default()
+        });
+        assert!(val["env"].get("CLAUDE_CODE_SUBAGENT_EFFORT").is_none());
+        assert_eq!(val["env"]["KEEP_ME"], "yes");
+    }
+
+    #[test]
+    fn claude_runtime_settings_auto_compact_toggle_writes_top_level_bool_and_clears_legacy_env() {
+        // D3 claude: the master switch is top-level `autoCompactEnabled`
+        // (bool). The legacy env.DISABLE_AUTO_COMPACT flag is always cleared;
+        // None leaves a user-provided top-level value untouched.
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"autoCompactEnabled":true,"env":{"DISABLE_AUTO_COMPACT":"1","CUSTOM_KEEP":"yes"},"permissions":{"allow":["Read"]}}"#,
+        )
+        .unwrap();
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: false,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+
+        // Some(false): top-level bool lands, legacy env flag is removed,
+        // neighbours survive.
+        let touched = ClaudeProvider
             .apply_runtime_settings_only(
                 &home,
                 &ProfileRuntimeSettings {
@@ -2171,14 +2637,27 @@ mod tests {
                 &ctx,
             )
             .unwrap();
+        assert_eq!(touched, vec![claude_dir.join("settings.json")]);
         let val: Value =
             serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
                 .unwrap();
-        assert_eq!(val["env"]["DISABLE_AUTO_COMPACT"], "1");
+        assert_eq!(val["autoCompactEnabled"], false);
+        assert!(val["env"].get("DISABLE_AUTO_COMPACT").is_none());
         assert_eq!(val["env"]["CUSTOM_KEEP"], "yes");
         assert_eq!(val["permissions"]["allow"][0], "Read");
 
-        // Some(true): the flag is removed again; neighbours survive.
+        // None: the panel did not express a preference — the existing
+        // top-level value stays put, only the legacy env flag is cleared.
+        ClaudeProvider
+            .apply_runtime_settings_only(&home, &ProfileRuntimeSettings::default(), &ctx)
+            .unwrap();
+        let val: Value =
+            serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(val["autoCompactEnabled"], false);
+        assert!(val["env"].get("DISABLE_AUTO_COMPACT").is_none());
+
+        // Some(true): flips the same top-level bool back on.
         ClaudeProvider
             .apply_runtime_settings_only(
                 &home,
@@ -2192,16 +2671,7 @@ mod tests {
         let val: Value =
             serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
                 .unwrap();
-        assert!(val["env"].get("DISABLE_AUTO_COMPACT").is_none());
-        assert_eq!(val["env"]["CUSTOM_KEEP"], "yes");
-
-        // None: stays removed (idempotent clearing).
-        ClaudeProvider
-            .apply_runtime_settings_only(&home, &ProfileRuntimeSettings::default(), &ctx)
-            .unwrap();
-        let val: Value =
-            serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
-                .unwrap();
+        assert_eq!(val["autoCompactEnabled"], true);
         assert!(val["env"].get("DISABLE_AUTO_COMPACT").is_none());
         assert_eq!(val["env"]["CUSTOM_KEEP"], "yes");
 
@@ -2224,7 +2694,8 @@ mod tests {
             &fs::read_to_string(fresh.path().join(".claude/settings.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(val["env"]["DISABLE_AUTO_COMPACT"], "1");
+        assert_eq!(val["autoCompactEnabled"], false);
+        assert!(val["env"].get("DISABLE_AUTO_COMPACT").is_none());
     }
 
     /// I-094 / D-017 S3：隔离目录 `.claude.json` 绝不能携带宿主身份指纹
@@ -2475,5 +2946,411 @@ mod tests {
             .prepare_isolated_dir(&inst2, &fresh_home, &payload)
             .unwrap();
         assert!(!inst2.join(".claude.json").exists());
+    }
+
+    /// D-021：`apply_to_dir` 只在目标目录内写 `settings.json`（及可选
+    /// `.credentials.json`），绝不触碰 `user_home/.claude.json` 或宿主
+    /// `~/.claude/`；共享 API 副本目录（S2 接线）与宿主默认通道共用本核心。
+    #[test]
+    fn claude_apply_to_dir_targets_dir_and_never_touches_host() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_claude = home.join(".claude");
+        fs::create_dir_all(&host_claude).unwrap();
+        fs::write(host_claude.join(".credentials.json"), "{\"oauth\":true}").unwrap();
+        fs::write(host_claude.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        fs::write(home.join(".claude.json"), r#"{"userID":"host-id"}"#).unwrap();
+        let host_creds_before = claude_stamp(&host_claude.join(".credentials.json"));
+        let host_settings_before = claude_stamp(&host_claude.join("settings.json"));
+        let claude_json_before = claude_stamp(&home.join(".claude.json"));
+
+        let api_shared = tmp.path().join("data/accounts/claude/api-shared");
+        let mut payload = SecretPayload {
+            api_key: Some("test-key-073".into()),
+            ..Default::default()
+        };
+        payload.files.insert(
+            CREDENTIALS_KEY.to_string(),
+            encode_snapshot_bytes(b"{\"api-account\":true}"),
+        );
+        let touched = ClaudeProvider.apply_to_dir(&api_shared, &payload).unwrap();
+
+        assert!(touched.contains(&api_shared.join("settings.json")));
+        assert!(touched.contains(&api_shared.join(".credentials.json")));
+        let settings: Value = serde_json::from_str(
+            &fs::read_to_string(api_shared.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], "test-key-073");
+        assert_eq!(
+            fs::read_to_string(api_shared.join(".credentials.json")).unwrap(),
+            "{\"api-account\":true}"
+        );
+        // 宿主 `~/.claude/` 与 `~/.claude.json` 字节 + mtime 100% 零改动。
+        assert_eq!(
+            claude_stamp(&host_claude.join(".credentials.json")),
+            host_creds_before
+        );
+        assert_eq!(
+            claude_stamp(&host_claude.join("settings.json")),
+            host_settings_before
+        );
+        assert_eq!(claude_stamp(&home.join(".claude.json")), claude_json_before);
+    }
+
+    fn claude_collect_symlinks_claude(root: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                out.push(path);
+            } else if meta.is_dir() {
+                claude_collect_symlinks_claude(&path, out);
+            }
+        }
+    }
+
+    /// Stage-094 (S4a)：API 卡 `full_copy=true` vs `full_copy=false` 对比 ——
+    /// 会话数据建空、配置实体复制、凭据绝不复制、旧软链安全摘除，旧路浅软链零退化。
+    #[test]
+    fn claude_full_copy_api_card_materializes_config_and_empties_session_data() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_claude = home.join(".claude");
+        fs::create_dir_all(host_claude.join("projects").join("p1")).unwrap();
+        fs::create_dir_all(host_claude.join("todos")).unwrap();
+        fs::create_dir_all(host_claude.join("shell-snapshots")).unwrap();
+        fs::create_dir_all(host_claude.join("sessions")).unwrap();
+        fs::create_dir_all(host_claude.join("session-env")).unwrap();
+        fs::create_dir_all(host_claude.join("file-history")).unwrap();
+        fs::create_dir_all(host_claude.join("skills").join("skill-a")).unwrap();
+        fs::create_dir_all(host_claude.join("agents")).unwrap();
+        fs::create_dir_all(host_claude.join("plugins").join("plug-a")).unwrap();
+        fs::write(host_claude.join("projects").join("p1").join("s1.jsonl"), "{}\n").unwrap();
+        fs::write(host_claude.join("todos").join("t1.json"), "{}").unwrap();
+        fs::write(host_claude.join("shell-snapshots").join("snap.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(host_claude.join("sessions").join("123.json"), "{}").unwrap();
+        fs::write(host_claude.join("history.jsonl"), "host-history\n").unwrap();
+        fs::write(host_claude.join("CLAUDE.md"), "# host rules\n").unwrap();
+        fs::write(
+            host_claude.join("skills").join("skill-a").join("SKILL.md"),
+            "skill-body\n",
+        )
+        .unwrap();
+        fs::write(host_claude.join("agents").join("agent-a.md"), "agent-body\n").unwrap();
+        fs::write(
+            host_claude.join("plugins").join("plug-a").join("plugin.json"),
+            "{\"plugin\":1}",
+        )
+        .unwrap();
+        fs::write(
+            host_claude.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"host-secret"}}"#,
+        )
+        .unwrap();
+        fs::write(host_claude.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"userID":"host-id","theme":"dark","hasCompletedOnboarding":false}"#,
+        )
+        .unwrap();
+
+        let payload = SecretPayload {
+            api_key: Some("sk-ant-test-123".into()),
+            ..Default::default()
+        };
+
+        // 旧路（full_copy=false）：原有浅软链行为。
+        let inst_shallow = tmp.path().join("inst-shallow");
+        let shallow_env = ClaudeProvider
+            .prepare_isolated_dir_with_options(
+                &inst_shallow,
+                &home,
+                &payload,
+                IsolatedDirOptions { full_copy: false },
+            )
+            .unwrap();
+        assert_eq!(
+            shallow_env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(inst_shallow.to_string_lossy().as_ref())
+        );
+        #[cfg(unix)]
+        for item in ["projects", "todos", "shell-snapshots", "sessions"] {
+            assert!(
+                fs::symlink_metadata(inst_shallow.join(item))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{item} must stay a symlink on the legacy path"
+            );
+        }
+
+        // 新路（full_copy=true），并预置旧软链模拟升级。
+        let inst_full = tmp.path().join("inst-full");
+        fs::create_dir_all(&inst_full).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(host_claude.join("projects"), inst_full.join("projects"))
+                .unwrap();
+            std::os::unix::fs::symlink(host_claude.join("CLAUDE.md"), inst_full.join("CLAUDE.md"))
+                .unwrap();
+        }
+        let full_env = ClaudeProvider
+            .prepare_isolated_dir_with_options(
+                &inst_full,
+                &home,
+                &payload,
+                IsolatedDirOptions { full_copy: true },
+            )
+            .unwrap();
+        assert_eq!(
+            full_env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(inst_full.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            full_env.get("CLAUDE_CODE_DISABLE_AGENT_VIEW").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            full_env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant-test-123")
+        );
+
+        // 会话数据：空真实目录 / 空真实文件。
+        for item in [
+            "projects",
+            "todos",
+            "shell-snapshots",
+            "sessions",
+            "session-env",
+            "file-history",
+        ] {
+            let path = inst_full.join(item);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{item} must be a real dir");
+            assert_eq!(fs::read_dir(&path).unwrap().count(), 0, "{item} must be empty");
+        }
+        let history = inst_full.join("history.jsonl");
+        let hist_meta = fs::symlink_metadata(&history).unwrap();
+        assert!(hist_meta.is_file() && !hist_meta.file_type().is_symlink());
+        assert_eq!(fs::metadata(&history).unwrap().len(), 0);
+
+        // 配置类：真实副本。
+        let claude_md = inst_full.join("CLAUDE.md");
+        assert!(!fs::symlink_metadata(&claude_md).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&claude_md).unwrap(), "# host rules\n");
+        assert_eq!(
+            fs::read_to_string(
+                inst_full.join("skills").join("skill-a").join("SKILL.md")
+            )
+            .unwrap(),
+            "skill-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(inst_full.join("agents").join("agent-a.md")).unwrap(),
+            "agent-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                inst_full.join("plugins").join("plug-a").join("plugin.json")
+            )
+            .unwrap(),
+            "{\"plugin\":1}"
+        );
+
+        // 真实 .claude.json / settings.json；宿主凭据绝不复制。
+        let claude_json: Value = serde_json::from_str(
+            &fs::read_to_string(inst_full.join(".claude.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(claude_json.get("userID").is_none());
+        assert_eq!(claude_json["theme"], "dark");
+        // 无 OAUTH_ACCOUNT_KEY snippet：宿主模板的其余偏好原样保留（净化仅剥离身份指纹）。
+        assert_eq!(claude_json["hasCompletedOnboarding"], false);
+        let settings: Value = serde_json::from_str(
+            &fs::read_to_string(inst_full.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], "sk-ant-test-123");
+        assert!(!inst_full.join(".credentials.json").exists());
+
+        // 副本树零指向宿主 `.claude` 的软链；宿主数据原样。
+        #[cfg(unix)]
+        {
+            let mut links = Vec::new();
+            claude_collect_symlinks_claude(&inst_full, &mut links);
+            let host_canonical = fs::canonicalize(&host_claude).unwrap();
+            for link in &links {
+                let target = fs::read_link(link).unwrap();
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    link.parent().unwrap().join(target)
+                };
+                let canonical = fs::canonicalize(&resolved).unwrap_or(resolved);
+                assert!(
+                    !canonical.starts_with(&host_canonical),
+                    "symlink {} must not point into host .claude",
+                    link.display()
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(host_claude.join(".credentials.json")).unwrap(),
+            r#"{"claudeAiOauth":{"accessToken":"host-secret"}}"#
+        );
+        assert_eq!(
+            fs::read_to_string(host_claude.join("projects").join("p1").join("s1.jsonl")).unwrap(),
+            "{}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(host_claude.join("history.jsonl")).unwrap(),
+            "host-history\n"
+        );
+        assert_eq!(
+            fs::read_to_string(host_claude.join("CLAUDE.md")).unwrap(),
+            "# host rules\n"
+        );
+    }
+
+    /// Stage-094 (S4a)：零拷贝账号卡 full_copy 走
+    /// `account_dirs::ensure_account_dir_full_copy_skeleton` —— 配置实体复制、
+    /// 会话数据建空、核心凭据只摘软链、settings 种子剥离第三方 env。
+    #[test]
+    fn claude_full_copy_zero_copy_account_card_materializes_skeleton() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_claude = home.join(".claude");
+        fs::create_dir_all(host_claude.join("projects").join("p1")).unwrap();
+        fs::create_dir_all(host_claude.join("sessions")).unwrap();
+        fs::create_dir_all(host_claude.join("session-env")).unwrap();
+        fs::create_dir_all(host_claude.join("file-history")).unwrap();
+        fs::create_dir_all(host_claude.join("todos")).unwrap();
+        fs::create_dir_all(host_claude.join("shell-snapshots")).unwrap();
+        fs::create_dir_all(host_claude.join("skills")).unwrap();
+        fs::create_dir_all(host_claude.join("agents")).unwrap();
+        fs::create_dir_all(host_claude.join("plugins")).unwrap();
+        fs::write(host_claude.join("projects").join("p1").join("s1.jsonl"), "{}\n").unwrap();
+        fs::write(host_claude.join("sessions").join("123.json"), "{}").unwrap();
+        fs::write(host_claude.join("history.jsonl"), "host-history\n").unwrap();
+        fs::write(host_claude.join("CLAUDE.md"), "# host rules\n").unwrap();
+        fs::write(host_claude.join("skills").join("SKILL.md"), "skill-body\n").unwrap();
+        fs::write(host_claude.join("agents").join("a.md"), "agent-body\n").unwrap();
+        fs::write(host_claude.join("plugins").join("p.json"), "{}").unwrap();
+        fs::write(
+            host_claude.join("settings.json"),
+            r#"{"theme":"dark","env":{"ANTHROPIC_BASE_URL":"https://third-party.example","KEEP":"yes"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            host_claude.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"host-secret"}}"#,
+        )
+        .unwrap();
+
+        let data_dir = tmp.path().join("data");
+        let account_dir = data_dir.join("accounts").join("claude").join("account-abcd1234");
+        let payload = SecretPayload {
+            extra_env: HashMap::from([(
+                crate::account_dirs::ACCOUNT_DIR_ENV.to_string(),
+                account_dir.display().to_string(),
+            )]),
+            ..Default::default()
+        };
+        let inst = tmp.path().join("inst-account");
+        let env = ClaudeProvider
+            .prepare_isolated_dir_with_options(
+                &inst,
+                &home,
+                &payload,
+                IsolatedDirOptions { full_copy: true },
+            )
+            .unwrap();
+
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(account_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(env.get("CLAUDE_SHIM_BYPASS").map(String::as_str), Some("1"));
+        // 会话数据建空。
+        for item in [
+            "projects",
+            "sessions",
+            "session-env",
+            "file-history",
+            "todos",
+            "shell-snapshots",
+        ] {
+            let path = account_dir.join(item);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{item} must be real");
+            assert_eq!(fs::read_dir(&path).unwrap().count(), 0, "{item} must be empty");
+        }
+        let history = account_dir.join("history.jsonl");
+        let hist_meta = fs::symlink_metadata(&history).unwrap();
+        assert!(hist_meta.is_file() && !hist_meta.file_type().is_symlink());
+        assert_eq!(fs::metadata(&history).unwrap().len(), 0);
+        // 配置实体复制。
+        assert_eq!(
+            fs::read_to_string(account_dir.join("CLAUDE.md")).unwrap(),
+            "# host rules\n"
+        );
+        assert_eq!(
+            fs::read_to_string(account_dir.join("skills").join("SKILL.md")).unwrap(),
+            "skill-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(account_dir.join("agents").join("a.md")).unwrap(),
+            "agent-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(account_dir.join("plugins").join("p.json")).unwrap(),
+            "{}"
+        );
+        // 核心凭据绝不复制/软链。
+        assert!(fs::symlink_metadata(account_dir.join(".credentials.json")).is_err());
+        assert!(fs::symlink_metadata(account_dir.join(".claude.json")).is_err());
+        // settings 种子：真实文件，第三方 env 剥离，其余偏好保留。
+        let settings: Value = serde_json::from_str(
+            &fs::read_to_string(account_dir.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["theme"], "dark");
+        assert!(settings["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert_eq!(settings["env"]["KEEP"], "yes");
+        // 副本顶层零指向宿主 `.claude` 的软链；宿主凭据原样。
+        #[cfg(unix)]
+        {
+            let mut links = Vec::new();
+            claude_collect_symlinks_claude(&account_dir, &mut links);
+            let host_canonical = fs::canonicalize(&host_claude).unwrap();
+            for link in &links {
+                let target = fs::read_link(link).unwrap();
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    link.parent().unwrap().join(target)
+                };
+                let canonical = fs::canonicalize(&resolved).unwrap_or(resolved);
+                assert!(
+                    !canonical.starts_with(&host_canonical),
+                    "symlink {} must not point into host .claude",
+                    link.display()
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(host_claude.join(".credentials.json")).unwrap(),
+            r#"{"claudeAiOauth":{"accessToken":"host-secret"}}"#
+        );
+        assert_eq!(
+            fs::read_to_string(host_claude.join("history.jsonl")).unwrap(),
+            "host-history\n"
+        );
     }
 }

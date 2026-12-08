@@ -350,6 +350,20 @@ impl Db {
         Ok(())
     }
 
+    /// 076 S1 (T262/T263/I-107)：清空指定卡片的额度缓存列
+    /// （`quota_json` / `quota_updated_at` 置 NULL）。只触碰这两列，
+    /// `encrypted_payload` 与其余字段绝不变更 —— 检测到原版 CLI 已登出或
+    /// 同目录换登另一账号时，彻底抹掉旧邮箱、旧套餐名与旧额度条，
+    /// 绝不残留登出前的旧额度缓存。
+    pub fn clear_quota(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        conn.execute(
+            "UPDATE profiles SET quota_json = NULL, quota_updated_at = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     /// Persist only the non-secret runtime settings column; `encrypted_payload`
     /// is never read or written here.
     pub fn update_runtime_settings(
@@ -827,6 +841,10 @@ fn map_profile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileRow> {
             cached_models,
             pi_provider_id: None,
             pi_live_enabled: None,
+            // 074 S1：运行态派生字段非 DB 列，映射层恒默认 `None`，读路径
+            // 统一由 annotate_host_default_metadata_one 实时标注。
+            is_host_default: None,
+            host_api_remnants: None,
         },
         encrypted_payload,
     })
@@ -905,6 +923,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: b"encrypted".to_vec(),
         };
@@ -950,6 +970,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: b"encrypted".to_vec(),
         };
@@ -1038,6 +1060,85 @@ mod tests {
         assert_eq!(q.windows[0].remaining_percent, 80);
     }
 
+    // 076 S1 (I-107)：`clear_quota` 只清 `quota_json`/`quota_updated_at` 两列，
+    // `credential_hint` / `name` / `encrypted_payload` 及其他字段零触碰；幂等。
+    #[test]
+    fn clear_quota_nulls_quota_columns_only_and_is_idempotent() {
+        let tmp = tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("test.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+
+        let row = ProfileRow {
+            summary: ProfileSummary {
+                id: "stale-1".into(),
+                agent: AgentKind::Claude,
+                name: "Stale Quota".into(),
+                auth_kind: AuthKind::OAuth,
+                base_url: None,
+                model: None,
+                credential_hint: Some("old@example.com".into()),
+                tags: vec![],
+                notes: None,
+                is_active_default: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                last_checked_at: None,
+                last_check_status: None,
+                last_check_message: None,
+                quota: None,
+                runtime_settings: None,
+                cached_models: None,
+                pi_provider_id: None,
+                pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
+            },
+            encrypted_payload: b"encrypted-stale-blob".to_vec(),
+        };
+        db.insert_profile(&row).unwrap();
+        let snap = QuotaSnapshot {
+            supported: true,
+            plan_tier: Some("Starter Quota".into()),
+            account_email: Some("old@example.com".into()),
+            windows: vec![crate::models::QuotaWindow {
+                id: "five_hour".into(),
+                label: "5 小时会话".into(),
+                group: None,
+                remaining_percent: 100,
+                reset_at: Some(now.clone()),
+                detail: None,
+            }],
+            is_forbidden: false,
+            error: None,
+            updated_at: now.clone(),
+        };
+        db.update_quota("stale-1", &snap).unwrap();
+        assert!(db.get_profile("stale-1").unwrap().unwrap().summary.quota.is_some());
+
+        db.clear_quota("stale-1").unwrap();
+        let cleared = db.get_profile("stale-1").unwrap().unwrap();
+        assert!(cleared.summary.quota.is_none(), "quota_json 必须清为 NULL");
+        assert_eq!(
+            cleared.summary.last_checked_at, None,
+            "检测列不得被触碰"
+        );
+        assert_eq!(
+            cleared.summary.credential_hint.as_deref(),
+            Some("old@example.com"),
+            "credential_hint 不得被触碰"
+        );
+        assert_eq!(cleared.summary.name, "Stale Quota", "name 不得被触碰");
+        assert_eq!(
+            cleared.encrypted_payload,
+            b"encrypted-stale-blob",
+            "encrypted_payload 绝不可改"
+        );
+
+        // 幂等：二次清零仍成功。
+        db.clear_quota("stale-1").unwrap();
+        assert!(db.get_profile("stale-1").unwrap().unwrap().summary.quota.is_none());
+    }
+
     #[test]
     fn update_runtime_settings_preserves_payload_and_roundtrips() {
         let tmp = tempdir().unwrap();
@@ -1067,6 +1168,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: payload_bytes.clone(),
         };
@@ -1137,6 +1240,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: payload_bytes.clone(),
         };
@@ -1293,6 +1398,8 @@ mod tests {
                 cached_models: None,
                 pi_provider_id: None,
                 pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
             },
             encrypted_payload: b"payload-blob".to_vec(),
         };

@@ -1,0 +1,383 @@
+# Codex CLI（codex）引擎定义 —— 阶段 088 轨道 2 · D1.1 / D1.2。
+# 各键的含义、可填值与使用者见同目录 `_sample.toml`（变量字典）。
+# 本文件：`[identity]` / `[engine]` 按 S15 定稿；`[runtime.*]` 与 `[models]` 为 S16 前的保守占位（全 no / none）。
+
+schema_version = 1
+
+[identity]
+id = "codex"
+display_name = "Codex CLI"
+panel_kind = "codex"
+herdr_names = ["codex"]
+registry_order = 2
+panel_config = true
+
+# [engine] 整节 1:1 映射 engines.json 的同名条目（键名与 engines.json 完全相同，供 gen-engines.mjs 原样搬运）。
+[engine]
+kind = "herdrNative"
+seat = true
+hcAgent = "codex"
+paneLauncher = "codex-pane-launch.sh"
+matchArgv = '\bcodex\b'
+argvIdRegex = '\bresume\b(?:\s+(?:--?[A-Za-z0-9_-]+(?:=[^\s]+)?(?:\s+(?![0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b)[^-\s][^\s]*)?))*\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+modelFlag = "--model"
+effortFlag = "-c model_reasoning_effort="
+binary = "codex"
+fullAccessFlags = [
+  "--dangerously-bypass-approvals-and-sandbox",
+]
+
+[engine.postResumeKeys]
+waitMs = 4000
+keys = ["down", "enter"]
+
+[engine.sessionStore]
+type = "codexRollout"
+sessionsDir = "~/.codex/sessions"
+
+[engine.liveness]
+type = "codexProc"
+
+[engine.halfDeadRules]
+tailLines = 30
+patterns = ["Reconnect failed", 'Reconnecting to server(?:…|\.\.\.)']
+
+[engine.mail]
+adapter = "pty"
+clear = ["ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"]
+foldChars = 1023
+foldMarkers = ["[Pasted Content "]
+channels = ["codex-app-server", "editor", "pty"]
+retryWaitMs = 3000
+maxFailRounds = 3
+unreadAlertMs = 1800000
+slashProbe = true
+
+[engine.mail.channel.codex-app-server]
+enabled = true
+ackTimeoutMs = 1000
+visibleTimeoutMs = 5000
+connectTimeoutMs = 3000
+idleTimeoutMs = 90000
+
+[engine.mail.channel.editor]
+enabled = true
+ackTimeoutMs = 3000
+visibleTimeoutMs = 10000
+hotkey = "ctrl+g"
+submitKey = "enter"
+wrapperTimeoutSec = 10
+filePatterns = ["~/.codex/editor/.tmp*.md"]
+
+[engine.mail.channel.pty]
+enabled = true
+ackTimeoutMs = 15000
+visibleTimeoutMs = 10000
+
+[engine.input]
+
+[engine.input.status]
+source = "herdr-7501"
+holdStates = ["blocked", "error"]
+allowUnreported = false
+
+[engine.input.prompt]
+glyphs = ["›", "»"]
+prefix = '^\s*'
+
+[engine.input.body]
+end = "blank"
+endPattern = '^\s*$'
+continuation = '^\s{2,}\S'
+footerPatterns = ['^\s*←', '^\s*⚠', '^\s*[Gg][Pp][Tt]-', '^\s*\? for shortcuts', '^\s*for agents']
+stripLeft = '^\s{2}'
+stripRight = '\s+$'
+maxRows = 200
+
+[engine.input.menu]
+rowPattern = '^PREFIX(?:GLYPH)\s*\d+[.)](?:\s|$)'
+
+[engine.input.placeholder]
+patterns = ["^ask codex to do anything$", "^type your message$"]
+dropIfUnclearable = true
+
+[engine.input.clear]
+moveToEnd = []
+keys = [
+  "ctrl+a",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+]
+maxRounds = 3
+
+[engine.input.paste]
+mode = "bracketed-no-enter"
+
+[engine.input.paste.collapsed]
+pattern = '^\[Pasted Content (?<chars>\d+) chars\]$'
+
+[engine.input.submit]
+keys = ["enter"]
+timeoutMs = 5000
+pollMs = 200
+
+[engine.input.submit.queuedEvidence]
+requireInputEmpty = true
+requireAnchor = true
+aboveLinePatterns = ['^\s*›\s+']
+
+[engine.input.read]
+source = "herdr-read"
+
+[engine.sessionArg]
+kind = "subcommand"
+word = "resume"
+valueFlags = [
+  "-m",
+  "--model",
+  "-c",
+  "--config",
+  "-p",
+  "--profile",
+  "-s",
+  "--sandbox",
+  "-a",
+  "--ask-for-approval",
+  "-C",
+  "--cd",
+  "--remote",
+]
+
+[engine.launchCmd]
+standard = "{binary}"
+fullAccess = "{binary} {fullAccessFlags}"
+
+[engine.resumeCmd]
+standard = "{binary} resume {id}"
+fullAccess = "{binary} resume {fullAccessFlags} {id}"
+
+[engine.subcli]
+canSpawn = true
+canBeSubcli = false
+disableNativeSubagentFlags = ["--disable", "multi_agent_v2", "--disable", "multi_agent"]
+note = "实测 codex 与 codex app-server 均支持 --disable multi_agent_v2 --disable multi_agent（config/read 证实两项均置为 false）；经 codex-pane-launch.sh 转发给私有 app-server 与 --remote 客户端"
+
+[runtime.default_model]
+support = "full"
+scope = "global"
+write_file = "~/.codex/config.toml"
+write_key = "model"
+write_format = "toml"
+precedence = "-m / -c > 项目 .codex/config.toml > profile > user > 系统；TUI「设为默认」回写"
+evidence = "R27 claude-codex.md §5.1 Codex·默认模型"
+
+[runtime.default_thinking]
+support = "full"
+scope = "global"
+# 088 S16 补（C173 ③）：全局默认思考档位用官方枚举全集（含 persistent——API 上即关闭推理）；
+# 逐模型可选档位仍按 R27 §5.2 各模型的 levels（见 [models.fallback.*]）。
+levels_source = "fixed"
+levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+write_file = "~/.codex/config.toml"
+write_key = "model_reasoning_effort"
+write_format = "toml"
+precedence = "-c > 各层 config；会话中切模型时档位不被新模型支持就取中位档；全局值压过逐模型默认"
+evidence = "R27 claude-codex.md §5.1 Codex·默认思考等级"
+
+[runtime.per_model_thinking]
+support = "partial"
+partial_note = "只对自定义模型目录（agent-panel-model-catalog.json）里的模型生效，且只在未设全局 model_reasoning_effort 时生效——与全局值互斥；官方账号卡不开放"
+scope = "per_model"
+levels_source = "per_model"
+write_file = "~/.codex/agent-panel-model-catalog.json"
+write_key = "models[].default_reasoning_level"
+write_format = "json"
+precedence = "只在 model_reasoning_effort 未设时生效；目录整表替换模型列表、只在启动时加载"
+evidence = "R27 claude-codex.md §5.1 Codex·逐模型思考等级"
+[runtime.per_model_thinking.auth.official]
+support = "no"
+[runtime.per_model_thinking.auth.api_key]
+support = "partial"
+
+[runtime.subagent_model]
+support = "full"
+scope = "subagent_only"
+write_file = "~/.codex/config.toml"
+write_key = "agents.default_subagent_model"
+write_format = "toml"
+precedence = "spawn 参数 > 本键 > 继承父会话；不在可用模型列表里会报错"
+evidence = "R27 claude-codex.md §5.1 Codex·subagent 模型"
+
+[runtime.subagent_thinking]
+support = "full"
+scope = "subagent_only"
+levels_source = "per_model"
+write_file = "~/.codex/config.toml"
+write_key = "agents.default_subagent_reasoning_effort"
+write_format = "toml"
+precedence = "spawn 参数 > 本键 > （设了 subagent 模型则用该模型默认档，否则继承父会话 effort）；档位须在目标模型支持范围内，否则 spawn 报错"
+evidence = "R27 claude-codex.md §5.1 Codex·subagent 思考等级"
+
+[runtime.compact_toggle]
+support = "no"
+evidence = "R27 claude-codex.md §5.1 Codex·自动 compact 开关（源码无开关）"
+
+[runtime.compact_trigger]
+support = "full"
+scope = "global"
+value_format = "tokens"
+write_file = "~/.codex/config.toml"
+write_key = "model_auto_compact_token_limit"
+write_format = "toml"
+precedence = "全局值压过逐模型；不超过上下文窗口的 90%；-c 可覆盖"
+evidence = "R27 claude-codex.md §5.1 Codex·触发阈值"
+
+[runtime.compact_keep_recent]
+support = "no"
+evidence = "R27 claude-codex.md §5.1 Codex·保留最近 tokens（源码写死 20000）"
+
+[runtime.compact_per_model]
+support = "partial"
+partial_note = "仅自定义模型目录里的模型；全局阈值一旦设置即被覆盖；官方账号卡不开放"
+scope = "per_model"
+value_format = "tokens"
+write_file = "~/.codex/agent-panel-model-catalog.json"
+write_key = "models[].auto_compact_token_limit"
+write_format = "json"
+precedence = "全局 model_auto_compact_token_limit 设了就被覆盖；不超过窗口的 90%"
+evidence = "R27 claude-codex.md §5.1 Codex·逐模型 compact"
+[runtime.compact_per_model.auth.official]
+support = "no"
+[runtime.compact_per_model.auth.api_key]
+support = "partial"
+
+[models]
+live_source = "cli_cache"
+live_parser = "codex-model-catalog"
+fallback_note = "官方账号读卡自身 models_cache.json，回落宿主 ~/.codex/models_cache.json；第三方 API 卡以 agent-panel-model-catalog.json 为准"
+
+[models.auth.api_key]
+live_source = "api"
+live_parser = "openai-models-api"
+
+[models.fallback."gpt-6.2-sol"]
+order = 1
+display = "GPT-6.2-Sol"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "low"
+
+[models.fallback."gpt-6.2-astra"]
+order = 2
+display = "GPT-6.2-Astra"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "low"
+
+[models.fallback."gpt-6.1-terra"]
+order = 3
+display = "GPT-6.1 Terra"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "low"
+
+[models.fallback."gpt-6.1-sol"]
+order = 4
+display = "GPT-6.1-Sol"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "low"
+
+[models.fallback."gpt-6-astra"]
+order = 5
+display = "GPT-6-Astra"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "low"
+
+[models.fallback."gpt-6-sol"]
+order = 6
+display = "GPT-6-Sol"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "medium"
+
+[models.fallback."gpt-6-luna"]
+order = 7
+display = "GPT-6-Luna"
+levels = ["low", "medium", "high", "xhigh", "max"]
+default_level = "medium"
+
+[models.fallback."gpt-5.6-sol"]
+order = 8
+display = "GPT-5.6-Sol"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "low"
+
+[models.fallback."gpt-5.6-terra"]
+order = 9
+display = "GPT-5.6-Terra"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "medium"
+
+[models.fallback."gpt-5.6-luna"]
+order = 10
+display = "GPT-5.6-Luna"
+levels = ["low", "medium", "high", "xhigh", "max"]
+default_level = "medium"
+
+[models.fallback."gpt-5.5"]
+order = 11
+display = "GPT-5.5"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "medium"
+
+[models.fallback."gpt-reserve"]
+order = 12
+display = "GPT-Reserve"
+levels = ["low", "medium", "high", "xhigh", "max"]
+default_level = "medium"
+
+[models.fallback."gpt-daybreak-blue-latest"]
+order = 13
+display = "Daybreak Blue"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "low"
+
+[models.fallback."gpt-daybreak-red-latest"]
+order = 14
+display = "Daybreak Red"
+levels = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_level = "medium"
+
+[models.fallback."codex-auto-review"]
+order = 15
+display = "Codex Auto Review"
+levels = ["low", "medium", "high", "xhigh", "max"]
+default_level = "medium"
+
+# 阶段 092 S5：会话内重生活参数（/new 路径、原生 id 读取方式、合法档位集合）。
+[engine.rotate]
+supportsInPlaceNew = true
+newSessionCommand = "/new"
+postNewCommandTemplate = ""
+newIdSource = "rollout_or_status"
+allowedEfforts = ["low", "medium", "high", "xhigh"]
+# 阶段 093 S2：codex 屏幕状态条与 rollout turn_context 均稳定可观测档位（读不出档位即判失败回退）。
+effortObservable = true

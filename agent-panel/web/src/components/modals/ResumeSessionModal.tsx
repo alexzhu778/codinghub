@@ -15,6 +15,7 @@ import { AGENTS, getAgentMeta } from '../../constants/agents';
 import type {
   AgentKind,
   DiscoveredSession,
+  EngineLaunchMeta,
   InstanceView,
   ProfileSummary,
   QuotaWindow,
@@ -42,22 +43,6 @@ function getAuthKindLabel(authKind: ProfileSummary['authKind']): string {
   if (authKind === 'oauth') return translateText('OAuth 账号');
   if (authKind === 'live_snapshot') return translateText('本机快照');
   return translateText('API 预设');
-}
-
-function getFullAccessFlagHint(agent: AgentKind | null): string {
-  switch (agent) {
-    case 'antigravity':
-    case 'claude':
-      return '--dangerously-skip-permissions';
-    case 'codex':
-      return '--dangerously-bypass-approvals-and-sandbox';
-    case 'zcode':
-      return '--mode yolo';
-    case 'pi':
-      return '--approve';
-    default:
-      return translateText('跳过交互确认');
-  }
 }
 
 // 053/T191（I-075）：Antigravity 专项——仅保留自家 Gemini 池子窗口（忽略 Claude / GPT /
@@ -174,6 +159,9 @@ export function ResumeSessionModal({
   const [instanceName, setInstanceName] = useState('');
   const [sessionIdInput, setSessionIdInput] = useState('');
   const [fullAccess, setFullAccess] = useState(true);
+  const [engineSpecs, setEngineSpecs] = useState<
+    Partial<Record<AgentKind, EngineLaunchMeta>>
+  >({});
   const [submitting, setSubmitting] = useState(false);
   // 053/T191（I-075）：后台静默刷新 / 手动刷新共用 loading 态（图标转圈）
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
@@ -195,6 +183,18 @@ export function ResumeSessionModal({
     setSessionIdInput(
       target.mode === 'switch' ? target.instance.sessionId ?? '' : '',
     );
+    let cancelled = false;
+    api
+      .getSystemEngines()
+      .then((res) => {
+        if (!cancelled) setEngineSpecs(res.engines ?? {});
+      })
+      .catch(() => {
+        // 后端不可用或旧版后端时回退通用提示文本
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [target]);
 
   useEffect(() => {
@@ -302,7 +302,9 @@ export function ResumeSessionModal({
   const selectedDualQuota = selectedProfile
     ? getDualWindowPercents(selectedProfile, agent)
     : null;
-  const fullAccessFlag = getFullAccessFlagHint(agent);
+  const fullAccessFlag =
+    (agent ? engineSpecs[agent]?.fullAccessHint?.trim() : '') ||
+    t('跳过交互确认');
 
   const handleCopySessionId = async (sid: string) => {
     const ok = await copyTextToClipboard(sid);

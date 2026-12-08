@@ -4,14 +4,14 @@
 
 ## 设计原则（红线）
 - **零 AI 推理反向代理**：所有 API 预设直连写入各 Agent 原生配置文件或独立进程环境变量，不经过任何本地代理端口转发。
-- **零后台配额轮询 / 零自动唤醒**：配额查询与端点测试 100% 由用户在界面手动按需触发。
+- **零后台配额轮询 / 零自动唤醒**：配额查询与端点测试均按需触发；不设置定时额度轮询，也不自动唤醒查询。
 - **零广告 / 零返佣推广 / 零遥测**：完全离线可控，所有敏感密钥与 OAuth 凭据在本地 `~/.agent-panel/agent_panel.db` 中使用 **AES-256-GCM**（密钥权限 `0600`）加密托管。
 
 ## 支持的 12 个 AI Agent 平台
 
 | 平台 | 标识 | 默认配置/凭据路径 | 多开隔离方式 | 能力支持 |
 |---|---|---|---|---|
-| **Antigravity** | `antigravity` (`agy`) | GNOME Keyring + `~/.gemini/antigravity-cli/` | 独立 `HOME` + 隔离 Keyring | 零拷贝账号目录 + 原版 `agy` CLI 登录 / 按需配额（私有 `tmux -L codinghub` 四级树 `quota:agy` 账号 pane + 热更新名单单看门狗 + 自动跳过首次配色引导）/ 多开 |
+| **Antigravity** | `antigravity` (`agy`) | GNOME Keyring + `~/.gemini/antigravity-cli/` | 独立 `HOME` + 隔离 Keyring | 零拷贝账号目录 + 原版 `agy` CLI 登录 / 按需额度（官方 `agy usage --json`，需 agy 1.5.22+）/ 多开 |
 | **Claude Code** | `claude` | `~/.claude/.credentials.json` · `settings.json` | `CLAUDE_CONFIG_DIR` | 零拷贝账号目录 + 原版 CLI 登录 / 原生 `statusLine` 零网络按需配额 / 4 槽位 API 预设 / 多开 |
 | **Codex CLI** | `codex` | `~/.codex/auth.json` · `config.toml` | `CODEX_HOME` | 零拷贝账号目录 + 原版 CLI 登录 / `config.toml` 预设 / 按需配额 / 多开 |
 | **Gemini CLI** | `gemini` | `~/.gemini/oauth_creds.json` · `settings.json` | `GEMINI_CLI_HOME` | 快照导入 / 多开 |
@@ -41,20 +41,13 @@
 
 > 第三方 `ApiKey` 预设卡与上述五平台的零拷贝官方账号互不影响；非 D-017 平台既有导入 / 登录方式保持不变；已在库中的旧凭据卡片仍可正常查看与删除。
 
-## D-018 Antigravity 私有 tmux 四级额度监控树（热更新名单 + 单看门狗）
+## Antigravity 官方 CLI 按需额度查询
 
-Antigravity 按需配额监控采用 CodingHub 私有单一 `tmux` 簇的四级树形分层拓扑（零网络 / 零 OAuth 刷新红线不变，自动跳过首次配色引导完整保留）：
+Antigravity 额度按需查询：面板调用未修改的原版官方命令 `agy usage --json`（要求 **agy 1.5.22+**）；打开「恢复会话」弹窗同样会触发该平台额度的按需刷新。面板不代理推理或额度流量，也不运行定时额度轮询；低于该版本时，账号卡会提示升级而不是返回额度快照。
 
-- **`-L codinghub`（私有会话簇）**：所有额度监控共用一个私有 socket `tmux -L codinghub`（优先读 `AGENT_PANEL_TMUX_SOCKET`，兼容旧 `AGENT_PANEL_AGY_TMUX_SOCKET` 供单测隔离）；建窗/建 pane 前先执行干净 `start-server \; set-option -s exit-empty off`，保证 tmux 守护进程 `/proc/<pid>/cmdline` 永不含任何账号目录，删卡后可直接通过 `/proc` 安全校验释放账号目录；
-- **`session=quota`（功能层）**：专职会话额度查询；
-- **`window=agy`（Agent 层）**：即 `quota:agy`，区分不同 Agent；
-- **账号 `pane`（账号层）**：每个已登录账号 1 个独立 pane（`%n`），以 tmux 原生 pane 用户变量 `@codinghub_account=<id8>` 精确绑定；窗口固定 `window-size manual` + `even-vertical` + 动态高度，**每个 pane 恒定 `200×40` 零折行**。
-
-看门狗与删卡安全：
-
-- **热更新名单单看门狗**：唯一 1 个 `agent-panel` 后台看门狗协程每轮热读 `~/.agent-panel/tmux-quota-roster.json`（`0600` 原子读写，仅存账号元数据，零凭据 / 零邮箱），无需重启监控进程；名单中 `enabled: true` 的账号若 pane 被误关 / 崩溃，下轮巡检原样拉起；热编辑 JSON 将某账号改为 `enabled: false` 即暂停自动拉起；
-- **pane 级精准摘除**：删卡时绝不 `kill-server`，按 `@codinghub_account=<id8>` 精确查找 pane ID 执行 `tmux -L codinghub kill-pane -t %n`，同窗口其他账号 pane 零中断；
-- **删卡防竞态四步序**：① 先从 `tmux-quota-roster.json` 摘除该账号（防巡检竞态误拉） → ② 精准 `kill-pane` → ③ `/proc` 活进程占用检查 → ④ 删除账号独立目录与 DB 记录。
+- **刷新额度**：在总览看板或全部账号库的 Antigravity 账号卡上点击刷新，或使用「手动刷新全部配额」/「刷新当前配额」。每次刷新按需执行 `agy usage --json` 并保存快照，不依赖定时器或守护进程查询额度。
+- **原版 CLI 登录与续期**：账号登录与 Token 续期仍由原版 `agy` CLI 官方流程完成，面板不代发 OAuth、不代刷新。
+- **子代理池**：实例（应用多开）页的只读「子代理池（subclis）」按 window（项目 / 父级）分组展示在跑的 subcli。它自身的手动刷新与页面可见时每 10 秒自动刷新只读取 tmux pane 元数据和任务 meta，不会查询 Antigravity 额度。
 
 ## 从源码构建
 

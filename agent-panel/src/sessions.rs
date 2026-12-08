@@ -1,10 +1,11 @@
+use crate::config::AppConfig;
 use crate::herdr::HerdrTerminal;
-use crate::models::{AgentKind, DiscoveredSession};
+use crate::models::{ActiveProjectEntry, AgentKind, DiscoveredSession};
 use anyhow::{bail, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -12,15 +13,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub fn supports_session_resume(agent: AgentKind) -> bool {
-    matches!(
-        agent,
-        AgentKind::Antigravity
-            | AgentKind::Claude
-            | AgentKind::Codex
-            | AgentKind::Kimi
-            | AgentKind::Zcode
-            | AgentKind::Pi
-    )
+    crate::engines::load_default().supports_session_resume(agent)
+}
+
+pub fn supports_session_resume_from_config(config: &AppConfig, agent: AgentKind) -> bool {
+    crate::engines::load_for_paths(&config.data_dir, &config.user_home)
+        .map(|table| table.supports_session_resume(agent))
+        .unwrap_or_else(|_| supports_session_resume(agent))
 }
 
 pub fn validate_session_id(session_id: &str) -> Result<String> {
@@ -43,154 +42,380 @@ pub fn validate_session_id(session_id: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+#[allow(dead_code)]
+pub fn build_launch_argv(
+    agent: AgentKind,
+    full_access: bool,
+    extra_args: &[String],
+) -> Vec<String> {
+    crate::engines::load_default().build_launch_argv(agent, full_access, extra_args)
+}
+
+pub fn build_launch_argv_from_config(
+    config: &AppConfig,
+    agent: AgentKind,
+    full_access: bool,
+    extra_args: &[String],
+) -> Result<Vec<String>> {
+    let table = crate::engines::load_for_paths(&config.data_dir, &config.user_home)?;
+    Ok(table.build_launch_argv(agent, full_access, extra_args))
+}
+
+#[allow(dead_code)]
 pub fn build_resume_argv(
     agent: AgentKind,
     session_id: &str,
     full_access: bool,
     extra_args: &[String],
 ) -> Result<Vec<String>> {
-    if !supports_session_resume(agent) {
-        bail!("平台 {agent} 暂不支持原生会话恢复");
+    crate::engines::load_default().build_resume_argv(agent, session_id, full_access, extra_args)
+}
+
+pub fn build_resume_argv_from_config(
+    config: &AppConfig,
+    agent: AgentKind,
+    session_id: &str,
+    full_access: bool,
+    extra_args: &[String],
+) -> Result<Vec<String>> {
+    let table = crate::engines::load_for_paths(&config.data_dir, &config.user_home)?;
+    table.build_resume_argv(agent, session_id, full_access, extra_args)
+}
+
+pub fn wrap_pane_launch_argv_from_config(
+    config: &AppConfig,
+    agent: AgentKind,
+    argv: Vec<String>,
+) -> Vec<String> {
+    let table = crate::engines::load_for_paths(&config.data_dir, &config.user_home)
+        .unwrap_or_else(|_| crate::engines::load_default());
+    let launcher =
+        crate::engines::resolve_pane_launcher_from_paths(&config.data_dir, &config.user_home, agent);
+    table.wrap_pane_launch_argv(agent, argv, launcher.as_deref())
+}
+
+pub const PANE_FULL_ACCESS_FLAGS_ENV: &str = "CODINGHUB_PANE_FULL_ACCESS_FLAGS";
+
+pub fn codex_pane_env_from_config(config: &AppConfig, agent: AgentKind) -> Vec<(String, String)> {
+    let table = crate::engines::load_for_paths(&config.data_dir, &config.user_home)
+        .unwrap_or_else(|_| crate::engines::load_default());
+    match table.pane_full_access_flags_env(agent) {
+        Some(flags) => vec![(PANE_FULL_ACCESS_FLAGS_ENV.to_string(), flags)],
+        None => Vec::new(),
     }
-    let sid = validate_session_id(session_id)?;
-    let mut argv = match agent {
-        AgentKind::Antigravity => {
-            let mut v = vec!["agy".to_string()];
-            if full_access {
-                v.push("--dangerously-skip-permissions".to_string());
-            }
-            v.push("--conversation".to_string());
-            v.push(sid);
-            v
-        }
-        AgentKind::Claude => {
-            let mut v = vec!["claude".to_string()];
-            if full_access {
-                v.push("--dangerously-skip-permissions".to_string());
-            }
-            v.push("--resume".to_string());
-            v.push(sid);
-            v
-        }
-        AgentKind::Codex => {
-            let mut v = vec!["codex".to_string(), "resume".to_string()];
-            if full_access {
-                v.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-            }
-            v.push(sid);
-            v
-        }
-        AgentKind::Zcode => {
-            let mut v = vec!["zcode".to_string()];
-            if full_access {
-                v.push("--mode".to_string());
-                v.push("yolo".to_string());
-            }
-            v.push("--resume".to_string());
-            v.push(sid);
-            v
-        }
-        AgentKind::Pi => {
-            let mut v = vec!["pi".to_string()];
-            if full_access {
-                v.push("--approve".to_string());
-            }
-            v.push("--session".to_string());
-            v.push(sid);
-            v
-        }
-        AgentKind::Kimi => {
-            let mut v = vec!["kimi".to_string()];
-            if full_access {
-                v.push("--auto".to_string());
-            }
-            v.push("--session".to_string());
-            v.push(sid);
-            v
-        }
-        _ => bail!("平台 {agent} 暂不支持原生会话恢复"),
-    };
-    argv.extend(extra_args.iter().cloned());
-    Ok(argv)
 }
 
 pub fn extract_session_id_from_argv(agent: AgentKind, argv: &[String]) -> Option<String> {
-    if argv.is_empty() {
-        return None;
+    crate::engines::load_default().extract_session_id_from_argv(agent, argv)
+}
+
+const HOST_DEFAULT_PROFILE_NAME: &str = "宿主默认";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZeroCopyAccountRoot {
+    pub agent: AgentKind,
+    pub account_dir: PathBuf,
+    pub is_host_default: bool,
+    pub profile_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AccountOwnership {
+    Unique(String),
+    Ambiguous,
+}
+
+impl AccountOwnership {
+    fn as_option(&self) -> Option<String> {
+        match self {
+            AccountOwnership::Unique(name) => Some(name.clone()),
+            AccountOwnership::Ambiguous => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IsolatedAccountEntry {
+    account_dir: PathBuf,
+    norm_dir: PathBuf,
+    ownership: AccountOwnership,
+}
+
+enum CanonicalIsolatedMatch {
+    NotMatched,
+    Unambiguous(String),
+    Ambiguous,
+}
+
+struct AccountLookupIndex {
+    has_host_default: HashMap<AgentKind, bool>,
+    isolated_by_agent: HashMap<AgentKind, Vec<IsolatedAccountEntry>>,
+}
+
+fn is_zero_copy_session_agent(agent: AgentKind) -> bool {
+    matches!(
+        agent,
+        AgentKind::Antigravity | AgentKind::Claude | AgentKind::Codex | AgentKind::Kimi
+    )
+}
+
+fn host_default_normalized_roots(user_home: &Path, agent: AgentKind) -> Vec<PathBuf> {
+    match agent {
+        AgentKind::Antigravity => vec![normalize_path_for_match(user_home)],
+        AgentKind::Claude => vec![normalize_path_for_match(&user_home.join(".claude"))],
+        AgentKind::Codex => vec![normalize_path_for_match(&user_home.join(".codex"))],
+        AgentKind::Kimi => vec![
+            normalize_path_for_match(&user_home.join(".kimi-code")),
+            normalize_path_for_match(&user_home.join(".kimi")),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+impl AccountLookupIndex {
+    fn build(user_home: &Path, account_roots: &[ZeroCopyAccountRoot]) -> Self {
+        let mut has_host_default: HashMap<AgentKind, bool> = HashMap::new();
+        let mut grouped: BTreeMap<(AgentKind, PathBuf), (PathBuf, AccountOwnership)> =
+            BTreeMap::new();
+        let agy_host_gemini = normalize_path_for_match(&user_home.join(".gemini"));
+
+        for root in account_roots {
+            if !is_zero_copy_session_agent(root.agent) {
+                continue;
+            }
+            if root.is_host_default {
+                has_host_default.insert(root.agent, true);
+                continue;
+            }
+            let norm_dir = normalize_path_for_match(&root.account_dir);
+            if host_default_normalized_roots(user_home, root.agent).contains(&norm_dir) {
+                continue;
+            }
+            if root.agent == AgentKind::Antigravity && norm_dir.starts_with(&agy_host_gemini) {
+                continue;
+            }
+            let name = root.profile_name.trim();
+            let incoming = if name.is_empty() {
+                AccountOwnership::Ambiguous
+            } else {
+                AccountOwnership::Unique(name.to_string())
+            };
+            grouped
+                .entry((root.agent, norm_dir))
+                .and_modify(|(_, existing)| match (&*existing, &incoming) {
+                    (AccountOwnership::Unique(a), AccountOwnership::Unique(b)) if a == b => {}
+                    _ => *existing = AccountOwnership::Ambiguous,
+                })
+                .or_insert_with(|| (root.account_dir.clone(), incoming));
+        }
+
+        let mut isolated_by_agent: HashMap<AgentKind, Vec<IsolatedAccountEntry>> = HashMap::new();
+        for ((agent, norm_dir), (account_dir, ownership)) in grouped {
+            isolated_by_agent
+                .entry(agent)
+                .or_default()
+                .push(IsolatedAccountEntry {
+                    account_dir,
+                    norm_dir,
+                    ownership,
+                });
+        }
+
+        Self {
+            has_host_default,
+            isolated_by_agent,
+        }
     }
 
-    // `-S` is a Kimi-only shorthand; keep other platforms' parsing behavior untouched.
-    let allow_kimi_short = agent == AgentKind::Kimi;
-    for (idx, arg) in argv.iter().enumerate() {
-        if let Some(val) = arg
-            .strip_prefix("--resume=")
-            .or_else(|| arg.strip_prefix("--conversation="))
-            .or_else(|| arg.strip_prefix("--session="))
-            .or_else(|| arg.strip_prefix("--session-id="))
-            .or_else(|| {
-                if allow_kimi_short {
-                    arg.strip_prefix("-S=")
-                } else {
-                    None
+    fn has_host_default(&self, agent: AgentKind) -> bool {
+        self.has_host_default.get(&agent).copied().unwrap_or(false)
+    }
+
+    fn isolated_for(&self, agent: AgentKind) -> &[IsolatedAccountEntry] {
+        self.isolated_by_agent
+            .get(&agent)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn match_canonical_isolated(&self, agent: AgentKind, canon_path: &Path) -> CanonicalIsolatedMatch {
+        let mut resolved_name: Option<&str> = None;
+        let mut matched_any = false;
+        for entry in self.isolated_for(agent) {
+            if canon_path.starts_with(&entry.norm_dir) {
+                matched_any = true;
+                match &entry.ownership {
+                    AccountOwnership::Ambiguous => return CanonicalIsolatedMatch::Ambiguous,
+                    AccountOwnership::Unique(name) => match resolved_name {
+                        None => resolved_name = Some(name.as_str()),
+                        Some(prev) if prev == name.as_str() => {}
+                        Some(_) => return CanonicalIsolatedMatch::Ambiguous,
+                    },
                 }
-            })
+            }
+        }
+        if !matched_any {
+            CanonicalIsolatedMatch::NotMatched
+        } else if let Some(name) = resolved_name {
+            CanonicalIsolatedMatch::Unambiguous(name.to_string())
+        } else {
+            CanonicalIsolatedMatch::Ambiguous
+        }
+    }
+
+    fn resolve_host_profile(
+        &self,
+        agent: AgentKind,
+        host_symlink_anchor: &Path,
+        host_session_root: &Path,
+        leaf_path: &Path,
+        extra_symlink_checks: &[&Path],
+        allow_external_real: bool,
+    ) -> Option<String> {
+        let symlinked = has_symlink_between(host_symlink_anchor, leaf_path)
+            || extra_symlink_checks.iter().any(|p| {
+                fs::symlink_metadata(p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+            });
+
+        if symlinked {
+            let Ok(canon) = fs::canonicalize(leaf_path) else {
+                return None;
+            };
+            return match self.match_canonical_isolated(agent, &canon) {
+                CanonicalIsolatedMatch::Unambiguous(name) => Some(name),
+                CanonicalIsolatedMatch::Ambiguous | CanonicalIsolatedMatch::NotMatched => None,
+            };
+        }
+
+        let canon = fs::canonicalize(leaf_path).unwrap_or_else(|_| normalize_path_for_match(leaf_path));
+        match self.match_canonical_isolated(agent, &canon) {
+            CanonicalIsolatedMatch::Unambiguous(name) => return Some(name),
+            CanonicalIsolatedMatch::Ambiguous => return None,
+            CanonicalIsolatedMatch::NotMatched => {}
+        }
+
+        let canon_host = normalize_path_for_match(host_session_root);
+        if (canon.starts_with(&canon_host) || allow_external_real) && self.has_host_default(agent) {
+            Some(HOST_DEFAULT_PROFILE_NAME.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+fn has_symlink_between(root: &Path, leaf: &Path) -> bool {
+    if !leaf.starts_with(root) {
+        return fs::symlink_metadata(leaf)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+    }
+    for anc in leaf.ancestors() {
+        if fs::symlink_metadata(anc)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
         {
-            if let Ok(sid) = validate_session_id(val) {
-                return Some(sid);
-            }
+            return true;
         }
-        if matches!(
-            arg.as_str(),
-            "--conversation" | "--resume" | "-r" | "--session" | "--session-id"
-        ) || (allow_kimi_short && arg == "-S")
-        {
-            if let Some(next) = argv.get(idx + 1) {
-                if let Ok(sid) = validate_session_id(next) {
-                    return Some(sid);
+        if anc == root {
+            break;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProfileMergeState {
+    Unknown,
+    Single(String),
+    Conflicted,
+}
+
+impl ProfileMergeState {
+    pub(crate) fn from_profile_name(profile_name: Option<&str>) -> Self {
+        match profile_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => Self::Single(name.to_string()),
+            None => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn merge_profile(&mut self, incoming: Option<&str>) {
+        let Some(inc) = incoming.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        match self {
+            Self::Unknown => *self = Self::Single(inc.to_string()),
+            Self::Single(existing) if existing == inc => {}
+            Self::Single(_) | Self::Conflicted => *self = Self::Conflicted,
+        }
+    }
+
+    pub(crate) fn merge_state(&mut self, other: &Self) {
+        match other {
+            Self::Unknown => {}
+            Self::Single(name) => self.merge_profile(Some(name.as_str())),
+            Self::Conflicted => *self = Self::Conflicted,
+        }
+    }
+
+    pub(crate) fn as_profile_name(&self) -> Option<String> {
+        match self {
+            Self::Single(name) => Some(name.clone()),
+            Self::Unknown | Self::Conflicted => None,
+        }
+    }
+}
+
+struct MergedSessionEntry {
+    session: DiscoveredSession,
+    profile_state: ProfileMergeState,
+}
+
+fn merge_agent_sessions(mut all: Vec<DiscoveredSession>, limit: usize) -> Vec<DiscoveredSession> {
+    let mut by_id: HashMap<String, MergedSessionEntry> = HashMap::new();
+    for mut sess in all.drain(..) {
+        let incoming_state = ProfileMergeState::from_profile_name(sess.profile_name.as_deref());
+        sess.profile_name = incoming_state.as_profile_name();
+        match by_id.get_mut(&sess.session_id) {
+            None => {
+                by_id.insert(
+                    sess.session_id.clone(),
+                    MergedSessionEntry {
+                        session: sess,
+                        profile_state: incoming_state,
+                    },
+                );
+            }
+            Some(entry) => {
+                let ord = compare_timestamps_desc(&sess.updated_at, &entry.session.updated_at);
+                if ord == std::cmp::Ordering::Less {
+                    entry.session = sess;
+                    entry.profile_state = incoming_state;
+                } else if ord == std::cmp::Ordering::Equal {
+                    entry.profile_state.merge_state(&incoming_state);
+                    entry.session.profile_name = entry.profile_state.as_profile_name();
                 }
             }
         }
     }
-
-    if agent == AgentKind::Codex {
-        if let Some(resume_pos) = argv.iter().position(|a| a == "resume") {
-            let mut i = resume_pos + 1;
-            while i < argv.len() {
-                let tok = argv[i].as_str();
-                if tok.starts_with('-') {
-                    if matches!(
-                        tok,
-                        "-m" | "--model"
-                            | "-c"
-                            | "--config"
-                            | "-p"
-                            | "--profile"
-                            | "-s"
-                            | "--sandbox"
-                            | "-a"
-                            | "--ask-for-approval"
-                            | "-C"
-                            | "--cd"
-                    ) {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if let Ok(sid) = validate_session_id(tok) {
-                    return Some(sid);
-                }
-                break;
-            }
-        }
-    }
-
-    None
+    let mut out: Vec<DiscoveredSession> = by_id.into_values().map(|e| e.session).collect();
+    out.sort_by(|a, b| compare_timestamps_desc(&a.updated_at, &b.updated_at));
+    out.truncate(limit);
+    out
 }
 
 pub fn discover_sessions(
     user_home: &Path,
+    filter_agent: Option<AgentKind>,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    discover_sessions_with_accounts(user_home, &[], filter_agent, limit)
+}
+
+pub fn discover_sessions_with_accounts(
+    user_home: &Path,
+    account_roots: &[ZeroCopyAccountRoot],
     filter_agent: Option<AgentKind>,
     limit: usize,
 ) -> Vec<DiscoveredSession> {
@@ -203,17 +428,24 @@ pub fn discover_sessions(
         }
     }
 
+    let lookup = AccountLookupIndex::build(user_home, account_roots);
     let mut sessions = Vec::new();
     let include = |agent: AgentKind| filter_agent.is_none_or(|f| f == agent);
 
     if include(AgentKind::Antigravity) {
-        sessions.extend(discover_antigravity_sessions(user_home, limit));
+        sessions.extend(discover_antigravity_sessions_with_accounts(
+            user_home, &lookup, limit,
+        ));
     }
     if include(AgentKind::Claude) {
-        sessions.extend(discover_claude_sessions(user_home, limit));
+        sessions.extend(discover_claude_sessions_with_accounts(
+            user_home, &lookup, limit,
+        ));
     }
     if include(AgentKind::Codex) {
-        sessions.extend(discover_codex_sessions(user_home, limit));
+        sessions.extend(discover_codex_sessions_with_accounts(
+            user_home, &lookup, limit,
+        ));
     }
     if include(AgentKind::Zcode) {
         sessions.extend(discover_zcode_sessions(user_home, limit));
@@ -222,7 +454,9 @@ pub fn discover_sessions(
         sessions.extend(discover_pi_sessions(user_home, limit));
     }
     if include(AgentKind::Kimi) {
-        sessions.extend(discover_kimi_sessions(user_home, limit));
+        sessions.extend(discover_kimi_sessions_with_accounts(
+            user_home, &lookup, limit,
+        ));
     }
 
     sessions.sort_by(|a, b| compare_timestamps_desc(&a.updated_at, &b.updated_at));
@@ -262,11 +496,11 @@ fn expand_tilde_path(raw: &str, user_home: &Path) -> PathBuf {
     }
 }
 
-/// Read active (in-progress) project directories registered by `codinghub` (or legacy `multi_cli`).
-/// Resolution order: `CODINGHUB_PROJECTS_FILE` -> `MULTI_CLI_PROJECTS_FILE` ->
-/// `~/.config/codinghub/projects.json` (if present) -> `~/.config/multi-cli/projects.json`.
-pub fn read_active_project_dirs(user_home: &Path) -> Vec<PathBuf> {
-    let reg_path = std::env::var_os("CODINGHUB_PROJECTS_FILE")
+#[cfg(test)]
+pub(crate) static PROJECTS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn resolve_projects_registry_path(user_home: &Path) -> PathBuf {
+    std::env::var_os("CODINGHUB_PROJECTS_FILE")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("MULTI_CLI_PROJECTS_FILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
@@ -283,11 +517,27 @@ pub fn read_active_project_dirs(user_home: &Path) -> Vec<PathBuf> {
                     .join("multi-cli")
                     .join("projects.json")
             }
-        });
+        })
+}
+
+/// Read active (in-progress) project directories registered by `codinghub` (or legacy `multi_cli`).
+/// Resolution order: `CODINGHUB_PROJECTS_FILE` -> `MULTI_CLI_PROJECTS_FILE` ->
+/// `~/.config/codinghub/projects.json` (if present) -> `~/.config/multi-cli/projects.json`.
+pub fn read_active_project_dirs(user_home: &Path) -> Vec<PathBuf> {
+    let reg_path = resolve_projects_registry_path(user_home);
     read_active_project_dirs_from_file(&reg_path, user_home)
 }
 
-pub fn read_active_project_dirs_from_file(reg_path: &Path, user_home: &Path) -> Vec<PathBuf> {
+/// Read active project entries (`path`, optional `name` and `mode`) without mutating the registry.
+pub fn read_active_project_entries(user_home: &Path) -> Vec<ActiveProjectEntry> {
+    let reg_path = resolve_projects_registry_path(user_home);
+    read_active_project_entries_from_file(&reg_path, user_home)
+}
+
+pub fn read_active_project_entries_from_file(
+    reg_path: &Path,
+    user_home: &Path,
+) -> Vec<ActiveProjectEntry> {
     let Ok(raw) = fs::read_to_string(reg_path) else {
         return Vec::new();
     };
@@ -302,23 +552,49 @@ pub fn read_active_project_dirs_from_file(reg_path: &Path, user_home: &Path) -> 
         return Vec::new();
     };
 
+    let mut seen_dirs: Vec<PathBuf> = Vec::new();
     let mut out = Vec::new();
     for item in arr {
         let dir_str = item
             .get("dir")
             .and_then(Value::as_str)
+            .or_else(|| item.get("path").and_then(Value::as_str))
             .or_else(|| item.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let Some(d) = dir_str {
             let expanded = expand_tilde_path(d, user_home);
             let norm = normalize_path_for_match(&expanded);
-            if !out.contains(&norm) {
-                out.push(norm);
+            if !seen_dirs.contains(&norm) {
+                seen_dirs.push(norm.clone());
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let mode = item
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                out.push(ActiveProjectEntry {
+                    path: norm.display().to_string(),
+                    name,
+                    mode,
+                });
             }
         }
     }
     out
+}
+
+pub fn read_active_project_dirs_from_file(reg_path: &Path, user_home: &Path) -> Vec<PathBuf> {
+    read_active_project_entries_from_file(reg_path, user_home)
+        .into_iter()
+        .map(|entry| PathBuf::from(entry.path))
+        .collect()
 }
 
 pub fn is_cwd_in_active_projects(cwd: &str, active_dirs: &[PathBuf]) -> bool {
@@ -332,10 +608,500 @@ pub fn is_cwd_in_active_projects(cwd: &str, active_dirs: &[PathBuf]) -> bool {
         .any(|proj| cwd_norm == *proj || cwd_norm.starts_with(proj))
 }
 
+fn is_uuid_36(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_codex_rollout_uuid(path: &Path) -> Option<String> {
+    let name = path.file_name().and_then(|s| s.to_str())?;
+    if !name.starts_with("rollout-") {
+        return None;
+    }
+    let stem = name.strip_suffix(".jsonl")?;
+    if stem.len() < 36 + 8 {
+        return None;
+    }
+    let cand = &stem[stem.len() - 36..];
+    if !is_uuid_36(cand) {
+        return None;
+    }
+    validate_session_id(cand).ok()
+}
+
+fn extract_codex_lock_uuid(path: &Path) -> Option<String> {
+    let parent_name = path.parent()?.file_name()?.to_str()?;
+    if parent_name != "thread-writer-locks" {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".lock")?;
+    if !is_uuid_36(stem) {
+        return None;
+    }
+    validate_session_id(stem).ok()
+}
+
+fn is_codex_binary_token(tok: &str) -> bool {
+    let base = Path::new(tok)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tok);
+    if base.is_empty() || base.starts_with("codex-pane-launch") {
+        return false;
+    }
+    base == "codex" || base.starts_with("codex-")
+}
+
+fn is_codex_managed_daemon_words(words: &[String]) -> bool {
+    !words.is_empty()
+        && words.iter().any(|w| is_codex_binary_token(w))
+        && words.iter().any(|w| w == "app-server")
+        && words.iter().any(|w| w == "--managed-daemon")
+}
+
+fn is_codex_app_server_words(words: &[String]) -> bool {
+    words
+        .first()
+        .is_some_and(|w| is_codex_binary_token(w))
+        && words.iter().skip(1).any(|w| w == "app-server")
+        && !words.iter().any(|w| w == "--managed-daemon")
+}
+
+fn is_shell_or_launcher_parent(words: &[String], comm: &str) -> bool {
+    let c = comm.trim();
+    if matches!(c, "sh" | "bash" | "zsh" | "dash" | "fish") || c.starts_with("codex-pane-laun") {
+        return true;
+    }
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let b0 = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first)
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    if matches!(b0.as_str(), "sh" | "bash" | "zsh" | "dash" | "fish")
+        || b0.starts_with("codex-pane-launch")
+    {
+        return true;
+    }
+    if let Some(second) = words.get(1) {
+        let b1 = Path::new(second)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(second)
+            .to_ascii_lowercase();
+        if b1.starts_with("codex-pane-launch") {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_unix_socket_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("unix://")?;
+    (!rest.is_empty()).then(|| format!("unix://{rest}"))
+}
+
+fn extract_flag_socket_uri(words: &[String], flag_name: &str) -> Option<String> {
+    let eq_prefix = format!("{flag_name}=");
+    for (idx, tok) in words.iter().enumerate() {
+        if tok == flag_name {
+            if let Some(val) = words.get(idx + 1) {
+                if let Some(uri) = normalize_unix_socket_uri(val) {
+                    return Some(uri);
+                }
+            }
+        } else if let Some(val) = tok.strip_prefix(&eq_prefix) {
+            if let Some(uri) = normalize_unix_socket_uri(val) {
+                return Some(uri);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct ProcEntrySnapshot {
+    ppid: Option<u32>,
+    comm: String,
+    words: Vec<String>,
+}
+
+fn read_proc_stat_entry(proc_dir: &Path) -> Option<(bool, Option<u32>, String)> {
+    let stat = fs::read_to_string(proc_dir.join("stat")).ok()?;
+    let lp = stat.find('(');
+    let rp = stat.rfind(')')?;
+    let comm = match lp {
+        Some(l) if rp > l => stat[l + 1..rp].to_string(),
+        _ => String::new(),
+    };
+    let rest = stat[rp + 1..].trim_start();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    let alive = !matches!(state, "Z" | "X" | "x");
+    let ppid = fields
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p > 0);
+    Some((alive, ppid, comm))
+}
+
+fn read_proc_cmdline_words(proc_dir: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read(proc_dir.join("cmdline")) else {
+        return Vec::new();
+    };
+    raw.split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+fn read_proc_env_var(proc_root: &Path, pid: u32, key: &str) -> Option<String> {
+    let raw = fs::read(proc_root.join(pid.to_string()).join("environ")).ok()?;
+    let prefix = format!("{key}=");
+    for item in raw.split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(item) else {
+            continue;
+        };
+        if let Some(val) = s.strip_prefix(&prefix) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn collect_codex_terminal_pids_in_proc(
+    proc_root: &Path,
+    term_pid: Option<u32>,
+    fg_pid: Option<u32>,
+    fg_argv: &[String],
+) -> Vec<u32> {
+    let mut proc_map: HashMap<u32, ProcEntrySnapshot> = HashMap::new();
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+
+    if let Ok(entries) = fs::read_dir(proc_root) {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid <= 1 {
+                continue;
+            }
+            let proc_dir = entry.path();
+            let (alive, ppid, comm) = match read_proc_stat_entry(&proc_dir) {
+                Some(info) => info,
+                None => {
+                    if proc_dir.join("cmdline").is_file() || proc_dir.join("fd").is_dir() {
+                        (true, None, String::new())
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            if !alive {
+                continue;
+            }
+            let words = read_proc_cmdline_words(&proc_dir);
+            if let Some(parent) = ppid.filter(|&p| p > 1) {
+                children_by_ppid.entry(parent).or_default().push(pid);
+            }
+            proc_map.insert(pid, ProcEntrySnapshot { ppid, comm, words });
+        }
+    }
+
+    let mut out = Vec::new();
+    fn push_codex_pid(
+        out: &mut Vec<u32>,
+        proc_map: &HashMap<u32, ProcEntrySnapshot>,
+        pid_opt: Option<u32>,
+    ) {
+        let Some(p) = pid_opt else { return };
+        if p <= 1 || out.contains(&p) {
+            return;
+        }
+        let Some(entry) = proc_map.get(&p) else {
+            return;
+        };
+        if is_codex_managed_daemon_words(&entry.words) {
+            return;
+        }
+        out.push(p);
+    }
+
+    push_codex_pid(&mut out, &proc_map, fg_pid);
+    push_codex_pid(&mut out, &proc_map, term_pid);
+
+    if let Some(tp) = term_pid.filter(|&p| p > 1) {
+        let mut stack = vec![tp];
+        let mut visited = std::collections::HashSet::from([tp]);
+        while let Some(cur) = stack.pop() {
+            if let Some(kids) = children_by_ppid.get(&cur) {
+                for &kid in kids {
+                    if kid <= 1 || !visited.insert(kid) {
+                        continue;
+                    }
+                    if let Some(entry) = proc_map.get(&kid) {
+                        if is_codex_managed_daemon_words(&entry.words) {
+                            continue;
+                        }
+                    }
+                    push_codex_pid(&mut out, &proc_map, Some(kid));
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+
+    if let Some(fp) = fg_pid.filter(|&p| p > 1) {
+        if let Some(ppid) = proc_map.get(&fp).and_then(|e| e.ppid).filter(|&p| p > 1) {
+            if let Some(parent) = proc_map.get(&ppid) {
+                if is_shell_or_launcher_parent(&parent.words, &parent.comm) {
+                    if let Some(sibs) = children_by_ppid.get(&ppid) {
+                        for &sib in sibs {
+                            if sib <= 1 {
+                                continue;
+                            }
+                            if let Some(entry) = proc_map.get(&sib) {
+                                if is_codex_managed_daemon_words(&entry.words) {
+                                    continue;
+                                }
+                            }
+                            push_codex_pid(&mut out, &proc_map, Some(sib));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut remote_uris: Vec<String> = Vec::new();
+    if let Some(uri) = extract_flag_socket_uri(fg_argv, "--remote") {
+        remote_uris.push(uri);
+    }
+    let snapshot_pids = out.clone();
+    for &p in &snapshot_pids {
+        if let Some(entry) = proc_map.get(&p) {
+            if let Some(uri) = extract_flag_socket_uri(&entry.words, "--remote") {
+                if !remote_uris.contains(&uri) {
+                    remote_uris.push(uri);
+                }
+            }
+        }
+    }
+    if !remote_uris.is_empty() {
+        let mut sorted_pids: Vec<u32> = proc_map.keys().copied().collect();
+        sorted_pids.sort_unstable();
+        for cand_pid in sorted_pids {
+            let Some(entry) = proc_map.get(&cand_pid) else {
+                continue;
+            };
+            if !is_codex_app_server_words(&entry.words) {
+                continue;
+            }
+            if let Some(listen_uri) = extract_flag_socket_uri(&entry.words, "--listen") {
+                if remote_uris.contains(&listen_uri) {
+                    push_codex_pid(&mut out, &proc_map, Some(cand_pid));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn collect_terminal_process_tree_pids_in_proc(
+    proc_root: &Path,
+    term_pid: Option<u32>,
+    fg_pid: Option<u32>,
+) -> Vec<u32> {
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    if let Ok(entries) = fs::read_dir(proc_root) {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid <= 1 {
+                continue;
+            }
+            let Some((alive, ppid, _)) = read_proc_stat_entry(&entry.path()) else {
+                continue;
+            };
+            if !alive {
+                continue;
+            }
+            if let Some(parent) = ppid.filter(|&p| p > 1) {
+                children_by_ppid.entry(parent).or_default().push(pid);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    let mut visited = HashSet::new();
+    for root in [term_pid, fg_pid].into_iter().flatten() {
+        if root <= 1 || !visited.insert(root) {
+            continue;
+        }
+        if proc_root.join(root.to_string()).is_dir() {
+            out.push(root);
+            stack.push(root);
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        if let Some(kids) = children_by_ppid.get(&cur) {
+            for &kid in kids {
+                if kid <= 1 || !visited.insert(kid) {
+                    continue;
+                }
+                out.push(kid);
+                stack.push(kid);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn extract_antigravity_presence_uuid(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".lock")?;
+    if !is_uuid_36(stem) {
+        return None;
+    }
+    let presence_dir = path.parent()?;
+    if presence_dir.file_name()?.to_str()? != "presence" {
+        return None;
+    }
+    let inside_antigravity_cli = presence_dir
+        .ancestors()
+        .skip(1)
+        .any(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("antigravity-cli"));
+    if !inside_antigravity_cli {
+        return None;
+    }
+    validate_session_id(stem).ok()
+}
+
+fn antigravity_presence_uuid_from_fd_target(target: &Path) -> Option<String> {
+    if let Some(sid) = extract_antigravity_presence_uuid(target) {
+        return Some(sid);
+    }
+    fs::canonicalize(target)
+        .ok()
+        .and_then(|canon| extract_antigravity_presence_uuid(&canon))
+}
+
+fn extract_claude_session_id_from_fd_target(target: &Path) -> Option<String> {
+    if target.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        return None;
+    }
+    let name = target.file_name()?.to_str()?;
+    if name.starts_with("agent-") {
+        return None;
+    }
+    let sid = validate_session_id(name.strip_suffix(".jsonl")?).ok()?;
+    let projects_dir = target.parent()?.parent()?;
+    if projects_dir.file_name()?.to_str()? != "projects" {
+        return None;
+    }
+    Some(sid)
+}
+
+fn extract_kimi_lock_session_id(target: &Path) -> Option<String> {
+    let name = target.file_name()?.to_str()?;
+    let sid = validate_session_id(name.strip_suffix(".lock")?).ok()?;
+    let sessions_dir = target.parent()?;
+    if sessions_dir.file_name()?.to_str()? != "sessions" {
+        return None;
+    }
+    if sessions_dir.parent()?.file_name()?.to_str()? != "locks" {
+        return None;
+    }
+    Some(sid)
+}
+
+fn extract_kimi_session_dir_id(target: &Path) -> Option<String> {
+    // Real layout: `<kimi_root>/sessions/<wd>/<sid>/agents/main/wire.jsonl`.
+    let comps: Vec<&std::ffi::OsStr> = target.components().map(|c| c.as_os_str()).collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        if *comp == "sessions" {
+            let Some(sid_comp) = comps.get(idx + 2) else {
+                continue;
+            };
+            if let Some(name) = sid_comp.to_str() {
+                if let Ok(sid) = validate_session_id(name) {
+                    return Some(sid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_pi_session_id_from_fd_target(target: &Path) -> Option<String> {
+    if target.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        return None;
+    }
+    let name = target.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".jsonl")?;
+    if let Some((_, tail)) = stem.rsplit_once('_') {
+        if let Ok(sid) = validate_session_id(tail) {
+            return Some(sid);
+        }
+    }
+    let inside_sessions = target
+        .components()
+        .any(|c| c.as_os_str() == "sessions");
+    if inside_sessions {
+        let file = File::open(target).ok()?;
+        let first = BufReader::new(file).lines().next()?.ok()?;
+        let val = serde_json::from_str::<Value>(first.trim()).ok()?;
+        if val.get("type").and_then(Value::as_str) == Some("session") {
+            if let Some(sid) = val
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| validate_session_id(s).ok())
+            {
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
+
 pub fn lookup_session_id_for_terminal(
     user_home: &Path,
     agent: AgentKind,
     term: &HerdrTerminal,
+) -> Option<String> {
+    lookup_session_id_for_terminal_in_proc(user_home, agent, term, Path::new("/proc"))
+}
+
+pub(crate) fn lookup_session_id_for_terminal_in_proc(
+    user_home: &Path,
+    agent: AgentKind,
+    term: &HerdrTerminal,
+    proc_root: &Path,
 ) -> Option<String> {
     if let Some(sid) = term
         .labels
@@ -349,6 +1115,140 @@ pub fn lookup_session_id_for_terminal(
         .or_else(|| extract_session_id_from_argv(agent, &term.foreground_argv()))
     {
         return Some(sid);
+    }
+
+    let mut codex_env_sessions_dirs: Vec<PathBuf> = Vec::new();
+    if agent == AgentKind::Codex && (term.foreground_pid().is_some() || term.pid.is_some()) {
+        let fg_argv = term.foreground_argv();
+        let combined_fg = if !fg_argv.is_empty() {
+            fg_argv
+        } else {
+            term.argv.clone()
+        };
+        let codex_pids = collect_codex_terminal_pids_in_proc(
+            proc_root,
+            term.pid,
+            term.foreground_pid(),
+            &combined_fg,
+        );
+        // Priority 1: rollout-...-<uuid>.jsonl open fd across terminal codex process tree
+        for &spid in &codex_pids {
+            let fd_dir = proc_root.join(spid.to_string()).join("fd");
+            if let Ok(entries) = fs::read_dir(&fd_dir) {
+                for entry in entries.flatten() {
+                    if let Ok(target) = fs::read_link(entry.path()) {
+                        if let Some(sid) = extract_codex_rollout_uuid(&target) {
+                            return Some(sid);
+                        }
+                    }
+                }
+            }
+        }
+        // Priority 2: thread-writer-locks/<uuid>.lock open fd (brand new empty session before turn 1)
+        for &spid in &codex_pids {
+            let fd_dir = proc_root.join(spid.to_string()).join("fd");
+            if let Ok(entries) = fs::read_dir(&fd_dir) {
+                for entry in entries.flatten() {
+                    if let Ok(target) = fs::read_link(entry.path()) {
+                        if let Some(sid) = extract_codex_lock_uuid(&target) {
+                            return Some(sid);
+                        }
+                    }
+                }
+            }
+        }
+        // Collect CODEX_HOME/sessions and HOME/.codex/sessions from process tree environ for cwd fallback
+        for &spid in &codex_pids {
+            if let Some(ch) = read_proc_env_var(proc_root, spid, "CODEX_HOME") {
+                let sdir = PathBuf::from(ch).join("sessions");
+                if !codex_env_sessions_dirs.contains(&sdir) {
+                    codex_env_sessions_dirs.push(sdir);
+                }
+            }
+            if let Some(h) = read_proc_env_var(proc_root, spid, "HOME") {
+                let sdir = PathBuf::from(h).join(".codex").join("sessions");
+                if !codex_env_sessions_dirs.contains(&sdir) {
+                    codex_env_sessions_dirs.push(sdir);
+                }
+            }
+        }
+    }
+
+    if agent == AgentKind::Antigravity && (term.foreground_pid().is_some() || term.pid.is_some()) {
+        let agy_pids = collect_terminal_process_tree_pids_in_proc(
+            proc_root,
+            term.pid,
+            term.foreground_pid(),
+        );
+        let mut presence_sids: BTreeSet<String> = BTreeSet::new();
+        for &spid in &agy_pids {
+            let fd_dir = proc_root.join(spid.to_string()).join("fd");
+            let Ok(entries) = fs::read_dir(&fd_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(target) = fs::read_link(entry.path()) else {
+                    continue;
+                };
+                if let Some(sid) = antigravity_presence_uuid_from_fd_target(&target) {
+                    presence_sids.insert(sid);
+                }
+            }
+        }
+        if presence_sids.len() == 1 {
+            return presence_sids.into_iter().next();
+        }
+    }
+
+    // I-172: precise same-cwd multi-open matching via the terminal's whole live
+    // process tree (wrapper scripts included), for the engines that previously only
+    // inspected the single foreground pid and hard-coded host directories.
+    let mut claude_extra_dirs: Vec<PathBuf> = Vec::new();
+    let mut kimi_extra_roots: Vec<PathBuf> = Vec::new();
+    let mut pi_extra_roots: Vec<PathBuf> = Vec::new();
+    if term.foreground_pid().is_some() || term.pid.is_some() {
+        let tree_pids = collect_terminal_process_tree_pids_in_proc(
+            proc_root,
+            term.pid,
+            term.foreground_pid(),
+        );
+        if !tree_pids.is_empty() {
+            match agent {
+                AgentKind::Claude => {
+                    let (outcome, roots) = claude_tree_lookup(proc_root, user_home, &tree_pids);
+                    claude_extra_dirs = roots;
+                    match outcome {
+                        TreeSessionLookup::Found(sid) => return Some(sid),
+                        TreeSessionLookup::Ambiguous => return None,
+                        TreeSessionLookup::NotFound => {}
+                    }
+                }
+                AgentKind::Kimi => {
+                    let (outcome, roots) = kimi_tree_lookup(proc_root, user_home, &tree_pids);
+                    kimi_extra_roots = roots;
+                    match outcome {
+                        TreeSessionLookup::Found(sid) => return Some(sid),
+                        TreeSessionLookup::Ambiguous => return None,
+                        TreeSessionLookup::NotFound => {}
+                    }
+                }
+                AgentKind::Zcode => match zcode_tree_lookup(proc_root, user_home, &tree_pids) {
+                    TreeSessionLookup::Found(sid) => return Some(sid),
+                    TreeSessionLookup::Ambiguous => return None,
+                    TreeSessionLookup::NotFound => {}
+                },
+                AgentKind::Pi => {
+                    let (outcome, roots) = pi_tree_lookup(proc_root, user_home, &tree_pids);
+                    pi_extra_roots = roots;
+                    match outcome {
+                        TreeSessionLookup::Found(sid) => return Some(sid),
+                        TreeSessionLookup::Ambiguous => return None,
+                        TreeSessionLookup::NotFound => {}
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     if let Some(pid) = term.foreground_pid() {
@@ -415,11 +1315,56 @@ pub fn lookup_session_id_for_terminal(
     let term_cwd = term.cwd.trim();
     if !term_cwd.is_empty() {
         let term_cwd_norm = term_cwd.trim_end_matches('/');
+        if agent == AgentKind::Codex {
+            for sdir in &codex_env_sessions_dirs {
+                let discovered = discover_codex_sessions_in_dir(sdir, 20);
+                if let Some(found) = discovered
+                    .into_iter()
+                    .find(|s| cwd_matches_term(&s.cwd, term_cwd, term_cwd_norm))
+                {
+                    return Some(found.session_id);
+                }
+            }
+        }
+        if agent == AgentKind::Claude {
+            for root in &claude_extra_dirs {
+                let discovered = discover_claude_sessions_at(root, 20, false, &|_| None);
+                if let Some(found) = discovered
+                    .into_iter()
+                    .find(|s| cwd_matches_term(&s.cwd, term_cwd, term_cwd_norm))
+                {
+                    return Some(found.session_id);
+                }
+            }
+        }
+        if agent == AgentKind::Kimi {
+            for root in &kimi_extra_roots {
+                let discovered =
+                    discover_kimi_sessions_at_root(root, user_home, 20, false, &|_, _| None);
+                if let Some(found) = discovered
+                    .into_iter()
+                    .find(|s| cwd_matches_term(&s.cwd, term_cwd, term_cwd_norm))
+                {
+                    return Some(found.session_id);
+                }
+            }
+        }
+        if agent == AgentKind::Pi {
+            for root in &pi_extra_roots {
+                for (path, mtime) in collect_pi_session_files(root).into_iter().take(40) {
+                    if let Some(found) = parse_pi_session_file(&path, mtime) {
+                        if cwd_matches_term(&found.cwd, term_cwd, term_cwd_norm) {
+                            return Some(found.session_id);
+                        }
+                    }
+                }
+            }
+        }
         let discovered = discover_sessions(user_home, Some(agent), 20);
-        if let Some(found) = discovered.into_iter().find(|s| {
-            let sc = s.cwd.trim();
-            !sc.is_empty() && (sc == term_cwd || sc.trim_end_matches('/') == term_cwd_norm)
-        }) {
+        if let Some(found) = discovered
+            .into_iter()
+            .find(|s| cwd_matches_term(&s.cwd, term_cwd, term_cwd_norm))
+        {
             return Some(found.session_id);
         }
     }
@@ -445,6 +1390,24 @@ fn file_mtime(path: &Path) -> SystemTime {
     fs::metadata(path)
         .and_then(|m| m.modified())
         .unwrap_or(UNIX_EPOCH)
+}
+
+fn newer_timestamp(a: &str, b: &str) -> String {
+    match (
+        DateTime::parse_from_rfc3339(a),
+        DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(da), Ok(db)) => {
+            if db > da {
+                b.to_string()
+            } else {
+                a.to_string()
+            }
+        }
+        (Ok(_), Err(_)) => a.to_string(),
+        (Err(_), Ok(_)) => b.to_string(),
+        (Err(_), Err(_)) => a.to_string(),
+    }
 }
 
 fn normalize_timestamp(raw: Option<&str>) -> String {
@@ -515,10 +1478,77 @@ fn parse_antigravity_workspace_uris(raw: Option<&str>) -> String {
     uri.strip_prefix("file://").unwrap_or(&uri).to_string()
 }
 
+fn discover_antigravity_sessions_with_accounts(
+    user_home: &Path,
+    lookup: &AccountLookupIndex,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    let mut all = Vec::new();
+    let host_gemini = user_home.join(".gemini");
+    let host_app = host_gemini.join("antigravity-cli");
+    all.extend(discover_antigravity_sessions_at(
+        &host_app,
+        limit,
+        false,
+        &|db_file| {
+            lookup.resolve_host_profile(
+                AgentKind::Antigravity,
+                &host_gemini,
+                &host_app,
+                db_file,
+                &[],
+                false,
+            )
+        },
+    ));
+    for iso in lookup.isolated_for(AgentKind::Antigravity) {
+        let app_dir = iso.account_dir.join(".gemini").join("antigravity-cli");
+        all.extend(discover_antigravity_sessions_at(
+            &app_dir,
+            limit,
+            true,
+            &|_| iso.ownership.as_option(),
+        ));
+    }
+    let mut merged = merge_agent_sessions(all, limit);
+    attribute_antigravity_sessions_from_logs(user_home, lookup, &mut merged);
+    merged
+}
+
+#[cfg(test)]
 fn discover_antigravity_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
     let app_dir = user_home.join(".gemini").join("antigravity-cli");
+    discover_antigravity_sessions_at(&app_dir, limit, false, &|_| None)
+}
+
+fn discover_antigravity_sessions_at(
+    app_dir: &Path,
+    limit: usize,
+    is_isolated: bool,
+    resolve_profile: &dyn Fn(&Path) -> Option<String>,
+) -> Vec<DiscoveredSession> {
     let conv_dir = app_dir.join("conversations");
     let summaries_db = app_dir.join("conversation_summaries.db");
+
+    if is_isolated {
+        let gemini_ok = app_dir.parent().is_some_and(|g| {
+            fs::symlink_metadata(g)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        });
+        let app_ok = fs::symlink_metadata(app_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        let conv_ok = fs::symlink_metadata(&conv_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        let summaries_is_symlink = fs::symlink_metadata(&summaries_db)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !gemini_ok || !app_ok || !conv_ok || summaries_is_symlink {
+            return Vec::new();
+        }
+    }
 
     if let Ok(conn) = open_sqlite_readonly(&summaries_db) {
         let sql_full = "SELECT conversation_id, title, preview, workspace_uris, last_modified_time, step_count
@@ -558,7 +1588,15 @@ fn discover_antigravity_sessions(user_home: &Path, limit: usize) -> Vec<Discover
                     let Ok(conv_id) = validate_session_id(&conv_id_raw) else {
                         continue;
                     };
-                    if !conv_dir.join(format!("{conv_id}.db")).is_file() {
+                    let db_file = conv_dir.join(format!("{conv_id}.db"));
+                    let db_ok = if is_isolated {
+                        fs::symlink_metadata(&db_file)
+                            .map(|m| m.is_file() && !m.file_type().is_symlink())
+                            .unwrap_or(false)
+                    } else {
+                        db_file.is_file()
+                    };
+                    if !db_ok {
                         continue;
                     }
                     let title = title_opt
@@ -574,7 +1612,11 @@ fn discover_antigravity_sessions(user_home: &Path, limit: usize) -> Vec<Discover
                         })
                         .unwrap_or_else(|| conv_id.clone());
                     let cwd = parse_antigravity_workspace_uris(uris_opt.as_deref());
-                    let updated_at = normalize_timestamp(modified_opt.as_deref());
+                    let updated_at = newer_timestamp(
+                        &normalize_timestamp(modified_opt.as_deref()),
+                        &system_time_to_rfc3339(file_mtime(&db_file)),
+                    );
+                    let profile_name = resolve_profile(&db_file);
                     out.push(DiscoveredSession {
                         agent: AgentKind::Antigravity,
                         session_id: conv_id,
@@ -586,6 +1628,7 @@ fn discover_antigravity_sessions(user_home: &Path, limit: usize) -> Vec<Discover
                         running_instance_address: None,
                         project_active: false,
                         lifecycle: None,
+                        profile_name,
                     });
                     if out.len() >= limit {
                         break;
@@ -603,7 +1646,14 @@ fn discover_antigravity_sessions(user_home: &Path, limit: usize) -> Vec<Discover
     let mut files: Vec<(PathBuf, SystemTime, String)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let file_ok = if is_isolated {
+            fs::symlink_metadata(&path)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        } else {
+            path.is_file()
+        };
+        if !file_ok {
             continue;
         }
         if path.extension().and_then(|s| s.to_str()) != Some("db") {
@@ -622,30 +1672,49 @@ fn discover_antigravity_sessions(user_home: &Path, limit: usize) -> Vec<Discover
     files
         .into_iter()
         .take(limit)
-        .map(|(_, mtime, sid)| DiscoveredSession {
-            agent: AgentKind::Antigravity,
-            session_id: sid.clone(),
-            title: sid,
-            cwd: String::new(),
-            updated_at: system_time_to_rfc3339(mtime),
-            step_count: None,
-            running_instance_name: None,
-            running_instance_address: None,
-            project_active: false,
-            lifecycle: None,
+        .map(|(path, mtime, sid)| {
+            let profile_name = resolve_profile(&path);
+            DiscoveredSession {
+                agent: AgentKind::Antigravity,
+                session_id: sid.clone(),
+                title: sid,
+                cwd: String::new(),
+                updated_at: system_time_to_rfc3339(mtime),
+                step_count: None,
+                running_instance_name: None,
+                running_instance_address: None,
+                project_active: false,
+                lifecycle: None,
+                profile_name,
+            }
         })
         .collect()
 }
 
-fn load_claude_sessions_cwd_map(user_home: &Path) -> HashMap<String, String> {
+fn load_claude_sessions_cwd_map(claude_dir: &Path, is_isolated: bool) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let sessions_dir = user_home.join(".claude").join("sessions");
+    let sessions_dir = claude_dir.join("sessions");
+    if is_isolated {
+        let ok = fs::symlink_metadata(&sessions_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !ok {
+            return map;
+        }
+    }
     let Ok(entries) = fs::read_dir(&sessions_dir) else {
         return map;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("json") {
+        let file_ok = if is_isolated {
+            fs::symlink_metadata(&path)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        } else {
+            path.is_file()
+        };
+        if !file_ok || path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
         if let Ok(bytes) = fs::read(&path) {
@@ -714,8 +1783,54 @@ fn decode_claude_project_dir_name(dir_name: &str) -> Option<String> {
     }
 }
 
-fn discover_claude_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
-    let projects_dir = user_home.join(".claude").join("projects");
+fn discover_claude_sessions_with_accounts(
+    user_home: &Path,
+    lookup: &AccountLookupIndex,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    let mut all = Vec::new();
+    let host_claude = user_home.join(".claude");
+    all.extend(discover_claude_sessions_at(
+        &host_claude,
+        limit,
+        false,
+        &|path| {
+            lookup.resolve_host_profile(
+                AgentKind::Claude,
+                &host_claude,
+                &host_claude,
+                path,
+                &[],
+                false,
+            )
+        },
+    ));
+    for iso in lookup.isolated_for(AgentKind::Claude) {
+        all.extend(discover_claude_sessions_at(
+            &iso.account_dir,
+            limit,
+            true,
+            &|_| iso.ownership.as_option(),
+        ));
+    }
+    merge_agent_sessions(all, limit)
+}
+
+fn discover_claude_sessions_at(
+    claude_dir: &Path,
+    limit: usize,
+    is_isolated: bool,
+    resolve_profile: &dyn Fn(&Path) -> Option<String>,
+) -> Vec<DiscoveredSession> {
+    let projects_dir = claude_dir.join("projects");
+    if is_isolated {
+        let dir_ok = fs::symlink_metadata(&projects_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !dir_ok {
+            return Vec::new();
+        }
+    }
     let Ok(project_entries) = fs::read_dir(&projects_dir) else {
         return Vec::new();
     };
@@ -723,7 +1838,14 @@ fn discover_claude_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSes
     let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
     for proj_entry in project_entries.flatten() {
         let proj_path = proj_entry.path();
-        if !proj_path.is_dir() {
+        let proj_ok = if is_isolated {
+            fs::symlink_metadata(&proj_path)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        } else {
+            proj_path.is_dir()
+        };
+        if !proj_ok {
             continue;
         }
         let Ok(file_entries) = fs::read_dir(&proj_path) else {
@@ -731,7 +1853,14 @@ fn discover_claude_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSes
         };
         for file_entry in file_entries.flatten() {
             let path = file_entry.path();
-            if !path.is_file() {
+            let file_ok = if is_isolated {
+                fs::symlink_metadata(&path)
+                    .map(|m| m.is_file() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+            } else {
+                path.is_file()
+            };
+            if !file_ok {
                 continue;
             }
             if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
@@ -752,7 +1881,7 @@ fn discover_claude_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSes
     }
 
     files.sort_by(|a, b| b.1.cmp(&a.1));
-    let session_cwd_map = load_claude_sessions_cwd_map(user_home);
+    let session_cwd_map = load_claude_sessions_cwd_map(claude_dir, is_isolated);
 
     let mut out = Vec::new();
     for (path, mtime) in files.into_iter().take(limit.saturating_mul(2)) {
@@ -825,6 +1954,7 @@ fn discover_claude_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSes
         let title = ai_title
             .or(first_user_title)
             .unwrap_or_else(|| sid.clone());
+        let profile_name = resolve_profile(&path);
 
         out.push(DiscoveredSession {
             agent: AgentKind::Claude,
@@ -837,6 +1967,7 @@ fn discover_claude_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSes
             running_instance_address: None,
             project_active: false,
             lifecycle: None,
+            profile_name,
         });
         if out.len() >= limit {
             break;
@@ -860,6 +1991,54 @@ fn collect_codex_rollouts(dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) {
         }
         if meta.is_dir() {
             collect_codex_rollouts(&path, out);
+        } else if meta.is_file() {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                out.push((path, mtime));
+            }
+        }
+    }
+}
+
+fn collect_codex_rollouts_host(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, SystemTime)>,
+    visited_dirs: &mut HashSet<PathBuf>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    let canon_dir = normalize_path_for_match(dir);
+    if !visited_dirs.insert(canon_dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if path.is_dir() {
+                collect_codex_rollouts_host(&path, out, visited_dirs, depth + 1);
+            } else if path.is_file() {
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                    out.push((path.clone(), file_mtime(&path)));
+                }
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            collect_codex_rollouts_host(&path, out, visited_dirs, depth + 1);
         } else if meta.is_file() {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
@@ -897,13 +2076,67 @@ fn extract_codex_response_user_text(payload: &Value) -> Option<String> {
     (!snippet.is_empty()).then_some(snippet)
 }
 
-fn discover_codex_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
-    let sessions_dir = user_home.join(".codex").join("sessions");
-    if !sessions_dir.is_dir() {
+fn discover_codex_sessions_with_accounts(
+    user_home: &Path,
+    lookup: &AccountLookupIndex,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    let mut all = Vec::new();
+    let host_codex = user_home.join(".codex");
+    let host_sessions = host_codex.join("sessions");
+    all.extend(discover_codex_sessions_in_dir_with_profile(
+        &host_sessions,
+        limit,
+        false,
+        &|path| {
+            lookup.resolve_host_profile(
+                AgentKind::Codex,
+                &host_codex,
+                &host_codex,
+                path,
+                &[],
+                false,
+            )
+        },
+    ));
+    for iso in lookup.isolated_for(AgentKind::Codex) {
+        let iso_sessions = iso.account_dir.join("sessions");
+        all.extend(discover_codex_sessions_in_dir_with_profile(
+            &iso_sessions,
+            limit,
+            true,
+            &|_| iso.ownership.as_option(),
+        ));
+    }
+    merge_agent_sessions(all, limit)
+}
+
+fn discover_codex_sessions_in_dir(sessions_dir: &Path, limit: usize) -> Vec<DiscoveredSession> {
+    discover_codex_sessions_in_dir_with_profile(sessions_dir, limit, true, &|_| None)
+}
+
+fn discover_codex_sessions_in_dir_with_profile(
+    sessions_dir: &Path,
+    limit: usize,
+    is_isolated: bool,
+    resolve_profile: &dyn Fn(&Path) -> Option<String>,
+) -> Vec<DiscoveredSession> {
+    if is_isolated {
+        let dir_ok = fs::symlink_metadata(sessions_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !dir_ok {
+            return Vec::new();
+        }
+    } else if !sessions_dir.is_dir() {
         return Vec::new();
     }
     let mut files = Vec::new();
-    collect_codex_rollouts(&sessions_dir, &mut files);
+    if is_isolated {
+        collect_codex_rollouts(sessions_dir, &mut files);
+    } else {
+        collect_codex_rollouts_host(sessions_dir, &mut files, &mut HashSet::new(), 0);
+    }
     if files.is_empty() {
         return Vec::new();
     }
@@ -988,6 +2221,7 @@ fn discover_codex_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSess
 
         let short_id: String = sid.chars().take(12).collect();
         let title = event_prompt.or(response_prompt).unwrap_or(short_id);
+        let profile_name = resolve_profile(&path);
 
         out.push(DiscoveredSession {
             agent: AgentKind::Codex,
@@ -1000,6 +2234,7 @@ fn discover_codex_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSess
             running_instance_address: None,
             project_active: false,
             lifecycle: None,
+            profile_name,
         });
         if out.len() >= limit {
             break;
@@ -1066,14 +2301,18 @@ fn discover_zcode_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSess
             running_instance_address: None,
             project_active: false,
             lifecycle: None,
+            profile_name: None,
         });
     }
     out
 }
 
 fn pi_session_files(user_home: &Path) -> Vec<(PathBuf, SystemTime)> {
-    let root = user_home.join(".pi").join("agent").join("sessions");
-    let Ok(entries) = fs::read_dir(&root) else {
+    collect_pi_session_files(&user_home.join(".pi").join("agent").join("sessions"))
+}
+
+fn collect_pi_session_files(root: &Path) -> Vec<(PathBuf, SystemTime)> {
+    let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
     let mut files = Vec::new();
@@ -1194,6 +2433,7 @@ fn parse_pi_session_file(path: &Path, mtime: SystemTime) -> Option<DiscoveredSes
         running_instance_address: None,
         project_active: false,
         lifecycle: None,
+        profile_name: None,
     })
 }
 
@@ -1221,30 +2461,140 @@ fn kimi_timestamp_to_rfc3339(ts: i64) -> Option<String> {
     }
 }
 
-/// Read-only discovery of Kimi Code v2 sessions under `<home>/.kimi-code`:
+fn discover_kimi_sessions_with_accounts(
+    user_home: &Path,
+    lookup: &AccountLookupIndex,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    let mut all = Vec::new();
+    let kimi_primary = user_home.join(".kimi-code");
+    let kimi_fallback = user_home.join(".kimi");
+
+    all.extend(discover_kimi_sessions_at_root(
+        &kimi_primary,
+        user_home,
+        limit,
+        false,
+        &|dir, index_path| {
+            let allow_external = !dir.starts_with(&kimi_primary);
+            let extra = if allow_external {
+                &[index_path][..]
+            } else {
+                &[]
+            };
+            lookup.resolve_host_profile(
+                AgentKind::Kimi,
+                &kimi_primary,
+                &kimi_primary,
+                dir,
+                extra,
+                allow_external,
+            )
+        },
+    ));
+
+    let norm_primary = normalize_path_for_match(&kimi_primary);
+    let norm_fallback = normalize_path_for_match(&kimi_fallback);
+    let fallback_is_isolated = lookup
+        .isolated_for(AgentKind::Kimi)
+        .iter()
+        .any(|e| e.norm_dir == norm_fallback);
+    if kimi_fallback.is_dir() && norm_fallback != norm_primary && !fallback_is_isolated {
+        all.extend(discover_kimi_sessions_at_root(
+            &kimi_fallback,
+            user_home,
+            limit,
+            false,
+            &|dir, index_path| {
+                let allow_external = !dir.starts_with(&kimi_fallback);
+                let extra = if allow_external {
+                    &[index_path][..]
+                } else {
+                    &[]
+                };
+                lookup.resolve_host_profile(
+                    AgentKind::Kimi,
+                    &kimi_fallback,
+                    &kimi_fallback,
+                    dir,
+                    extra,
+                    allow_external,
+                )
+            },
+        ));
+    }
+
+    for iso in lookup.isolated_for(AgentKind::Kimi) {
+        all.extend(discover_kimi_sessions_at_root(
+            &iso.account_dir,
+            user_home,
+            limit,
+            true,
+            &|_, _| iso.ownership.as_option(),
+        ));
+    }
+
+    merge_agent_sessions(all, limit)
+}
+
+#[cfg(test)]
+fn discover_kimi_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
+    let lookup = AccountLookupIndex::build(user_home, &[]);
+    discover_kimi_sessions_with_accounts(user_home, &lookup, limit)
+}
+
+/// Read-only discovery of Kimi Code v2 sessions under `<kimi_root>`:
 /// - `<sessions>/<wd_dir>/<session_dir>/state.json` (size-guarded, `wire.jsonl` is never read);
 /// - `session_index.jsonl` entries whose `sessionDir` exists but was not covered by the walk.
-fn discover_kimi_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
-    let kimi_root = user_home.join(".kimi-code");
+fn discover_kimi_sessions_at_root(
+    kimi_root: &Path,
+    tilde_home: &Path,
+    limit: usize,
+    is_isolated: bool,
+    resolve_profile: &dyn Fn(&Path, &Path) -> Option<String>,
+) -> Vec<DiscoveredSession> {
     let sessions_root = kimi_root.join("sessions");
 
     // (a) Two-level walk `<sessions>/<wd_dir>/<session_dir>`.
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut seen_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(wd_entries) = fs::read_dir(&sessions_root) {
-        for wd in wd_entries.flatten() {
-            let wd_path = wd.path();
-            if !wd_path.is_dir() {
-                continue;
-            }
-            if let Ok(sess_entries) = fs::read_dir(&wd_path) {
-                for sess in sess_entries.flatten() {
-                    let sess_path = sess.path();
-                    if !sess_path.is_dir() {
-                        continue;
+    let walk_sessions_root = if is_isolated {
+        fs::symlink_metadata(&sessions_root)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    if walk_sessions_root {
+        if let Ok(wd_entries) = fs::read_dir(&sessions_root) {
+            for wd in wd_entries.flatten() {
+                let wd_path = wd.path();
+                let wd_ok = if is_isolated {
+                    fs::symlink_metadata(&wd_path)
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false)
+                } else {
+                    wd_path.is_dir()
+                };
+                if !wd_ok {
+                    continue;
+                }
+                if let Ok(sess_entries) = fs::read_dir(&wd_path) {
+                    for sess in sess_entries.flatten() {
+                        let sess_path = sess.path();
+                        let sess_ok = if is_isolated {
+                            fs::symlink_metadata(&sess_path)
+                                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                                .unwrap_or(false)
+                        } else {
+                            sess_path.is_dir()
+                        };
+                        if !sess_ok {
+                            continue;
+                        }
+                        seen_dirs.push(normalize_path_for_match(&sess_path));
+                        candidates.push(sess_path);
                     }
-                    seen_dirs.push(normalize_path_for_match(&sess_path));
-                    candidates.push(sess_path);
                 }
             }
         }
@@ -1254,56 +2604,85 @@ fn discover_kimi_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSessi
     // tilde `sessionDir` values are resolved, absolute ones are taken as-is.
     let mut index_by_dir: HashMap<PathBuf, (String, String)> = HashMap::new();
     let index_path = kimi_root.join("session_index.jsonl");
-    if let Ok(file) = File::open(&index_path) {
-        for line in BufReader::new(file).lines().flatten() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+    let allow_index = if is_isolated {
+        fs::symlink_metadata(&index_path)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    if allow_index {
+        if let Ok(file) = File::open(&index_path) {
+            let canon_kimi_root = is_isolated.then(|| fs::canonicalize(kimi_root).ok()).flatten();
+            for line in BufReader::new(file).lines().flatten() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let Some(dir_raw) = val.get("sessionDir").and_then(Value::as_str) else {
+                    continue;
+                };
+                let expanded = expand_tilde_path(dir_raw, tilde_home);
+                let resolved = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    sessions_root.join(expanded)
+                };
+                let dir_ok = if is_isolated {
+                    let non_symlink_dir = fs::symlink_metadata(&resolved)
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    let within_root = match (&canon_kimi_root, fs::canonicalize(&resolved)) {
+                        (Some(root), Ok(res)) => res.starts_with(root),
+                        _ => false,
+                    };
+                    non_symlink_dir && within_root
+                } else {
+                    resolved.is_dir()
+                };
+                if !dir_ok {
+                    continue;
+                }
+                let norm = normalize_path_for_match(&resolved);
+                let session_id = val
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let work_dir = val
+                    .get("workDir")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if !seen_dirs.contains(&norm) {
+                    seen_dirs.push(norm.clone());
+                    candidates.push(resolved);
+                }
+                index_by_dir.insert(norm, (session_id, work_dir));
             }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let Some(dir_raw) = val.get("sessionDir").and_then(Value::as_str) else {
-                continue;
-            };
-            let expanded = expand_tilde_path(dir_raw, user_home);
-            let resolved = if expanded.is_absolute() {
-                expanded
-            } else {
-                sessions_root.join(expanded)
-            };
-            if !resolved.is_dir() {
-                continue;
-            }
-            let norm = normalize_path_for_match(&resolved);
-            let session_id = val
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            let work_dir = val
-                .get("workDir")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            if !seen_dirs.contains(&norm) {
-                seen_dirs.push(norm.clone());
-                candidates.push(resolved);
-            }
-            index_by_dir.insert(norm, (session_id, work_dir));
         }
     }
 
-    let mut by_id: HashMap<String, DiscoveredSession> = HashMap::new();
+    let mut out = Vec::with_capacity(candidates.len());
     for dir in candidates {
         let index_fields = index_by_dir.get(&normalize_path_for_match(&dir));
         let state_path = dir.join("state.json");
+        let state_meta_ok = if is_isolated {
+            fs::symlink_metadata(&state_path)
+                .ok()
+                .filter(|meta| !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= 2 * 1024 * 1024)
+        } else {
+            fs::metadata(&state_path)
+                .ok()
+                .filter(|meta| meta.is_file() && meta.len() <= 2 * 1024 * 1024)
+        };
         // Size guard: skip reading oversized state.json; wire.jsonl contents are never read.
-        let state = fs::metadata(&state_path)
-            .ok()
-            .filter(|meta| meta.is_file() && meta.len() <= 2 * 1024 * 1024)
+        let state = state_meta_ok
             .and_then(|_| fs::read(&state_path).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
 
@@ -1386,9 +2765,10 @@ fn discover_kimi_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSessi
                 )
             });
 
-        let sess = DiscoveredSession {
+        let profile_name = resolve_profile(&dir, &index_path);
+        out.push(DiscoveredSession {
             agent: AgentKind::Kimi,
-            session_id: session_id.clone(),
+            session_id,
             title,
             cwd,
             updated_at,
@@ -1397,37 +2777,102 @@ fn discover_kimi_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSessi
             running_instance_address: None,
             project_active: false,
             lifecycle: None,
-        };
-        // Dedupe by session_id, keeping the entry with the newer updated_at.
-        let replace = match by_id.get(&session_id) {
-            None => true,
-            Some(existing) => {
-                compare_timestamps_desc(&sess.updated_at, &existing.updated_at)
-                    == std::cmp::Ordering::Less
-            }
-        };
-        if replace {
-            by_id.insert(session_id, sess);
-        }
+            profile_name,
+        });
     }
 
-    let mut out: Vec<DiscoveredSession> = by_id.into_values().collect();
-    out.sort_by(|a, b| compare_timestamps_desc(&a.updated_at, &b.updated_at));
-    out.truncate(limit);
+    let _ = limit;
     out
 }
 
 fn delete_pi_session(user_home: &Path, sid: &str) -> Result<usize> {
     let mut removed = 0usize;
+    let mut companions: Vec<(PathBuf, String)> = Vec::new();
     for (path, mtime) in pi_session_files(user_home) {
         let name_matches = path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.contains(sid));
         let header_matches = !name_matches
-            && parse_pi_session_file(&path, mtime)
-                .is_some_and(|s| s.session_id == sid);
-        if (name_matches || header_matches) && remove_file_if_exists(&path)? {
+            && parse_pi_session_file(&path, mtime).is_some_and(|s| s.session_id == sid);
+        if !(name_matches || header_matches) {
+            continue;
+        }
+        // Collect the companion directory stem before deleting the .jsonl so a
+        // non-standard file name still maps back to its `<stem>/` directory.
+        if let (Some(proj_dir), Some(stem)) = (
+            path.parent().map(Path::to_path_buf),
+            path.file_stem().and_then(|s| s.to_str()),
+        ) {
+            if is_safe_pi_session_stem(stem) {
+                companions.push((proj_dir, stem.to_string()));
+            }
+        }
+        if remove_file_if_exists(&path)? {
+            removed += 1;
+        }
+    }
+
+    for (proj_dir, stem) in companions {
+        if remove_real_dir_if_exists(&proj_dir.join(&stem), &proj_dir)? {
+            removed += 1;
+        }
+        removed += remove_pi_session_artifacts(&proj_dir, &stem)?;
+    }
+    Ok(removed)
+}
+
+// A session stem is only usable as a single path component inside its project
+// directory: non-empty, no traversal/separators, and never the artifacts dir.
+fn is_safe_pi_session_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem != "subagent-artifacts"
+        && !stem.contains('/')
+        && !stem.contains('\\')
+        && !stem.contains("..")
+}
+
+// Removes only the `subagent-artifacts/` entries owned by one session stem:
+// exact `<stem>` or names starting with `<stem>-`, `<stem>_`, `<stem>.`.
+// Symlinks (including the artifacts dir itself) are never followed or removed.
+fn remove_pi_session_artifacts(proj_dir: &Path, stem: &str) -> Result<usize> {
+    let artifacts_dir = proj_dir.join("subagent-artifacts");
+    let Ok(meta) = fs::symlink_metadata(&artifacts_dir) else {
+        return Ok(0);
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(0);
+    }
+    let Ok(entries) = fs::read_dir(&artifacts_dir) else {
+        return Ok(0);
+    };
+    let dash = format!("{stem}-");
+    let underscore = format!("{stem}_");
+    let dot = format!("{stem}.");
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name != stem
+            && !name.starts_with(&dash)
+            && !name.starts_with(&underscore)
+            && !name.starts_with(&dot)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_file() {
+            if remove_file_if_exists(&path)? {
+                removed += 1;
+            }
+        } else if meta.file_type().is_dir() && remove_real_dir_if_exists(&path, &artifacts_dir)? {
             removed += 1;
         }
     }
@@ -1876,6 +3321,681 @@ pub fn delete_session_on_disk(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TreeSessionLookup {
+    NotFound,
+    Found(String),
+    Ambiguous,
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !out.contains(&path) {
+        out.push(path);
+    }
+}
+
+fn env_path_if_set(proc_root: &Path, pid: u32, key: &str) -> Option<PathBuf> {
+    read_proc_env_var(proc_root, pid, key).map(PathBuf::from)
+}
+
+fn merge_tree_candidate_ids(
+    saw_ambiguous: &mut bool,
+    candidates: &BTreeSet<String>,
+) -> Option<String> {
+    match candidates.len() {
+        0 => None,
+        1 => candidates.iter().next().cloned(),
+        _ => {
+            *saw_ambiguous = true;
+            None
+        }
+    }
+}
+
+/// I-181: resolve the owning zero-copy account of a running terminal by inspecting
+/// `/proc` environments/process trees instead of relying on panel DB records.
+pub fn resolve_running_profile_from_proc(
+    proc_root: &Path,
+    user_home: &Path,
+    agent: AgentKind,
+    term: &HerdrTerminal,
+    account_roots: &[ZeroCopyAccountRoot],
+) -> Option<String> {
+    if !is_zero_copy_session_agent(agent) {
+        return None;
+    }
+    let lookup = AccountLookupIndex::build(user_home, account_roots);
+    if lookup.isolated_for(agent).is_empty() && !lookup.has_host_default(agent) {
+        return None;
+    }
+
+    let pids = if agent == AgentKind::Codex {
+        let fg_argv = term.foreground_argv();
+        let combined_fg = if !fg_argv.is_empty() {
+            fg_argv
+        } else {
+            term.argv.clone()
+        };
+        collect_codex_terminal_pids_in_proc(
+            proc_root,
+            term.pid,
+            term.foreground_pid(),
+            &combined_fg,
+        )
+    } else {
+        collect_terminal_process_tree_pids_in_proc(proc_root, term.pid, term.foreground_pid())
+    };
+
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    match agent {
+        AgentKind::Antigravity => {
+            for &pid in &pids {
+                if let Some(home) = env_path_if_set(proc_root, pid, "HOME") {
+                    push_unique_path(&mut candidate_dirs, home);
+                }
+            }
+            for key in ["agent_panel.account_home", "codinghub.agy_home"] {
+                if let Some(raw) = term
+                    .labels
+                    .get(key)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    push_unique_path(&mut candidate_dirs, PathBuf::from(raw));
+                }
+            }
+        }
+        AgentKind::Claude => {
+            let mut explicit: Vec<PathBuf> = Vec::new();
+            for &pid in &pids {
+                if let Some(cfg) = env_path_if_set(proc_root, pid, "CLAUDE_CONFIG_DIR") {
+                    push_unique_path(&mut explicit, cfg);
+                }
+            }
+            if explicit.is_empty() {
+                for &pid in &pids {
+                    if let Some(home) = env_path_if_set(proc_root, pid, "HOME") {
+                        push_unique_path(&mut explicit, home.join(".claude"));
+                    }
+                }
+            }
+            candidate_dirs = explicit;
+        }
+        AgentKind::Codex => {
+            let mut explicit: Vec<PathBuf> = Vec::new();
+            for &pid in &pids {
+                if let Some(home) = env_path_if_set(proc_root, pid, "CODEX_HOME") {
+                    push_unique_path(&mut explicit, home);
+                }
+            }
+            if explicit.is_empty() {
+                for &pid in &pids {
+                    if let Some(home) = env_path_if_set(proc_root, pid, "HOME") {
+                        push_unique_path(&mut explicit, home.join(".codex"));
+                    }
+                }
+            }
+            candidate_dirs = explicit;
+        }
+        AgentKind::Kimi => {
+            let mut explicit: Vec<PathBuf> = Vec::new();
+            for &pid in &pids {
+                if let Some(home) = env_path_if_set(proc_root, pid, "KIMI_CODE_HOME") {
+                    push_unique_path(&mut explicit, home);
+                }
+            }
+            if explicit.is_empty() {
+                for &pid in &pids {
+                    if let Some(home) = env_path_if_set(proc_root, pid, "HOME") {
+                        push_unique_path(&mut explicit, home.join(".kimi-code"));
+                        push_unique_path(&mut explicit, home.join(".kimi"));
+                    }
+                }
+            }
+            candidate_dirs = explicit;
+        }
+        _ => return None,
+    }
+
+    let host_roots = host_default_normalized_roots(user_home, agent);
+    let mut state = ProfileMergeState::Unknown;
+    for candidate in candidate_dirs {
+        let norm = normalize_path_for_match(&candidate);
+        match lookup.match_canonical_isolated(agent, &norm) {
+            CanonicalIsolatedMatch::Unambiguous(name) => state.merge_profile(Some(&name)),
+            CanonicalIsolatedMatch::Ambiguous => state = ProfileMergeState::Conflicted,
+            CanonicalIsolatedMatch::NotMatched => {
+                if host_roots.iter().any(|root| root == &norm)
+                    && lookup.has_host_default(agent)
+                {
+                    state.merge_profile(Some(HOST_DEFAULT_PROFILE_NAME));
+                }
+            }
+        }
+    }
+    state.as_profile_name()
+}
+
+const AGY_LOG_MAX_FILES: usize = 120;
+const AGY_LOG_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const AGY_LOG_MARKERS: &[&str] = &[
+    "Resuming conversation ",
+    "Streaming conversation ",
+    "Starting conversation update stream for ",
+    "GetConversationDetail: found conversation ",
+    "Full redraw completed (RerenderAll) for conversation ",
+    "Created conversation ",
+    "Started conversation ",
+    "for conversation ",
+];
+
+struct AgyLogOwner {
+    log_dir: PathBuf,
+    ownership: AccountOwnership,
+}
+
+#[derive(Clone)]
+struct AgyLogHit {
+    mtime: SystemTime,
+    file_name: String,
+    ownership: AccountOwnership,
+}
+
+fn is_real_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn antigravity_log_owners(user_home: &Path, lookup: &AccountLookupIndex) -> Vec<AgyLogOwner> {
+    let mut out = Vec::new();
+    if lookup.has_host_default(AgentKind::Antigravity) {
+        let log_dir = user_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("log");
+        if is_real_non_symlink_dir(&log_dir) {
+            out.push(AgyLogOwner {
+                log_dir,
+                ownership: AccountOwnership::Unique(HOST_DEFAULT_PROFILE_NAME.to_string()),
+            });
+        }
+    }
+    for iso in lookup.isolated_for(AgentKind::Antigravity) {
+        let gemini = iso.account_dir.join(".gemini");
+        let app = gemini.join("antigravity-cli");
+        let log_dir = app.join("log");
+        if is_real_non_symlink_dir(&gemini)
+            && is_real_non_symlink_dir(&app)
+            && is_real_non_symlink_dir(&log_dir)
+        {
+            out.push(AgyLogOwner {
+                log_dir,
+                ownership: iso.ownership.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn list_antigravity_log_files(log_dir: &Path) -> Vec<(PathBuf, SystemTime, String)> {
+    let Ok(entries) = fs::read_dir(log_dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("cli-") || !name.ends_with(".log") {
+            continue;
+        }
+        let name = name.to_string();
+        files.push((path, meta.modified().unwrap_or(UNIX_EPOCH), name));
+    }
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    files.truncate(AGY_LOG_MAX_FILES);
+    files
+}
+
+fn antigravity_log_conversation_ids(
+    line: &str,
+    target_sids: &HashSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for marker in AGY_LOG_MARKERS {
+        let Some(pos) = line.find(marker) else {
+            continue;
+        };
+        let rest = &line[pos + marker.len()..];
+        let Some(token) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let trimmed = token.trim_matches(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        });
+        let Ok(sid) = validate_session_id(trimmed) else {
+            continue;
+        };
+        if target_sids.contains(&sid) && !out.contains(&sid) {
+            out.push(sid);
+        }
+    }
+    out
+}
+
+/// I-181: attribute finished Antigravity sessions that live in the shared (host)
+/// `conversations/` symlink store by reading per-account activity logs. When no log
+/// evidence exists the pre-existing `resolve_host_profile` decision is preserved.
+fn attribute_antigravity_sessions_from_logs(
+    user_home: &Path,
+    lookup: &AccountLookupIndex,
+    sessions: &mut [DiscoveredSession],
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    let owners = antigravity_log_owners(user_home, lookup);
+    if owners.is_empty() {
+        return;
+    }
+    let target_sids: HashSet<String> = sessions
+        .iter()
+        .map(|s| s.session_id.clone())
+        .collect();
+    let mut best: HashMap<String, AgyLogHit> = HashMap::new();
+
+    for owner in owners {
+        for (path, mtime, file_name) in list_antigravity_log_files(&owner.log_dir) {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > AGY_LOG_MAX_BYTES {
+                continue;
+            }
+            let Ok(file) = File::open(&path) else {
+                continue;
+            };
+            for line in BufReader::new(file).lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                if !line.contains("conversation") {
+                    continue;
+                }
+                for sid in antigravity_log_conversation_ids(&line, &target_sids) {
+                    let incoming = AgyLogHit {
+                        mtime,
+                        file_name: file_name.clone(),
+                        ownership: owner.ownership.clone(),
+                    };
+                    match best.get_mut(&sid) {
+                        None => {
+                            best.insert(sid, incoming);
+                        }
+                        Some(current) => {
+                            let ord = incoming
+                                .mtime
+                                .cmp(&current.mtime)
+                                .then_with(|| incoming.file_name.cmp(&current.file_name));
+                            match ord {
+                                std::cmp::Ordering::Greater => {
+                                    *current = incoming;
+                                }
+                                std::cmp::Ordering::Equal
+                                    if current.ownership != incoming.ownership =>
+                                {
+                                    current.ownership = AccountOwnership::Ambiguous;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for session in sessions.iter_mut() {
+        let Some(hit) = best.get(&session.session_id) else {
+            continue;
+        };
+        if let AccountOwnership::Unique(name) = &hit.ownership {
+            session.profile_name = Some(name.clone());
+        }
+    }
+}
+
+fn claude_tree_lookup(
+    proc_root: &Path,
+    user_home: &Path,
+    tree_pids: &[u32],
+) -> (TreeSessionLookup, Vec<PathBuf>) {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut cmd_sids: BTreeSet<String> = BTreeSet::new();
+    for &pid in tree_pids {
+        let words = read_proc_cmdline_words(&proc_root.join(pid.to_string()));
+        if let Some(sid) = extract_session_id_from_argv(AgentKind::Claude, &words) {
+            cmd_sids.insert(sid);
+        }
+        if let Some(cfg) = env_path_if_set(proc_root, pid, "CLAUDE_CONFIG_DIR") {
+            push_unique_path(&mut roots, cfg);
+        }
+        if let Some(home) = env_path_if_set(proc_root, pid, "HOME") {
+            push_unique_path(&mut roots, home.join(".claude"));
+        }
+    }
+    push_unique_path(&mut roots, user_home.join(".claude"));
+
+    if cmd_sids.len() == 1 {
+        return (
+            TreeSessionLookup::Found(cmd_sids.into_iter().next().unwrap()),
+            roots,
+        );
+    }
+    if cmd_sids.len() > 1 {
+        return (TreeSessionLookup::Ambiguous, roots);
+    }
+
+    let mut saw_ambiguous = false;
+    let mut pid_file_sids: BTreeSet<String> = BTreeSet::new();
+    for root in &roots {
+        for &pid in tree_pids {
+            let path = root.join("sessions").join(format!("{pid}.json"));
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if let Some(sid) = val
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .and_then(|s| validate_session_id(s).ok())
+            {
+                pid_file_sids.insert(sid);
+            }
+        }
+    }
+    if let Some(sid) = merge_tree_candidate_ids(&mut saw_ambiguous, &pid_file_sids) {
+        return (TreeSessionLookup::Found(sid), roots);
+    }
+
+    let mut fd_sids: BTreeSet<String> = BTreeSet::new();
+    for &pid in tree_pids {
+        let fd_dir = proc_root.join(pid.to_string()).join("fd");
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            if let Some(sid) = extract_claude_session_id_from_fd_target(&target) {
+                fd_sids.insert(sid);
+            }
+        }
+    }
+    if let Some(sid) = merge_tree_candidate_ids(&mut saw_ambiguous, &fd_sids) {
+        return (TreeSessionLookup::Found(sid), roots);
+    }
+
+    let outcome = if saw_ambiguous {
+        TreeSessionLookup::Ambiguous
+    } else {
+        TreeSessionLookup::NotFound
+    };
+    (outcome, roots)
+}
+
+fn kimi_tree_lookup(
+    proc_root: &Path,
+    user_home: &Path,
+    tree_pids: &[u32],
+) -> (TreeSessionLookup, Vec<PathBuf>) {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut cmd_sids: BTreeSet<String> = BTreeSet::new();
+    for &pid in tree_pids {
+        let words = read_proc_cmdline_words(&proc_root.join(pid.to_string()));
+        if let Some(sid) = extract_session_id_from_argv(AgentKind::Kimi, &words) {
+            cmd_sids.insert(sid);
+        }
+        match env_path_if_set(proc_root, pid, "KIMI_CODE_HOME") {
+            Some(home) => push_unique_path(&mut roots, home),
+            None => {
+                if let Some(home) = env_path_if_set(proc_root, pid, "HOME") {
+                    push_unique_path(&mut roots, home.join(".kimi-code"));
+                    push_unique_path(&mut roots, home.join(".kimi"));
+                }
+            }
+        }
+    }
+    push_unique_path(&mut roots, user_home.join(".kimi-code"));
+    push_unique_path(&mut roots, user_home.join(".kimi"));
+
+    if cmd_sids.len() == 1 {
+        return (
+            TreeSessionLookup::Found(cmd_sids.into_iter().next().unwrap()),
+            roots,
+        );
+    }
+    if cmd_sids.len() > 1 {
+        return (TreeSessionLookup::Ambiguous, roots);
+    }
+
+    let tree_pid_set: HashSet<u32> = tree_pids.iter().copied().collect();
+    let mut saw_ambiguous = false;
+    let mut lock_sids: BTreeSet<String> = BTreeSet::new();
+    for root in &roots {
+        let locks_dir = root.join("locks").join("sessions");
+        let Ok(entries) = fs::read_dir(&locks_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let owner_pid = val
+                .get("pid")
+                .and_then(Value::as_i64)
+                .and_then(|v| u32::try_from(v).ok());
+            if !owner_pid.is_some_and(|p| tree_pid_set.contains(&p)) {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if let Some(stem) = name.strip_suffix(".lock") {
+                    if let Ok(sid) = validate_session_id(stem) {
+                        lock_sids.insert(sid);
+                    }
+                }
+            }
+            if let Some(sid) = val
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .and_then(|s| validate_session_id(s).ok())
+            {
+                lock_sids.insert(sid);
+            }
+        }
+    }
+    if let Some(sid) = merge_tree_candidate_ids(&mut saw_ambiguous, &lock_sids) {
+        return (TreeSessionLookup::Found(sid), roots);
+    }
+
+    let mut fd_sids: BTreeSet<String> = BTreeSet::new();
+    for &pid in tree_pids {
+        let fd_dir = proc_root.join(pid.to_string()).join("fd");
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            if let Some(sid) = extract_kimi_lock_session_id(&target)
+                .or_else(|| extract_kimi_session_dir_id(&target))
+            {
+                fd_sids.insert(sid);
+            }
+        }
+    }
+    if let Some(sid) = merge_tree_candidate_ids(&mut saw_ambiguous, &fd_sids) {
+        return (TreeSessionLookup::Found(sid), roots);
+    }
+
+    let outcome = if saw_ambiguous {
+        TreeSessionLookup::Ambiguous
+    } else {
+        TreeSessionLookup::NotFound
+    };
+    (outcome, roots)
+}
+
+fn zcode_tree_lookup(proc_root: &Path, user_home: &Path, tree_pids: &[u32]) -> TreeSessionLookup {
+    let mut db_paths: Vec<PathBuf> = Vec::new();
+    let mut cmd_sids: BTreeSet<String> = BTreeSet::new();
+    for &pid in tree_pids {
+        let words = read_proc_cmdline_words(&proc_root.join(pid.to_string()));
+        if let Some(sid) = extract_session_id_from_argv(AgentKind::Zcode, &words) {
+            cmd_sids.insert(sid);
+        }
+        if let Some(base) = env_path_if_set(proc_root, pid, "ZCODE_DATA_BASE_DIR") {
+            push_unique_path(&mut db_paths, base.join("db").join("db.sqlite"));
+        }
+        if let Some(home) = env_path_if_set(proc_root, pid, "ZCODE_HOME") {
+            push_unique_path(&mut db_paths, home.join("cli").join("db").join("db.sqlite"));
+        }
+        if let Some(home) = env_path_if_set(proc_root, pid, "HOME") {
+            push_unique_path(
+                &mut db_paths,
+                home.join(".zcode").join("cli").join("db").join("db.sqlite"),
+            );
+        }
+    }
+    push_unique_path(
+        &mut db_paths,
+        user_home
+            .join(".zcode")
+            .join("cli")
+            .join("db")
+            .join("db.sqlite"),
+    );
+
+    if cmd_sids.len() == 1 {
+        return TreeSessionLookup::Found(cmd_sids.into_iter().next().unwrap());
+    }
+    if cmd_sids.len() > 1 {
+        return TreeSessionLookup::Ambiguous;
+    }
+
+    let mut saw_ambiguous = false;
+    let mut db_sids: BTreeSet<String> = BTreeSet::new();
+    for db_path in &db_paths {
+        let Ok(conn) = open_sqlite_readonly(db_path) else {
+            continue;
+        };
+        for &pid in tree_pids {
+            let Ok(raw_sid) = conn.query_row(
+                "SELECT session_id FROM session_runtime_presence WHERE process_id = ?1 LIMIT 1",
+                params![pid as i64],
+                |r| r.get::<_, String>(0),
+            ) else {
+                continue;
+            };
+            if let Ok(sid) = validate_session_id(&raw_sid) {
+                db_sids.insert(sid);
+            }
+        }
+    }
+    if let Some(sid) = merge_tree_candidate_ids(&mut saw_ambiguous, &db_sids) {
+        return TreeSessionLookup::Found(sid);
+    }
+
+    if saw_ambiguous {
+        TreeSessionLookup::Ambiguous
+    } else {
+        TreeSessionLookup::NotFound
+    }
+}
+
+fn pi_tree_lookup(
+    proc_root: &Path,
+    user_home: &Path,
+    tree_pids: &[u32],
+) -> (TreeSessionLookup, Vec<PathBuf>) {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut cmd_sids: BTreeSet<String> = BTreeSet::new();
+    for &pid in tree_pids {
+        let words = read_proc_cmdline_words(&proc_root.join(pid.to_string()));
+        if let Some(sid) = extract_session_id_from_argv(AgentKind::Pi, &words) {
+            cmd_sids.insert(sid);
+        }
+        if let Some(dir) = env_path_if_set(proc_root, pid, "PI_CODING_AGENT_SESSION_DIR") {
+            push_unique_path(&mut roots, dir);
+        }
+        if let Some(dir) = env_path_if_set(proc_root, pid, "PI_CODING_AGENT_DIR") {
+            push_unique_path(&mut roots, dir.join("sessions"));
+        }
+    }
+    push_unique_path(
+        &mut roots,
+        user_home.join(".pi").join("agent").join("sessions"),
+    );
+
+    if cmd_sids.len() == 1 {
+        return (
+            TreeSessionLookup::Found(cmd_sids.into_iter().next().unwrap()),
+            roots,
+        );
+    }
+    if cmd_sids.len() > 1 {
+        return (TreeSessionLookup::Ambiguous, roots);
+    }
+
+    let mut saw_ambiguous = false;
+    let mut fd_sids: BTreeSet<String> = BTreeSet::new();
+    for &pid in tree_pids {
+        let fd_dir = proc_root.join(pid.to_string()).join("fd");
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            if let Some(sid) = extract_pi_session_id_from_fd_target(&target) {
+                fd_sids.insert(sid);
+            }
+        }
+    }
+    if let Some(sid) = merge_tree_candidate_ids(&mut saw_ambiguous, &fd_sids) {
+        return (TreeSessionLookup::Found(sid), roots);
+    }
+
+    let outcome = if saw_ambiguous {
+        TreeSessionLookup::Ambiguous
+    } else {
+        TreeSessionLookup::NotFound
+    };
+    (outcome, roots)
+}
+
+fn cwd_matches_term(session_cwd: &str, term_cwd: &str, term_cwd_norm: &str) -> bool {
+    let sc = session_cwd.trim();
+    !sc.is_empty() && (sc == term_cwd || sc.trim_end_matches('/') == term_cwd_norm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1933,7 +4053,118 @@ mod tests {
             build_resume_argv(AgentKind::Pi, "pi-ses-1", false, &[]).unwrap(),
             vec!["pi", "--session", "pi-ses-1"]
         );
+        assert!(supports_session_resume(AgentKind::Opencode));
+        assert!(supports_session_resume(AgentKind::Omp));
+        assert_eq!(
+            build_resume_argv(AgentKind::Opencode, "oc-1", true, &[]).unwrap(),
+            vec!["opencode", "--auto", "--session", "oc-1"]
+        );
+        assert_eq!(
+            build_resume_argv(AgentKind::Opencode, "oc-1", false, &[]).unwrap(),
+            vec!["opencode", "--session", "oc-1"]
+        );
+        assert_eq!(
+            build_resume_argv(AgentKind::Omp, "omp-1", true, &[]).unwrap(),
+            vec!["omp", "--auto-approve", "--resume", "omp-1"]
+        );
+        assert_eq!(
+            build_resume_argv(AgentKind::Omp, "omp-1", false, &[]).unwrap(),
+            vec!["omp", "--resume", "omp-1"]
+        );
         assert!(build_resume_argv(AgentKind::Gemini, "g-1", false, &[]).is_err());
+
+        // Launch argv across all 8 registered engines + unregistered fallback
+        assert_eq!(
+            build_launch_argv(AgentKind::Claude, true, &["--model".into(), "sonnet".into()]),
+            vec!["claude", "--dangerously-skip-permissions", "--model", "sonnet"]
+        );
+        assert_eq!(
+            build_launch_argv(AgentKind::Claude, false, &[]),
+            vec!["claude"]
+        );
+        assert_eq!(
+            build_launch_argv(AgentKind::Codex, true, &[]),
+            vec!["codex", "--dangerously-bypass-approvals-and-sandbox"]
+        );
+        assert_eq!(
+            build_launch_argv(AgentKind::Antigravity, true, &[]),
+            vec!["agy", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            build_launch_argv(AgentKind::Zcode, true, &[]),
+            vec!["zcode", "--mode", "yolo"]
+        );
+        assert_eq!(
+            build_launch_argv(AgentKind::Pi, true, &[]),
+            vec!["pi", "--approve"]
+        );
+        assert_eq!(
+            build_launch_argv(AgentKind::Kimi, true, &[]),
+            vec!["kimi", "--auto"]
+        );
+        assert_eq!(
+            build_launch_argv(AgentKind::Opencode, true, &[]),
+            vec!["opencode", "--auto"]
+        );
+        assert_eq!(
+            build_launch_argv(AgentKind::Omp, true, &[]),
+            vec!["omp", "--auto-approve"]
+        );
+        assert_eq!(
+            build_launch_argv(AgentKind::Gemini, true, &["--foo".into()]),
+            vec!["gemini", "--foo"]
+        );
+    }
+
+    #[test]
+    fn launch_and_resume_argv_from_config_follow_temp_engines_json() {
+        let tmp = tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let cfg = AppConfig::resolve(
+            Some(data.clone()),
+            Some(home),
+            "127.0.0.1".into(),
+            0,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let custom = json!({
+            "schemaVersion": 1,
+            "engines": {
+                "pi": {
+                    "kind": "herdrNative",
+                    "hcAgent": "pi",
+                    "binary": "pi-alt",
+                    "fullAccessFlags": ["--yolo-flag"],
+                    "sessionArg": { "kind": "flag", "flag": "--sid" },
+                    "launchCmd": { "standard": "{binary}", "fullAccess": "{binary} {fullAccessFlags}" },
+                    "resumeCmd": { "standard": "{binary} --sid {id}", "fullAccess": "{binary} {fullAccessFlags} --sid {id}" }
+                }
+            }
+        });
+        fs::write(
+            data.join("engines.json"),
+            serde_json::to_string_pretty(&custom).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            build_launch_argv_from_config(&cfg, AgentKind::Pi, true, &["--bar".into()]).unwrap(),
+            vec!["pi-alt", "--yolo-flag", "--bar"]
+        );
+        assert_eq!(
+            build_launch_argv_from_config(&cfg, AgentKind::Pi, false, &[]).unwrap(),
+            vec!["pi-alt"]
+        );
+        assert_eq!(
+            build_resume_argv_from_config(&cfg, AgentKind::Pi, "s-42", true, &[]).unwrap(),
+            vec!["pi-alt", "--yolo-flag", "--sid", "s-42"]
+        );
     }
 
     #[test]
@@ -2354,6 +4585,166 @@ mod tests {
     }
 
     #[test]
+    fn delete_pi_session_cascades_companion_dir_and_subagent_artifacts() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = home.join(".pi/agent/sessions/proj-a");
+        let art = proj.join("subagent-artifacts");
+        let sid = "pi-del-1";
+        let stem = "2026-12-08_pi-del-1";
+        fs::create_dir_all(proj.join(stem).join("forks")).unwrap();
+        fs::create_dir_all(art.join(format!("{stem}-bundle"))).unwrap();
+        fs::write(
+            proj.join(format!("{stem}.jsonl")),
+            format!(r#"{{"type":"session","id":"{sid}","cwd":"/tmp/pi"}}"#),
+        )
+        .unwrap();
+        fs::write(proj.join(stem).join("forks/child.jsonl"), b"{}").unwrap();
+        fs::write(proj.join(stem).join("notes.txt"), b"note").unwrap();
+        fs::write(art.join(format!("{stem}-alpha_meta.json")), b"{}").unwrap();
+        fs::write(art.join(format!("{stem}_run.log")), b"log").unwrap();
+        fs::write(art.join(format!("{stem}.out")), b"out").unwrap();
+        fs::write(art.join(stem), b"exact").unwrap();
+        fs::write(art.join(format!("{stem}-bundle/state.json")), b"{}").unwrap();
+
+        let removed = delete_pi_session(&home, sid).unwrap();
+        assert!(removed >= 7, "removed = {removed}");
+        assert!(!proj.join(format!("{stem}.jsonl")).exists());
+        assert!(!proj.join(stem).exists());
+        assert!(!art.join(format!("{stem}-alpha_meta.json")).exists());
+        assert!(!art.join(format!("{stem}_run.log")).exists());
+        assert!(!art.join(format!("{stem}.out")).exists());
+        assert!(!art.join(stem).exists());
+        assert!(!art.join(format!("{stem}-bundle")).exists());
+        assert!(art.is_dir(), "artifacts dir itself must survive");
+    }
+
+    #[test]
+    fn delete_pi_session_preserves_other_sessions_and_artifacts() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = home.join(".pi/agent/sessions/proj-a");
+        let art = proj.join("subagent-artifacts");
+        let del_sid = "pi-del-2";
+        let del_stem = "2026-12-08_pi-del-2";
+        let keep_sid = "pi-keep-2";
+        let keep_stem = "2026-12-08_pi-keep-2";
+        fs::create_dir_all(proj.join(del_stem)).unwrap();
+        fs::create_dir_all(proj.join(keep_stem).join("forks")).unwrap();
+        fs::create_dir_all(&art).unwrap();
+        for (stem, sid) in [(del_stem, del_sid), (keep_stem, keep_sid)] {
+            fs::write(
+                proj.join(format!("{stem}.jsonl")),
+                format!(r#"{{"type":"session","id":"{sid}","cwd":"/tmp/pi"}}"#),
+            )
+            .unwrap();
+        }
+        fs::write(proj.join(keep_stem).join("forks/child.jsonl"), b"{}").unwrap();
+        for entry in [
+            format!("{del_stem}-alpha_meta.json"),
+            format!("{keep_stem}-alpha_meta.json"),
+            format!("{keep_stem}_run.log"),
+            format!("{keep_stem}.out"),
+            keep_stem.to_string(),
+            "other-session_meta.json".to_string(),
+        ] {
+            fs::write(art.join(&entry), b"keep").unwrap();
+        }
+
+        delete_pi_session(&home, del_sid).unwrap();
+        assert!(!proj.join(format!("{del_stem}.jsonl")).exists());
+        assert!(!proj.join(del_stem).exists());
+        assert!(!art.join(format!("{del_stem}-alpha_meta.json")).exists());
+        assert!(proj.join(format!("{keep_stem}.jsonl")).exists());
+        assert!(proj.join(keep_stem).join("forks/child.jsonl").exists());
+        for entry in [
+            format!("{keep_stem}-alpha_meta.json"),
+            format!("{keep_stem}_run.log"),
+            format!("{keep_stem}.out"),
+            keep_stem.to_string(),
+            "other-session_meta.json".to_string(),
+        ] {
+            assert!(art.join(&entry).exists(), "{entry} must survive");
+        }
+        assert!(art.is_dir());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn delete_pi_session_refuses_symlinked_companion_and_artifacts() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = home.join(".pi/agent/sessions/proj-a");
+        let outside = tmp.path().join("outside");
+        let ext_companion = outside.join("companion-target");
+        let ext_artifacts = outside.join("artifacts-target");
+        let sid = "pi-del-3";
+        let stem = "2026-12-08_pi-del-3";
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&ext_companion).unwrap();
+        fs::create_dir_all(&ext_artifacts).unwrap();
+        fs::write(ext_companion.join("keep.txt"), b"external companion").unwrap();
+        fs::write(
+            ext_artifacts.join(format!("{stem}-evil_meta.json")),
+            b"external artifact",
+        )
+        .unwrap();
+        fs::write(
+            proj.join(format!("{stem}.jsonl")),
+            format!(r#"{{"type":"session","id":"{sid}","cwd":"/tmp/pi"}}"#),
+        )
+        .unwrap();
+        symlink(&ext_companion, proj.join(stem)).unwrap();
+        symlink(&ext_artifacts, proj.join("subagent-artifacts")).unwrap();
+
+        let removed = delete_pi_session(&home, sid).unwrap();
+        assert_eq!(removed, 1, "only the .jsonl may be removed");
+        assert!(!proj.join(format!("{stem}.jsonl")).exists());
+        assert!(proj.join(stem).is_symlink());
+        assert!(proj.join("subagent-artifacts").is_symlink());
+        assert!(ext_companion.join("keep.txt").exists());
+        assert!(ext_artifacts
+            .join(format!("{stem}-evil_meta.json"))
+            .exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn delete_pi_session_skips_symlinked_artifact_entries() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = home.join(".pi/agent/sessions/proj-a");
+        let art = proj.join("subagent-artifacts");
+        let outside = tmp.path().join("outside");
+        let sid = "pi-del-4";
+        let stem = "2026-12-08_pi-del-4";
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&art).unwrap();
+        fs::create_dir_all(outside.join("ext-dir")).unwrap();
+        fs::write(outside.join("ext-dir/keep.txt"), b"external dir").unwrap();
+        fs::write(outside.join("ext-file"), b"external file").unwrap();
+        fs::write(
+            proj.join(format!("{stem}.jsonl")),
+            format!(r#"{{"type":"session","id":"{sid}","cwd":"/tmp/pi"}}"#),
+        )
+        .unwrap();
+        symlink(outside.join("ext-dir"), art.join(format!("{stem}-dir"))).unwrap();
+        symlink(outside.join("ext-file"), art.join(format!("{stem}-file"))).unwrap();
+        fs::write(art.join(format!("{stem}-real.log")), b"owned").unwrap();
+
+        delete_pi_session(&home, sid).unwrap();
+        assert!(!art.join(format!("{stem}-real.log")).exists());
+        assert!(art.join(format!("{stem}-dir")).is_symlink());
+        assert!(art.join(format!("{stem}-file")).is_symlink());
+        assert!(outside.join("ext-dir/keep.txt").exists());
+        assert!(outside.join("ext-file").exists());
+    }
+
+    #[test]
     fn discover_antigravity_excludes_agent_name_and_nested_subagents() {
         let tmp = tempdir().unwrap();
         let home = tmp.path();
@@ -2391,6 +4782,9 @@ mod tests {
 
     #[test]
     fn read_active_project_dirs_prefers_codinghub_and_falls_back_to_multi_cli() {
+        let _env_guard = PROJECTS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempdir().unwrap();
         let home = tmp.path();
         let legacy_dir = home.join(".config/multi-cli");
@@ -2912,5 +5306,2330 @@ mod tests {
         assert!(wd.join("kim-escape/state.json").exists());
         assert!(kimi_root.join("locks/sessions/kim-escape.lock").exists());
         assert_eq!(fs::read(kimi_root.join("session_index.jsonl")).unwrap(), index_line);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn codex_process_tree_lookup_detects_rollout_lock_codex_home_and_skips_managed_daemon() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        let codex_iso_home = tmp.path().join("codex-iso-home");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(codex_iso_home.join("sessions/2026/12/03")).unwrap();
+
+        let sid_rollout = "11111111-2222-3333-4444-555555555555";
+        let sid_lock = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let sid_daemon = "99999999-8888-7777-6666-555555555555";
+        let sid_env = "77777777-6666-5555-4444-333333333333";
+
+        let rollout_target = tmp
+            .path()
+            .join(format!("rollout-2026-12-03T10-00-00-{sid_rollout}.jsonl"));
+        fs::write(&rollout_target, "{}\n").unwrap();
+        let lock_dir = tmp.path().join("thread-writer-locks");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let lock_target = lock_dir.join(format!("{sid_lock}.lock"));
+        fs::write(&lock_target, "").unwrap();
+        let daemon_rollout = tmp
+            .path()
+            .join(format!("rollout-2026-12-03T09-00-00-{sid_daemon}.jsonl"));
+        fs::write(&daemon_rollout, "{}\n").unwrap();
+
+        let make_proc = |pid: u32, ppid: u32, comm: &str, argv: &[&str], env: &[(&str, &str)], fds: &[(&str, &Path)]| {
+            let pdir = proc_root.join(pid.to_string());
+            fs::create_dir_all(&pdir).unwrap();
+            fs::write(
+                pdir.join("stat"),
+                format!("{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n"),
+            )
+            .unwrap();
+            let mut cmd = argv.join("\0");
+            cmd.push('\0');
+            fs::write(pdir.join("cmdline"), cmd).unwrap();
+            if !env.is_empty() {
+                let mut eb = env
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("\0");
+                eb.push('\0');
+                fs::write(pdir.join("environ"), eb).unwrap();
+            }
+            if !fds.is_empty() {
+                let fd_dir = pdir.join("fd");
+                fs::create_dir_all(&fd_dir).unwrap();
+                for (n, target) in fds {
+                    std::os::unix::fs::symlink(target, fd_dir.join(n)).unwrap();
+                }
+            }
+        };
+
+        // Case 1: launcher (5000) -> codex --remote (5002) + private app-server (5003, lock fd)
+        // Plus an unrelated --managed-daemon (5999) under ppid 1 holding daemon_rollout (must be skipped!)
+        make_proc(
+            5000,
+            1,
+            "codex-pane-laun",
+            &["bash", "/opt/scripts/codex-pane-launch.sh", "codex"],
+            &[],
+            &[],
+        );
+        make_proc(
+            5002,
+            5000,
+            "codex",
+            &["codex", "--remote", "unix:///tmp/codex-pane-a/codex.sock"],
+            &[],
+            &[],
+        );
+        make_proc(
+            5003,
+            5000,
+            "codex",
+            &["codex", "app-server", "--listen", "unix:///tmp/codex-pane-a/codex.sock"],
+            &[("CODEX_HOME", &codex_iso_home.display().to_string())],
+            &[("3", &lock_target)],
+        );
+        make_proc(
+            5999,
+            5000,
+            "codex",
+            &["codex", "app-server", "--managed-daemon"],
+            &[],
+            &[("3", &daemon_rollout)],
+        );
+
+        let lock_term = HerdrTerminal {
+            address: "t-lock".into(),
+            name: None,
+            labels: BTreeMap::new(),
+            argv: vec!["/bin/bash".into()],
+            agent: Some("codex".into()),
+            cwd: "/nowhere".into(),
+            state: "live".into(),
+            status: None,
+            turn: None,
+            created_ms: None,
+            pid: Some(4999),
+            foreground: Some(json!({
+                "pid": 5002,
+                "argv": ["codex", "--remote", "unix:///tmp/codex-pane-a/codex.sock"]
+            })),
+        };
+        let collected = collect_codex_terminal_pids_in_proc(
+            &proc_root,
+            lock_term.pid,
+            lock_term.foreground_pid(),
+            &lock_term.foreground_argv(),
+        );
+        assert!(collected.contains(&5002));
+        assert!(collected.contains(&5003));
+        assert!(!collected.contains(&5999), "managed-daemon 必须排除");
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Codex, &lock_term, &proc_root),
+            Some(sid_lock.into())
+        );
+
+        // Case 2: rollout fd wins over lock fd (Priority 1 > Priority 2) via --remote/--listen match
+        make_proc(
+            6002,
+            1,
+            "codex",
+            &["codex", "--remote", "unix:///tmp/codex-pane-b/codex.sock"],
+            &[],
+            &[("4", &lock_target)],
+        );
+        make_proc(
+            6003,
+            1,
+            "codex",
+            &["codex", "app-server", "--listen", "unix:///tmp/codex-pane-b/codex.sock"],
+            &[],
+            &[("3", &rollout_target)],
+        );
+        let rollout_term = HerdrTerminal {
+            address: "t-rollout".into(),
+            name: None,
+            labels: BTreeMap::new(),
+            argv: vec!["/bin/bash".into()],
+            agent: Some("codex".into()),
+            cwd: "/nowhere".into(),
+            state: "live".into(),
+            status: None,
+            turn: None,
+            created_ms: None,
+            pid: Some(6000),
+            foreground: Some(json!({
+                "pid": 6002,
+                "argv": ["codex", "--remote", "unix:///tmp/codex-pane-b/codex.sock"]
+            })),
+        };
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Codex, &rollout_term, &proc_root),
+            Some(sid_rollout.into())
+        );
+
+        // Case 3: CODEX_HOME env fallback from app-server child when no fd is open
+        let proj_cwd = tmp.path().join("proj-env");
+        fs::create_dir_all(&proj_cwd).unwrap();
+        fs::write(
+            codex_iso_home.join(format!("sessions/2026/12/03/rollout-2026-12-03T11-00-00-{sid_env}.jsonl")),
+            format!(
+                "{{\"timestamp\":\"2026-12-03T11:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid_env}\",\"cwd\":\"{}\"}}}}\n",
+                proj_cwd.display()
+            ),
+        )
+        .unwrap();
+        make_proc(
+            7002,
+            1,
+            "codex",
+            &["codex", "--remote", "unix:///tmp/codex-pane-c/codex.sock"],
+            &[],
+            &[],
+        );
+        make_proc(
+            7003,
+            1,
+            "codex",
+            &["codex", "app-server", "--listen", "unix:///tmp/codex-pane-c/codex.sock"],
+            &[("CODEX_HOME", &codex_iso_home.display().to_string())],
+            &[],
+        );
+        let env_term = HerdrTerminal {
+            address: "t-env".into(),
+            name: None,
+            labels: BTreeMap::new(),
+            argv: vec!["/bin/bash".into()],
+            agent: Some("codex".into()),
+            cwd: proj_cwd.display().to_string(),
+            state: "live".into(),
+            status: None,
+            turn: None,
+            created_ms: None,
+            pid: Some(7000),
+            foreground: Some(json!({
+                "pid": 7002,
+                "argv": ["codex", "--remote", "unix:///tmp/codex-pane-c/codex.sock"]
+            })),
+        };
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Codex, &env_term, &proc_root),
+            Some(sid_env.into())
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_fake_proc_entry(
+        proc_root: &Path,
+        pid: u32,
+        ppid: u32,
+        comm: &str,
+        argv: &[&str],
+        fds: &[(&str, &Path)],
+    ) {
+        let pdir = proc_root.join(pid.to_string());
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("stat"),
+            format!(
+                "{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n"
+            ),
+        )
+        .unwrap();
+        let mut cmd = argv.join("\0");
+        cmd.push('\0');
+        fs::write(pdir.join("cmdline"), cmd).unwrap();
+        if !fds.is_empty() {
+            let fd_dir = pdir.join("fd");
+            fs::create_dir_all(&fd_dir).unwrap();
+            for (n, target) in fds {
+                std::os::unix::fs::symlink(target, fd_dir.join(n)).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn agy_terminal(address: &str, pid: u32, fg_pid: u32, cwd: &str) -> HerdrTerminal {
+        HerdrTerminal {
+            address: address.into(),
+            name: None,
+            labels: BTreeMap::new(),
+            argv: vec!["/bin/bash".into()],
+            agent: Some("antigravity".into()),
+            cwd: cwd.into(),
+            state: "live".into(),
+            status: None,
+            turn: None,
+            created_ms: None,
+            pid: Some(pid),
+            foreground: Some(json!({
+                "pid": fg_pid,
+                "argv": ["bash", "/opt/codinghub/scripts/run-session.sh"]
+            })),
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_presence_lookup_matches_wrapped_agy_process_host_layout() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&proc_root).unwrap();
+        let presence = home.join(".gemini/antigravity-cli/presence");
+        fs::create_dir_all(&presence).unwrap();
+
+        let sid = "9dc54195-1111-4222-8333-444455556666";
+        let lock_path = presence.join(format!("{sid}.lock"));
+        fs::write(&lock_path, b"").unwrap();
+
+        // run-session.sh wrapping bash is the foreground pid; agy is its child.
+        write_fake_proc_entry(&proc_root, 5100, 1, "bash", &["bash"], &[]);
+        write_fake_proc_entry(
+            &proc_root,
+            5101,
+            5100,
+            "bash",
+            &["bash", "/opt/codinghub/scripts/run-session.sh"],
+            &[],
+        );
+        write_fake_proc_entry(
+            &proc_root,
+            5102,
+            5101,
+            "agy",
+            &["agy", "--conversation", sid],
+            &[("9", &lock_path)],
+        );
+
+        let term = agy_terminal("t-agy-host", 5100, 5101, "/tmp/agy-proj");
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &home,
+                AgentKind::Antigravity,
+                &term,
+                &proc_root
+            ),
+            Some(sid.into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_presence_lookup_disambiguates_two_sessions_sharing_cwd() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        let app = home.join(".gemini/antigravity-cli");
+        let conv_dir = app.join("conversations");
+        let presence = app.join("presence");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&presence).unwrap();
+
+        let sid_old = "11111111-aaaa-4bbb-8ccc-dddddddddddd";
+        let sid_new = "22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let db_old = conv_dir.join(format!("{sid_old}.db"));
+        let db_new = conv_dir.join(format!("{sid_new}.db"));
+        for db in [&db_old, &db_new] {
+            fs::write(db, b"agy").unwrap();
+        }
+        let lock_old = presence.join(format!("{sid_old}.lock"));
+        let lock_new = presence.join(format!("{sid_new}.lock"));
+        fs::write(&lock_old, b"").unwrap();
+        fs::write(&lock_new, b"").unwrap();
+
+        let set_mtime = |path: &Path, secs: u64| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        set_mtime(&db_old, 1_790_000_000);
+        set_mtime(&db_new, 1_795_000_000);
+
+        let conn = Connection::open(app.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(&format!(
+            r#"CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                workspace_uris TEXT,
+                last_modified_time TEXT,
+                step_count INTEGER,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                agent_name TEXT
+            );
+            INSERT INTO conversation_summaries VALUES
+              ('{sid_old}', 'Old', 'old', '["file:///tmp/agy-shared"]', '2026-11-01 00:00:00+00:00', 1, '', 0, ''),
+              ('{sid_new}', 'New', 'new', '["file:///tmp/agy-shared"]', '2026-12-01 00:00:00+00:00', 2, '', 0, '');"#
+        ))
+        .unwrap();
+        drop(conn);
+
+        write_fake_proc_entry(&proc_root, 5200, 1, "bash", &["bash"], &[]);
+        write_fake_proc_entry(&proc_root, 5201, 5200, "bash", &["bash", "run-session.sh"], &[]);
+        write_fake_proc_entry(&proc_root, 5202, 5201, "agy", &["agy"], &[("7", &lock_old)]);
+        write_fake_proc_entry(&proc_root, 5210, 1, "bash", &["bash"], &[]);
+        write_fake_proc_entry(&proc_root, 5211, 5210, "bash", &["bash", "run-session.sh"], &[]);
+        write_fake_proc_entry(&proc_root, 5212, 5211, "agy", &["agy"], &[("7", &lock_new)]);
+
+        let term_old = agy_terminal("t-agy-old", 5200, 5201, "/tmp/agy-shared");
+        let term_new = agy_terminal("t-agy-new", 5210, 5211, "/tmp/agy-shared");
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &home,
+                AgentKind::Antigravity,
+                &term_old,
+                &proc_root
+            ),
+            Some(sid_old.into())
+        );
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &home,
+                AgentKind::Antigravity,
+                &term_new,
+                &proc_root
+            ),
+            Some(sid_new.into())
+        );
+
+        // Sanity: without fd evidence the shared cwd fallback still resolves the newest session.
+        let bare = HerdrTerminal {
+            address: "t-agy-bare".into(),
+            name: None,
+            labels: BTreeMap::new(),
+            argv: vec!["/bin/bash".into()],
+            agent: Some("antigravity".into()),
+            cwd: "/tmp/agy-shared".into(),
+            state: "live".into(),
+            status: None,
+            turn: None,
+            created_ms: None,
+            pid: None,
+            foreground: None,
+        };
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &home,
+                AgentKind::Antigravity,
+                &bare,
+                &proc_root
+            ),
+            Some(sid_new.into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_presence_lookup_matches_isolated_real_and_symlinked_layouts() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        fs::create_dir_all(&proc_root).unwrap();
+
+        // Isolated account with a real presence directory.
+        let acct_real = tmp.path().join("acct-real");
+        let presence_real = acct_real.join(".gemini/antigravity-cli/presence");
+        fs::create_dir_all(&presence_real).unwrap();
+        let sid_real = "33333333-cccc-4ddd-8eee-ffffffffffff";
+        let lock_real = presence_real.join(format!("{sid_real}.lock"));
+        fs::write(&lock_real, b"").unwrap();
+        write_fake_proc_entry(&proc_root, 5300, 1, "bash", &["bash"], &[]);
+        write_fake_proc_entry(&proc_root, 5301, 5300, "bash", &["bash", "run-session.sh"], &[]);
+        write_fake_proc_entry(&proc_root, 5302, 5301, "agy", &["agy"], &[("5", &lock_real)]);
+        let term_real = agy_terminal("t-agy-iso-real", 5300, 5301, "/tmp/agy-iso");
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &tmp.path().join("empty-home"),
+                AgentKind::Antigravity,
+                &term_real,
+                &proc_root
+            ),
+            Some(sid_real.into())
+        );
+
+        // Isolated account whose presence dir is a symlink back to the host presence dir.
+        let host_home = tmp.path().join("host-home");
+        let host_presence = host_home.join(".gemini/antigravity-cli/presence");
+        fs::create_dir_all(&host_presence).unwrap();
+        let sid_link = "44444444-dddd-4eee-8fff-aaaaaaaaaaaa";
+        fs::write(host_presence.join(format!("{sid_link}.lock")), b"").unwrap();
+        let acct_link = tmp.path().join("acct-link");
+        let link_app = acct_link.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&link_app).unwrap();
+        std::os::unix::fs::symlink(&host_presence, link_app.join("presence")).unwrap();
+        let link_fd_target = link_app
+            .join("presence")
+            .join(format!("{sid_link}.lock"));
+        write_fake_proc_entry(&proc_root, 5310, 1, "bash", &["bash"], &[]);
+        write_fake_proc_entry(&proc_root, 5311, 5310, "bash", &["bash", "run-session.sh"], &[]);
+        write_fake_proc_entry(&proc_root, 5312, 5311, "agy", &["agy"], &[("5", &link_fd_target)]);
+        let term_link = agy_terminal("t-agy-iso-link", 5310, 5311, "/tmp/agy-iso");
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &host_home,
+                AgentKind::Antigravity,
+                &term_link,
+                &proc_root
+            ),
+            Some(sid_link.into())
+        );
+
+        // Alias symlink whose raw name is not `presence`: only canonicalize can match it.
+        let alias = tmp.path().join("presence-alias");
+        std::os::unix::fs::symlink(&host_presence, &alias).unwrap();
+        let alias_fd_target = alias.join(format!("{sid_link}.lock"));
+        write_fake_proc_entry(&proc_root, 5320, 1, "bash", &["bash"], &[]);
+        write_fake_proc_entry(&proc_root, 5321, 5320, "bash", &["bash", "run-session.sh"], &[]);
+        write_fake_proc_entry(&proc_root, 5322, 5321, "agy", &["agy"], &[("5", &alias_fd_target)]);
+        let term_alias = agy_terminal("t-agy-iso-alias", 5320, 5321, "/tmp/agy-iso");
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &tmp.path().join("empty-home"),
+                AgentKind::Antigravity,
+                &term_alias,
+                &proc_root
+            ),
+            Some(sid_link.into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_presence_lookup_ignores_invalid_fd_targets_and_ambiguous_locks() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        let app = home.join(".gemini/antigravity-cli");
+        let presence = app.join("presence");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&presence).unwrap();
+
+        let uuid_a = "55555555-eeee-4fff-8aaa-bbbbbbbbbbbb";
+        let uuid_b = "66666666-ffff-4aaa-8bbb-cccccccccccc";
+        let uuid_decoy = "77777777-aaaa-4bbb-8ccc-dddddddddddd";
+
+        let wrong_parent = tmp.path().join("not-presence");
+        fs::create_dir_all(&wrong_parent).unwrap();
+        let not_presence_lock = wrong_parent.join(format!("{uuid_a}.lock"));
+        fs::write(&not_presence_lock, b"").unwrap();
+        let other_cli_presence = tmp.path().join("other-cli/presence");
+        fs::create_dir_all(&other_cli_presence).unwrap();
+        let other_cli_lock = other_cli_presence.join(format!("{uuid_b}.lock"));
+        fs::write(&other_cli_lock, b"").unwrap();
+        let bad_name = presence.join("abc.lock");
+        fs::write(&bad_name, b"").unwrap();
+        let tmp_suffix = presence.join(format!("{uuid_decoy}.lock.tmp"));
+        fs::write(&tmp_suffix, b"").unwrap();
+
+        write_fake_proc_entry(&proc_root, 5400, 1, "bash", &["bash"], &[]);
+        write_fake_proc_entry(&proc_root, 5401, 5400, "bash", &["bash", "run-session.sh"], &[]);
+        write_fake_proc_entry(
+            &proc_root,
+            5402,
+            5401,
+            "agy",
+            &["agy"],
+            &[
+                ("3", &not_presence_lock),
+                ("4", &other_cli_lock),
+                ("5", &bad_name),
+                ("6", &tmp_suffix),
+            ],
+        );
+        let term_invalid = agy_terminal("t-agy-invalid", 5400, 5401, "");
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &home,
+                AgentKind::Antigravity,
+                &term_invalid,
+                &proc_root
+            ),
+            None
+        );
+
+        // Two distinct valid UUID locks in one process tree are ambiguous -> cwd fallback.
+        let lock_a = presence.join(format!("{uuid_a}.lock"));
+        let lock_b = presence.join(format!("{uuid_b}.lock"));
+        fs::write(&lock_a, b"").unwrap();
+        fs::write(&lock_b, b"").unwrap();
+
+        let conv_dir = app.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let sid_fallback = "88888888-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        fs::write(conv_dir.join(format!("{sid_fallback}.db")), b"agy").unwrap();
+        let conn = Connection::open(app.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(&format!(
+            r#"CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                workspace_uris TEXT,
+                last_modified_time TEXT,
+                step_count INTEGER,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                agent_name TEXT
+            );
+            INSERT INTO conversation_summaries VALUES
+              ('{sid_fallback}', 'Fallback', 'fb', '["file:///tmp/agy-ambiguous"]', '2026-12-01 00:00:00+00:00', 1, '', 0, '');"#
+        ))
+        .unwrap();
+        drop(conn);
+
+        write_fake_proc_entry(&proc_root, 5410, 1, "bash", &["bash"], &[]);
+        write_fake_proc_entry(&proc_root, 5411, 5410, "bash", &["bash", "run-session.sh"], &[]);
+        write_fake_proc_entry(
+            &proc_root,
+            5412,
+            5411,
+            "agy",
+            &["agy"],
+            &[("3", &lock_a), ("4", &lock_b)],
+        );
+        let term_ambiguous = agy_terminal("t-agy-ambiguous", 5410, 5411, "/tmp/agy-ambiguous");
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &home,
+                AgentKind::Antigravity,
+                &term_ambiguous,
+                &proc_root
+            ),
+            Some(sid_fallback.into()),
+            "两个不同 UUID 锁必须视为歧义并回落 cwd，而不是任选一个"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn discover_antigravity_updated_at_uses_newer_of_db_mtime_and_index() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+        let app = home.join(".gemini/antigravity-cli");
+        let conv_dir = app.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let sid_mtime = "99999999-cccc-4ddd-8eee-ffffffffffff";
+        let sid_index = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let db_mtime_path = conv_dir.join(format!("{sid_mtime}.db"));
+        let db_index_path = conv_dir.join(format!("{sid_index}.db"));
+        fs::write(&db_mtime_path, b"agy").unwrap();
+        fs::write(&db_index_path, b"agy").unwrap();
+
+        let mtime_newer = UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let mtime_older = UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&db_mtime_path)
+            .unwrap()
+            .set_modified(mtime_newer)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&db_index_path)
+            .unwrap()
+            .set_modified(mtime_older)
+            .unwrap();
+
+        let conn = Connection::open(app.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(&format!(
+            r#"CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                workspace_uris TEXT,
+                last_modified_time TEXT,
+                step_count INTEGER,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                agent_name TEXT
+            );
+            INSERT INTO conversation_summaries VALUES
+              ('{sid_mtime}', 'Db mtime wins', 'm', NULL, '2026-11-01 00:00:00+00:00', 1, '', 0, ''),
+              ('{sid_index}', 'Index wins', 'i', NULL, '2027-02-01 00:00:00+00:00', 2, '', 0, '');"#
+        ))
+        .unwrap();
+        drop(conn);
+
+        let sessions = discover_antigravity_sessions(home, 20);
+        let find = |sid: &str| sessions.iter().find(|s| s.session_id == sid).unwrap();
+        assert_eq!(
+            find(sid_mtime).updated_at,
+            system_time_to_rfc3339(mtime_newer)
+        );
+        assert_eq!(
+            find(sid_index).updated_at,
+            DateTime::parse_from_rfc3339("2027-02-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+                .to_rfc3339()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn discover_sessions_with_accounts_attributes_zero_copy_engines_without_guessing() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        // 1. Seed host-default sessions for Antigravity, Claude, Codex, Kimi (.kimi-code)
+        let agy_host_app = home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(agy_host_app.join("conversations")).unwrap();
+        fs::write(agy_host_app.join("conversations/agy-host-1.db"), b"agy").unwrap();
+
+        let cl_host_proj = home.join(".claude/projects/-tmp-work");
+        fs::create_dir_all(&cl_host_proj).unwrap();
+        fs::write(
+            cl_host_proj.join("cl-host-1.jsonl"),
+            r#"{"sessionId":"cl-host-1","cwd":"/tmp/work","type":"user","message":{"content":"Host Claude"}}"#,
+        )
+        .unwrap();
+
+        let cx_host_day = home.join(".codex/sessions/2026/12/03");
+        fs::create_dir_all(&cx_host_day).unwrap();
+        fs::write(
+            cx_host_day.join("rollout-2026-12-03-cx-host-1.jsonl"),
+            r#"{"timestamp":"2026-12-03T08:00:00Z","type":"session_meta","payload":{"id":"cx-host-1","cwd":"/tmp/work"}}"#,
+        )
+        .unwrap();
+
+        let km_host_sess = home.join(".kimi-code/sessions/wd_h/km-host-1");
+        fs::create_dir_all(&km_host_sess).unwrap();
+        fs::write(
+            km_host_sess.join("state.json"),
+            r#"{"id":"km-host-1","cwd":"/tmp/work","title":"Host Kimi","updatedAt":1796000000000}"#,
+        )
+        .unwrap();
+
+        // Seed Pi & Zcode historical sessions (non-zero-copy -> always None)
+        let pi_sess_dir = home.join(".pi/agent/sessions/p1");
+        fs::create_dir_all(&pi_sess_dir).unwrap();
+        fs::write(
+            pi_sess_dir.join("2026-12-03_pi-hist-1.jsonl"),
+            r#"{"type":"session","id":"pi-hist-1","cwd":"/tmp/work"}"#,
+        )
+        .unwrap();
+        let zc_db_dir = home.join(".zcode/cli/db");
+        fs::create_dir_all(&zc_db_dir).unwrap();
+        {
+            let zconn = Connection::open(zc_db_dir.join("db.sqlite")).unwrap();
+            zconn
+                .execute_batch(
+                    "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_updated INTEGER, time_deleted INTEGER, parent_id TEXT, task_type TEXT);
+                     INSERT INTO session VALUES ('zc-hist-1', '/tmp/work', 'ZCode Hist', 1796000001000, NULL, NULL, 'interactive');",
+                )
+                .unwrap();
+        }
+
+        // 2. Seed isolated non-symlink accounts for all 4 zero-copy engines
+        //    Antigravity isolated account inside home/.agent-panel/... (verifies nested HOME layout!)
+        let agy_iso = home.join(".agent-panel/antigravity-accounts/account-agy1");
+        let agy_iso_app = agy_iso.join(".gemini/antigravity-cli");
+        fs::create_dir_all(agy_iso_app.join("conversations")).unwrap();
+        fs::write(agy_iso_app.join("conversations/agy-iso-1.db"), b"iso").unwrap();
+        // Also place a symlinked .db inside agy_iso pointing to host -> must be skipped!
+        std::os::unix::fs::symlink(
+            agy_host_app.join("conversations/agy-host-1.db"),
+            agy_iso_app.join("conversations/agy-host-stolen.db"),
+        )
+        .unwrap();
+
+        // Claude isolated account (CLAUDE_CONFIG_DIR -> projects/ directly under account_dir)
+        let cl_iso = tmp.path().join("accounts/claude-iso-1");
+        fs::create_dir_all(cl_iso.join("projects/-tmp-work")).unwrap();
+        fs::write(
+            cl_iso.join("projects/-tmp-work/cl-iso-1.jsonl"),
+            r#"{"sessionId":"cl-iso-1","cwd":"/tmp/work","type":"user","message":{"content":"Iso Claude"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            cl_iso.join("projects/-tmp-work/cl-iso-linked.jsonl"),
+            r#"{"sessionId":"cl-iso-linked","cwd":"/tmp/work","type":"user","message":{"content":"Linked Iso Claude"}}"#,
+        )
+        .unwrap();
+        // Host symlink targeting unambiguous isolated Claude session -> attributed to Claude Iso!
+        std::os::unix::fs::symlink(
+            cl_iso.join("projects/-tmp-work/cl-iso-linked.jsonl"),
+            cl_host_proj.join("cl-iso-linked.jsonl"),
+        )
+        .unwrap();
+        // Host symlink targeting external non-account file -> must NOT guess "宿主默认" (None!)
+        let ext_cl = tmp.path().join("outside-cl.jsonl");
+        fs::write(
+            &ext_cl,
+            r#"{"sessionId":"cl-ext-1","cwd":"/tmp/work","type":"user","message":{"content":"External"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&ext_cl, cl_host_proj.join("cl-ext-1.jsonl")).unwrap();
+
+        // Codex isolated account (CODEX_HOME -> sessions/ directly under account_dir)
+        let cx_iso = tmp.path().join("accounts/codex-iso-1");
+        fs::create_dir_all(cx_iso.join("sessions/2026/12/03")).unwrap();
+        fs::write(
+            cx_iso.join("sessions/2026/12/03/rollout-2026-12-03-cx-iso-1.jsonl"),
+            r#"{"timestamp":"2026-12-03T09:00:00Z","type":"session_meta","payload":{"id":"cx-iso-1","cwd":"/tmp/work"}}"#,
+        )
+        .unwrap();
+
+        // Kimi isolated account (KIMI_CODE_HOME -> sessions/ directly under account_dir)
+        let km_iso = tmp.path().join("accounts/kimi-iso-1");
+        fs::create_dir_all(km_iso.join("sessions/wd_iso/km-iso-1")).unwrap();
+        fs::write(
+            km_iso.join("sessions/wd_iso/km-iso-1/state.json"),
+            r#"{"id":"km-iso-1","cwd":"/tmp/work","title":"Iso Kimi","updatedAt":1796000002000}"#,
+        )
+        .unwrap();
+
+        // 3. Seed secondary accounts whose shared session stores are SYMLINKS pointing to host!
+        //    They MUST NOT steal host sessions.
+        let agy_sec = tmp.path().join("accounts/agy-symlink-sec");
+        fs::create_dir_all(agy_sec.join(".gemini/antigravity-cli")).unwrap();
+        std::os::unix::fs::symlink(
+            agy_host_app.join("conversations"),
+            agy_sec.join(".gemini/antigravity-cli/conversations"),
+        )
+        .unwrap();
+
+        let cl_sec = tmp.path().join("accounts/claude-symlink-sec");
+        fs::create_dir_all(&cl_sec).unwrap();
+        std::os::unix::fs::symlink(home.join(".claude/projects"), cl_sec.join("projects")).unwrap();
+
+        let cx_sec = tmp.path().join("accounts/codex-symlink-sec");
+        fs::create_dir_all(&cx_sec).unwrap();
+        std::os::unix::fs::symlink(home.join(".codex/sessions"), cx_sec.join("sessions")).unwrap();
+
+        let km_sec = tmp.path().join("accounts/kimi-symlink-sec");
+        fs::create_dir_all(&km_sec).unwrap();
+        std::os::unix::fs::symlink(home.join(".kimi-code/sessions"), km_sec.join("sessions")).unwrap();
+        fs::write(
+            home.join(".kimi-code/session_index.jsonl"),
+            format!(
+                "{{\"sessionId\":\"km-host-1\",\"sessionDir\":\"{}\",\"workDir\":\"/tmp/work\"}}\n",
+                km_host_sess.display()
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            home.join(".kimi-code/session_index.jsonl"),
+            km_sec.join("session_index.jsonl"),
+        )
+        .unwrap();
+
+        // 4. Seed ambiguous directory claimed by 2 profiles with different names
+        let cl_ambig = tmp.path().join("accounts/claude-ambig");
+        fs::create_dir_all(cl_ambig.join("projects/-tmp-a")).unwrap();
+        fs::write(
+            cl_ambig.join("projects/-tmp-a/cl-ambig-1.jsonl"),
+            r#"{"sessionId":"cl-ambig-1","cwd":"/tmp/work","type":"user","message":{"content":"Ambiguous"}}"#,
+        )
+        .unwrap();
+
+        // Case A: Full accounts including host-default -> host = "宿主默认", isolated = profile, symlinks don't steal, ambig/Pi/Zcode/ext-symlink = None
+        let roots_with_host = vec![
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: home.clone(),
+                is_host_default: true,
+                profile_name: "Agy Host Card".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: home.join(".claude"),
+                is_host_default: true,
+                profile_name: "Claude Host Card".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Codex,
+                account_dir: home.join(".codex"),
+                is_host_default: true,
+                profile_name: "Codex Host Card".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Kimi,
+                account_dir: home.join(".kimi-code"),
+                is_host_default: true,
+                profile_name: "Kimi Host Card".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: agy_iso.clone(),
+                is_host_default: false,
+                profile_name: "Agy Iso".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: cl_iso.clone(),
+                is_host_default: false,
+                profile_name: "Claude Iso".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Codex,
+                account_dir: cx_iso.clone(),
+                is_host_default: false,
+                profile_name: "Codex Iso".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Kimi,
+                account_dir: km_iso.clone(),
+                is_host_default: false,
+                profile_name: "Kimi Iso".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: agy_sec.clone(),
+                is_host_default: false,
+                profile_name: "Agy Symlink Sec".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: cl_sec.clone(),
+                is_host_default: false,
+                profile_name: "Claude Symlink Sec".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Codex,
+                account_dir: cx_sec.clone(),
+                is_host_default: false,
+                profile_name: "Codex Symlink Sec".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Kimi,
+                account_dir: km_sec.clone(),
+                is_host_default: false,
+                profile_name: "Kimi Symlink Sec".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: cl_ambig.clone(),
+                is_host_default: false,
+                profile_name: "Ambig A".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: cl_ambig.clone(),
+                is_host_default: false,
+                profile_name: "Ambig B".into(),
+            },
+            // Non-zero-copy agents must be ignored even if passed in account_roots
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Pi,
+                account_dir: home.join(".pi"),
+                is_host_default: true,
+                profile_name: "Pi Bogus".into(),
+            },
+        ];
+
+        let discovered = discover_sessions_with_accounts(&home, &roots_with_host, None, 50);
+        let profile_of = |agent: AgentKind, sid: &str| -> Option<String> {
+            discovered
+                .iter()
+                .find(|s| s.agent == agent && s.session_id == sid)
+                .unwrap_or_else(|| panic!("missing session {agent:?}:{sid}"))
+                .profile_name
+                .clone()
+        };
+
+        assert_eq!(profile_of(AgentKind::Antigravity, "agy-host-1").as_deref(), Some("宿主默认"));
+        assert_eq!(profile_of(AgentKind::Claude, "cl-host-1").as_deref(), Some("宿主默认"));
+        assert_eq!(profile_of(AgentKind::Codex, "cx-host-1").as_deref(), Some("宿主默认"));
+        assert_eq!(profile_of(AgentKind::Kimi, "km-host-1").as_deref(), Some("宿主默认"));
+
+        assert_eq!(profile_of(AgentKind::Antigravity, "agy-iso-1").as_deref(), Some("Agy Iso"));
+        assert_eq!(profile_of(AgentKind::Claude, "cl-iso-1").as_deref(), Some("Claude Iso"));
+        assert_eq!(profile_of(AgentKind::Claude, "cl-iso-linked").as_deref(), Some("Claude Iso"));
+        assert_eq!(profile_of(AgentKind::Codex, "cx-iso-1").as_deref(), Some("Codex Iso"));
+        assert_eq!(profile_of(AgentKind::Kimi, "km-iso-1").as_deref(), Some("Kimi Iso"));
+
+        assert_eq!(profile_of(AgentKind::Claude, "cl-ext-1"), None);
+        assert_eq!(profile_of(AgentKind::Claude, "cl-ambig-1"), None);
+        assert_eq!(profile_of(AgentKind::Pi, "pi-hist-1"), None);
+        assert_eq!(profile_of(AgentKind::Zcode, "zc-hist-1"), None);
+        // Symlink inside isolated agy_iso pointing to host must NOT create stolen duplicate or override
+        assert!(!discovered
+            .iter()
+            .any(|s| s.session_id == "agy-host-stolen"));
+
+        // Case B: No host-default accounts (only symlinked secondaries + isolated) -> host sessions MUST remain None (never stolen, never guessed!)
+        let roots_without_host: Vec<ZeroCopyAccountRoot> = roots_with_host
+            .into_iter()
+            .filter(|r| !r.is_host_default)
+            .collect();
+        let discovered_no_host = discover_sessions_with_accounts(&home, &roots_without_host, None, 50);
+        let no_host_profile_of = |agent: AgentKind, sid: &str| -> Option<String> {
+            discovered_no_host
+                .iter()
+                .find(|s| s.agent == agent && s.session_id == sid)
+                .unwrap_or_else(|| panic!("missing session {agent:?}:{sid}"))
+                .profile_name
+                .clone()
+        };
+        assert_eq!(no_host_profile_of(AgentKind::Antigravity, "agy-host-1"), None);
+        assert_eq!(no_host_profile_of(AgentKind::Claude, "cl-host-1"), None);
+        assert_eq!(no_host_profile_of(AgentKind::Codex, "cx-host-1"), None);
+        assert_eq!(no_host_profile_of(AgentKind::Kimi, "km-host-1"), None);
+        // Isolated sessions still resolve accurately
+        assert_eq!(no_host_profile_of(AgentKind::Antigravity, "agy-iso-1").as_deref(), Some("Agy Iso"));
+        assert_eq!(no_host_profile_of(AgentKind::Claude, "cl-iso-1").as_deref(), Some("Claude Iso"));
+        assert_eq!(no_host_profile_of(AgentKind::Codex, "cx-iso-1").as_deref(), Some("Codex Iso"));
+        assert_eq!(no_host_profile_of(AgentKind::Kimi, "km-iso-1").as_deref(), Some("Kimi Iso"));
+
+        // Case C: Empty account_roots (missing DB profile) -> all host sessions return None
+        let discovered_empty = discover_sessions(&home, None, 50);
+        for s in &discovered_empty {
+            assert_eq!(s.profile_name, None, "discover_sessions must never guess: {s:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn discover_sessions_with_accounts_handles_kimi_dot_kimi_fallback_and_agy_symlink_summaries() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // Kimi fallback ~/.kimi (no ~/.kimi-code on disk)
+        let km_fb_sess = home.join(".kimi/sessions/wd_fb/km-fb-1");
+        fs::create_dir_all(&km_fb_sess).unwrap();
+        fs::write(
+            km_fb_sess.join("state.json"),
+            r#"{"id":"km-fb-1","cwd":"/tmp/fb","title":"Kimi Fallback","updatedAt":1796000010000}"#,
+        )
+        .unwrap();
+
+        // Isolated Kimi whose session_index.jsonl points outside its own dir -> must ignore external entry!
+        let km_iso = tmp.path().join("kimi-iso");
+        fs::create_dir_all(&km_iso).unwrap();
+        fs::write(
+            km_iso.join("session_index.jsonl"),
+            format!(
+                "{{\"sessionId\":\"km-fb-1\",\"sessionDir\":\"{}\",\"workDir\":\"/tmp/fb\"}}\n",
+                km_fb_sess.display()
+            ),
+        )
+        .unwrap();
+
+        // Host-default Kimi pointing to .kimi-code (standard resolve_account_dir output)
+        let roots_primary_ptr = vec![
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Kimi,
+                account_dir: home.join(".kimi-code"),
+                is_host_default: true,
+                profile_name: "Kimi Host".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Kimi,
+                account_dir: km_iso.clone(),
+                is_host_default: false,
+                profile_name: "Kimi Iso".into(),
+            },
+        ];
+        let res1 = discover_sessions_with_accounts(&home, &roots_primary_ptr, Some(AgentKind::Kimi), 20);
+        assert_eq!(res1.len(), 1);
+        assert_eq!(res1[0].session_id, "km-fb-1");
+        assert_eq!(res1[0].profile_name.as_deref(), Some("宿主默认"));
+
+        // Host-default Kimi pointing directly to .kimi
+        let roots_fb_ptr = vec![ZeroCopyAccountRoot {
+            agent: AgentKind::Kimi,
+            account_dir: home.join(".kimi"),
+            is_host_default: true,
+            profile_name: "Kimi Host".into(),
+        }];
+        let res2 = discover_sessions_with_accounts(&home, &roots_fb_ptr, Some(AgentKind::Kimi), 20);
+        assert_eq!(res2.len(), 1);
+        assert_eq!(res2[0].profile_name.as_deref(), Some("宿主默认"));
+
+        // No host-default Kimi -> None
+        let res3 = discover_sessions_with_accounts(&home, &[], Some(AgentKind::Kimi), 20);
+        assert_eq!(res3.len(), 1);
+        assert_eq!(res3[0].profile_name, None);
+
+        // Antigravity isolated account where conversations is real dir BUT conversation_summaries.db IS symlink -> skip!
+        let agy_host_app = home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(agy_host_app.join("conversations")).unwrap();
+        fs::write(agy_host_app.join("conversations/agy-h.db"), b"h").unwrap();
+        let conn = Connection::open(agy_host_app.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, workspace_uris TEXT, last_modified_time TEXT, step_count INTEGER, parent_conversation_id TEXT);
+             INSERT INTO conversation_summaries VALUES ('agy-h', 'Host Agy', '', '[]', '2026-12-03 10:00:00+00:00', 3, '');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let agy_bad_iso = tmp.path().join("agy-bad-iso");
+        let agy_bad_app = agy_bad_iso.join(".gemini/antigravity-cli");
+        fs::create_dir_all(agy_bad_app.join("conversations")).unwrap();
+        fs::write(agy_bad_app.join("conversations/agy-h.db"), b"h").unwrap();
+        std::os::unix::fs::symlink(
+            agy_host_app.join("conversation_summaries.db"),
+            agy_bad_app.join("conversation_summaries.db"),
+        )
+        .unwrap();
+
+        let agy_res = discover_sessions_with_accounts(
+            &home,
+            &[ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: agy_bad_iso,
+                is_host_default: false,
+                profile_name: "Bad Agy Iso".into(),
+            }],
+            Some(AgentKind::Antigravity),
+            20,
+        );
+        assert_eq!(agy_res.len(), 1);
+        assert_eq!(agy_res[0].profile_name, None);
+    }
+
+    #[test]
+    fn merge_agent_sessions_keeps_conflicted_none_across_three_or_more_same_timestamp_records() {
+        let make = |sid: &str, ts: &str, profile: Option<&str>| DiscoveredSession {
+            agent: AgentKind::Codex,
+            session_id: sid.to_string(),
+            title: "same".to_string(),
+            cwd: "/tmp/work".to_string(),
+            updated_at: ts.to_string(),
+            step_count: None,
+            running_instance_name: None,
+            running_instance_address: None,
+            project_active: false,
+            lifecycle: None,
+            profile_name: profile.map(str::to_string),
+        };
+        let ts = "2026-12-03T10:00:00Z";
+        let ts_old = "2026-12-03T09:00:00Z";
+
+        // 2 conflicting records -> None
+        let two = merge_agent_sessions(
+            vec![
+                make("s-2", ts, Some("Iso A")),
+                make("s-2", ts, Some("Iso B")),
+            ],
+            20,
+        );
+        assert_eq!(two.len(), 1);
+        assert_eq!(two[0].profile_name, None);
+
+        // 3 conflicting records (R1 F4 reproduction) -> MUST remain None
+        let three = merge_agent_sessions(
+            vec![
+                make("s-3", ts, Some("Iso A")),
+                make("s-3", ts, Some("Iso B")),
+                make("s-3", ts, Some("Iso C")),
+            ],
+            20,
+        );
+        assert_eq!(three.len(), 1);
+        assert_eq!(
+            three[0].profile_name, None,
+            "3rd same-timestamp record must not overwrite conflict"
+        );
+
+        // 4 conflicting records -> MUST remain None
+        let four = merge_agent_sessions(
+            vec![
+                make("s-4", ts, Some("Iso A")),
+                make("s-4", ts, Some("Iso B")),
+                make("s-4", ts, Some("Iso C")),
+                make("s-4", ts, Some("Iso D")),
+            ],
+            20,
+        );
+        assert_eq!(four[0].profile_name, None);
+
+        // Unknown(None) + A + B + C -> MUST become Single(A) then Conflicted(None) and stay None
+        let none_then_abc = merge_agent_sessions(
+            vec![
+                make("s-nabc", ts, None),
+                make("s-nabc", ts, Some("Iso A")),
+                make("s-nabc", ts, Some("Iso B")),
+                make("s-nabc", ts, Some("Iso C")),
+            ],
+            20,
+        );
+        assert_eq!(none_then_abc[0].profile_name, None);
+
+        // A + B + None + A (re-observing A or None after conflict) -> MUST stay None
+        let repeat_a = merge_agent_sessions(
+            vec![
+                make("s-aba", ts, Some("Iso A")),
+                make("s-aba", ts, Some("Iso B")),
+                make("s-aba", ts, None),
+                make("s-aba", ts, Some("Iso A")),
+            ],
+            20,
+        );
+        assert_eq!(repeat_a[0].profile_name, None);
+
+        // Conflict at newer timestamp + older record -> stays None
+        let conflict_then_older = merge_agent_sessions(
+            vec![
+                make("s-old", ts, Some("Iso A")),
+                make("s-old", ts, Some("Iso B")),
+                make("s-old", ts_old, Some("Iso C")),
+            ],
+            20,
+        );
+        assert_eq!(conflict_then_older[0].profile_name, None);
+
+        // Unknown + A + A -> consistent Single(A)
+        let same_profile = merge_agent_sessions(
+            vec![
+                make("s-same", ts, None),
+                make("s-same", ts, Some("Iso A")),
+                make("s-same", ts, Some("Iso A")),
+            ],
+            20,
+        );
+        assert_eq!(same_profile[0].profile_name.as_deref(), Some("Iso A"));
+    }
+
+    #[test]
+    fn discover_sessions_with_accounts_keeps_conflict_none_for_three_or_more_records_across_all_zero_copy_engines() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let fixed_time = UNIX_EPOCH + std::time::Duration::from_secs(1_796_200_000);
+
+        let write_with_mtime = |path: &Path, content: &[u8]| {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let f = fs::File::create(path).unwrap();
+            use std::io::Write;
+            let mut f = f;
+            f.write_all(content).unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(fixed_time).unwrap();
+        };
+
+        let mut roots = Vec::new();
+        for (idx, label) in ["Iso 1", "Iso 2", "Iso 3", "Iso 4"].iter().enumerate() {
+            // Codex
+            let cx_dir = tmp.path().join(format!("cx-{idx}"));
+            write_with_mtime(
+                &cx_dir.join("sessions/2026/12/03/rollout-2026-12-03-cx-dup-001.jsonl"),
+                br#"{"timestamp":"2026-12-03T10:00:00Z","type":"session_meta","payload":{"id":"cx-dup-001","cwd":"/tmp/w"}}"#,
+            );
+            roots.push(ZeroCopyAccountRoot {
+                agent: AgentKind::Codex,
+                account_dir: cx_dir,
+                is_host_default: false,
+                profile_name: (*label).to_string(),
+            });
+
+            // Claude
+            let cl_dir = tmp.path().join(format!("cl-{idx}"));
+            write_with_mtime(
+                &cl_dir.join("projects/-tmp-w/cl-dup-001.jsonl"),
+                br#"{"sessionId":"cl-dup-001","cwd":"/tmp/w","type":"user","message":{"content":"Dup"}}"#,
+            );
+            roots.push(ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: cl_dir,
+                is_host_default: false,
+                profile_name: (*label).to_string(),
+            });
+
+            // Antigravity (fallback db with identical mtime)
+            let agy_dir = tmp.path().join(format!("agy-{idx}"));
+            write_with_mtime(
+                &agy_dir.join(".gemini/antigravity-cli/conversations/agy-dup-001.db"),
+                b"agy",
+            );
+            roots.push(ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: agy_dir,
+                is_host_default: false,
+                profile_name: (*label).to_string(),
+            });
+
+            // Kimi (same updatedAt)
+            let km_dir = tmp.path().join(format!("km-{idx}"));
+            write_with_mtime(
+                &km_dir.join("sessions/wd_dup/km-dup-001/state.json"),
+                br#"{"id":"km-dup-001","cwd":"/tmp/w","title":"Dup Kimi","updatedAt":1796200000000}"#,
+            );
+            roots.push(ZeroCopyAccountRoot {
+                agent: AgentKind::Kimi,
+                account_dir: km_dir,
+                is_host_default: false,
+                profile_name: (*label).to_string(),
+            });
+        }
+
+        // Also place two conflicting symlinks inside host ~/.kimi-code/sessions to verify intra-root merge
+        let km_host_wd_a = home.join(".kimi-code/sessions/wd_a");
+        let km_host_wd_b = home.join(".kimi-code/sessions/wd_b");
+        fs::create_dir_all(&km_host_wd_a).unwrap();
+        fs::create_dir_all(&km_host_wd_b).unwrap();
+        let km_iso_a = tmp.path().join("km-host-sym-a");
+        let km_iso_b = tmp.path().join("km-host-sym-b");
+        write_with_mtime(
+            &km_iso_a.join("sessions/wd_a/km-sym-dup/state.json"),
+            br#"{"id":"km-sym-dup","cwd":"/tmp/w","title":"Sym A","updatedAt":1796200000000}"#,
+        );
+        write_with_mtime(
+            &km_iso_b.join("sessions/wd_b/km-sym-dup/state.json"),
+            br#"{"id":"km-sym-dup","cwd":"/tmp/w","title":"Sym B","updatedAt":1796200000000}"#,
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                km_iso_a.join("sessions/wd_a/km-sym-dup"),
+                km_host_wd_a.join("km-sym-dup"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                km_iso_b.join("sessions/wd_b/km-sym-dup"),
+                km_host_wd_b.join("km-sym-dup"),
+            )
+            .unwrap();
+        }
+        // Only register km_iso_a & km_iso_b? Wait: what if we test 3 roots at once and also check 2/3/4 slices:
+        for count in [1usize, 2, 3, 4] {
+            let slice: Vec<ZeroCopyAccountRoot> = roots
+                .iter()
+                .filter(|r| r.profile_name.ends_with(&count.to_string()) || r.profile_name < format!("Iso {count}"))
+                .cloned()
+                .collect();
+            let res = discover_sessions_with_accounts(&home, &slice, None, 50);
+            for (agent, sid) in [
+                (AgentKind::Codex, "cx-dup-001"),
+                (AgentKind::Claude, "cl-dup-001"),
+                (AgentKind::Antigravity, "agy-dup-001"),
+                (AgentKind::Kimi, "km-dup-001"),
+            ] {
+                let s = res
+                    .iter()
+                    .find(|x| x.agent == agent && x.session_id == sid)
+                    .unwrap_or_else(|| panic!("missing {agent:?}:{sid} for count={count}"));
+                if count == 1 {
+                    assert_eq!(s.profile_name.as_deref(), Some("Iso 1"), "{agent:?} count=1");
+                } else {
+                    assert_eq!(s.profile_name, None, "{agent:?} count={count} must remain None");
+                }
+            }
+        }
+
+        // Verify intra-root Kimi conflict via two symlinks + one isolated root doesn't get overwritten
+        let mut sym_roots = roots.clone();
+        sym_roots.push(ZeroCopyAccountRoot {
+            agent: AgentKind::Kimi,
+            account_dir: km_iso_a,
+            is_host_default: false,
+            profile_name: "Sym A".into(),
+        });
+        sym_roots.push(ZeroCopyAccountRoot {
+            agent: AgentKind::Kimi,
+            account_dir: km_iso_b,
+            is_host_default: false,
+            profile_name: "Sym B".into(),
+        });
+        let sym_res = discover_sessions_with_accounts(&home, &sym_roots, Some(AgentKind::Kimi), 50);
+        #[cfg(unix)]
+        {
+            let km_sym = sym_res
+                .iter()
+                .find(|s| s.session_id == "km-sym-dup")
+                .expect("km-sym-dup should exist");
+            assert_eq!(km_sym.profile_name, None);
+        }
+    }
+
+    #[test]
+    fn codex_pane_env_from_config_reads_engines_json_and_tracks_overrides() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let cfg = AppConfig::resolve(
+            Some(data_dir.clone()),
+            Some(home),
+            "127.0.0.1".into(),
+            0,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            codex_pane_env_from_config(&cfg, AgentKind::Codex),
+            vec![(
+                PANE_FULL_ACCESS_FLAGS_ENV.to_string(),
+                "--dangerously-bypass-approvals-and-sandbox".to_string()
+            )]
+        );
+        assert!(codex_pane_env_from_config(&cfg, AgentKind::Claude).is_empty());
+
+        let custom = json!({
+            "schemaVersion": 1,
+            "engines": {
+                "codex": {
+                    "kind": "herdrNative",
+                    "paneLauncher": "codex-pane-launch.sh",
+                    "binary": "codex",
+                    "fullAccessFlags": ["--alt-fa-1", "--alt-fa-2"]
+                }
+            }
+        });
+        fs::write(
+            data_dir.join("engines.json"),
+            serde_json::to_string_pretty(&custom).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            codex_pane_env_from_config(&cfg, AgentKind::Codex),
+            vec![(
+                PANE_FULL_ACCESS_FLAGS_ENV.to_string(),
+                "--alt-fa-1 --alt-fa-2".to_string()
+            )]
+        );
+    }
+
+    #[cfg(unix)]
+    fn set_file_mtime(path: &Path, secs: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_fake_proc_entry_with_env(
+        proc_root: &Path,
+        pid: u32,
+        ppid: u32,
+        comm: &str,
+        argv: &[&str],
+        env: &[(&str, &Path)],
+        fds: &[(&str, &Path)],
+    ) {
+        let pdir = proc_root.join(pid.to_string());
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("stat"),
+            format!(
+                "{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n"
+            ),
+        )
+        .unwrap();
+        let mut cmd = argv.join("\0");
+        cmd.push('\0');
+        fs::write(pdir.join("cmdline"), cmd).unwrap();
+        if !env.is_empty() {
+            let mut buf = env
+                .iter()
+                .map(|(k, v)| format!("{k}={}", v.display()))
+                .collect::<Vec<_>>()
+                .join("\0");
+            buf.push('\0');
+            fs::write(pdir.join("environ"), buf).unwrap();
+        }
+        if !fds.is_empty() {
+            let fd_dir = pdir.join("fd");
+            fs::create_dir_all(&fd_dir).unwrap();
+            for (n, target) in fds {
+                std::os::unix::fs::symlink(target, fd_dir.join(n)).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_terminal_with_labels(
+        address: &str,
+        cwd: &str,
+        pid: Option<u32>,
+        fg_pid: Option<u32>,
+        labels: &[(&str, &str)],
+    ) -> HerdrTerminal {
+        HerdrTerminal {
+            address: address.into(),
+            name: None,
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            argv: vec!["bash".into()],
+            agent: None,
+            cwd: cwd.into(),
+            state: "live".into(),
+            status: None,
+            turn: None,
+            created_ms: None,
+            pid,
+            foreground: fg_pid.map(|p| json!({"pid": p, "argv": ["bash", "run-session.sh"]})),
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_history_attributes_shared_symlink_sessions_from_account_logs() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_app = home.join(".gemini/antigravity-cli");
+        let host_conv = host_app.join("conversations");
+        let host_log = host_app.join("log");
+        fs::create_dir_all(&host_conv).unwrap();
+        fs::create_dir_all(&host_log).unwrap();
+
+        let s1 = "11111111-1111-4111-8111-111111111111";
+        let s2 = "22222222-2222-4222-8222-222222222222";
+        let s3 = "33333333-3333-4333-8333-333333333333";
+        let s4 = "44444444-4444-4444-8444-444444444444";
+        let unknown = "99999999-9999-4999-8999-999999999999";
+        for sid in [s1, s2, s3, s4] {
+            fs::write(host_conv.join(format!("{sid}.db")), b"agy").unwrap();
+        }
+
+        let make_account = |name: &str| {
+            let account = tmp.path().join("accounts").join(name);
+            let app = account.join(".gemini/antigravity-cli");
+            fs::create_dir_all(&app).unwrap();
+            std::os::unix::fs::symlink(&host_conv, app.join("conversations")).unwrap();
+            let log = app.join("log");
+            fs::create_dir_all(&log).unwrap();
+            (account, log)
+        };
+        let (agy1, agy1_log) = make_account("account-agy1");
+        let (agy2, agy2_log) = make_account("account-agy2");
+
+        let write_log = |dir: &Path, name: &str, content: &str, secs: u64| {
+            let path = dir.join(name);
+            fs::write(&path, content).unwrap();
+            set_file_mtime(&path, secs);
+        };
+        write_log(
+            &agy1_log,
+            "cli-20261201_100000.log",
+            &format!("INFO Streaming conversation {s1}\n"),
+            1_795_000_000,
+        );
+        write_log(
+            &agy1_log,
+            "cli-20261201_110000.log",
+            &format!("INFO Starting conversation update stream for {s3}\n"),
+            1_791_000_000,
+        );
+        // Decoy: a UUID that is not one of the discovered sessions must be ignored.
+        write_log(
+            &agy1_log,
+            "cli-20261206_000000.log",
+            &format!("INFO Streaming conversation {unknown}\n"),
+            1_800_000_000,
+        );
+        write_log(
+            &host_log,
+            "cli-20261201_090000.log",
+            &format!("INFO Streaming conversation {s2}\n"),
+            1_790_000_000,
+        );
+        write_log(
+            &host_log,
+            "cli-20261204_090000.log",
+            &format!("INFO GetConversationDetail: found conversation {s3}\n"),
+            1_797_000_000,
+        );
+        write_log(
+            &agy2_log,
+            "cli-20261203_120000.log",
+            &format!("INFO Resuming conversation {s2}\n"),
+            1_796_000_000,
+        );
+
+        // Account whose `log/` is a symlink to a shared (newer) log: must NEVER be scanned.
+        let shared_log = tmp.path().join("shared-agy-log");
+        fs::create_dir_all(&shared_log).unwrap();
+        write_log(
+            &shared_log,
+            "cli-20261205_000000.log",
+            &format!("INFO Streaming conversation {s1}\n"),
+            1_799_000_000,
+        );
+        let symlink_account = tmp.path().join("accounts/account-agy-symlink-log");
+        let symlink_app = symlink_account.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&symlink_app).unwrap();
+        std::os::unix::fs::symlink(&host_conv, symlink_app.join("conversations")).unwrap();
+        std::os::unix::fs::symlink(&shared_log, symlink_app.join("log")).unwrap();
+
+        let roots = vec![
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: home.clone(),
+                is_host_default: true,
+                profile_name: "Agy Host Card".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: agy1.clone(),
+                is_host_default: false,
+                profile_name: "Agy Account 1".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: agy2.clone(),
+                is_host_default: false,
+                profile_name: "Agy Account 2".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: symlink_account,
+                is_host_default: false,
+                profile_name: "Agy Symlink Log".into(),
+            },
+        ];
+
+        let discovered =
+            discover_sessions_with_accounts(&home, &roots, Some(AgentKind::Antigravity), 20);
+        let profile_of = |sid: &str| -> Option<String> {
+            discovered
+                .iter()
+                .find(|s| s.session_id == sid)
+                .unwrap_or_else(|| panic!("missing agy session {sid}"))
+                .profile_name
+                .clone()
+        };
+        assert_eq!(profile_of(s1).as_deref(), Some("Agy Account 1"));
+        assert_eq!(
+            profile_of(s2).as_deref(),
+            Some("Agy Account 2"),
+            "cross-account resume must show the LAST account that used the session"
+        );
+        assert_eq!(
+            profile_of(s3).as_deref(),
+            Some("宿主默认"),
+            "last host usage must win over an older isolated-account usage"
+        );
+        assert_eq!(
+            profile_of(s4).as_deref(),
+            Some("宿主默认"),
+            "sessions without any log evidence keep the resolve_host_profile result"
+        );
+        assert!(
+            !discovered.iter().any(|s| {
+                s.session_id == s1 && s.profile_name.as_deref() == Some("Agy Symlink Log")
+            }),
+            "a symlinked log/ dir must never steal attribution"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_running_profile_from_proc_covers_all_zero_copy_agents() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&proc_root).unwrap();
+        for dir in [
+            home.clone(),
+            home.join(".claude"),
+            home.join(".codex"),
+            home.join(".kimi-code"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let agy1 = tmp.path().join("accounts/agy1");
+        let agy2 = tmp.path().join("accounts/agy2");
+        let claude1 = tmp.path().join("accounts/claude1");
+        let codex1 = tmp.path().join("accounts/codex1");
+        let kimi1 = tmp.path().join("accounts/kimi1");
+        let kimi2 = tmp.path().join("accounts/kimi2");
+        for dir in [&agy1, &agy2, &claude1, &codex1, &kimi1, &kimi2] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let roots = vec![
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: home.clone(),
+                is_host_default: true,
+                profile_name: "Agy Host Card".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: agy1.clone(),
+                is_host_default: false,
+                profile_name: "Agy Account 1".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Antigravity,
+                account_dir: agy2.clone(),
+                is_host_default: false,
+                profile_name: "Agy Account 2".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: home.join(".claude"),
+                is_host_default: true,
+                profile_name: "Claude Host Card".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: claude1.clone(),
+                is_host_default: false,
+                profile_name: "Claude Account 1".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Codex,
+                account_dir: home.join(".codex"),
+                is_host_default: true,
+                profile_name: "Codex Host Card".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Codex,
+                account_dir: codex1.clone(),
+                is_host_default: false,
+                profile_name: "Codex Account 1".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Kimi,
+                account_dir: home.join(".kimi-code"),
+                is_host_default: true,
+                profile_name: "Kimi Host Card".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Kimi,
+                account_dir: kimi1.clone(),
+                is_host_default: false,
+                profile_name: "Kimi Account 1".into(),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Kimi,
+                account_dir: kimi2.clone(),
+                is_host_default: false,
+                profile_name: "Kimi Account 2".into(),
+            },
+        ];
+
+        let resolve = |term: &HerdrTerminal, agent: AgentKind| {
+            resolve_running_profile_from_proc(&proc_root, &home, agent, term, &roots)
+        };
+
+        // Antigravity: isolated HOME and host HOME.
+        write_fake_proc_entry_with_env(&proc_root, 6000, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6001,
+            6000,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6002,
+            6001,
+            "agy",
+            &["agy"],
+            &[("HOME", &agy1)],
+            &[],
+        );
+        let agy_iso = fake_terminal_with_labels("t-agy-iso", "/tmp/shared", Some(6000), Some(6001), &[]);
+        assert_eq!(
+            resolve(&agy_iso, AgentKind::Antigravity).as_deref(),
+            Some("Agy Account 1")
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 6010, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6011,
+            6010,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6012,
+            6011,
+            "agy",
+            &["agy"],
+            &[("HOME", &home)],
+            &[],
+        );
+        let agy_host = fake_terminal_with_labels("t-agy-host", "/tmp/shared", Some(6010), Some(6011), &[]);
+        assert_eq!(
+            resolve(&agy_host, AgentKind::Antigravity).as_deref(),
+            Some("宿主默认")
+        );
+
+        // Antigravity label fallbacks when environ is unreadable.
+        write_fake_proc_entry_with_env(&proc_root, 6020, 1, "bash", &["bash"], &[], &[]);
+        let agy_label_home = fake_terminal_with_labels(
+            "t-agy-label-home",
+            "/tmp/shared",
+            Some(6020),
+            None,
+            &[("agent_panel.account_home", agy1.to_str().unwrap())],
+        );
+        assert_eq!(
+            resolve(&agy_label_home, AgentKind::Antigravity).as_deref(),
+            Some("Agy Account 1")
+        );
+        let agy_label_agy = fake_terminal_with_labels(
+            "t-agy-label-agy",
+            "/tmp/shared",
+            None,
+            None,
+            &[("codinghub.agy_home", agy2.to_str().unwrap())],
+        );
+        assert_eq!(
+            resolve(&agy_label_agy, AgentKind::Antigravity).as_deref(),
+            Some("Agy Account 2")
+        );
+
+        // Antigravity: two accounts in one process tree -> conflict, never guess.
+        write_fake_proc_entry_with_env(&proc_root, 6030, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6031,
+            6030,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6032,
+            6031,
+            "agy",
+            &["agy"],
+            &[("HOME", &agy1)],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6033,
+            6031,
+            "agy",
+            &["agy"],
+            &[("HOME", &agy2)],
+            &[],
+        );
+        let agy_conflict = fake_terminal_with_labels("t-agy-conflict", "/tmp/shared", Some(6030), Some(6031), &[]);
+        assert_eq!(resolve(&agy_conflict, AgentKind::Antigravity), None);
+
+        // Claude: CLAUDE_CONFIG_DIR and host HOME.
+        write_fake_proc_entry_with_env(&proc_root, 6100, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6101,
+            6100,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6102,
+            6101,
+            "claude",
+            &["claude"],
+            &[("CLAUDE_CONFIG_DIR", &claude1)],
+            &[],
+        );
+        let claude_iso = fake_terminal_with_labels("t-claude-iso", "/tmp/shared", Some(6100), Some(6101), &[]);
+        assert_eq!(
+            resolve(&claude_iso, AgentKind::Claude).as_deref(),
+            Some("Claude Account 1")
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 6110, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6111,
+            6110,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6112,
+            6111,
+            "claude",
+            &["claude"],
+            &[("HOME", &home)],
+            &[],
+        );
+        let claude_host = fake_terminal_with_labels("t-claude-host", "/tmp/shared", Some(6110), Some(6111), &[]);
+        assert_eq!(
+            resolve(&claude_host, AgentKind::Claude).as_deref(),
+            Some("宿主默认")
+        );
+
+        // Codex: CODEX_HOME.
+        write_fake_proc_entry_with_env(&proc_root, 6200, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6201,
+            6200,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6202,
+            6201,
+            "codex",
+            &["codex"],
+            &[("CODEX_HOME", &codex1)],
+            &[],
+        );
+        let codex_iso = fake_terminal_with_labels("t-codex-iso", "/tmp/shared", Some(6200), Some(6201), &[]);
+        assert_eq!(
+            resolve(&codex_iso, AgentKind::Codex).as_deref(),
+            Some("Codex Account 1")
+        );
+
+        // Kimi: KIMI_CODE_HOME, host HOME and conflicting accounts.
+        write_fake_proc_entry_with_env(&proc_root, 6300, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6301,
+            6300,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6302,
+            6301,
+            "kimi",
+            &["kimi"],
+            &[("KIMI_CODE_HOME", &kimi1)],
+            &[],
+        );
+        let kimi_iso = fake_terminal_with_labels("t-kimi-iso", "/tmp/shared", Some(6300), Some(6301), &[]);
+        assert_eq!(
+            resolve(&kimi_iso, AgentKind::Kimi).as_deref(),
+            Some("Kimi Account 1")
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 6310, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6311,
+            6310,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6312,
+            6311,
+            "kimi",
+            &["kimi"],
+            &[("HOME", &home)],
+            &[],
+        );
+        let kimi_host = fake_terminal_with_labels("t-kimi-host", "/tmp/shared", Some(6310), Some(6311), &[]);
+        assert_eq!(
+            resolve(&kimi_host, AgentKind::Kimi).as_deref(),
+            Some("宿主默认")
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 6320, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6321,
+            6320,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6322,
+            6321,
+            "kimi",
+            &["kimi"],
+            &[("KIMI_CODE_HOME", &kimi1)],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            6323,
+            6321,
+            "kimi",
+            &["kimi"],
+            &[("KIMI_CODE_HOME", &kimi2)],
+            &[],
+        );
+        let kimi_conflict = fake_terminal_with_labels("t-kimi-conflict", "/tmp/shared", Some(6320), Some(6321), &[]);
+        assert_eq!(resolve(&kimi_conflict, AgentKind::Kimi), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn claude_process_tree_lookup_disambiguates_same_cwd_wrapped_and_isolated() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        let iso = tmp.path().join("accounts/claude-iso");
+        let iso_fd = tmp.path().join("accounts/claude-iso-fd");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+        fs::create_dir_all(iso.join("sessions")).unwrap();
+        let proj_dir = iso_fd.join("projects/-tmp-shared");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let sid_host = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+        let sid_iso = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+        let sid_fd = "cccccccc-3333-4333-8333-cccccccccccc";
+        let sid_cmd = "dddddddd-4444-4444-8444-dddddddddddd";
+        fs::write(
+            home.join(".claude/sessions/7002.json"),
+            format!(r#"{{"sessionId":"{sid_host}"}}"#),
+        )
+        .unwrap();
+        fs::write(
+            iso.join("sessions/7012.json"),
+            format!(r#"{{"sessionId":"{sid_iso}"}}"#),
+        )
+        .unwrap();
+        let fd_file = proj_dir.join(format!("{sid_fd}.jsonl"));
+        fs::write(&fd_file, "{}\n").unwrap();
+
+        let shared_cwd = "/tmp/shared";
+        write_fake_proc_entry_with_env(&proc_root, 7000, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7001,
+            7000,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(&proc_root, 7002, 7001, "claude", &["claude"], &[], &[]);
+        let term_host = fake_terminal_with_labels("t-cl-host", shared_cwd, Some(7000), Some(7001), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Claude, &term_host, &proc_root),
+            Some(sid_host.into())
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 7010, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7011,
+            7010,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7012,
+            7011,
+            "claude",
+            &["claude"],
+            &[("CLAUDE_CONFIG_DIR", &iso)],
+            &[],
+        );
+        let term_iso = fake_terminal_with_labels("t-cl-iso", shared_cwd, Some(7010), Some(7011), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Claude, &term_iso, &proc_root),
+            Some(sid_iso.into())
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 7020, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7021,
+            7020,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7022,
+            7021,
+            "claude",
+            &["claude"],
+            &[("CLAUDE_CONFIG_DIR", &iso_fd)],
+            &[("9", &fd_file)],
+        );
+        let term_fd = fake_terminal_with_labels("t-cl-fd", shared_cwd, Some(7020), Some(7021), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Claude, &term_fd, &proc_root),
+            Some(sid_fd.into())
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 7030, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7031,
+            7030,
+            "bash",
+            &["bash", "run-session.sh", "claude", "--resume", sid_cmd],
+            &[],
+            &[],
+        );
+        let term_cmd = fake_terminal_with_labels("t-cl-cmd", shared_cwd, Some(7030), Some(7031), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Claude, &term_cmd, &proc_root),
+            Some(sid_cmd.into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kimi_process_tree_lookup_disambiguates_same_cwd_wrapped_and_isolated() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        let iso = tmp.path().join("accounts/kimi-iso");
+        let iso_fd = tmp.path().join("accounts/kimi-iso-fd");
+        let host_locks = home.join(".kimi-code/locks/sessions");
+        let iso_locks = iso.join("locks/sessions");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&host_locks).unwrap();
+        fs::create_dir_all(&iso_locks).unwrap();
+
+        let sid_host = "eeeeeeee-1111-4111-8111-eeeeeeeeeeee";
+        let sid_iso = "ffffffff-2222-4222-8222-ffffffffffff";
+        let sid_fd = "12121212-3333-4333-8333-121212121212";
+        fs::write(
+            host_locks.join(format!("{sid_host}.lock")),
+            json!({"pid": 7102}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            iso_locks.join(format!("{sid_iso}.lock")),
+            json!({"pid": 7112}).to_string(),
+        )
+        .unwrap();
+        let wire = iso_fd.join(format!("sessions/wd_x/{sid_fd}/agents/main/wire.jsonl"));
+        fs::create_dir_all(wire.parent().unwrap()).unwrap();
+        fs::write(&wire, "{}\n").unwrap();
+
+        let shared_cwd = "/tmp/shared";
+        write_fake_proc_entry_with_env(&proc_root, 7100, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7101,
+            7100,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(&proc_root, 7102, 7101, "kimi", &["kimi"], &[], &[]);
+        let term_host = fake_terminal_with_labels("t-km-host", shared_cwd, Some(7100), Some(7101), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Kimi, &term_host, &proc_root),
+            Some(sid_host.into())
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 7110, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7111,
+            7110,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7112,
+            7111,
+            "kimi",
+            &["kimi"],
+            &[("KIMI_CODE_HOME", &iso)],
+            &[],
+        );
+        let term_iso = fake_terminal_with_labels("t-km-iso", shared_cwd, Some(7110), Some(7111), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Kimi, &term_iso, &proc_root),
+            Some(sid_iso.into())
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 7120, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7121,
+            7120,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7122,
+            7121,
+            "kimi",
+            &["kimi"],
+            &[("KIMI_CODE_HOME", &iso_fd)],
+            &[("9", &wire)],
+        );
+        let term_fd = fake_terminal_with_labels("t-km-fd", shared_cwd, Some(7120), Some(7121), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Kimi, &term_fd, &proc_root),
+            Some(sid_fd.into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn zcode_process_tree_lookup_disambiguates_same_cwd_wrapped_and_isolated() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        let iso = tmp.path().join("accounts/zcode-iso");
+        let host_db = home.join(".zcode/cli/db/db.sqlite");
+        fs::create_dir_all(host_db.parent().unwrap()).unwrap();
+        let iso_db = iso.join("cli/db/db.sqlite");
+        fs::create_dir_all(iso_db.parent().unwrap()).unwrap();
+        fs::create_dir_all(&proc_root).unwrap();
+
+        let sid_host = "13131313-1111-4111-8111-131313131313";
+        let sid_iso = "14141414-2222-4222-8222-141414141414";
+        for (db, sid, pid) in [(&host_db, sid_host, 7202i64), (&iso_db, sid_iso, 7212i64)] {
+            let conn = Connection::open(db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_runtime_presence (session_id TEXT, process_id INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_runtime_presence VALUES (?1, ?2)",
+                params![sid, pid],
+            )
+            .unwrap();
+        }
+
+        let shared_cwd = "/tmp/shared";
+        write_fake_proc_entry_with_env(&proc_root, 7200, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7201,
+            7200,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(&proc_root, 7202, 7201, "zcode", &["zcode"], &[], &[]);
+        let term_host = fake_terminal_with_labels("t-zc-host", shared_cwd, Some(7200), Some(7201), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Zcode, &term_host, &proc_root),
+            Some(sid_host.into())
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 7210, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7211,
+            7210,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7212,
+            7211,
+            "zcode",
+            &["zcode"],
+            &[("ZCODE_HOME", &iso)],
+            &[],
+        );
+        let term_iso = fake_terminal_with_labels("t-zc-iso", shared_cwd, Some(7210), Some(7211), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Zcode, &term_iso, &proc_root),
+            Some(sid_iso.into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pi_process_tree_lookup_disambiguates_same_cwd_via_fd_and_cmdline() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        let sessions = home.join(".pi/agent/sessions/proj");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&sessions).unwrap();
+
+        let sid_a = "15151515-1111-4111-8111-151515151515";
+        let sid_b = "16161616-2222-4222-8222-161616161616";
+        let sid_cmd = "17171717-3333-4333-8333-171717171717";
+        let file_a = sessions.join(format!("2026-12-07_{sid_a}.jsonl"));
+        let file_b = sessions.join(format!("2026-12-07_{sid_b}.jsonl"));
+        for (path, sid) in [(&file_a, sid_a), (&file_b, sid_b)] {
+            fs::write(
+                path,
+                format!(r#"{{"type":"session","id":"{sid}","cwd":"/tmp/shared"}}"#),
+            )
+            .unwrap();
+        }
+
+        let shared_cwd = "/tmp/shared";
+        write_fake_proc_entry_with_env(&proc_root, 7300, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(&proc_root, 7301, 7300, "pi", &["pi"], &[], &[("9", &file_a)]);
+        let term_a = fake_terminal_with_labels("t-pi-a", shared_cwd, Some(7300), Some(7301), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Pi, &term_a, &proc_root),
+            Some(sid_a.into())
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 7310, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(&proc_root, 7311, 7310, "pi", &["pi"], &[], &[("9", &file_b)]);
+        let term_b = fake_terminal_with_labels("t-pi-b", shared_cwd, Some(7310), Some(7311), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Pi, &term_b, &proc_root),
+            Some(sid_b.into())
+        );
+
+        write_fake_proc_entry_with_env(&proc_root, 7320, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            7321,
+            7320,
+            "pi",
+            &["pi", "--session", sid_cmd],
+            &[],
+            &[],
+        );
+        let term_cmd = fake_terminal_with_labels("t-pi-cmd", shared_cwd, Some(7320), Some(7321), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Pi, &term_cmd, &proc_root),
+            Some(sid_cmd.into())
+        );
     }
 }

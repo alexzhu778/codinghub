@@ -1,6 +1,8 @@
 use super::{
-    decode_snapshot_bytes, encode_snapshot_bytes, format_expiry_status, inspect_jwt, mask_secret,
-    now_iso, validate_api_key_basic, write_snapshot_file, AgentProvider, RuntimeApplyContext,
+    copy_path_materialized, decode_snapshot_bytes, encode_snapshot_bytes,
+    ensure_empty_dir_materialized, ensure_empty_file_materialized, format_expiry_status,
+    inspect_jwt, mask_secret, now_iso, validate_api_key_basic, write_snapshot_file, AgentProvider,
+    IsolatedDirOptions, RuntimeApplyContext,
 };
 use crate::backup::atomic_write_file;
 use crate::models::{AgentKind, ProfileCheckResult, ProfileRuntimeSettings, SecretPayload};
@@ -31,6 +33,7 @@ const CODEX_REASONING_LEVEL_DESCRIPTIONS: &[(&str, &str)] = &[
     ("xhigh", "Extra high reasoning depth for complex problems"),
     ("max", "Maximum reasoning depth for the hardest problems"),
     ("ultra", "Ultra reasoning depth"),
+    ("persistent", "Persistent reasoning depth across turns"),
 ];
 
 /// I-080 official-doc alignment: the catalog key itself must stay present
@@ -149,21 +152,24 @@ fn codex_catalog_entry(spec: &CodexCatalogModelSpec, priority_index: usize) -> V
             .collect(),
     );
     // Default: explicit user value wins (only when still inside the selected
-    // ladder); otherwise the highest selected level. With an explicitly empty
+    // ladder); otherwise prefer "medium" (R27 X7: the old fallback picked the
+    // highest tier, e.g. "ultra", which over-spent on every request), and only
+    // then fall back to the first available level. With an explicitly empty
     // ladder Codex expects "none".
     let default_reasoning_level = if selected.is_empty() {
         "none".to_string()
     } else {
+        let fallback = selected
+            .iter()
+            .find(|effort| **effort == "medium")
+            .or_else(|| selected.first())
+            .copied()
+            .unwrap_or("none");
         spec.default_reasoning_level
             .as_deref()
             .map(|level| level.trim().to_ascii_lowercase())
             .filter(|level| selected.iter().any(|candidate| *candidate == level))
-        .unwrap_or_else(|| {
-            selected
-                .last()
-                .map(|effort| (*effort).to_string())
-                .unwrap_or_else(|| "none".to_string())
-        })
+            .unwrap_or_else(|| fallback.to_string())
     };
 
     json!({
@@ -537,14 +543,40 @@ impl CodexProvider {
             }
             provider_tbl["base_url"] = value(base_url.trim());
 
-            if let Some(wire_api) = payload
+            let raw_wire_api = payload
                 .provider_options
                 .get("codexWireApi")
                 .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| matches!(s.as_str(), "responses" | "chat"))
+                .filter(|s| matches!(s.as_str(), "responses" | "chat"));
+            let lower_base = base_url.trim().to_ascii_lowercase();
+            let is_opencode_go_target = provider_id.eq_ignore_ascii_case("opencode-go")
+                || provider_id.eq_ignore_ascii_case("opencode_go")
+                || payload
+                    .provider_options
+                    .get("presetId")
+                    .is_some_and(|p| p.trim().eq_ignore_ascii_case("opencode-go"))
+                || lower_base.contains("opencode.ai/zen/go")
+                || lower_base.contains("opencode.ai/inference/go");
+
+            // I-140: Codex CLI 0.173+ rejects `wire_api = "chat"` in config.toml.
+            // Always upgrade OpenCode Go presets/legacy DB payloads (and any stale
+            // non-explicit `wire_api = "chat"` inherited from an older config.toml)
+            // cleanly to `"responses"`, while still honoring explicit non-OpenCode-Go
+            // `codexWireApi = "chat"` overrides if explicitly configured.
+            if let Some(wire_api) = raw_wire_api {
+                let effective = if is_opencode_go_target && wire_api == "chat" {
+                    "responses".to_string()
+                } else {
+                    wire_api
+                };
+                provider_tbl["wire_api"] = value(effective);
+            } else if provider_tbl.get("wire_api").is_none()
+                || is_opencode_go_target
+                || provider_tbl
+                    .get("wire_api")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("chat"))
             {
-                provider_tbl["wire_api"] = value(wire_api);
-            } else if provider_tbl.get("wire_api").is_none() {
                 provider_tbl["wire_api"] = value("responses");
             }
 
@@ -827,21 +859,31 @@ impl CodexProvider {
             None => {}
         }
 
-        // Global reasoning effort (8-level whitelist; unknown values ignored).
-        match settings
+        // Global reasoning effort (whitelist; unknown values ignored).
+        // D3 mutual exclusion (R27 X2): on a third-party API profile Codex's
+        // top-level `model_reasoning_effort` overrides every catalog
+        // `default_reasoning_level`, so a configured global value wins (the
+        // catalog pass below clears all per-model levels); without one the
+        // global key is removed so the per-model levels can take effect.
+        let global_level = settings
             .default_thinking_level
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(level) => {
-                if let Some(effort) = Self::codex_reasoning_effort_whitelisted(level) {
-                    doc["model_reasoning_effort"] = value(effort);
-                    changed = true;
-                }
+            .filter(|s| !s.is_empty());
+        let global_effort = global_level.and_then(Self::codex_reasoning_effort_whitelisted);
+        match global_effort.as_deref() {
+            Some(effort) => {
+                doc["model_reasoning_effort"] = value(effort);
+                changed = true;
             }
             None => {
-                if doc.get("model_reasoning_effort").is_some() {
+                // A configured-but-invalid level keeps the old no-op unless
+                // per-model levels require the stale global key to go away.
+                let per_model_active =
+                    ctx.is_third_party_api && !settings.model_thinking_levels.is_empty();
+                if (global_level.is_none() || per_model_active)
+                    && doc.get("model_reasoning_effort").is_some()
+                {
                     doc.remove("model_reasoning_effort");
                     changed = true;
                 }
@@ -972,54 +1014,76 @@ impl CodexProvider {
                                     catalog_changed = true;
                                 }
                             }
-                            for model in models {
-                                let Some(slug) =
-                                    model.get("slug").and_then(Value::as_str).map(str::to_string)
-                                else {
-                                    continue;
-                                };
-                                let Some(entry) = model.as_object_mut() else {
-                                    continue;
-                                };
-                                if let Some(level) = settings.model_thinking_levels.get(&slug) {
-                                    let level = level.trim();
-                                    if let Some(effort) =
-                                        Self::codex_reasoning_effort_whitelisted(level)
+                            // D3: per-model thinking / compact levels are a
+                            // third-party-only concept. Official OAuth profiles
+                            // never create, update or clear these catalog fields.
+                            if ctx.is_third_party_api {
+                                let global_effort_active = global_effort.is_some();
+                                for model in models {
+                                    let Some(slug) = model
+                                        .get("slug")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(entry) = model.as_object_mut() else {
+                                        continue;
+                                    };
+                                    if global_effort_active {
+                                        // Global wins: the top-level effort is
+                                        // authoritative, so no per-model level may
+                                        // contradict it in the catalog.
+                                        if entry.remove("default_reasoning_level").is_some() {
+                                            catalog_changed = true;
+                                        }
+                                    } else {
+                                        if let Some(level) =
+                                            settings.model_thinking_levels.get(&slug)
+                                        {
+                                            let level = level.trim();
+                                            if let Some(effort) =
+                                                Self::codex_reasoning_effort_whitelisted(level)
+                                            {
+                                                entry.insert(
+                                                    "default_reasoning_level".to_string(),
+                                                    json!(effort),
+                                                );
+                                                catalog_changed = true;
+                                            }
+                                        }
+                                        // The settings snapshot is the single source
+                                        // of truth: a model dropped back to "follow
+                                        // global" (slug absent from
+                                        // model_thinking_levels) must not keep a
+                                        // stale per-model reasoning level. Slugs
+                                        // still present but with a non-whitelisted
+                                        // value keep their existing entry untouched.
+                                        if !settings.model_thinking_levels.contains_key(&slug)
+                                            && entry.remove("default_reasoning_level").is_some()
+                                        {
+                                            catalog_changed = true;
+                                        }
+                                    }
+                                    if let Some(limit) =
+                                        settings.model_compact_overrides.get(&slug)
                                     {
                                         entry.insert(
-                                            "default_reasoning_level".to_string(),
-                                            json!(effort),
+                                            "auto_compact_token_limit".to_string(),
+                                            json!(limit),
                                         );
                                         catalog_changed = true;
                                     }
-                                }
-                                // The settings snapshot is the single source of
-                                // truth: a model dropped back to "follow global"
-                                // (slug absent from model_thinking_levels) must
-                                // not keep a stale per-model reasoning level.
-                                // Slugs still present but with a non-whitelisted
-                                // value keep their existing entry untouched.
-                                if !settings.model_thinking_levels.contains_key(&slug)
-                                    && entry.remove("default_reasoning_level").is_some()
-                                {
-                                    catalog_changed = true;
-                                }
-                                if let Some(limit) = settings.model_compact_overrides.get(&slug) {
-                                    entry.insert("auto_compact_token_limit".to_string(), json!(limit));
-                                    catalog_changed = true;
-                                }
-                                // The settings snapshot is the single source of truth:
-                                // a model dropped back to "follow global" (slug absent
-                                // from model_compact_overrides) must not keep a stale
-                                // per-model compact limit on a third-party API profile.
-                                // Official OAuth profiles keep unmanaged siblings'
-                                // limits intact (locked by
-                                // codex_runtime_settings_updates_existing_catalog_and_official_cleanup).
-                                if !settings.model_compact_overrides.contains_key(&slug)
-                                    && ctx.is_third_party_api
-                                    && entry.remove("auto_compact_token_limit").is_some()
-                                {
-                                    catalog_changed = true;
+                                    // The settings snapshot is the single source of
+                                    // truth: a model dropped back to "follow global"
+                                    // (slug absent from model_compact_overrides) must
+                                    // not keep a stale per-model compact limit on a
+                                    // third-party API profile.
+                                    if !settings.model_compact_overrides.contains_key(&slug)
+                                        && entry.remove("auto_compact_token_limit").is_some()
+                                    {
+                                        catalog_changed = true;
+                                    }
                                 }
                             }
                         }
@@ -1063,6 +1127,126 @@ impl CodexProvider {
         } else {
             Ok(false)
         }
+    }
+
+    /// D-021：第三方 API 覆盖统一落盘到指定 codex 目录（宿主默认 `~/.codex` 或
+    /// 单一共享副本目录 `accounts/codex/api-shared`）：完整执行写 `auth.json` +
+    /// `agent-panel-model-catalog.json` + 合并 `config.toml`，并按 I-087 精准
+    /// 结束绑同目标的旧 managed-daemon。`default_codex_home` 仅用于无
+    /// `CODEX_HOME` 进程的归属判定：宿主默认卡传目录自身；S2 接线共享副本
+    /// 通道时传 `Path::new("")`，绝不误杀宿主机默认 daemon。
+    /// `apply_to_default` 委托本函数。
+    pub(crate) fn apply_to_dir(
+        &self,
+        codex_dir: &Path,
+        payload: &SecretPayload,
+        default_codex_home: &Path,
+    ) -> Result<Vec<PathBuf>> {
+        let mut touched = Vec::new();
+        fs::create_dir_all(codex_dir)
+            .with_context(|| format!("failed to create {}", codex_dir.display()))?;
+
+        let auth_path = codex_dir.join("auth.json");
+        if let Some(auth_raw) = payload.files.get(AUTH_FILE_KEY) {
+            write_snapshot_file(&auth_path, auth_raw, true)?;
+            touched.push(auth_path);
+        } else if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            let auth_json = Self::write_api_key_auth_json(api_key, payload)?;
+            atomic_write_file(&auth_path, &auth_json, true)?;
+            touched.push(auth_path);
+        }
+
+        let config_path = codex_dir.join("config.toml");
+        let existing_toml = if config_path.exists() {
+            Some(fs::read_to_string(&config_path)?)
+        } else {
+            None
+        };
+        let mut model_catalog_path: Option<PathBuf> = None;
+        if let Some(bytes) = Self::build_codex_model_catalog_json(payload) {
+            let catalog_path = codex_dir.join(MODEL_CATALOG_FILE_NAME);
+            atomic_write_file(&catalog_path, &bytes, false)?;
+            touched.push(catalog_path.clone());
+            model_catalog_path = Some(catalog_path);
+        }
+        let merged_toml = Self::merge_config_toml_with_catalog(
+            existing_toml.as_deref(),
+            payload,
+            model_catalog_path.as_deref(),
+        )?;
+        atomic_write_file(&config_path, merged_toml.as_bytes(), false)?;
+        // I-087：写完目标目录 config.toml 后，精准结束同 `CODEX_HOME` 的旧 managed-daemon
+        cleanup_stale_codex_managed_daemons(codex_dir, default_codex_home);
+        touched.push(config_path);
+
+        Ok(touched)
+    }
+
+    /// Stage-094 (S4a)：隔离目录 auth/config 写入（API 卡分支共用）。auth.json
+    /// 仅由卡片自身 payload/API key 生成，绝不复制宿主凭据；config.toml 以宿主
+    /// 实时 config.toml 为底合并后写真实文件。
+    fn write_isolated_config_files(
+        instance_dir: &Path,
+        user_home: &Path,
+        payload: &SecretPayload,
+    ) -> Result<()> {
+        let auth_path = instance_dir.join("auth.json");
+        if let Some(auth_raw) = payload.files.get(AUTH_FILE_KEY) {
+            write_snapshot_file(&auth_path, auth_raw, true)?;
+        } else if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            let auth_json = Self::write_api_key_auth_json(api_key, payload)?;
+            atomic_write_file(&auth_path, &auth_json, true)?;
+        }
+
+        let live_config = user_home.join(".codex").join("config.toml");
+        let base_toml = if live_config.exists() {
+            fs::read_to_string(&live_config).ok()
+        } else {
+            None
+        };
+        let mut model_catalog_path: Option<PathBuf> = None;
+        if let Some(bytes) = Self::build_codex_model_catalog_json(payload) {
+            let catalog_path = instance_dir.join(MODEL_CATALOG_FILE_NAME);
+            atomic_write_file(&catalog_path, &bytes, false)?;
+            model_catalog_path = Some(catalog_path);
+        }
+        let merged_toml = Self::merge_config_toml_with_catalog(
+            base_toml.as_deref(),
+            payload,
+            model_catalog_path.as_deref(),
+        )?;
+        atomic_write_file(&instance_dir.join("config.toml"), merged_toml.as_bytes(), false)?;
+        // I-087：写完隔离目录 config.toml 后，精准结束同 `CODEX_HOME`（= instance_dir）
+        // 的旧 managed-daemon（未设 CODEX_HOME 的进程归默认目录比对，绝不误杀宿主机默认 daemon）
+        cleanup_stale_codex_managed_daemons(instance_dir, &user_home.join(".codex"));
+        Ok(())
+    }
+
+    /// Stage-094 (S4a)：两种隔离目录布局共用的启动环境。
+    fn build_isolated_env(
+        instance_dir: &Path,
+        payload: &SecretPayload,
+    ) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        env.insert(
+            "CODEX_HOME".to_string(),
+            instance_dir.display().to_string(),
+        );
+        if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            let trimmed_key = api_key.trim().to_string();
+            env.insert("OPENAI_API_KEY".to_string(), trimmed_key.clone());
+            if let Some(custom_key) = Self::custom_env_key(payload) {
+                if custom_key != "OPENAI_API_KEY" {
+                    env.insert(custom_key, trimmed_key);
+                }
+            }
+        }
+        for (k, v) in &payload.extra_env {
+            if !k.trim().is_empty() {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+        env
     }
 }
 
@@ -1157,45 +1341,8 @@ impl AgentProvider for CodexProvider {
     }
 
     fn apply_to_default(&self, user_home: &Path, payload: &SecretPayload) -> Result<Vec<PathBuf>> {
-        let mut touched = Vec::new();
         let codex_dir = user_home.join(".codex");
-        fs::create_dir_all(&codex_dir)
-            .with_context(|| format!("failed to create {}", codex_dir.display()))?;
-
-        let auth_path = codex_dir.join("auth.json");
-        if let Some(auth_raw) = payload.files.get(AUTH_FILE_KEY) {
-            write_snapshot_file(&auth_path, auth_raw, true)?;
-            touched.push(auth_path);
-        } else if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-            let auth_json = Self::write_api_key_auth_json(api_key, payload)?;
-            atomic_write_file(&auth_path, &auth_json, true)?;
-            touched.push(auth_path);
-        }
-
-        let config_path = codex_dir.join("config.toml");
-        let existing_toml = if config_path.exists() {
-            Some(fs::read_to_string(&config_path)?)
-        } else {
-            None
-        };
-        let mut model_catalog_path: Option<PathBuf> = None;
-        if let Some(bytes) = Self::build_codex_model_catalog_json(payload) {
-            let catalog_path = codex_dir.join(MODEL_CATALOG_FILE_NAME);
-            atomic_write_file(&catalog_path, &bytes, false)?;
-            touched.push(catalog_path.clone());
-            model_catalog_path = Some(catalog_path);
-        }
-        let merged_toml = Self::merge_config_toml_with_catalog(
-            existing_toml.as_deref(),
-            payload,
-            model_catalog_path.as_deref(),
-        )?;
-        atomic_write_file(&config_path, merged_toml.as_bytes(), false)?;
-        // I-087：写完默认 config.toml 后，精准结束同 `~/.codex` 的旧 managed-daemon
-        cleanup_stale_codex_managed_daemons(&codex_dir, &codex_dir);
-        touched.push(config_path);
-
-        Ok(touched)
+        self.apply_to_dir(&codex_dir, payload, &codex_dir)
     }
 
     fn prepare_isolated_dir(
@@ -1242,35 +1389,7 @@ impl AgentProvider for CodexProvider {
         fs::create_dir_all(instance_dir)
             .with_context(|| format!("failed to create {}", instance_dir.display()))?;
 
-        let auth_path = instance_dir.join("auth.json");
-        if let Some(auth_raw) = payload.files.get(AUTH_FILE_KEY) {
-            write_snapshot_file(&auth_path, auth_raw, true)?;
-        } else if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-            let auth_json = Self::write_api_key_auth_json(api_key, payload)?;
-            atomic_write_file(&auth_path, &auth_json, true)?;
-        }
-
-        let live_config = user_home.join(".codex").join("config.toml");
-        let base_toml = if live_config.exists() {
-            fs::read_to_string(&live_config).ok()
-        } else {
-            None
-        };
-        let mut model_catalog_path: Option<PathBuf> = None;
-        if let Some(bytes) = Self::build_codex_model_catalog_json(payload) {
-            let catalog_path = instance_dir.join(MODEL_CATALOG_FILE_NAME);
-            atomic_write_file(&catalog_path, &bytes, false)?;
-            model_catalog_path = Some(catalog_path);
-        }
-        let merged_toml = Self::merge_config_toml_with_catalog(
-            base_toml.as_deref(),
-            payload,
-            model_catalog_path.as_deref(),
-        )?;
-        atomic_write_file(&instance_dir.join("config.toml"), merged_toml.as_bytes(), false)?;
-        // I-087：写完隔离目录 config.toml 后，精准结束同 `CODEX_HOME`（= instance_dir）
-        // 的旧 managed-daemon（未设 CODEX_HOME 的进程归默认目录比对，绝不误杀宿主机默认 daemon）
-        cleanup_stale_codex_managed_daemons(instance_dir, &user_home.join(".codex"));
+        Self::write_isolated_config_files(instance_dir, user_home, payload)?;
 
         // Shallow isolation: share sessions, history.jsonl, and sqlite metadata via symlinks.
         let host_codex_dir = user_home.join(".codex");
@@ -1281,26 +1400,79 @@ impl AgentProvider for CodexProvider {
             )?;
         }
 
-        let mut env = HashMap::new();
-        env.insert(
-            "CODEX_HOME".to_string(),
-            instance_dir.display().to_string(),
-        );
-        if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-            let trimmed_key = api_key.trim().to_string();
-            env.insert("OPENAI_API_KEY".to_string(), trimmed_key.clone());
-            if let Some(custom_key) = Self::custom_env_key(payload) {
-                if custom_key != "OPENAI_API_KEY" {
-                    env.insert(custom_key, trimmed_key);
+        Ok(Self::build_isolated_env(instance_dir, payload))
+    }
+
+    /// Stage-094 (S4a): `full_copy == true` keeps the zero-copy account-card
+    /// branch (with a materialized account skeleton) and turns the API-card /
+    /// isolated-dir branch into a real copy: session data starts empty, config
+    /// artifacts are materialized, and no symlink into `~/.codex` is created.
+    fn prepare_isolated_dir_with_options(
+        &self,
+        instance_dir: &Path,
+        user_home: &Path,
+        payload: &SecretPayload,
+        options: IsolatedDirOptions,
+    ) -> Result<HashMap<String, String>> {
+        if !options.full_copy {
+            return self.prepare_isolated_dir(instance_dir, user_home, payload);
+        }
+
+        if let Some(resolved) =
+            crate::account_dirs::resolve_account_dir(AgentKind::Codex, payload, user_home)
+        {
+            let (account_dir, is_host_default) = resolved?;
+            let data_dir = crate::providers::claude::panel_data_dir_for_account_dir(
+                AgentKind::Codex,
+                &account_dir,
+                user_home,
+            );
+            if !is_host_default {
+                crate::account_dirs::ensure_account_dir_full_copy_skeleton(
+                    AgentKind::Codex,
+                    &account_dir,
+                    user_home,
+                    &data_dir,
+                )?;
+            }
+            let mut env = HashMap::new();
+            for (k, v) in crate::account_dirs::build_account_launch_env(
+                AgentKind::Codex,
+                &account_dir,
+                is_host_default,
+                &data_dir,
+            ) {
+                env.insert(k, v);
+            }
+            for (k, v) in &payload.extra_env {
+                let kt = k.trim();
+                if !kt.is_empty() && kt != crate::account_dirs::ACCOUNT_DIR_ENV {
+                    env.insert(kt.to_string(), v.clone());
                 }
             }
+            return Ok(env);
         }
-        for (k, v) in &payload.extra_env {
-            if !k.trim().is_empty() {
-                env.insert(k.clone(), v.clone());
-            }
+
+        fs::create_dir_all(instance_dir)
+            .with_context(|| format!("failed to create {}", instance_dir.display()))?;
+
+        Self::write_isolated_config_files(instance_dir, user_home, payload)?;
+
+        // 会话数据类：建空不复制（先摘旧软链，绝不镜像宿主历史）。
+        for item in ["sessions", "sqlite", "shell_snapshots"] {
+            ensure_empty_dir_materialized(&instance_dir.join(item))?;
         }
-        Ok(env)
+        ensure_empty_file_materialized(&instance_dir.join("history.jsonl"))?;
+
+        // 非凭据配置类：从宿主实体复制为真实文件/目录（凭据保护词在复制器内
+        // 统一跳过，绝不复制 auth.json*、*.sqlite*、*.db、sessions、history.jsonl、
+        // installation_id）。
+        let host_codex_dir = user_home.join(".codex");
+        for item in ["AGENTS.md", "rules", "skills", "agents", "hooks.json"] {
+            copy_path_materialized(&host_codex_dir.join(item), &instance_dir.join(item))?;
+        }
+
+        Ok(Self::build_isolated_env(instance_dir, payload))
     }
 
     fn detect_live_summary(&self, user_home: &Path) -> (bool, String) {
@@ -1660,6 +1832,12 @@ mod tests {
     use super::*;
     use crate::models::RuntimeModelOption;
     use tempfile::tempdir;
+
+    fn file_stamp(path: &Path) -> (Vec<u8>, Option<std::time::SystemTime>) {
+        let bytes = fs::read(path).unwrap_or_default();
+        let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        (bytes, mtime)
+    }
 
     #[test]
     fn codex_apply_preserves_toml_and_updates_provider() {
@@ -2268,7 +2446,17 @@ model = "gpt-5-mini"
             .collect();
         assert_eq!(
             full_ladder,
-            vec!["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+            vec![
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
         );
         assert_eq!(
             m2["supported_reasoning_levels"][0]["description"],
@@ -2278,7 +2466,7 @@ model = "gpt-5-mini"
         assert_eq!(m2["supports_parallel_tool_calls"], true);
 
         // Row 3: declared default outside the selected ladder falls back to
-        // the highest selected level.
+        // the first selected level (medium is not offered).
         let m3 = &models[3];
         assert_eq!(m3["priority"], 1003);
         let partial_ladder: Vec<&str> = m3["supported_reasoning_levels"]
@@ -2288,7 +2476,31 @@ model = "gpt-5-mini"
             .map(|level| level["effort"].as_str().unwrap())
             .collect();
         assert_eq!(partial_ladder, vec!["low", "high"]);
-        assert_eq!(m3["default_reasoning_level"], "high");
+        assert_eq!(m3["default_reasoning_level"], "low");
+    }
+
+    #[test]
+    fn codex_catalog_entry_default_reasoning_level_prefers_medium() {
+        let spec = |levels: Option<Vec<&str>>| CodexCatalogModelSpec {
+            slug: "m".to_string(),
+            display_name: None,
+            context_window: None,
+            input_modalities: None,
+            reasoning_levels: levels
+                .map(|levels| levels.into_iter().map(str::to_string).collect()),
+            default_reasoning_level: None,
+            supports_parallel_tool_calls: None,
+        };
+
+        // R27 X7: no declared default -> medium, never the highest tier.
+        let full = codex_catalog_entry(&spec(None), 0);
+        assert_eq!(full["default_reasoning_level"], "medium");
+        // medium is not offered -> first available level, not the highest.
+        let partial = codex_catalog_entry(&spec(Some(vec!["low", "high"])), 0);
+        assert_eq!(partial["default_reasoning_level"], "low");
+        // Explicit empty ladder still means "no thinking".
+        let none = codex_catalog_entry(&spec(Some(vec![])), 0);
+        assert_eq!(none["default_reasoning_level"], "none");
     }
 
     #[test]
@@ -2464,7 +2676,7 @@ model = "gpt-5-mini"
         assert_eq!(agents["max_threads"].as_integer(), Some(4));
         assert_eq!(agents["web_researcher"]["model"].as_str(), Some("gpt-5-mini"));
 
-        // `none` and `ultra` are part of the 8-tier whitelist.
+        // `none` and `ultra` are part of the canonical whitelist.
         for effort in ["none", "ultra"] {
             let payload = SecretPayload {
                 api_key: Some("sk-effort-agents-0002".into()),
@@ -2557,6 +2769,31 @@ model = "gpt-5-mini"
     }
 
     #[test]
+    fn codex_runtime_settings_writes_persistent_reasoning_effort() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let settings = ProfileRuntimeSettings {
+            default_thinking_level: Some("Persistent".into()),
+            ..Default::default()
+        };
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        CodexProvider
+            .apply_runtime_settings_only(&home, &settings, &ctx)
+            .unwrap();
+
+        let toml = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+        assert!(toml.contains("model_reasoning_effort = \"persistent\""));
+    }
+
+    #[test]
     fn codex_runtime_settings_writes_config_only_and_preserves_agents_siblings() {
         let tmp = tempdir().unwrap();
         let home = tmp.path().join("home");
@@ -2591,6 +2828,7 @@ model = "gpt-5-mini"
             is_third_party_api: true,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let touched = CodexProvider
             .apply_runtime_settings_only(&home, &settings, &ctx)
@@ -2637,6 +2875,121 @@ model = "gpt-5-mini"
     }
 
     #[test]
+    fn codex_runtime_settings_third_party_global_and_per_model_thinking_are_exclusive() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            codex_dir.join("config.toml"),
+            "model = \"gpt-5.1-codex\"\nmodel_reasoning_effort = \"low\"\n",
+        )
+        .unwrap();
+        fs::write(
+            codex_dir.join("agent-panel-model-catalog.json"),
+            r#"{"models":[{"slug":"gpt-5.1-codex","default_reasoning_level":"low"},{"slug":"gpt-5-codex","default_reasoning_level":"high"}]}"#,
+        )
+        .unwrap();
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        let catalog = || {
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(codex_dir.join("agent-panel-model-catalog.json")).unwrap(),
+            )
+            .unwrap()
+        };
+
+        // Global effort wins even when per-model levels are supplied: the
+        // catalog levels are cleared so Codex cannot apply a contradictory
+        // per-model default behind the global key.
+        let global = ProfileRuntimeSettings {
+            default_thinking_level: Some("high".into()),
+            model_thinking_levels: HashMap::from([
+                ("gpt-5.1-codex".to_string(), "xhigh".to_string()),
+                ("gpt-5-codex".to_string(), "low".to_string()),
+            ]),
+            ..Default::default()
+        };
+        CodexProvider
+            .apply_runtime_settings_only(&home, &global, &ctx)
+            .unwrap();
+        let toml = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+        assert!(toml.contains("model_reasoning_effort = \"high\""));
+        let doc = catalog();
+        assert!(doc["models"][0].get("default_reasoning_level").is_none());
+        assert!(doc["models"][1].get("default_reasoning_level").is_none());
+
+        // No global effort: the global key is removed and the per-model
+        // levels are written into the catalog. A slug dropped back to
+        // "follow global" loses its stale level.
+        let per_model = ProfileRuntimeSettings {
+            model_thinking_levels: HashMap::from([
+                ("gpt-5.1-codex".to_string(), "xhigh".to_string()),
+            ]),
+            ..Default::default()
+        };
+        CodexProvider
+            .apply_runtime_settings_only(&home, &per_model, &ctx)
+            .unwrap();
+        let toml = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+        assert!(!toml.contains("model_reasoning_effort"));
+        let doc = catalog();
+        assert_eq!(doc["models"][0]["default_reasoning_level"], "xhigh");
+        assert!(doc["models"][1].get("default_reasoning_level").is_none());
+    }
+
+    #[test]
+    fn codex_runtime_settings_official_never_writes_per_model_catalog_fields() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(codex_dir.join("config.toml"), "model = \"gpt-5.1-codex\"\n").unwrap();
+        let catalog_path = codex_dir.join("agent-panel-model-catalog.json");
+        fs::write(
+            &catalog_path,
+            r#"{"models":[{"slug":"gpt-5.1-codex","default_reasoning_level":"low","auto_compact_token_limit":150000},{"slug":"gpt-5-codex"}]}"#,
+        )
+        .unwrap();
+        let before = file_stamp(&catalog_path);
+
+        let settings = ProfileRuntimeSettings {
+            model_thinking_levels: HashMap::from([
+                ("gpt-5.1-codex".to_string(), "xhigh".to_string()),
+                ("gpt-5-codex".to_string(), "high".to_string()),
+            ]),
+            model_compact_overrides: HashMap::from([
+                ("gpt-5.1-codex".to_string(), 200_000),
+                ("gpt-5-codex".to_string(), 100_000),
+            ]),
+            ..Default::default()
+        };
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: false,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        CodexProvider
+            .apply_runtime_settings_only(&home, &settings, &ctx)
+            .unwrap();
+
+        // Official card: the catalog (including existing per-model thinking
+        // and compact fields) stays byte- and mtime-identical; no new fields
+        // are created on the model that had none.
+        assert_eq!(file_stamp(&catalog_path), before);
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&catalog_path).unwrap()).unwrap();
+        assert_eq!(doc["models"][0]["default_reasoning_level"], "low");
+        assert_eq!(doc["models"][0]["auto_compact_token_limit"], 150_000);
+        assert!(doc["models"][1].get("default_reasoning_level").is_none());
+        assert!(doc["models"][1].get("auto_compact_token_limit").is_none());
+    }
+
+    #[test]
     fn codex_runtime_settings_updates_existing_catalog_and_official_cleanup() {
         let tmp = tempdir().unwrap();
         let home = tmp.path().join("home");
@@ -2663,6 +3016,7 @@ model = "gpt-5-mini"
             is_third_party_api: true,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         CodexProvider
             .apply_runtime_settings_only(&home, &settings, &ctx_third)
@@ -2694,6 +3048,7 @@ model = "gpt-5-mini"
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         CodexProvider
             .apply_runtime_settings_only(&home, &cleared, &ctx_official)
@@ -2729,6 +3084,7 @@ model = "gpt-5-mini"
             is_third_party_api: true,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
 
         // gpt-5-codex was dropped back to "follow global": its stale
@@ -2786,6 +3142,7 @@ model = "gpt-5-mini"
             is_third_party_api: true,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
 
         // Third-party API profile: a slug absent from model_compact_overrides
@@ -2834,6 +3191,7 @@ model = "gpt-5-mini"
             is_third_party_api: true,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let enabled = |ids: &[(&str, Option<&str>, Option<u64>)]| {
             Some(
@@ -2933,6 +3291,7 @@ model = "gpt-5-mini"
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let official = ProfileRuntimeSettings {
             enabled_models: enabled(&[
@@ -3378,6 +3737,52 @@ model = "gpt-5-mini"
         let pids = find_codex_managed_daemon_pids(&proc_root, &iso, &default_home, self_pid);
         assert!(pids.is_empty(), "默认目录 daemon 绝不误收: {pids:?}");
     }
+
+    #[test]
+    fn find_codex_managed_daemon_pids_skips_private_pane_app_server_without_managed_daemon() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let target_home = tmp.path().join("codex-home");
+        fs::create_dir_all(&target_home).unwrap();
+
+        let priv_dir = proc_root.join("5101");
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::write(
+            priv_dir.join("cmdline"),
+            b"codex\0app-server\0--listen\0unix:///tmp/codex-pane-x/codex.sock\0",
+        )
+        .unwrap();
+        fs::write(
+            priv_dir.join("environ"),
+            format!("CODEX_HOME={}\0", target_home.display()),
+        )
+        .unwrap();
+
+        let daemon_dir = proc_root.join("5102");
+        fs::create_dir_all(&daemon_dir).unwrap();
+        fs::write(
+            daemon_dir.join("cmdline"),
+            b"codex\0app-server\0--managed-daemon\0",
+        )
+        .unwrap();
+        fs::write(
+            daemon_dir.join("environ"),
+            format!("CODEX_HOME={}\0", target_home.display()),
+        )
+        .unwrap();
+
+        let pids = find_codex_managed_daemon_pids(
+            &proc_root,
+            &target_home,
+            &target_home,
+            std::process::id(),
+        );
+        assert_eq!(
+            pids,
+            vec![5102],
+            "私有 pane app-server（无 --managed-daemon）绝不能被当成全局 daemon 误杀"
+        );
+    }
     /// D-017 S3：零拷贝卡 prepare_isolated_dir 只回 CODEX_HOME/BYPASS 目录环境、
     /// 绝不拷 auth.json/config.toml 进 instances/，并确保固定账号目录骨架。
     #[test]
@@ -3501,6 +3906,7 @@ model = "gpt-5-mini"
             is_third_party_api: true,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
 
         // Nothing to change, no file: Ok(false), nothing created.
@@ -3545,5 +3951,392 @@ model = "gpt-5-mini"
             Some("high")
         );
         assert_eq!(fs::read(dir.join("auth.json")).unwrap(), auth_bytes);
+    }
+
+    /// D-021：`apply_to_dir` 只写目标目录（宿主默认或共享 API 副本目录），
+    /// 绝不写宿主默认目录；`default_codex_home = Path::new("")` 时绝不误杀
+    /// 宿主默认 daemon。
+    #[test]
+    fn codex_apply_to_dir_targets_dir_and_never_touches_host() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_codex = home.join(".codex");
+        fs::create_dir_all(&host_codex).unwrap();
+        fs::write(
+            host_codex.join("auth.json"),
+            r#"{"tokens":{"access_token":"oauth-stub"},"auth_mode":"chatgpt"}"#,
+        )
+        .unwrap();
+        fs::write(host_codex.join("config.toml"), "sandbox_mode = \"read-only\"\n").unwrap();
+        let host_auth_before = file_stamp(&host_codex.join("auth.json"));
+        let host_config_before = file_stamp(&host_codex.join("config.toml"));
+
+        let api_shared = tmp.path().join("data/accounts/codex/api-shared");
+        let payload = SecretPayload {
+            api_key: Some("test-key-073".into()),
+            base_url: Some("https://relay.example.com/v1".into()),
+            model: Some("gpt-5-codex".into()),
+            ..Default::default()
+        };
+        let touched = CodexProvider
+            .apply_to_dir(&api_shared, &payload, Path::new(""))
+            .unwrap();
+
+        // 全部落盘在 api-shared。
+        assert!(touched.contains(&api_shared.join("auth.json")));
+        assert!(touched.contains(&api_shared.join("config.toml")));
+        let auth: Value =
+            serde_json::from_str(&fs::read_to_string(api_shared.join("auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(auth["OPENAI_API_KEY"], "test-key-073");
+        let toml_after = fs::read_to_string(api_shared.join("config.toml")).unwrap();
+        assert!(toml_after.contains("https://relay.example.com/v1"));
+        // 宿主默认目录字节 + mtime 100% 零改动。
+        assert_eq!(file_stamp(&host_codex.join("auth.json")), host_auth_before);
+        assert_eq!(
+            file_stamp(&host_codex.join("config.toml")),
+            host_config_before
+        );
+    }
+
+    #[test]
+    fn opencode_go_upgrades_legacy_chat_wire_api_to_responses() {
+        let mut provider_options = HashMap::new();
+        provider_options.insert("codexModelProvider".into(), "opencode-go".into());
+        provider_options.insert("codexWireApi".into(), "chat".into());
+        provider_options.insert("presetId".into(), "opencode-go".into());
+
+        let payload = SecretPayload {
+            api_key: Some("sk-ocg-0140".into()),
+            base_url: Some("https://opencode.ai/zen/go/v1".into()),
+            model: Some("deepseek-v4.1-flash".into()),
+            provider_options,
+            ..Default::default()
+        };
+
+        let existing = r#"
+[model_providers.opencode_go]
+name = "opencode-go"
+base_url = "https://opencode.ai/zen/go/v1"
+wire_api = "chat"
+"#;
+        let toml_after = CodexProvider::merge_config_toml(Some(existing), &payload).unwrap();
+        let doc = toml_after.parse::<DocumentMut>().unwrap();
+        let p_tbl = doc["model_providers"]["opencode_go"]
+            .as_table()
+            .unwrap();
+        assert_eq!(p_tbl["wire_api"].as_str(), Some("responses"));
+        assert!(!toml_after.contains(r#"wire_api = "chat""#));
+    }
+
+    fn codex_collect_symlinks(root: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                out.push(path);
+            } else if meta.is_dir() {
+                codex_collect_symlinks(&path, out);
+            }
+        }
+    }
+
+    /// Stage-094 (S4a)：API 卡 `full_copy=true` vs `full_copy=false` 对比 ——
+    /// 会话数据建空、配置实体复制、auth.json 只含卡片自身 key、旧软链安全摘除。
+    #[test]
+    fn codex_full_copy_api_card_materializes_config_and_empties_session_data() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_codex = home.join(".codex");
+        fs::create_dir_all(host_codex.join("sessions")).unwrap();
+        fs::create_dir_all(host_codex.join("sqlite")).unwrap();
+        fs::create_dir_all(host_codex.join("shell_snapshots")).unwrap();
+        fs::create_dir_all(host_codex.join("rules")).unwrap();
+        fs::create_dir_all(host_codex.join("skills")).unwrap();
+        fs::create_dir_all(host_codex.join("agents")).unwrap();
+        fs::write(host_codex.join("sessions").join("rollout-1.jsonl"), "{}\n").unwrap();
+        fs::write(host_codex.join("sqlite").join("state.db"), b"db").unwrap();
+        fs::write(host_codex.join("shell_snapshots").join("snap.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(host_codex.join("history.jsonl"), "host-history\n").unwrap();
+        fs::write(host_codex.join("AGENTS.md"), "# host agents\n").unwrap();
+        fs::write(host_codex.join("rules").join("rule-a.md"), "rule-body\n").unwrap();
+        fs::write(host_codex.join("skills").join("SKILL.md"), "skill-body\n").unwrap();
+        fs::write(host_codex.join("agents").join("agent.md"), "agent-body\n").unwrap();
+        fs::write(host_codex.join("hooks.json"), "{\"hook\":1}").unwrap();
+        fs::write(
+            host_codex.join("auth.json"),
+            r#"{"tokens":{"access_token":"host-secret"}}"#,
+        )
+        .unwrap();
+        fs::write(host_codex.join("config.toml"), "model = \"host-model\"\n").unwrap();
+
+        let payload = SecretPayload {
+            api_key: Some("sk-openai-test".into()),
+            ..Default::default()
+        };
+
+        // 旧路（full_copy=false）：原有浅软链行为。
+        let inst_shallow = tmp.path().join("inst-shallow");
+        let shallow_env = CodexProvider
+            .prepare_isolated_dir_with_options(
+                &inst_shallow,
+                &home,
+                &payload,
+                IsolatedDirOptions { full_copy: false },
+            )
+            .unwrap();
+        assert_eq!(
+            shallow_env.get("CODEX_HOME").map(String::as_str),
+            Some(inst_shallow.to_string_lossy().as_ref())
+        );
+        #[cfg(unix)]
+        for item in ["sessions", "history.jsonl", "sqlite"] {
+            assert!(
+                fs::symlink_metadata(inst_shallow.join(item))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{item} must stay a symlink on the legacy path"
+            );
+        }
+
+        // 新路（full_copy=true），并预置旧软链模拟升级。
+        let inst_full = tmp.path().join("inst-full");
+        fs::create_dir_all(&inst_full).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(host_codex.join("sessions"), inst_full.join("sessions"))
+                .unwrap();
+            std::os::unix::fs::symlink(host_codex.join("AGENTS.md"), inst_full.join("AGENTS.md"))
+                .unwrap();
+        }
+        let full_env = CodexProvider
+            .prepare_isolated_dir_with_options(
+                &inst_full,
+                &home,
+                &payload,
+                IsolatedDirOptions { full_copy: true },
+            )
+            .unwrap();
+        assert_eq!(
+            full_env.get("CODEX_HOME").map(String::as_str),
+            Some(inst_full.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            full_env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("sk-openai-test")
+        );
+
+        // 会话数据：空真实目录 / 空真实文件。
+        for item in ["sessions", "sqlite", "shell_snapshots"] {
+            let path = inst_full.join(item);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{item} must be a real dir");
+            assert_eq!(fs::read_dir(&path).unwrap().count(), 0, "{item} must be empty");
+        }
+        let history = inst_full.join("history.jsonl");
+        let hist_meta = fs::symlink_metadata(&history).unwrap();
+        assert!(hist_meta.is_file() && !hist_meta.file_type().is_symlink());
+        assert_eq!(fs::metadata(&history).unwrap().len(), 0);
+
+        // 配置类：真实副本。
+        let agents_md = inst_full.join("AGENTS.md");
+        assert!(!fs::symlink_metadata(&agents_md).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&agents_md).unwrap(), "# host agents\n");
+        assert_eq!(
+            fs::read_to_string(inst_full.join("rules").join("rule-a.md")).unwrap(),
+            "rule-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(inst_full.join("skills").join("SKILL.md")).unwrap(),
+            "skill-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(inst_full.join("agents").join("agent.md")).unwrap(),
+            "agent-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(inst_full.join("hooks.json")).unwrap(),
+            "{\"hook\":1}"
+        );
+
+        // auth.json 仅含卡片自身 key，绝不复制宿主凭据；config.toml 真实文件。
+        let auth_raw = fs::read_to_string(inst_full.join("auth.json")).unwrap();
+        assert!(!fs::symlink_metadata(inst_full.join("auth.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let auth: Value = serde_json::from_str(&auth_raw).unwrap();
+        assert_eq!(auth["OPENAI_API_KEY"], "sk-openai-test");
+        assert!(!auth_raw.contains("host-secret"));
+        assert!(!fs::symlink_metadata(inst_full.join("config.toml"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // 副本树零指向宿主 `.codex` 的软链；宿主数据原样。
+        #[cfg(unix)]
+        {
+            let mut links = Vec::new();
+            codex_collect_symlinks(&inst_full, &mut links);
+            let host_canonical = fs::canonicalize(&host_codex).unwrap();
+            for link in &links {
+                let target = fs::read_link(link).unwrap();
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    link.parent().unwrap().join(target)
+                };
+                let canonical = fs::canonicalize(&resolved).unwrap_or(resolved);
+                assert!(
+                    !canonical.starts_with(&host_canonical),
+                    "symlink {} must not point into host .codex",
+                    link.display()
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(host_codex.join("auth.json")).unwrap(),
+            r#"{"tokens":{"access_token":"host-secret"}}"#
+        );
+        assert_eq!(
+            fs::read_to_string(host_codex.join("sessions").join("rollout-1.jsonl")).unwrap(),
+            "{}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(host_codex.join("sqlite").join("state.db")).unwrap(),
+            "db"
+        );
+        assert_eq!(
+            fs::read_to_string(host_codex.join("AGENTS.md")).unwrap(),
+            "# host agents\n"
+        );
+    }
+
+    /// Stage-094 (S4a)：零拷贝账号卡 full_copy 走
+    /// `account_dirs::ensure_account_dir_full_copy_skeleton` —— 配置实体复制、
+    /// 会话数据建空、auth.json 绝不落副本、config.toml 一次性真实种子。
+    #[test]
+    fn codex_full_copy_zero_copy_account_card_materializes_skeleton() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_codex = home.join(".codex");
+        fs::create_dir_all(host_codex.join("sessions")).unwrap();
+        fs::create_dir_all(host_codex.join("sqlite")).unwrap();
+        fs::create_dir_all(host_codex.join("shell_snapshots")).unwrap();
+        fs::create_dir_all(host_codex.join("rules")).unwrap();
+        fs::create_dir_all(host_codex.join("skills")).unwrap();
+        fs::create_dir_all(host_codex.join("agents")).unwrap();
+        fs::write(host_codex.join("sessions").join("rollout-1.jsonl"), "{}\n").unwrap();
+        fs::write(host_codex.join("sqlite").join("state.db"), b"db").unwrap();
+        fs::write(host_codex.join("history.jsonl"), "host-history\n").unwrap();
+        fs::write(host_codex.join("AGENTS.md"), "# host agents\n").unwrap();
+        fs::write(host_codex.join("rules").join("rule-a.md"), "rule-body\n").unwrap();
+        fs::write(host_codex.join("skills").join("SKILL.md"), "skill-body\n").unwrap();
+        fs::write(host_codex.join("agents").join("agent.md"), "agent-body\n").unwrap();
+        fs::write(host_codex.join("hooks.json"), "{\"hook\":1}").unwrap();
+        fs::write(
+            host_codex.join("auth.json"),
+            r#"{"tokens":{"access_token":"host-secret"}}"#,
+        )
+        .unwrap();
+        fs::write(host_codex.join("config.toml"), "model = \"host-model\"\n").unwrap();
+
+        let data_dir = tmp.path().join("data");
+        let account_dir = data_dir.join("accounts").join("codex").join("account-abcd1234");
+        let payload = SecretPayload {
+            extra_env: HashMap::from([(
+                crate::account_dirs::ACCOUNT_DIR_ENV.to_string(),
+                account_dir.display().to_string(),
+            )]),
+            ..Default::default()
+        };
+        let inst = tmp.path().join("inst-account");
+        let env = CodexProvider
+            .prepare_isolated_dir_with_options(
+                &inst,
+                &home,
+                &payload,
+                IsolatedDirOptions { full_copy: true },
+            )
+            .unwrap();
+
+        assert_eq!(
+            env.get("CODEX_HOME").map(String::as_str),
+            Some(account_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(env.get("CODEX_SHIM_BYPASS").map(String::as_str), Some("1"));
+        // 会话数据建空。
+        for item in ["sessions", "sqlite", "shell_snapshots"] {
+            let path = account_dir.join(item);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{item} must be real");
+            assert_eq!(fs::read_dir(&path).unwrap().count(), 0, "{item} must be empty");
+        }
+        let history = account_dir.join("history.jsonl");
+        let hist_meta = fs::symlink_metadata(&history).unwrap();
+        assert!(hist_meta.is_file() && !hist_meta.file_type().is_symlink());
+        assert_eq!(fs::metadata(&history).unwrap().len(), 0);
+        // 配置实体复制。
+        assert_eq!(
+            fs::read_to_string(account_dir.join("AGENTS.md")).unwrap(),
+            "# host agents\n"
+        );
+        assert_eq!(
+            fs::read_to_string(account_dir.join("rules").join("rule-a.md")).unwrap(),
+            "rule-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(account_dir.join("skills").join("SKILL.md")).unwrap(),
+            "skill-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(account_dir.join("agents").join("agent.md")).unwrap(),
+            "agent-body\n"
+        );
+        assert_eq!(
+            fs::read_to_string(account_dir.join("hooks.json")).unwrap(),
+            "{\"hook\":1}"
+        );
+        // 核心凭据绝不落副本；config.toml 一次性真实种子（不软链）。
+        assert!(fs::symlink_metadata(account_dir.join("auth.json")).is_err());
+        let config = account_dir.join("config.toml");
+        let config_meta = fs::symlink_metadata(&config).unwrap();
+        assert!(config_meta.is_file() && !config_meta.file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "model = \"host-model\"\n");
+        // 副本顶层零指向宿主 `.codex` 的软链；宿主凭据原样。
+        #[cfg(unix)]
+        {
+            let mut links = Vec::new();
+            codex_collect_symlinks(&account_dir, &mut links);
+            let host_canonical = fs::canonicalize(&host_codex).unwrap();
+            for link in &links {
+                let target = fs::read_link(link).unwrap();
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    link.parent().unwrap().join(target)
+                };
+                let canonical = fs::canonicalize(&resolved).unwrap_or(resolved);
+                assert!(
+                    !canonical.starts_with(&host_canonical),
+                    "symlink {} must not point into host .codex",
+                    link.display()
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(host_codex.join("auth.json")).unwrap(),
+            r#"{"tokens":{"access_token":"host-secret"}}"#
+        );
+        assert_eq!(
+            fs::read_to_string(host_codex.join("sessions").join("rollout-1.jsonl")).unwrap(),
+            "{}\n"
+        );
     }
 }

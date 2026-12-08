@@ -1,0 +1,362 @@
+# Claude Code（claude）引擎定义 —— 阶段 088 轨道 2 · D1.1 / D1.2。
+# 各键的含义、可填值与使用者见同目录 `_sample.toml`（变量字典）。
+# 本文件：`[identity]` / `[engine]` 按 S15 定稿；`[runtime.*]` 与 `[models]` 为 S16 前的保守占位（全 no / none）。
+
+schema_version = 1
+
+[identity]
+id = "claude"
+display_name = "Claude Code"
+panel_kind = "claude"
+herdr_names = ["claude-code"]
+registry_order = 1
+panel_config = true
+
+# [engine] 整节 1:1 映射 engines.json 的同名条目（键名与 engines.json 完全相同，供 gen-engines.mjs 原样搬运）。
+[engine]
+kind = "herdrNative"
+seat = true
+hcAgent = "claude-code"
+matchArgv = '\bclaude\b'
+trustKeys = ["down", "enter"]
+modelFlag = "--model"
+effortFlag = "--effort"
+argvIdRegex = '--resume\s+([A-Za-z0-9._-]+)'
+binary = "claude"
+fullAccessFlags = ["--dangerously-skip-permissions"]
+
+[engine.sessionStore]
+type = "claudeJson"
+sessionsDir = "~/.claude/sessions"
+projectsDir = "~/.claude/projects"
+
+[engine.liveness]
+type = "claudeSocket"
+
+[engine.halfDeadRules]
+tailLines = 30
+patterns = []
+
+[engine.mail]
+adapter = "claude-socket"
+clear = ["ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"]
+foldChars = 851
+foldMarkers = ["[Pasted text #"]
+channels = ["claude-socket", "claude-stop-hook", "pty"]
+retryWaitMs = 3000
+maxFailRounds = 3
+unreadAlertMs = 1800000
+slashProbe = true
+
+[engine.mail.channel.claude-socket]
+enabled = true
+ackTimeoutMs = 1000
+visibleTimeoutMs = 5000
+
+[engine.mail.channel.claude-stop-hook]
+enabled = true
+ackTimeoutMs = 1000
+visibleTimeoutMs = 5000
+maxChain = 8
+pollMs = 50
+
+[engine.mail.channel.pty]
+enabled = true
+ackTimeoutMs = 15000
+visibleTimeoutMs = 10000
+
+[engine.input]
+
+[engine.input.status]
+source = "herdr-7501"
+holdStates = ["blocked", "error"]
+allowUnreported = false
+
+[engine.input.prompt]
+glyphs = ["❯"]
+prefix = '^\s*'
+
+[engine.input.body]
+end = "rule"
+endPattern = '^\s*[─━]{8,}\s*$'
+continuation = '^\s{2,}\S'
+footerPatterns = []
+stripLeft = '^\s{2}'
+stripRight = '\s+$'
+maxRows = 200
+
+[engine.input.menu]
+rowPattern = '^PREFIX(?:GLYPH)\s*\d+[.)](?:\s|$)'
+
+[engine.input.placeholder]
+patterns = [
+  "^try \"[^\"]+\"$",
+  "^type your message$",
+  "^Press up to edit queued messages$",
+  "^press up to edit queued messages$",
+]
+dropIfUnclearable = true
+
+[engine.input.clear]
+moveToEnd = []
+keys = [
+  "ctrl+a",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+]
+maxRounds = 3
+
+[engine.input.paste]
+mode = "bracketed-no-enter"
+
+[engine.input.paste.collapsed]
+pattern = '^\[Pasted text #\d+ \+(?<extraLines>\d+) lines\]$'
+
+[engine.input.submit]
+keys = ["enter"]
+timeoutMs = 5000
+pollMs = 200
+
+[engine.input.submit.queuedEvidence]
+requireInputEmpty = true
+placeholderPatterns = ["^Press up to edit queued messages$"]
+
+[engine.input.read]
+source = "herdr-read"
+
+[engine.input.adapter]
+enabled = false
+dirEnv = "CODINGHUB_INPUT_ADAPTER_DIR"
+timeoutMs = 2000
+pollMs = 50
+
+[engine.sessionArg]
+kind = "flag"
+flag = "--resume"
+aliases = ["--session-id", "-r"]
+
+[engine.launchCmd]
+standard = "{binary}"
+fullAccess = "{binary} {fullAccessFlags}"
+
+[engine.resumeCmd]
+standard = "{binary} --resume {id}"
+fullAccess = "{binary} {fullAccessFlags} --resume {id}"
+
+[engine.subcli]
+canSpawn = true
+canBeSubcli = false
+disableNativeSubagentFlags = ["--disallowedTools=Agent,Task"]
+note = "实测 --disallowedTools=Agent,Task（与 --disallowedTools Agent Task 等价）可从 init.tools 移除 Task，launch 与 --resume 均生效"
+
+[runtime.default_model]
+support = "full"
+scope = "global"
+write_file = "~/.claude/settings.json"
+write_key = "model"
+write_format = "json"
+precedence = "--model > ANTHROPIC_MODEL > managed > --settings > local > project > user > 服务端上次选择 > 账号默认"
+evidence = "R27 claude-codex.md §5.1 Claude·默认模型（OAuth）"
+[runtime.default_model.auth.api_key]
+write_key = "env.ANTHROPIC_MODEL"
+
+[runtime.default_thinking]
+support = "partial"
+partial_note = "面板改写默认模型的逐模型键 modelSettings.<model>.effortLevel（不再写顶层 effortLevel）；持久档位不含 max，max 只能经 env.CLAUDE_CODE_EFFORT_LEVEL 且会锁死全部模型"
+scope = "default_model_only"
+levels_source = "fixed"
+levels = ["low", "medium", "high", "xhigh"]
+write_file = "~/.claude/settings.json"
+write_key = "modelSettings.<model>.effortLevel"
+write_format = "json"
+precedence = "env CLAUDE_CODE_EFFORT_LEVEL > --effort / /effort > modelSettings > 顶层 effortLevel"
+evidence = "R27 claude-codex.md §5.1 Claude·默认思考等级 / 逐模型思考等级"
+
+[runtime.per_model_thinking]
+support = "full"
+scope = "per_model"
+levels_source = "fixed"
+levels = ["low", "medium", "high", "xhigh"]
+write_file = "~/.claude/settings.json"
+write_key = "modelSettings.<model>.effortLevel"
+write_format = "json"
+precedence = "同文件内压过顶层 effortLevel；--effort 与 env 压过它；/effort 也写这里；不得写 max"
+evidence = "R27 claude-codex.md §5.1 Claude·逐模型思考等级"
+
+[runtime.subagent_model]
+support = "partial"
+partial_note = "内置 Explore / Plan 等没有其他方式指定模型的 subagent 不受本键管，除非同时设 env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1；fork / teammate 不受管"
+scope = "subagent_only"
+write_file = "~/.claude/settings.json"
+write_key = "env.CLAUDE_CODE_SUBAGENT_MODEL"
+write_format = "json"
+precedence = "派生参数 > 定义里的 model（含 inherit）> 本 env > 继承主会话；FORCE 时本 env 压过一切"
+evidence = "R27 claude-codex.md §5.1 Claude·subagent 模型"
+
+[runtime.subagent_thinking]
+support = "partial"
+partial_note = "不含 fork / forked skill / teammate；只作用于 subagent"
+scope = "subagent_only"
+levels_source = "fixed"
+levels = ["low", "medium", "high", "xhigh", "max"]
+write_file = "~/.claude/settings.json"
+write_key = "env.CLAUDE_CODE_SUBAGENT_EFFORT"
+write_format = "json"
+precedence = "定义里的 effort > 本 env > 会话 effort"
+evidence = "R27 claude-codex.md §5.1 Claude·subagent 思考等级"
+
+[runtime.compact_toggle]
+support = "full"
+scope = "global"
+write_file = "~/.claude/settings.json"
+write_key = "autoCompactEnabled"
+write_format = "json"
+precedence = "env DISABLE_AUTO_COMPACT / DISABLE_COMPACT 压过本开关；旧位置 ~/.claude.json 兜底"
+evidence = "R27 claude-codex.md §5.1 Claude·自动 compact 开关"
+
+[runtime.compact_trigger]
+support = "full"
+scope = "global"
+value_format = "tokens"
+min_tokens = 100000
+write_file = "~/.claude/settings.json"
+write_key = "autoCompactWindow"
+write_format = "json"
+precedence = "env CLAUDE_CODE_AUTO_COMPACT_WINDOW > --autocompact > settings（逐模型 > 顶层）> 模型默认；实际触发约为窗口 − 33k"
+evidence = "R27 claude-codex.md §5.1 Claude·触发阈值"
+
+[runtime.compact_keep_recent]
+support = "no"
+evidence = "R27 claude-codex.md §5.1 Claude·保留最近 tokens（源码无此键）"
+
+[runtime.compact_per_model]
+support = "full"
+scope = "per_model"
+value_format = "tokens"
+min_tokens = 100000
+write_file = "~/.claude/settings.json"
+write_key = "modelSettings.<model>.autoCompactWindow"
+write_format = "json"
+precedence = "同文件内压过顶层；env 与 --autocompact 压过它；/autocompact 写这里；也接受 \"auto\""
+evidence = "R27 claude-codex.md §5.1 Claude·逐模型 compact"
+
+[models]
+live_source = "cli_cache"
+live_parser = "claude-catalog-cache"
+fallback_note = "官方账号读本机模型目录缓存（~/.claude/cache/model-catalog/<账号>-cc.json，优先 main 分区）；兜底表只在缓存与实时均失败时用"
+
+[models.auth.api_key]
+live_source = "api"
+live_parser = "anthropic-models-api"
+
+[models.fallback."claude-opus-5-5"]
+order = 1
+display = "Opus 5.5"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "medium"
+
+[models.fallback."claude-sonnet-5-5"]
+order = 2
+display = "Sonnet 5.5"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "medium"
+
+[models.fallback."claude-fable-5-2"]
+order = 3
+display = "Fable 5.2"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "medium"
+
+[models.fallback."claude-haiku-5-5"]
+order = 4
+display = "Haiku 5.5"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "medium"
+
+[models.fallback."claude-fable-5-1"]
+order = 5
+display = "Fable 5.1"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "high"
+
+[models.fallback."claude-haiku-4-5-20251001"]
+order = 6
+display = "Haiku 4.5"
+
+[models.fallback."claude-sonnet-5"]
+order = 7
+display = "Sonnet 5"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "high"
+
+[models.fallback."claude-opus-5"]
+order = 8
+display = "Opus 5"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "high"
+
+[models.fallback."claude-fable-5"]
+order = 9
+display = "Fable 5"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "high"
+
+[models.fallback."claude-opus-4-8"]
+order = 10
+display = "Opus 4.8"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "high"
+
+[models.fallback."claude-opus-4-7"]
+order = 11
+display = "Opus 4.7"
+levels = ["low", "medium", "high", "xhigh"]
+default_level = "xhigh"
+
+[models.fallback."claude-opus-4-6"]
+order = 12
+display = "Opus 4.6"
+levels = ["low", "medium", "high"]
+default_level = "high"
+
+[models.fallback."claude-sonnet-4-6"]
+order = 13
+display = "Sonnet 4.6"
+levels = ["low", "medium", "high"]
+default_level = "high"
+
+# 阶段 092 S5：会话内重生活参数（/new 路径、原生 id 读取方式、合法档位集合）。
+[engine.rotate]
+supportsInPlaceNew = true
+newSessionCommand = "/new"
+postNewCommandTemplate = ""
+newIdSource = "transcript_latest"
+allowedEfforts = ["low", "medium", "high", "max"]
+# 阶段 093 S2：/new 后无法从屏幕或会话记录稳定读出档位，仅读数且不匹配时回退。
+effortObservable = false
+# 常规 mail.channels 前两道是非键入通道（claude-socket / claude-stop-hook），第三道 pty 只在两道硬通道
+# 全失败时兜底投信，同时承载 raw-command（/new）；rawCommandChannels 保留 pty，作为 pty 被移出常规
+# channels 时的配置能力。
+rawCommandChannels = ["pty"]

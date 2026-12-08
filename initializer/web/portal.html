@@ -322,6 +322,27 @@
       </div>
       <div id="step2Msg" class="msg-err"></div>
     </div>
+
+    <div id="stepBootstrapPwBox" style="display:none">
+      <div class="msg-warn" data-i18n="全新安装首次登录必须先修改管理密码：保存成功后本设备免配对码加入永久白名单，初始密码 111111 将永久失效。">全新安装首次登录必须先修改管理密码：保存成功后本设备免配对码加入永久白名单，初始密码 111111 将永久失效。</div>
+      <div class="field">
+        <label data-i18n="新管理密码（6–128 位，不能为 111111）">新管理密码（6–128 位，不能为 111111）</label>
+        <input id="bootstrapPw1" type="password" placeholder="请输入新的管理密码（6–128 位，不能为 111111）" data-i18n-placeholder="请输入新的管理密码（6–128 位，不能为 111111）" autocomplete="new-password" onkeydown="if(event.key==='Enter')submitBootstrapPasswordStep()">
+      </div>
+      <div class="field">
+        <label data-i18n="确认新管理密码">确认新管理密码</label>
+        <input id="bootstrapPw2" type="password" placeholder="再次输入新的管理密码" data-i18n-placeholder="再次输入新的管理密码" autocomplete="new-password" onkeydown="if(event.key==='Enter')submitBootstrapPasswordStep()">
+      </div>
+      <div class="field">
+        <label data-i18n="设备名称（可选，便于白名单管理识别）">设备名称（可选，便于白名单管理识别）</label>
+        <input id="bootstrapLabel" type="text" placeholder="例如：办公室 Chrome / iPad" data-i18n-placeholder="例如：办公室 Chrome / iPad">
+      </div>
+      <div class="row">
+        <button data-i18n="保存新密码并加入永久白名单" class="btn primary" style="flex:1;padding:8px" onclick="submitBootstrapPasswordStep()">保存新密码并加入永久白名单</button>
+        <button data-i18n="返回上一步" class="btn" onclick="backToStep1()">返回上一步</button>
+      </div>
+      <div id="bootstrapPwMsg" class="msg-err"></div>
+    </div>
   </div>
 </div>
 
@@ -345,7 +366,7 @@
       <div class="row">
         <button data-i18n="生成 10 分钟一次性 Token" class="btn primary" onclick="generateWebToken()">生成 10 分钟一次性 Token</button>
         <button data-i18n="立即关闭通道" class="btn danger" id="closeTokBtn" onclick="closeWebToken()" style="display:none">立即关闭通道</button>
-        <button data-i18n="📱 Ovis 手机配对码" data-i18n-title="用于 Ovis 手机 App 专属配对，配对后自动双向同步进白名单" class="btn" onclick="openOvisPairCode()" title="用于 Ovis 手机 App 专属配对，配对后自动双向同步进白名单">📱 Ovis 手机配对码</button>
+        <button data-i18n="📱 Ovis 手机配对码" data-i18n-title="用于 Ovis 手机 App 专属配对；CodingHub 与 Ovis 两份名单各自独立" class="btn" onclick="openOvisPairCode()" title="用于 Ovis 手机 App 专属配对；CodingHub 与 Ovis 两份名单各自独立">📱 Ovis 手机配对码</button>
       </div>
       <div id="ovisPairBox" style="margin-top:8px;font-size:12px"></div>
       <div id="tokMsg" class="hint" style="margin-top:6px"></div>
@@ -364,8 +385,7 @@
 
     <div class="sec-card">
       <div class="row" style="justify-content:space-between;margin-bottom:6px">
-        <h4 style="margin:0" data-i18n="3. 永久白名单设备（CodingHub ↔ Ovis 独立文件双向同步）">3. 永久白名单设备（CodingHub ↔ Ovis 独立文件双向同步）</h4>
-        <button data-i18n="↻ 双向同步" class="btn" onclick="syncWhitelistsNow()">↻ 双向同步</button>
+        <h4 style="margin:0" data-i18n="3. 永久白名单设备（CodingHub 与 Ovis 两份名单各自独立）">3. 永久白名单设备（CodingHub 与 Ovis 两份名单各自独立）</h4>
       </div>
       <div id="devList" class="hint" data-i18n="加载中…">加载中…</div>
     </div>
@@ -448,7 +468,7 @@ function applyBootstrapMode(avail) {
   const btn = document.getElementById('step1Btn');
   if (firstBootstrapAvailable) {
     badge.textContent = t('首次登录');
-    hint.textContent = t('全新安装首次登录免配对码：输入默认账号 admin 与初始密码 111111 即可直接加入永久白名单（后续新设备须经已授权设备在顶栏「🔐 安全与配对」或宿主机 SSH 生成一次性配对码）。');
+    hint.textContent = t('全新安装首次登录：输入默认账号 admin 与初始密码 111111 后，必须先设置新的管理密码，再免配对码加入永久白名单；若管理员已通过 SSH 预先改密，则可直接一步加入。后续新设备须经已授权设备在顶栏「🔐 安全与配对」或宿主机 SSH 生成一次性配对码。');
     btn.textContent = t('登录并直接加入白名单');
   } else {
     badge.textContent = t('步骤 1 / 2');
@@ -821,9 +841,17 @@ function reloadActive() {
 
 function showStep(step, tokenOpen, remainingSec) {
   loginStepState = { step, tokenOpen: Boolean(tokenOpen), remainingSec: remainingSec || 0 };
-  document.getElementById('loginStepBadge').textContent = firstBootstrapAvailable ? t('首次登录') : t('步骤 {step} / 2', { step });
+  document.getElementById('loginStepBadge').textContent = step === 'bootstrap'
+    ? t('首次登录 · 强制改密')
+    : (firstBootstrapAvailable ? t('首次登录') : t('步骤 {step} / 2', { step }));
   document.getElementById('step1Box').style.display = step === 1 ? 'block' : 'none';
   document.getElementById('step2Box').style.display = step === 2 ? 'block' : 'none';
+  const bootstrapBox = document.getElementById('stepBootstrapPwBox');
+  if (bootstrapBox) bootstrapBox.style.display = step === 'bootstrap' ? 'block' : 'none';
+  if (step === 'bootstrap') {
+    document.getElementById('bootstrapPw1').focus();
+    return;
+  }
   if (step === 2) {
     const hint = document.getElementById('tokenWindowHint');
     if (tokenOpen) {
@@ -837,6 +865,7 @@ function showStep(step, tokenOpen, remainingSec) {
 
 function backToStep1() {
   document.getElementById('step2Msg').textContent = '';
+  document.getElementById('bootstrapPwMsg').textContent = '';
   showStep(1);
 }
 
@@ -860,7 +889,9 @@ async function bootstrapAuth() {
     } else {
       document.getElementById('loginGate').classList.add('on');
       applyBootstrapMode(j.firstBootstrapAvailable);
-      showStep(j.passwordStepPassed ? 2 : 1, j.tokenWindowOpen, j.tokenRemainingSeconds);
+      // 阶段 097 / T448：首机默认密码已过第一步时刷新页面必须仍停留在强制改密框（不回退也不进 Token 框）。
+      if (j.bootstrapPasswordChangeRequired) showStep('bootstrap');
+      else showStep(j.passwordStepPassed ? 2 : 1, j.tokenWindowOpen, j.tokenRemainingSeconds);
     }
   } catch {
     loadOvisFrameOnce();
@@ -894,7 +925,67 @@ async function submitPasswordStep() {
       await bootstrapAuth();
       return;
     }
+    // 阶段 097 / T448：全新安装仍为默认初始密码 → 先进入强制改密步骤（此时尚未入白名单）。
+    if (j.step === 'bootstrap_change_password_required') {
+      applyBootstrapMode(true);
+      document.getElementById('loginPass').value = '';
+      showStep('bootstrap');
+      return;
+    }
     showStep(2, j.tokenWindowOpen, j.tokenRemainingSeconds);
+  } catch (e) {
+    errEl.textContent = `✗ 请求失败：${e.message}`;
+  }
+}
+
+async function submitBootstrapPasswordStep() {
+  const errEl = document.getElementById('bootstrapPwMsg');
+  errEl.textContent = '';
+  const pw1 = document.getElementById('bootstrapPw1').value;
+  const pw2 = document.getElementById('bootstrapPw2').value;
+  const label = document.getElementById('bootstrapLabel').value.trim();
+  if (pw1.length < 6 || pw1.length > 128) {
+    errEl.textContent = `✗ ${t('新密码长度需在 6 到 128 位之间')}`;
+    return;
+  }
+  if (pw1 === '111111') {
+    errEl.textContent = `✗ ${t('新密码不能仍为默认初始密码（111111），请设置新的管理密码')}`;
+    return;
+  }
+  if (pw1 !== pw2) {
+    errEl.textContent = `✗ ${t('两次输入的新密码不一致')}`;
+    return;
+  }
+  try {
+    const r = await fetch('/_portal/api/auth/bootstrap-complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ newPassword: pw1, label }),
+    });
+    const j = await r.json();
+    if (!r.ok) {
+      errEl.textContent = `✗ ${j.error || t('保存新密码失败')}`;
+      if (j.code === 'password_step_required') {
+        showStep(1);
+      } else if (j.code === 'bootstrap_already_claimed') {
+        // 引导已被并发或既有设备锁闭：刷新状态并切回标准两步配对登录。
+        await bootstrapAuth();
+      }
+      return;
+    }
+    document.getElementById('loginGate').classList.remove('on');
+    document.getElementById('loginPass').value = '';
+    document.getElementById('loginToken').value = '';
+    document.getElementById('bootstrapPw1').value = '';
+    document.getElementById('bootstrapPw2').value = '';
+    const ovisFrame = document.getElementById('frameOvis');
+    if (ovisFrame.src && ovisFrame.contentWindow) {
+      try { ovisFrame.contentWindow.location.reload(); } catch { /* ignore */ }
+    }
+    loadOvisFrameOnce();
+    const init = document.getElementById('frameInit');
+    if (init.src && init.contentWindow?.checkAuthAndReload) init.contentWindow.checkAuthAndReload();
+    await bootstrapAuth();
   } catch (e) {
     errEl.textContent = `✗ 请求失败：${e.message}`;
   }
@@ -1076,7 +1167,7 @@ async function openOvisPairCode() {
     codeDiv.textContent = fmt;
     const hintDiv = document.createElement('div');
     hintDiv.className = 'hint';
-    hintDiv.textContent = t('Ovis 10 分钟一次性手机配对码，配对后自动双向同步进本门户白名单。');
+    hintDiv.textContent = t('Ovis 10 分钟一次性手机配对码，配对后仅写入 Ovis 原生名单；CodingHub 与 Ovis 两份名单各自独立。');
     box.textContent = '';
     box.appendChild(codeDiv);
     box.appendChild(hintDiv);
@@ -1108,18 +1199,6 @@ async function submitChangePassword() {
   } catch (e) {
     setMsgSpan(msg, 'msg-err', `✗ ${e.message}`);
   }
-}
-
-async function syncWhitelistsNow() {
-  try {
-    const r = await fetch('/_portal/api/auth/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}',
-    });
-    const j = await r.json();
-    if (r.ok) renderDevices(j.devices || []);
-  } catch { /* ignore */ }
 }
 
 async function revokeDevice(id) {
@@ -1234,10 +1313,22 @@ function collectLockedTerms() {
     if (exp <= nowMs) { optimisticLocks.delete(term); continue; }
     if (!map.has(term)) map.set(term, { reason: 'optimistic', message: '', project: '', role: '', engine: '', phase: '' });
   }
+  // 079 S6（AT8）：邮局 locked 阶段并入全覆盖锁屏（mail_phase 真源；pty_lock 标签缺失时也兜底）；
+  // manual_clear / preview 不进此 Map——前者遮罩已解除（出横幅），后者只出角落倒计时（均由 syncMailPaneWidgets 负责）。
+  for (const [term, st] of Object.entries(activeMailState)) {
+    if (!term || !st || String(st.phase || '') !== 'locked' || map.has(term)) continue;
+    map.set(term, { reason: 'mail', message: '', project: '', role: '', engine: '', phase: 'locked' });
+  }
   return map;
 }
 
-const CH_PTY_LOCK_EVENTS = ['click', 'pointerdown', 'mousedown', 'keydown', 'keypress', 'beforeinput', 'input', 'paste'];
+// 079 S6（contract S6-3/AT8）：补齐合约事件——右键菜单/双击/抬起/松开/输入法组合/拖放/触摸一并拦进锁定 pane，
+// 杜绝锁定窗格内的任何输入通道（含鼠标侧键 auxclick 与输入法 composition 中途注入）。
+const CH_PTY_LOCK_EVENTS = [
+  'click', 'pointerdown', 'mousedown', 'keydown', 'keypress', 'beforeinput', 'input', 'paste',
+  'contextmenu', 'auxclick', 'dblclick', 'pointerup', 'mouseup', 'keyup',
+  'compositionstart', 'compositionupdate', 'compositionend', 'drop', 'dragstart', 'touchstart', 'touchend',
+];
 
 /** 幂等注入锁屏样式与一次性捕获阶段拦截器（严格仅拦 data-ch-pty-locked="1" pane 内部事件，绝不拦侧栏/顶栏/Inbox/其他 pane）。 */
 function ensureOvisLockHook(doc, win) {
@@ -1247,13 +1338,31 @@ function ensureOvisLockHook(doc, win) {
       style.id = 'chPtyLockStyle';
       style.textContent = [
         '.pane-frame[data-ch-pty-locked="1"] { cursor: not-allowed; }',
-        '.ch-pty-lock-overlay { position: absolute; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center; background: rgba(8, 11, 18, 0.74); backdrop-filter: blur(6px); cursor: not-allowed; }',
-        '.ch-pty-lock-overlay .ch-pty-card { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: min(480px, 86%); padding: 22px 26px; border-radius: 14px; text-align: center; background: rgba(16, 24, 40, 0.92); border: 2px solid #3fa0ff; color: #eaf3ff; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55); }',
-        '.ch-pty-lock-overlay .ch-pty-icon { font-size: 44px; line-height: 1.2; }',
-        '.ch-pty-lock-overlay .ch-pty-main { font-size: 17px; font-weight: 700; }',
-        '.ch-pty-lock-overlay .ch-pty-sub { font-size: 12px; color: #a8b6cd; max-width: 100%; }',
-        '.ch-pty-lock-overlay .ch-pty-hint { font-size: 12px; color: #8ec2ff; background: rgba(28, 45, 74, 0.6); border: 1px solid #2c4a77; border-radius: 8px; padding: 5px 12px; }',
-        '.ch-pty-lock-overlay .ch-pty-meta { font-size: 11px; color: #8c95a6; }',
+        '.ch-pty-lock-overlay { position: absolute; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center; background: transparent; cursor: not-allowed; }',
+        '.ch-pty-lock-overlay .ch-pty-card { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: min(392px, 86%); padding: 18px 21px; border-radius: 12px; text-align: center; background: rgba(16, 24, 40, 0.92); border: 2px solid #3fa0ff; color: #eaf3ff; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55); }',
+        '.ch-pty-lock-overlay .ch-pty-icon { font-size: 36px; line-height: 1.2; }',
+        '.ch-pty-lock-overlay .ch-pty-main { font-size: 14px; font-weight: 700; }',
+        '.ch-pty-lock-overlay .ch-pty-sub { font-size: 11px; color: #a8b6cd; max-width: 100%; }',
+        '.ch-pty-lock-overlay .ch-pty-hint { font-size: 11px; color: #8ec2ff; background: rgba(28, 45, 74, 0.6); border: 1px solid #2c4a77; border-radius: 8px; padding: 4px 10px; }',
+        '.ch-pty-lock-overlay .ch-pty-meta { font-size: 10px; color: #8c95a6; }',
+        // 079 S6（contract S6-3）：邮局兜底三件套——preview 角落倒计时（鼠标穿透）/ manual_clear 横幅+投递按钮 / 复制卡片
+        '.ch-mail-preview { position: absolute; top: 8px; right: 10px; z-index: 9998; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; color: #ffd88a; background: rgba(60, 42, 12, 0.8); border: 1px solid #8a6d2f; pointer-events: none; }',
+        '.ch-mail-banner { position: absolute; left: 50%; bottom: 12%; transform: translateX(-50%); z-index: 9998; display: flex; align-items: center; gap: 10px; max-width: 86%; padding: 8px 12px; border-radius: 10px; background: rgba(16, 24, 40, 0.92); border: 1px solid #3fa0ff; color: #eaf3ff; font-size: 13px; pointer-events: none; }',
+        '.ch-mail-banner .ch-mail-send-btn { pointer-events: auto; padding: 4px 14px; border-radius: 8px; border: 1px solid #3fa0ff; background: rgba(28, 45, 74, 0.85); color: #8ec2ff; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }',
+        '.ch-mail-banner .ch-mail-send-btn[disabled] { opacity: 0.55; cursor: wait; }',
+        '.ch-mail-cards { position: absolute; right: 10px; bottom: 10px; z-index: 9998; display: flex; flex-direction: column; gap: 8px; max-width: min(360px, 62%); pointer-events: none; }',
+        '.ch-mail-card { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px; background: rgba(16, 24, 40, 0.94); border: 1px solid #d08b3f; color: #ffe9c7; font-size: 12px; pointer-events: auto; }',
+        '.ch-mail-card-title { font-weight: 700; }',
+        '.ch-mail-card-text { max-height: 120px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: #dce1ea; user-select: text; }',
+        '.ch-mail-card .ch-mail-copy-btn { align-self: flex-start; padding: 3px 12px; border-radius: 7px; border: 1px solid #d08b3f; background: rgba(90, 60, 20, 0.55); color: #ffe9c7; font-size: 12px; cursor: pointer; }',
+        // 081 S6（C107/C108 + I-134）：卡信/手动清空卡片的【丢弃】与 escalated 卡片
+        '.ch-mail-banner .ch-mail-discard-btn { pointer-events: auto; padding: 4px 12px; border-radius: 8px; border: 1px solid #b4544a; background: rgba(74, 28, 24, 0.85); color: #ffb4a8; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }',
+        '.ch-mail-banner .ch-mail-discard-btn[disabled] { opacity: 0.55; cursor: wait; }',
+        '.ch-mail-stuck-cards { position: absolute; left: 10px; bottom: 10px; z-index: 9998; display: flex; flex-direction: column; gap: 8px; max-width: min(420px, 62%); pointer-events: none; }',
+        '.ch-mail-stuck-card { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px; background: rgba(40, 16, 16, 0.94); border: 1px solid #b4544a; color: #ffd6cf; font-size: 12px; pointer-events: auto; }',
+        '.ch-mail-stuck-card .ch-mail-stuck-id { font-family: monospace; word-break: break-all; color: #f2c4bb; }',
+        '.ch-mail-stuck-card .ch-mail-discard-btn { align-self: flex-start; padding: 3px 12px; border-radius: 7px; border: 1px solid #b4544a; background: rgba(74, 28, 24, 0.65); color: #ffb4a8; font-size: 12px; cursor: pointer; }',
+        '.ch-mail-stuck-card .ch-mail-discard-btn[disabled] { opacity: 0.55; cursor: wait; }',
       ].join('\n');
       (doc.head || doc.documentElement).appendChild(style);
     }
@@ -1369,6 +1478,7 @@ function mountPtyLockOverlay(doc, win, paneEl, info, rescued) {
       paneEl.appendChild(ov);
     }
     const isRotate = info.reason === 'rotating';
+    const isMail = !isRotate && String(info.reason || '').startsWith('mail:'); // 079 S6：邮局投递锁定
     const metaParts = [info.project, info.role, info.engine, info.phase].filter(Boolean).join(' · ');
     const card = doc.createElement('div');
     card.className = 'ch-pty-card';
@@ -1387,17 +1497,252 @@ function mountPtyLockOverlay(doc, win, paneEl, info, rescued) {
       els.meta = meta;
     }
     ov.replaceChildren(card);
-    els.icon.textContent = isRotate ? '🔄' : '🔒';
+    els.icon.textContent = isRotate ? '🔄' : isMail ? '✉️' : '🔒';
     // 阶段 069 · S1：本函数位于 test-stage056 harness 提取区段（外部 CodingHubI18n 不可用时 tt 原样返回中文，零回归）
     const tt = (zh, vars) => (typeof CodingHubI18n !== 'undefined' && CodingHubI18n && typeof CodingHubI18n.t === 'function' ? CodingHubI18n.t(zh, vars) : zh);
-    els.main.textContent = isRotate ? tt('当前会话正在重生中') : tt(info.message || '当前会话已锁定');
-    const rescuedHint = rescued || rescuedDraftSigByTerm.has(term); // 去重轮 rescued=false 时提示持续显示，直至解锁清理（同步清 sig）
-    els.sub.textContent = rescuedHint
-      ? tt('已锁定本会话界面（禁输入），完成后自动恢复（终端未发草稿将在解锁后自动还回输入框）。已将终端未发草稿暂存至聊天输入框')
-      : tt('已锁定本会话界面（禁输入），完成后自动恢复（终端未发草稿将在解锁后自动还回输入框）');
-    els.hint.textContent = tt('可随时点击左侧栏切换到其他会话继续工作');
+    // 079 S6（contract S6-3）：遮罩文案按 mail_phase 显示「信件投递中」
+    els.main.textContent = isRotate ? tt('当前会话正在重生中') : isMail ? tt('信件投递中') : tt(info.message || '当前会话已锁定');
+    const rescuedHint = !isMail && (rescued || rescuedDraftSigByTerm.has(term)); // 去重轮 rescued=false 时提示持续显示，直至解锁清理（同步清 sig）；邮局锁定无草稿抢救语义
+    els.sub.textContent = isMail
+      ? tt('邮局正在向本会话投递信件，期间输入暂停，完成后自动解锁并还回原稿')
+      : rescuedHint
+        ? tt('已锁定本会话界面（禁输入），完成后自动恢复（终端未发草稿将在解锁后自动还回输入框）。已将终端未发草稿暂存至聊天输入框')
+        : tt('已锁定本会话界面（禁输入），完成后自动恢复（终端未发草稿将在解锁后自动还回输入框）');
+    els.hint.textContent = tt(isMail ? '投递为自动过程，无需任何操作；可点击左侧栏切换到其他会话' : '可随时点击左侧栏切换到其他会话继续工作');
     if (els.meta) els.meta.textContent = metaParts;
   } catch { /* ignore */ }
+}
+
+// 079 S6（contract S6-3）：邮局兜底界面状态（GET /_portal/api/mail/state 的 panes，随 pollActiveRotates
+// 既有 2s 轮询刷新，本文件零新增 setInterval）。paneId -> {phase, until, manualClear, cards}
+let activeMailState = {};
+
+/** 邮局兜底文案双语（阶段 069 引擎；外部 CodingHubI18n 不可用时原样返回中文——056 harness 同款兜底）。 */
+function ttMail(zh, vars) {
+  return typeof CodingHubI18n !== 'undefined' && CodingHubI18n && typeof CodingHubI18n.t === 'function' ? CodingHubI18n.t(zh, vars) : zh;
+}
+
+/** 挂/摘单个邮局窗格件（preview / banner / cards 三件套通用）：buildFn 为 null 即摘除，否则重建替换。 */
+function syncMailWidget(paneEl, cls, buildFn) {
+  let el = null;
+  try { el = paneEl.querySelector('.' + cls); } catch { el = null; }
+  if (!buildFn) {
+    if (el) { try { el.remove(); } catch { /* ignore */ } }
+    return;
+  }
+  try {
+    const next = buildFn();
+    if (!next) return;
+    if (el) { try { el.remove(); } catch { /* ignore */ } }
+    paneEl.appendChild(next);
+  } catch { /* ignore */ }
+}
+
+/**
+ * 邮局兜底三件套同帧同步（079 S6，随 syncOvisPaneLocks 逐 pane 调用）：
+ * preview → 角落倒计时（pointer-events:none 鼠标穿透）；manual_clear → 遮罩已解除的横幅+【投递信件】；
+ * cards → 「草稿未贴回」复制卡片；locked → 全覆盖遮罩负责，三件套一律让位摘除。
+ */
+function syncMailPaneWidgets(doc, win, paneEl, term) {
+  try {
+    const st = term && activeMailState && typeof activeMailState === 'object' ? activeMailState[term] : null;
+    const phase = String((st && st.phase) || '');
+    const manualClear = Boolean(st && st.manualClear === true);
+    const cards = Array.isArray(st && st.cards) ? st.cards : [];
+    const stuckCards = Array.isArray(st && st.stuckCards) ? st.stuckCards : [];
+    const locked = phase === 'locked';
+    syncMailWidget(paneEl, 'ch-mail-preview', !locked && phase === 'preview' ? () => buildMailPreviewEl(doc, st) : null);
+    syncMailWidget(paneEl, 'ch-mail-banner', !locked && manualClear ? () => buildMailBannerEl(doc, win, term, st) : null);
+    syncMailWidget(paneEl, 'ch-mail-cards', !locked && cards.length > 0 ? () => buildMailCardsEl(doc, win, cards) : null);
+    syncMailWidget(paneEl, 'ch-mail-stuck-cards', !locked && stuckCards.length > 0 ? () => buildMailStuckCardsEl(doc, win, stuckCards) : null);
+  } catch { /* ignore */ }
+}
+
+/** I-134/C107-C108：门户【丢弃】= mail-admin recall（逻辑删除 dead/recalled，不物理删信）。 */
+function postMailRecall(body, onDone) {
+  try {
+    fetch('/_portal/api/mail/recall', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then((r) => (r && typeof r.json === 'function' ? r.json() : null))
+      .then((j) => { try { onDone(j); } catch { /* ignore */ } })
+      .catch(() => { try { onDone(null); } catch { /* ignore */ } });
+  } catch { try { onDone(null); } catch { /* ignore */ } }
+}
+
+/** 预告角标（079 S6）：窗格角落倒计时，pointer-events:none 鼠标穿透绝不挡操作（D-022 第 5 条）。 */
+function buildMailPreviewEl(doc, st) {
+  const el = doc.createElement('div');
+  el.className = 'ch-mail-preview';
+  el.setAttribute('data-ch-mail-preview', '1');
+  const until = Number(st && st.until) || 0;
+  const sec = until > 0 ? Math.max(0, Math.ceil((until - Date.now()) / 1000)) : 10;
+  el.textContent = ttMail('✉ {sec}s 后投递信件', { sec });
+  return el;
+}
+
+/**
+ * 手动清空横幅（079 S6 CLEAR_FAILED / manualClear）：遮罩已解除，提示「请手动清空输入框后点【投递信件】」
+ * + 按钮；按钮点击 POST /_portal/api/mail/manual-send，仍非空时提示仍未清空，随后刷新邮局状态。
+ */
+function buildMailBannerEl(doc, win, term, st) {
+  const el = doc.createElement('div');
+  el.className = 'ch-mail-banner';
+  const text = doc.createElement('span');
+  text.className = 'ch-mail-banner-text';
+  text.textContent = ttMail('请手动清空输入框后点【投递信件】');
+  const btn = doc.createElement('button');
+  btn.className = 'ch-mail-send-btn';
+  btn.setAttribute('type', 'button');
+  btn.textContent = ttMail('投递信件');
+  btn.onclick = () => {
+    try { btn.setAttribute('disabled', '1'); } catch { /* ignore */ }
+    try {
+      fetch('/_portal/api/mail/manual-send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pane_id: term }),
+      })
+        .then((r) => (r && typeof r.json === 'function' ? r.json() : null))
+        .then((j) => {
+          if (j && j.ok === false && j.error === 'not_empty') text.textContent = ttMail('输入框仍未清空，请清空后重试');
+          try { btn.removeAttribute('disabled'); } catch { /* ignore */ }
+          try { pollMailState(); } catch { /* ignore */ }
+        })
+        .catch(() => {
+          try { btn.removeAttribute('disabled'); } catch { /* ignore */ }
+        });
+    } catch {
+      try { btn.removeAttribute('disabled'); } catch { /* ignore */ }
+    }
+  };
+  el.appendChild(text);
+  el.appendChild(btn);
+  const discardIds = Array.isArray(st && st.manualClearStashIds) ? st.manualClearStashIds.filter(Boolean) : [];
+  if (discardIds.length > 0) {
+    const discard = doc.createElement('button');
+    discard.className = 'ch-mail-discard-btn';
+    discard.setAttribute('type', 'button');
+    discard.textContent = ttMail('丢弃');
+    discard.onclick = () => {
+      try { discard.setAttribute('disabled', '1'); } catch { /* ignore */ }
+      const pending = discardIds.slice();
+      const next = () => {
+        const stashId = pending.shift();
+        if (!stashId) {
+          try { discard.removeAttribute('disabled'); } catch { /* ignore */ }
+          try { pollMailState(); } catch { /* ignore */ }
+          return;
+        }
+        postMailRecall({ stash_id: stashId }, (j) => {
+          if (j && j.ok === false) {
+            text.textContent = ttMail('丢弃失败：{err}', { err: String(j.code || j.error || 'unknown') });
+            try { discard.removeAttribute('disabled'); } catch { /* ignore */ }
+            try { pollMailState(); } catch { /* ignore */ }
+            return;
+          }
+          next();
+        });
+      };
+      next();
+    };
+    el.appendChild(discard);
+  }
+  return el;
+}
+
+/** 081 S6：escalated 卡信卡片（C107/C108）——只列 ID/原因，绝不出信件正文；【丢弃】复用 recall。 */
+function buildMailStuckCardsEl(doc, win, stuck) {
+  const el = doc.createElement('div');
+  el.className = 'ch-mail-stuck-cards';
+  for (const c of Array.isArray(stuck) ? stuck : []) {
+    const card = doc.createElement('div');
+    card.className = 'ch-mail-stuck-card';
+    const title = doc.createElement('div');
+    title.className = 'ch-mail-card-title';
+    title.textContent = ttMail('信件卡住（{reason}）', { reason: String((c && c.reason) || 'unknown') });
+    const idEl = doc.createElement('div');
+    idEl.className = 'ch-mail-stuck-id';
+    idEl.textContent = String((c && c.id) ?? '');
+    const btn = doc.createElement('button');
+    btn.className = 'ch-mail-discard-btn';
+    btn.setAttribute('type', 'button');
+    btn.textContent = ttMail('丢弃');
+    btn.onclick = () => {
+      try { btn.setAttribute('disabled', '1'); } catch { /* ignore */ }
+      postMailRecall({ id: String((c && c.id) ?? '') }, (j) => {
+        if (!j || j.ok === false) {
+          title.textContent = ttMail('丢弃失败：{err}', { err: String((j && (j.code || j.error)) || 'unknown') });
+          try { btn.removeAttribute('disabled'); } catch { /* ignore */ }
+        }
+        try { pollMailState(); } catch { /* ignore */ }
+      });
+    };
+    card.appendChild(title);
+    card.appendChild(idEl);
+    card.appendChild(btn);
+    el.appendChild(card);
+  }
+  return el;
+}
+
+/** 剪贴板失败兜底：选中卡片正文（Range/Selection 不可用时静默放弃，human 可手选复制）。 */
+function selectMailCardText(win, doc, el) {
+  const range = doc.createRange();
+  range.selectNodeContents(el);
+  const sel = win.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+/**
+ * 「草稿未贴回」复制卡片（079 S6 CARD / contract S6-3）：一卡一暂存；【复制】走剪贴板 API，
+ * 失败退回选中文本；复制后调用 POST /_portal/api/mail/copied 回执（满 10 分钟后由投递员清扫删除）。
+ */
+function buildMailCardsEl(doc, win, cards) {
+  const el = doc.createElement('div');
+  el.className = 'ch-mail-cards';
+  for (const c of Array.isArray(cards) ? cards : []) {
+    const card = doc.createElement('div');
+    card.className = 'ch-mail-card';
+    const title = doc.createElement('div');
+    title.className = 'ch-mail-card-title';
+    title.textContent = ttMail('草稿未贴回');
+    const body = doc.createElement('div');
+    body.className = 'ch-mail-card-text';
+    body.textContent = String((c && c.text) ?? '');
+    const btn = doc.createElement('button');
+    btn.className = 'ch-mail-copy-btn';
+    btn.setAttribute('type', 'button');
+    btn.textContent = ttMail('复制');
+    btn.onclick = async () => {
+      const text = String((c && c.text) ?? '');
+      let copied = false;
+      try {
+        if (win && win.navigator && win.navigator.clipboard && win.navigator.clipboard.writeText) {
+          await win.navigator.clipboard.writeText(text);
+          copied = true;
+        }
+      } catch { copied = false; } // 剪贴板不可用/被拒 → 退回选中文本
+      if (!copied) {
+        try { selectMailCardText(win, doc, body); copied = true; } catch { copied = false; }
+      }
+      try {
+        fetch('/_portal/api/mail/copied', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ stash_id: String((c && c.stashId) ?? '') }),
+        }).catch(() => {});
+      } catch { /* ignore */ }
+    };
+    card.appendChild(title);
+    card.appendChild(body);
+    card.appendChild(btn);
+    el.appendChild(card);
+  }
+  return el;
 }
 
 /**
@@ -1441,6 +1786,8 @@ function syncOvisPaneLocks() {
       } catch { /* ignore */ }
       if (term) rescuedDraftSigByTerm.delete(term);
     }
+    // 079 S6（AT8）：邮局兜底三件套（preview 角落倒计时 / manual_clear 横幅+投递按钮 / 复制卡片）随同帧同步挂摘
+    try { syncMailPaneWidgets(doc, win, paneEl, term); } catch { /* ignore */ }
   }
   // #rotateStageOverlay 防重影：活跃 pane 已挂全覆盖遮罩且非 rotating_blocked 时隐藏悬浮牌；未命中/阻塞时照常显示
   try {
@@ -1499,6 +1846,7 @@ async function pollActiveRotates() {
       // 未登录 / 401 静默隐藏徽标（不得弹错）
       activeRotates = [];
       activePtyLocks = [];
+      activeMailState = {}; // 079 S6：401 同步摘除全部邮局窗格件
       hideRotateBadge();
       renderRotateStageOverlay(null); // 401：大号悬浮牌与徽标一并静默隐藏
       syncOvisPaneLocks(); // 401：同步解除全部 pane 锁屏遮罩
@@ -1509,6 +1857,25 @@ async function pollActiveRotates() {
     activePtyLocks = Array.isArray(j.locks) ? j.locks : [];
   } catch { /* 网络抖动保持上次结果，不打扰 */ }
   renderRotateLiveBadge();
+  pollMailState(); // 079 S6：邮局兜底界面状态随同一轮询周期刷新（零新增 setInterval）
+}
+
+/**
+ * 079 S6（contract S6-3/AT8）：邮局兜底界面状态轮询——随 pollActiveRotates 既有周期驱动，
+ * 拉取 /_portal/api/mail/state 写入 activeMailState 后同步 pane 三件套（预览倒计时/手动横幅/复制卡片）。
+ */
+async function pollMailState() {
+  if (!authState.authenticated) return;
+  try {
+    const r = await fetch('/_portal/api/mail/state');
+    if (r.status === 401 || !r.ok) {
+      activeMailState = {}; // 401/异常：摘除全部邮局窗格件
+    } else {
+      const j = await r.json();
+      activeMailState = j && j.panes && typeof j.panes === 'object' ? j.panes : {};
+    }
+  } catch { /* 网络抖动保持上次结果，不打扰 */ }
+  syncOvisPaneLocks();
 }
 if (CHI) {
   applyPortalLanguage(CHI.getLang()); // 门户首次启动：按持久化/浏览器语言全套双语渲染

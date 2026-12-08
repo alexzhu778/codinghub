@@ -1,0 +1,353 @@
+# Antigravity（agy）引擎定义 —— 阶段 088 轨道 2 · D1.1 / D1.2。
+# 各键的含义、可填值与使用者见同目录 `_sample.toml`（变量字典）。
+# 本文件：`[identity]` / `[engine]` 按 S15 定稿；`[runtime.*]` 与 `[models]` 为 S16 前的保守占位（全 no / none）。
+
+schema_version = 1
+
+[identity]
+id = "agy"
+display_name = "Antigravity"
+panel_kind = "antigravity"
+herdr_names = ["antigravity"]
+registry_order = 3
+panel_config = true
+
+# [engine] 整节 1:1 映射 engines.json 的同名条目（键名与 engines.json 完全相同，供 gen-engines.mjs 原样搬运）。
+[engine]
+kind = "herdrNative"
+seat = true
+hcAgent = "antigravity"
+binary = "agy"
+aliases = ["antigravity"]
+matchArgv = '\bagy\b'
+trustKeys = ["enter"]
+modelFlag = "--model"
+effortFlag = "--effort"
+argvIdRegex = '--conversation\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+fullAccessFlags = ["--dangerously-skip-permissions"]
+
+[engine.sessionStore]
+type = "agyDb"
+conversationsDir = "~/.gemini/antigravity-cli/conversations"
+summariesDb = "~/.gemini/antigravity-cli/conversation_summaries.db"
+
+[engine.liveness]
+type = "procFdDb"
+
+[engine.halfDeadRules]
+tailLines = 30
+patterns = [
+  "You have exhausted your quota on this model",
+  "prepaid balance is insufficient",
+  "quota reached",
+]
+
+[engine.mail]
+adapter = "pty"
+clear = ["ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"]
+foldChars = 1023
+foldMarkers = ["[Pasted text #"]
+channels = ["watch", "editor", "pty"]
+retryWaitMs = 3000
+maxFailRounds = 3
+unreadAlertMs = 1800000
+slashProbe = true
+
+[engine.mail.channel.watch]
+enabled = true
+ackTimeoutMs = 5000
+visibleTimeoutMs = 10000
+pollMs = 100
+heartbeatStaleMs = 30000
+notifyPattern = "^NEWMAIL"
+
+[engine.mail.channel.editor]
+enabled = true
+ackTimeoutMs = 3000
+visibleTimeoutMs = 10000
+hotkey = "ctrl+g"
+submitKey = "enter"
+wrapperTimeoutSec = 10
+filePatterns = ["/tmp/jetski-prompt-*.txt"]
+
+[engine.mail.channel.pty]
+enabled = true
+ackTimeoutMs = 15000
+visibleTimeoutMs = 10000
+
+[engine.input]
+
+[engine.input.status]
+source = "herdr-7501"
+holdStates = ["blocked", "error"]
+allowUnreported = false
+
+[engine.input.prompt]
+glyphs = [">"]
+prefix = '^\s*'
+
+[engine.input.body]
+end = "rule"
+endPattern = '^\s*[─━]{8,}\s*$'
+continuation = '^\s{2,}\S'
+footerPatterns = [
+  # I-217：agy 在输入框下边界后追加的后台任务状态行（●/○/◉/◌ + [HH:MM:SS] + 终态）。
+  '^\s*[●○◉◌]\s*\[\d{2}:\d{2}:\d{2}\].*\s(?:running|done|failed|stopped)\s*$',
+]
+stripLeft = '^\s{2}'
+stripRight = '\s+$'
+maxRows = 200
+
+[engine.input.menu]
+rowPattern = '^PREFIX(?:GLYPH)\s*\d+[.)](?:\s|$)'
+
+[engine.input.placeholder]
+patterns = [
+  '^auto mode:.*\(shift\+tab to cycle\)$',
+  '^accept-edits mode:.*\(shift\+tab to cycle\)$',
+  '^plan mode:.*\(shift\+tab to cycle\)$',
+  "^type your message$",
+]
+# 窄窗格会按列宽截断原生占位符（尾部 ... / …）；仅当截断前缀确为下列完整候选的前缀且达到双阈值才认。
+# 注意：本仓库 TOML 子集不支持浮点字面量，比例以字符串 "0.45" 落盘，input/lib.mjs 归一化时转数值。
+truncatedCandidates = [
+  "auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+  "auto mode: plan (shift+tab to cycle)",
+  "accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+  "plan mode: research & plan only (shift+tab to cycle)",
+]
+minTruncatedRatio = "0.45"
+minTruncatedChars = 18
+dropIfUnclearable = true
+# C194（R6⑦）：Ctrl+G 且无 $EDITOR 时，输入框被「未配置编辑器」提示句盖住，真实草稿只存在 TUI 内存。
+# 这句**不是**可清空直贴的原生占位：清框会把隐藏草稿拉回并拼接（R6 实测事故）。
+# 因此单列 unsafeCandidates：整句/折行/尾部省略号截断命中即按「状态不安全」留局（零按键零粘贴）。
+unsafeCandidates = ["no editor configured and no fallback editor found, set $editor or configure in /settings"]
+
+[engine.input.clear]
+moveToEnd = []
+keys = [
+  "ctrl+a",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+]
+maxRounds = 3
+
+[engine.input.paste]
+mode = "bracketed-no-enter"
+
+[engine.input.paste.collapsed]
+pattern = '^\[Pasted text #\d+ \+(?<lines>\d+) lines\]$'
+
+[engine.input.submit]
+keys = ["enter"]
+timeoutMs = 5000
+pollMs = 200
+
+[engine.input.submit.queuedEvidence]
+requireInputEmpty = true
+requireAnchor = true
+aboveLinePatterns = ['^\s*▸\s+']
+
+[engine.input.read]
+source = "herdr-read"
+
+[engine.sessionArg]
+kind = "flag"
+flag = "--conversation"
+
+[engine.launchCmd]
+standard = "{binary}"
+fullAccess = "{binary} {fullAccessFlags}"
+
+[engine.resumeCmd]
+standard = "{binary} --conversation {id}"
+fullAccess = "{binary} {fullAccessFlags} --conversation {id}"
+
+[engine.subcli]
+canSpawn = true
+canBeSubcli = false
+disableNativeSubagentFlags = []
+note = "实测 --dangerously-skip-permissions（always-proceed）下 --settings permissions.deny 无效（invoke_subagent 仍在工具集且 read_file deny 控制组仍可执行），--settings disallowedTools 报 unknown setting，CLI 无禁用工具开关；按 D10 置空并由 skill 软控"
+
+[runtime.default_model]
+support = "full"
+scope = "global"
+write_file = "{account_home}/.gemini/antigravity-cli/settings.json"
+write_key = "model"
+write_format = "json"
+precedence = "--model / --settings > settings 的 model > 账号默认；/model 与 /effort 会回写覆盖；写入值是官方展示标签（如 Gemini 4 Neon (High)）"
+evidence = "R27 agy-opencode.md §6.1 agy·默认模型"
+
+[runtime.default_thinking]
+support = "partial"
+partial_note = "档位编码在 model 展示名后缀 (Low|Medium|High|XHigh|Max)；不存在 effort 键，也不写 effortByBase（已写的旧键在保存时清理）"
+scope = "default_model_only"
+levels_source = "per_model"
+write_file = "{account_home}/.gemini/antigravity-cli/settings.json"
+write_key = "model"
+write_format = "json"
+precedence = "--effort 只影响本次会话当前模型；/effort 存为默认；settings 的 model 后缀为默认档位"
+evidence = "R27 agy-opencode.md §6.1 agy·默认思考等级"
+
+[runtime.per_model_thinking]
+support = "no"
+evidence = "R27 agy-opencode.md §6.1 agy·逐模型思考等级（effortByBase 无效，官方 schema 无此键）"
+
+[runtime.subagent_model]
+support = "no"
+evidence = "R27 agy-opencode.md §6.1 agy·subagent 模型（仅自定义 agent 文件的 tier，非本面板通道）"
+
+[runtime.subagent_thinking]
+support = "no"
+evidence = "R27 agy-opencode.md §6.1 agy·subagent 思考等级（无 effort 字段）"
+
+[runtime.compact_toggle]
+support = "no"
+evidence = "R27 agy-opencode.md §6.1 agy·auto compact 开关（官方 schema 无此键）"
+
+[runtime.compact_trigger]
+support = "full"
+scope = "global"
+value_format = "tokens_kmp"
+min_tokens = 10000
+write_file = "{account_home}/.gemini/antigravity-cli/.codinghub-env"
+write_key = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+write_format = "env"
+precedence = "调用方显式 export > .codinghub-env（经 shim）；直接调真二进制不生效；百分比按各模型窗口自适应"
+evidence = "R27 agy-opencode.md §6.1 agy·auto compact 触发阈值"
+
+[runtime.compact_keep_recent]
+support = "no"
+evidence = "R27 agy-opencode.md §6.1 agy·keep recent tokens（官方 schema 与 strings 均无）"
+
+[runtime.compact_per_model]
+support = "no"
+evidence = "R27 agy-opencode.md §6.1 agy·逐模型 compact 覆盖（不支持；百分比可间接按窗口缩放）"
+
+[models]
+live_source = "command"
+live_command = "agy models"
+live_parser = "agy-models-text"
+fallback_note = "账号 / 计划不同，模型集合会变；兜底表只在 agy models 实时获取失败时用；默认档位由服务端决定，故不写 default_level"
+
+[models.fallback."gemini-4-neon"]
+order = 1
+display = "Gemini 4 Neon"
+levels = ["low", "medium", "high", "xhigh"]
+[models.fallback."gemini-4-neon".labels]
+low = "Gemini 4 Neon (Low)"
+medium = "Gemini 4 Neon (Medium)"
+high = "Gemini 4 Neon (High)"
+xhigh = "Gemini 4 Neon (XHigh)"
+
+[models.fallback."gemini-4-carbon"]
+order = 2
+display = "Gemini 4 Carbon"
+levels = ["low", "medium", "high"]
+[models.fallback."gemini-4-carbon".labels]
+low = "Gemini 4 Carbon (Low)"
+medium = "Gemini 4 Carbon (Medium)"
+high = "Gemini 4 Carbon (High)"
+
+[models.fallback."gemini-4-hydrogen"]
+order = 3
+display = "Gemini 4 Hydrogen"
+levels = ["low", "medium", "high", "xhigh"]
+[models.fallback."gemini-4-hydrogen".labels]
+low = "Gemini 4 Hydrogen (Low)"
+medium = "Gemini 4 Hydrogen (Medium)"
+high = "Gemini 4 Hydrogen (High)"
+xhigh = "Gemini 4 Hydrogen (XHigh)"
+
+[models.fallback."gemini-pro-orchestrator-neon"]
+order = 4
+display = "Orchestrator (Neon)"
+
+[models.fallback."gemini-pro-orchestrator"]
+order = 5
+display = "Orchestrator (Carbon)"
+
+[models.fallback."gemini-pro-orchestrator-argon"]
+order = 6
+display = "Orchestrator (Argon)"
+
+[models.fallback."claude-opus-5-5"]
+order = 7
+display = "Claude Opus 5.5"
+levels = ["low", "medium", "high"]
+[models.fallback."claude-opus-5-5".labels]
+low = "Claude Opus 5.5 (Low)"
+medium = "Claude Opus 5.5 (Medium)"
+high = "Claude Opus 5.5 (High)"
+
+[models.fallback."claude-sonnet-5-5"]
+order = 8
+display = "Claude Sonnet 5.5"
+levels = ["low", "medium", "high"]
+[models.fallback."claude-sonnet-5-5".labels]
+low = "Claude Sonnet 5.5 (Low)"
+medium = "Claude Sonnet 5.5 (Medium)"
+high = "Claude Sonnet 5.5 (High)"
+
+# 阶段 092 S5：会话内重生（C240 方案 A）——档位映射与模型显示名全部作为活参数，代码不写死。
+[engine.rotate]
+supportsInPlaceNew = true
+newSessionCommand = "/new"
+postNewCommandTemplate = ""
+newIdSource = "conversations_latest"
+allowedEfforts = ["low", "medium", "high", "xhigh", "max"]
+# 阶段 093 S2：/new 后无法从屏幕或会话记录稳定读出档位，仅读数且不匹配时回退。
+effortObservable = false
+
+[engine.rotate.effortDisplayLabels]
+low = "Low"
+medium = "Medium"
+high = "High"
+xhigh = "XHigh"
+max = "Max"
+
+[engine.rotate.modelDisplayNames]
+gemini-4-neon = "Gemini 4 Neon"
+gemini-4-pro = "Gemini 4 Pro"
+gemini-4-carbon = "Gemini 4 Carbon"
+gemini-4-hydrogen = "Gemini 4 Hydrogen"
+gemini-4-flash = "Gemini 4 Flash"
+gemini-pro-orchestrator-neon = "Orchestrator (Neon)"
+gemini-pro-orchestrator = "Orchestrator (Carbon)"
+gemini-pro-orchestrator-argon = "Orchestrator (Argon)"
+claude-opus-5-5 = "Claude Opus 5.5"
+claude-sonnet-5-5 = "Claude Sonnet 5.5"
+claude-fable-5-2 = "Claude Fable 5.2"
+claude-haiku-5-5 = "Claude Haiku 5.5"
+claude-fable-5-1 = "Claude Fable 5.1"
+claude-haiku-4-5-20251001 = "Claude Haiku 4.5"
+claude-sonnet-5 = "Claude Sonnet 5"
+claude-opus-5 = "Claude Opus 5"
+claude-fable-5 = "Claude Fable 5"
+claude-opus-4-8 = "Claude Opus 4.8"
+claude-opus-4-7 = "Claude Opus 4.7"
+claude-opus-4-6 = "Claude Opus 4.6"
+claude-sonnet-4-6 = "Claude Sonnet 4.6"

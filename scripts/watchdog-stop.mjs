@@ -4,19 +4,21 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { findProjectRoot } from './roster.mjs';
 import { unregisterProject } from './registry.mjs';
+import { assertNotInSubcli } from './identity.mjs';
+
+assertNotInSubcli('watchdog-stop.mjs');
 
 const argv = process.argv;
 const rawRoot = argv.includes('--project-root')
   ? argv[argv.indexOf('--project-root') + 1]
-  : findProjectRoot(dirname(fileURLToPath(import.meta.url)));
+  : findProjectRoot(null);
 if (!rawRoot || !existsSync(rawRoot)) {
-  console.error('未找到项目根');
+  console.error('未找到项目根——请传 --project-root <dir>（或设置 CODINGHUB_PROJECT_ROOT）');
   process.exit(3);
 }
 const root = realpathSync(rawRoot);

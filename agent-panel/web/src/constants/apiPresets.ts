@@ -89,7 +89,7 @@ export function setClaudeOneMMarker(
 function agentProtocolGroup(agent: AgentKind): VendorProtocolGroup {
   if (agent === 'claude') return 'claude';
   if (agent === 'codex') return 'codex';
-  if (agent === 'pi' || agent === 'omp') return 'pi';
+  if (agent === 'pi') return 'pi';
   return 'generic';
 }
 
@@ -123,7 +123,7 @@ function bindingHint(
 function configsKeyOf(
   agent: AgentKind,
 ): 'piModelConfigs' | 'opencodeModelConfigs' | 'kimiModelConfigs' | 'copilotModelConfigs' | null {
-  if (agent === 'pi' || agent === 'omp') return 'piModelConfigs';
+  if (agent === 'pi') return 'piModelConfigs';
   if (agent === 'opencode') return 'opencodeModelConfigs';
   if (agent === 'kimi') return 'kimiModelConfigs';
   if (agent === 'copilot') return 'copilotModelConfigs';
@@ -144,11 +144,11 @@ function presetModelConfigEntry(
   const name = meta?.name?.trim();
   if (name) entry.name = name;
   if (typeof meta?.reasoning === 'boolean') entry.reasoning = meta.reasoning;
-  const isPiFamily = agent === 'pi' || agent === 'omp';
+  const isPiFamily = agent === 'pi';
   if (meta?.input && meta.input.length > 0) {
     entry.input = [...meta.input];
   } else if (isPiFamily || agent === 'opencode') {
-    // pi/omp/opencode 保底 ['text']，绝不省掉 text
+    // pi/opencode 保底 ['text']，绝不省掉 text
     entry.input = ['text'];
   }
   if (typeof meta?.contextWindow === 'number') {
@@ -260,7 +260,7 @@ function parseCodexCatalogConfigs(raw?: string): CodexCatalogModelConfig[] {
 
 /**
  * 按绑定端点生成该 agent 的 providerOptions。
- * Pi/OMP/OpenCode/Kimi/Copilot 同时写入对应 *ModelConfigs（含注册表完整
+ * Pi/OpenCode/Kimi/Copilot 同时写入对应 *ModelConfigs（含注册表完整
  * 模型能力元数据），保证任何调用路径都自带元数据而非裸 { id }。
  */
 export function buildPresetProviderOptions(
@@ -785,10 +785,9 @@ export function buildMaskedConfigPreview(
     };
   }
 
-  if (agent === 'pi' || agent === 'omp') {
-    const isOmp = agent === 'omp';
+  if (agent === 'pi') {
     const providerId = opts.piProviderId?.trim() || 'custom';
-    const agentDir = isOmp ? '~/.omp/agent' : '~/.pi/agent';
+    const agentDir = '~/.pi/agent';
 
     // 与 pi.rs merge_settings_json 对齐：subagents.defaultModel 写纯模型名
     // （剥 `<provider>/` 前缀）并删除 defaultProvider；严格白名单同步反映。

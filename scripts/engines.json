@@ -3,65 +3,704 @@
   "engines": {
     "claude": {
       "kind": "herdrNative",
+      "seat": true,
       "hcAgent": "claude-code",
       "matchArgv": "\\bclaude\\b",
-      "trustKeys": ["down", "enter"],
+      "trustKeys": [
+        "down",
+        "enter"
+      ],
       "modelFlag": "--model",
       "effortFlag": "--effort",
       "argvIdRegex": "--resume\\s+([A-Za-z0-9._-]+)",
+      "binary": "claude",
+      "fullAccessFlags": [
+        "--dangerously-skip-permissions"
+      ],
       "sessionStore": {
         "type": "claudeJson",
         "sessionsDir": "~/.claude/sessions",
         "projectsDir": "~/.claude/projects"
       },
-      "liveness": { "type": "claudeSocket" },
+      "liveness": {
+        "type": "claudeSocket"
+      },
+      "halfDeadRules": {
+        "tailLines": 30,
+        "patterns": []
+      },
+      "mail": {
+        "adapter": "claude-socket",
+        "clear": [
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u"
+        ],
+        "foldChars": 851,
+        "foldMarkers": [
+          "[Pasted text #"
+        ],
+        "channels": [
+          "claude-socket",
+          "claude-stop-hook",
+          "pty"
+        ],
+        "retryWaitMs": 3000,
+        "maxFailRounds": 3,
+        "unreadAlertMs": 1800000,
+        "slashProbe": true,
+        "channel": {
+          "claude-socket": {
+            "enabled": true,
+            "ackTimeoutMs": 1000,
+            "visibleTimeoutMs": 5000
+          },
+          "claude-stop-hook": {
+            "enabled": true,
+            "ackTimeoutMs": 1000,
+            "visibleTimeoutMs": 5000,
+            "maxChain": 8,
+            "pollMs": 50
+          },
+          "pty": {
+            "enabled": true,
+            "ackTimeoutMs": 15000,
+            "visibleTimeoutMs": 10000
+          }
+        }
+      },
+      "input": {
+        "status": {
+          "source": "herdr-7501",
+          "holdStates": [
+            "blocked",
+            "error"
+          ],
+          "allowUnreported": false
+        },
+        "prompt": {
+          "glyphs": [
+            "❯"
+          ],
+          "prefix": "^\\s*"
+        },
+        "body": {
+          "end": "rule",
+          "endPattern": "^\\s*[─━]{8,}\\s*$",
+          "continuation": "^\\s{2,}\\S",
+          "footerPatterns": [],
+          "stripLeft": "^\\s{2}",
+          "stripRight": "\\s+$",
+          "maxRows": 200
+        },
+        "menu": {
+          "rowPattern": "^PREFIX(?:GLYPH)\\s*\\d+[.)](?:\\s|$)"
+        },
+        "placeholder": {
+          "patterns": [
+            "^try \"[^\"]+\"$",
+            "^type your message$",
+            "^Press up to edit queued messages$",
+            "^press up to edit queued messages$"
+          ],
+          "dropIfUnclearable": true
+        },
+        "clear": {
+          "moveToEnd": [],
+          "keys": [
+            "ctrl+a",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace"
+          ],
+          "maxRounds": 3
+        },
+        "paste": {
+          "mode": "bracketed-no-enter",
+          "collapsed": {
+            "pattern": "^\\[Pasted text #\\d+ \\+(?<extraLines>\\d+) lines\\]$"
+          }
+        },
+        "submit": {
+          "keys": [
+            "enter"
+          ],
+          "timeoutMs": 5000,
+          "pollMs": 200,
+          "queuedEvidence": {
+            "requireInputEmpty": true,
+            "placeholderPatterns": [
+              "^Press up to edit queued messages$"
+            ]
+          }
+        },
+        "read": {
+          "source": "herdr-read"
+        },
+        "adapter": {
+          "enabled": false,
+          "dirEnv": "CODINGHUB_INPUT_ADAPTER_DIR",
+          "timeoutMs": 2000,
+          "pollMs": 50
+        }
+      },
+      "sessionArg": {
+        "kind": "flag",
+        "flag": "--resume",
+        "aliases": [
+          "--session-id",
+          "-r"
+        ]
+      },
+      "launchCmd": {
+        "standard": "{binary}",
+        "fullAccess": "{binary} {fullAccessFlags}"
+      },
       "resumeCmd": {
-        "standard": "claude --resume {id}",
-        "fullAccess": "claude --dangerously-skip-permissions --resume {id}"
+        "standard": "{binary} --resume {id}",
+        "fullAccess": "{binary} {fullAccessFlags} --resume {id}"
+      },
+      "subcli": {
+        "canSpawn": true,
+        "canBeSubcli": false,
+        "disableNativeSubagentFlags": [
+          "--disallowedTools=Agent,Task"
+        ],
+        "note": "实测 --disallowedTools=Agent,Task（与 --disallowedTools Agent Task 等价）可从 init.tools 移除 Task，launch 与 --resume 均生效"
+      },
+      "rotate": {
+        "supportsInPlaceNew": true,
+        "newSessionCommand": "/new",
+        "postNewCommandTemplate": "",
+        "newIdSource": "transcript_latest",
+        "allowedEfforts": [
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "effortObservable": false,
+        "rawCommandChannels": [
+          "pty"
+        ]
       }
     },
     "codex": {
       "kind": "herdrNative",
+      "seat": true,
       "hcAgent": "codex",
+      "paneLauncher": "codex-pane-launch.sh",
       "matchArgv": "\\bcodex\\b",
-      "argvIdRegex": "\\bresume\\b(?:\\s+--[A-Za-z0-9-]+)*\\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
-      "postResumeKeys": { "waitMs": 4000, "keys": ["down", "enter"] },
+      "argvIdRegex": "\\bresume\\b(?:\\s+(?:--?[A-Za-z0-9_-]+(?:=[^\\s]+)?(?:\\s+(?![0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b)[^-\\s][^\\s]*)?))*\\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
       "modelFlag": "--model",
       "effortFlag": "-c model_reasoning_effort=",
+      "binary": "codex",
+      "fullAccessFlags": [
+        "--dangerously-bypass-approvals-and-sandbox"
+      ],
+      "postResumeKeys": {
+        "waitMs": 4000,
+        "keys": [
+          "down",
+          "enter"
+        ]
+      },
       "sessionStore": {
         "type": "codexRollout",
         "sessionsDir": "~/.codex/sessions"
       },
-      "liveness": { "type": "codexProc" },
+      "liveness": {
+        "type": "codexProc"
+      },
+      "halfDeadRules": {
+        "tailLines": 30,
+        "patterns": [
+          "Reconnect failed",
+          "Reconnecting to server(?:…|\\.\\.\\.)"
+        ]
+      },
+      "mail": {
+        "adapter": "pty",
+        "clear": [
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u"
+        ],
+        "foldChars": 1023,
+        "foldMarkers": [
+          "[Pasted Content "
+        ],
+        "channels": [
+          "codex-app-server",
+          "editor",
+          "pty"
+        ],
+        "retryWaitMs": 3000,
+        "maxFailRounds": 3,
+        "unreadAlertMs": 1800000,
+        "slashProbe": true,
+        "channel": {
+          "codex-app-server": {
+            "enabled": true,
+            "ackTimeoutMs": 1000,
+            "visibleTimeoutMs": 5000,
+            "connectTimeoutMs": 3000,
+            "idleTimeoutMs": 90000
+          },
+          "editor": {
+            "enabled": true,
+            "ackTimeoutMs": 3000,
+            "visibleTimeoutMs": 10000,
+            "hotkey": "ctrl+g",
+            "submitKey": "enter",
+            "wrapperTimeoutSec": 10,
+            "filePatterns": [
+              "~/.codex/editor/.tmp*.md"
+            ]
+          },
+          "pty": {
+            "enabled": true,
+            "ackTimeoutMs": 15000,
+            "visibleTimeoutMs": 10000
+          }
+        }
+      },
+      "input": {
+        "status": {
+          "source": "herdr-7501",
+          "holdStates": [
+            "blocked",
+            "error"
+          ],
+          "allowUnreported": false
+        },
+        "prompt": {
+          "glyphs": [
+            "›",
+            "»"
+          ],
+          "prefix": "^\\s*"
+        },
+        "body": {
+          "end": "blank",
+          "endPattern": "^\\s*$",
+          "continuation": "^\\s{2,}\\S",
+          "footerPatterns": [
+            "^\\s*←",
+            "^\\s*⚠",
+            "^\\s*[Gg][Pp][Tt]-",
+            "^\\s*\\? for shortcuts",
+            "^\\s*for agents"
+          ],
+          "stripLeft": "^\\s{2}",
+          "stripRight": "\\s+$",
+          "maxRows": 200
+        },
+        "menu": {
+          "rowPattern": "^PREFIX(?:GLYPH)\\s*\\d+[.)](?:\\s|$)"
+        },
+        "placeholder": {
+          "patterns": [
+            "^ask codex to do anything$",
+            "^type your message$"
+          ],
+          "dropIfUnclearable": true
+        },
+        "clear": {
+          "moveToEnd": [],
+          "keys": [
+            "ctrl+a",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace"
+          ],
+          "maxRounds": 3
+        },
+        "paste": {
+          "mode": "bracketed-no-enter",
+          "collapsed": {
+            "pattern": "^\\[Pasted Content (?<chars>\\d+) chars\\]$"
+          }
+        },
+        "submit": {
+          "keys": [
+            "enter"
+          ],
+          "timeoutMs": 5000,
+          "pollMs": 200,
+          "queuedEvidence": {
+            "requireInputEmpty": true,
+            "requireAnchor": true,
+            "aboveLinePatterns": [
+              "^\\s*›\\s+"
+            ]
+          }
+        },
+        "read": {
+          "source": "herdr-read"
+        }
+      },
+      "sessionArg": {
+        "kind": "subcommand",
+        "word": "resume",
+        "valueFlags": [
+          "-m",
+          "--model",
+          "-c",
+          "--config",
+          "-p",
+          "--profile",
+          "-s",
+          "--sandbox",
+          "-a",
+          "--ask-for-approval",
+          "-C",
+          "--cd",
+          "--remote"
+        ]
+      },
+      "launchCmd": {
+        "standard": "{binary}",
+        "fullAccess": "{binary} {fullAccessFlags}"
+      },
       "resumeCmd": {
-        "standard": "codex resume {id}",
-        "fullAccess": "codex resume --dangerously-bypass-approvals-and-sandbox {id}"
+        "standard": "{binary} resume {id}",
+        "fullAccess": "{binary} resume {fullAccessFlags} {id}"
+      },
+      "subcli": {
+        "canSpawn": true,
+        "canBeSubcli": false,
+        "disableNativeSubagentFlags": [
+          "--disable",
+          "multi_agent_v2",
+          "--disable",
+          "multi_agent"
+        ],
+        "note": "实测 codex 与 codex app-server 均支持 --disable multi_agent_v2 --disable multi_agent（config/read 证实两项均置为 false）；经 codex-pane-launch.sh 转发给私有 app-server 与 --remote 客户端"
+      },
+      "rotate": {
+        "supportsInPlaceNew": true,
+        "newSessionCommand": "/new",
+        "postNewCommandTemplate": "",
+        "newIdSource": "rollout_or_status",
+        "allowedEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "effortObservable": true
       }
     },
     "agy": {
       "kind": "herdrNative",
+      "seat": true,
       "hcAgent": "antigravity",
+      "binary": "agy",
+      "aliases": [
+        "antigravity"
+      ],
       "matchArgv": "\\bagy\\b",
-      "trustKeys": ["enter"],
+      "trustKeys": [
+        "enter"
+      ],
       "modelFlag": "--model",
       "effortFlag": "--effort",
       "argvIdRegex": "--conversation\\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+      "fullAccessFlags": [
+        "--dangerously-skip-permissions"
+      ],
       "sessionStore": {
         "type": "agyDb",
         "conversationsDir": "~/.gemini/antigravity-cli/conversations",
         "summariesDb": "~/.gemini/antigravity-cli/conversation_summaries.db"
       },
-      "liveness": { "type": "procFdDb" },
+      "liveness": {
+        "type": "procFdDb"
+      },
+      "halfDeadRules": {
+        "tailLines": 30,
+        "patterns": [
+          "You have exhausted your quota on this model",
+          "prepaid balance is insufficient",
+          "quota reached"
+        ]
+      },
+      "mail": {
+        "adapter": "pty",
+        "clear": [
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u"
+        ],
+        "foldChars": 1023,
+        "foldMarkers": [
+          "[Pasted text #"
+        ],
+        "channels": [
+          "watch",
+          "editor",
+          "pty"
+        ],
+        "retryWaitMs": 3000,
+        "maxFailRounds": 3,
+        "unreadAlertMs": 1800000,
+        "slashProbe": true,
+        "channel": {
+          "watch": {
+            "enabled": true,
+            "ackTimeoutMs": 5000,
+            "visibleTimeoutMs": 10000,
+            "pollMs": 100,
+            "heartbeatStaleMs": 30000,
+            "notifyPattern": "^NEWMAIL"
+          },
+          "editor": {
+            "enabled": true,
+            "ackTimeoutMs": 3000,
+            "visibleTimeoutMs": 10000,
+            "hotkey": "ctrl+g",
+            "submitKey": "enter",
+            "wrapperTimeoutSec": 10,
+            "filePatterns": [
+              "/tmp/jetski-prompt-*.txt"
+            ]
+          },
+          "pty": {
+            "enabled": true,
+            "ackTimeoutMs": 15000,
+            "visibleTimeoutMs": 10000
+          }
+        }
+      },
+      "input": {
+        "status": {
+          "source": "herdr-7501",
+          "holdStates": [
+            "blocked",
+            "error"
+          ],
+          "allowUnreported": false
+        },
+        "prompt": {
+          "glyphs": [
+            ">"
+          ],
+          "prefix": "^\\s*"
+        },
+        "body": {
+          "end": "rule",
+          "endPattern": "^\\s*[─━]{8,}\\s*$",
+          "continuation": "^\\s{2,}\\S",
+          "footerPatterns": [
+            "^\\s*[●○◉◌]\\s*\\[\\d{2}:\\d{2}:\\d{2}\\].*\\s(?:running|done|failed|stopped)\\s*$"
+          ],
+          "stripLeft": "^\\s{2}",
+          "stripRight": "\\s+$",
+          "maxRows": 200
+        },
+        "menu": {
+          "rowPattern": "^PREFIX(?:GLYPH)\\s*\\d+[.)](?:\\s|$)"
+        },
+        "placeholder": {
+          "patterns": [
+            "^auto mode:.*\\(shift\\+tab to cycle\\)$",
+            "^accept-edits mode:.*\\(shift\\+tab to cycle\\)$",
+            "^plan mode:.*\\(shift\\+tab to cycle\\)$",
+            "^type your message$"
+          ],
+          "truncatedCandidates": [
+            "auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+            "auto mode: plan (shift+tab to cycle)",
+            "accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+            "plan mode: research & plan only (shift+tab to cycle)"
+          ],
+          "minTruncatedRatio": "0.45",
+          "minTruncatedChars": 18,
+          "dropIfUnclearable": true,
+          "unsafeCandidates": [
+            "no editor configured and no fallback editor found, set $editor or configure in /settings"
+          ]
+        },
+        "clear": {
+          "moveToEnd": [],
+          "keys": [
+            "ctrl+a",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace"
+          ],
+          "maxRounds": 3
+        },
+        "paste": {
+          "mode": "bracketed-no-enter",
+          "collapsed": {
+            "pattern": "^\\[Pasted text #\\d+ \\+(?<lines>\\d+) lines\\]$"
+          }
+        },
+        "submit": {
+          "keys": [
+            "enter"
+          ],
+          "timeoutMs": 5000,
+          "pollMs": 200,
+          "queuedEvidence": {
+            "requireInputEmpty": true,
+            "requireAnchor": true,
+            "aboveLinePatterns": [
+              "^\\s*▸\\s+"
+            ]
+          }
+        },
+        "read": {
+          "source": "herdr-read"
+        }
+      },
+      "sessionArg": {
+        "kind": "flag",
+        "flag": "--conversation"
+      },
+      "launchCmd": {
+        "standard": "{binary}",
+        "fullAccess": "{binary} {fullAccessFlags}"
+      },
       "resumeCmd": {
-        "standard": "agy --conversation {id}",
-        "fullAccess": "agy --dangerously-skip-permissions --conversation {id}"
+        "standard": "{binary} --conversation {id}",
+        "fullAccess": "{binary} {fullAccessFlags} --conversation {id}"
+      },
+      "subcli": {
+        "canSpawn": true,
+        "canBeSubcli": false,
+        "disableNativeSubagentFlags": [],
+        "note": "实测 --dangerously-skip-permissions（always-proceed）下 --settings permissions.deny 无效（invoke_subagent 仍在工具集且 read_file deny 控制组仍可执行），--settings disallowedTools 报 unknown setting，CLI 无禁用工具开关；按 D10 置空并由 skill 软控"
+      },
+      "rotate": {
+        "supportsInPlaceNew": true,
+        "newSessionCommand": "/new",
+        "postNewCommandTemplate": "",
+        "newIdSource": "conversations_latest",
+        "allowedEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "effortObservable": false,
+        "effortDisplayLabels": {
+          "low": "Low",
+          "medium": "Medium",
+          "high": "High",
+          "xhigh": "XHigh",
+          "max": "Max"
+        },
+        "modelDisplayNames": {
+          "gemini-4-neon": "Gemini 4 Neon",
+          "gemini-4-pro": "Gemini 4 Pro",
+          "gemini-4-carbon": "Gemini 4 Carbon",
+          "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+          "gemini-4-flash": "Gemini 4 Flash",
+          "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
+          "gemini-pro-orchestrator": "Orchestrator (Carbon)",
+          "gemini-pro-orchestrator-argon": "Orchestrator (Argon)",
+          "claude-opus-5-5": "Claude Opus 5.5",
+          "claude-sonnet-5-5": "Claude Sonnet 5.5",
+          "claude-fable-5-2": "Claude Fable 5.2",
+          "claude-haiku-5-5": "Claude Haiku 5.5",
+          "claude-fable-5-1": "Claude Fable 5.1",
+          "claude-haiku-4-5-20251001": "Claude Haiku 4.5",
+          "claude-sonnet-5": "Claude Sonnet 5",
+          "claude-opus-5": "Claude Opus 5",
+          "claude-fable-5": "Claude Fable 5",
+          "claude-opus-4-8": "Claude Opus 4.8",
+          "claude-opus-4-7": "Claude Opus 4.7",
+          "claude-opus-4-6": "Claude Opus 4.6",
+          "claude-sonnet-4-6": "Claude Sonnet 4.6"
+        }
       }
     },
     "zcode": {
       "kind": "customShell",
+      "seat": false,
       "matchArgv": "(?:^|[\\s/])(zcode(?:\\.cjs)?|zcode-cli)(?:\\s|$)",
-      "trustKeys": ["enter"],
+      "trustKeys": [
+        "enter"
+      ],
       "argvIdRegex": "--resume\\s+(sess_[A-Za-z0-9._-]+)",
+      "binary": "zcode",
+      "fullAccessFlags": [
+        "--mode",
+        "yolo"
+      ],
       "sessionStore": {
         "type": "sqlite",
         "dbPath": "~/.zcode/cli/db/db.sqlite",
@@ -78,9 +717,21 @@
         "sessionCol": "session_id",
         "pidCol": "process_id"
       },
+      "halfDeadRules": {
+        "tailLines": 30,
+        "patterns": []
+      },
+      "sessionArg": {
+        "kind": "flag",
+        "flag": "--resume"
+      },
+      "launchCmd": {
+        "standard": "{binary}",
+        "fullAccess": "{binary} {fullAccessFlags}"
+      },
       "resumeCmd": {
-        "standard": "zcode --resume {id}",
-        "fullAccess": "zcode --mode yolo --resume {id}"
+        "standard": "{binary} --resume {id}",
+        "fullAccess": "{binary} {fullAccessFlags} --resume {id}"
       },
       "screenRules": {
         "tailLines": 35,
@@ -105,36 +756,336 @@
           "Type to queue input",
           "输入内容会排队"
         ],
-        "clearDraftKeys": ["ctrl+u"]
+        "clearDraftKeys": [
+          "ctrl+u"
+        ]
+      },
+      "subcli": {
+        "canSpawn": false,
+        "canBeSubcli": false
       }
     },
     "pi": {
       "kind": "herdrNative",
+      "seat": true,
       "hcAgent": "pi",
       "matchArgv": "(?:^|[\\s/])pi(?:\\s|$)",
-      "trustKeys": ["enter"],
+      "trustKeys": [
+        "enter"
+      ],
       "modelFlag": "--model",
       "effortFlag": "--thinking",
       "argvIdRegex": "--session(?:-id)?(?:=|\\s+)([A-Za-z0-9._-]+)",
+      "binary": "pi",
+      "fullAccessFlags": [
+        "--approve"
+      ],
       "sessionStore": {
         "type": "piSessions",
         "sessionsDir": "~/.pi/agent/sessions"
       },
-      "liveness": { "type": "piProc" },
+      "liveness": {
+        "type": "piProc"
+      },
+      "halfDeadRules": {
+        "tailLines": 30,
+        "patterns": []
+      },
+      "mail": {
+        "adapter": "pty",
+        "clear": [
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u"
+        ],
+        "foldChars": 1023,
+        "foldMarkers": [
+          "[paste #"
+        ],
+        "channels": [
+          "ext-inbox",
+          "editor",
+          "pty"
+        ],
+        "retryWaitMs": 3000,
+        "maxFailRounds": 3,
+        "unreadAlertMs": 1800000,
+        "slashProbe": false,
+        "channel": {
+          "ext-inbox": {
+            "enabled": true,
+            "ackTimeoutMs": 1000,
+            "visibleTimeoutMs": 10000,
+            "pollMs": 100,
+            "deliverAsBusy": "followUp"
+          },
+          "editor": {
+            "enabled": true,
+            "ackTimeoutMs": 3000,
+            "visibleTimeoutMs": 10000,
+            "hotkey": "ctrl+g",
+            "submitKey": "enter",
+            "wrapperTimeoutSec": 10,
+            "filePatterns": [
+              "/tmp/pi-editor-*/prompt.md"
+            ]
+          },
+          "pty": {
+            "enabled": true,
+            "ackTimeoutMs": 15000,
+            "visibleTimeoutMs": 10000
+          }
+        }
+      },
+      "input": {
+        "status": {
+          "source": "herdr-7501",
+          "holdStates": [
+            "blocked",
+            "error"
+          ],
+          "allowUnreported": false
+        },
+        "prompt": {
+          "glyphs": [
+            ">"
+          ],
+          "prefix": "^\\s*"
+        },
+        "body": {
+          "end": "rule",
+          "endPattern": "^\\s*[─━]{8,}\\s*$",
+          "continuation": "^\\s{3,}\\S",
+          "footerPatterns": [],
+          "stripLeft": "^\\s{3}",
+          "stripRight": "\\s+$",
+          "maxRows": 200
+        },
+        "menu": {
+          "rowPattern": "^PREFIX(?:GLYPH)\\s*\\d+[.)](?:\\s|$)"
+        },
+        "placeholder": {
+          "patterns": [
+            "^type your message$",
+            "^send a message$"
+          ],
+          "dropIfUnclearable": true
+        },
+        "clear": {
+          "moveToEnd": [],
+          "keys": [
+            "ctrl+a",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace"
+          ],
+          "maxRounds": 3
+        },
+        "paste": {
+          "mode": "bracketed-no-enter",
+          "collapsed": {
+            "pattern": "^\\[paste #\\d+ \\+(?<lines>\\d+) lines\\]$"
+          }
+        },
+        "submit": {
+          "keys": [
+            "enter"
+          ],
+          "timeoutMs": 5000,
+          "pollMs": 200,
+          "queuedEvidence": {
+            "requireInputEmpty": true,
+            "requireAnchor": true,
+            "aboveLinePatterns": [
+              "^\\s*(?:Steering|Follow-up):\\s*"
+            ]
+          }
+        },
+        "read": {
+          "source": "herdr-read"
+        },
+        "adapter": {
+          "enabled": false,
+          "dirEnv": "CODINGHUB_INPUT_ADAPTER_DIR",
+          "timeoutMs": 2000,
+          "pollMs": 50
+        }
+      },
+      "sessionArg": {
+        "kind": "flag",
+        "flag": "--session",
+        "aliases": [
+          "--session-id"
+        ]
+      },
+      "launchCmd": {
+        "standard": "{binary}",
+        "fullAccess": "{binary} {fullAccessFlags}"
+      },
       "resumeCmd": {
-        "standard": "pi --session {id}",
-        "fullAccess": "pi --approve --session {id}"
+        "standard": "{binary} --session {id}",
+        "fullAccess": "{binary} {fullAccessFlags} --session {id}"
+      },
+      "subcli": {
+        "canSpawn": false,
+        "canBeSubcli": true,
+        "adapter": "pi",
+        "run": [
+          "-p",
+          "--mode",
+          "json",
+          "--no-extensions",
+          "--no-skills",
+          "--no-prompt-templates",
+          "--no-themes",
+          "--no-context-files",
+          "--no-mcp",
+          "--no-approve",
+          "--no-tools"
+        ],
+        "resume": [
+          "-p",
+          "--mode",
+          "json",
+          "--no-extensions",
+          "--no-skills",
+          "--no-prompt-templates",
+          "--no-themes",
+          "--no-context-files",
+          "--no-mcp",
+          "--no-approve",
+          "--no-tools",
+          "--session",
+          "{sessionId}"
+        ],
+        "toolsFlag": "--tools",
+        "modelFlag": "--model",
+        "effortFlag": "--thinking",
+        "sessionDirFlag": "--session-dir",
+        "rolePromptFlag": "--append-system-prompt",
+        "efforts": [
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "envPassthrough": [
+          "PI_CODING_AGENT_DIR",
+          "PI_PACKAGE_DIR",
+          "OPENCODE_API_KEY",
+          "KIMI_API_KEY",
+          "ZAI_API_KEY",
+          "ZAI_CODING_CN_API_KEY",
+          "DEEPSEEK_API_KEY",
+          "OPENROUTER_API_KEY",
+          "MINIMAX_API_KEY",
+          "MOONSHOT_API_KEY",
+          "XAI_API_KEY",
+          "GROQ_API_KEY",
+          "MISTRAL_API_KEY",
+          "CEREBRAS_API_KEY",
+          "FIREWORKS_API_KEY",
+          "TOGETHER_API_KEY",
+          "NVIDIA_API_KEY",
+          "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+          "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+          "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+          "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+          "XIAOMI_API_KEY",
+          "XIAOMI_TOKEN_PLAN_CN_API_KEY"
+        ],
+        "tools": {
+          "read": "read,grep,find,ls",
+          "write": "read,bash,edit,write,grep,find,ls"
+        },
+        "env": {
+          "PI_OFFLINE": "1",
+          "PI_TELEMETRY": "0"
+        },
+        "errorPatterns": {
+          "quota": [
+            "\\b429\\b",
+            "rate[_ -]?limit",
+            "too many requests",
+            "quota",
+            "insufficient_quota",
+            "billing",
+            "credit balance",
+            "exhausted"
+          ],
+          "config": [
+            "\\b(400|401|403|404)\\b",
+            "invalid[_ -]?api[_ -]?key",
+            "invalid credential",
+            "authentication_error",
+            "unauthorized",
+            "permission_error",
+            "model.*not found",
+            "isn't included",
+            "unknown model",
+            "no api key"
+          ]
+        }
+      },
+      "rotate": {
+        "supportsInPlaceNew": true,
+        "newSessionCommand": "/new",
+        "postNewCommandTemplate": "/thinking {effort}",
+        "newIdSource": "session_jsonl_latest",
+        "allowedEfforts": [
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "effortObservable": false
       }
     },
     "kimi": {
       "kind": "herdrNative",
+      "seat": true,
       "hcAgent": "kimi-code",
-      "hcAgentAliases": ["kimi"],
+      "hcAgentAliases": [
+        "kimi"
+      ],
       "matchArgv": "(?:^|[\\s/])kimi(?:-code)?(?:\\s|$)",
-      "trustKeys": ["enter"],
+      "trustKeys": [
+        "enter"
+      ],
       "modelFlag": "--model",
-      "effortFlag": null,
       "argvIdRegex": "(?:^|\\s)(?:--session(?:=|\\s+)|-S\\s+)((?:session_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+      "binary": "kimi",
+      "fullAccessFlags": [
+        "--auto"
+      ],
       "sessionStore": {
         "type": "kimiWire",
         "homeDir": "~/.kimi-code",
@@ -142,10 +1093,684 @@
         "indexFile": "~/.kimi-code/session_index.jsonl",
         "locksDir": "~/.kimi-code/locks/sessions"
       },
-      "liveness": { "type": "kimiProc" },
+      "liveness": {
+        "type": "kimiProc"
+      },
+      "halfDeadRules": {
+        "tailLines": 30,
+        "patterns": []
+      },
+      "mail": {
+        "adapter": "pty",
+        "clear": [
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u",
+          "ctrl+u"
+        ],
+        "foldChars": 1023,
+        "foldMarkers": [
+          "[paste #"
+        ],
+        "channels": [
+          "pty"
+        ],
+        "retryWaitMs": 3000,
+        "maxFailRounds": 3,
+        "unreadAlertMs": 1800000,
+        "slashProbe": false,
+        "channel": {
+          "pty": {
+            "enabled": true,
+            "ackTimeoutMs": 3000,
+            "visibleTimeoutMs": 10000
+          }
+        }
+      },
+      "input": {
+        "status": {
+          "source": "herdr-7501",
+          "holdStates": [
+            "blocked",
+            "error"
+          ],
+          "allowUnreported": false
+        },
+        "prompt": {
+          "glyphs": [
+            ">"
+          ],
+          "prefix": "^\\s*│\\s*"
+        },
+        "body": {
+          "end": "box-close",
+          "endPattern": "^\\s*╰─+╯\\s*$",
+          "continuation": "^\\s*│\\s+\\S",
+          "footerPatterns": [],
+          "stripLeft": "^\\s*│\\s{1,3}",
+          "stripRight": "\\s*│\\s*$",
+          "maxRows": 200
+        },
+        "menu": {
+          "rowPattern": "^PREFIX(?:GLYPH)\\s*\\d+[.)](?:\\s|$)"
+        },
+        "placeholder": {
+          "patterns": [
+            "^type your message$"
+          ],
+          "dropIfUnclearable": true
+        },
+        "clear": {
+          "moveToEnd": [],
+          "keys": [
+            "ctrl+a",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace"
+          ],
+          "maxRounds": 3
+        },
+        "paste": {
+          "mode": "bracketed-no-enter",
+          "collapsed": {
+            "pattern": "^\\[paste #\\d+ \\+(?<lines>\\d+) lines\\]$"
+          }
+        },
+        "submit": {
+          "keys": [
+            "enter"
+          ],
+          "timeoutMs": 5000,
+          "pollMs": 200
+        },
+        "read": {
+          "source": "herdr-read"
+        }
+      },
+      "sessionArg": {
+        "kind": "flag",
+        "flag": "--session",
+        "aliases": [
+          "-S"
+        ]
+      },
+      "launchCmd": {
+        "standard": "{binary}",
+        "fullAccess": "{binary} {fullAccessFlags}"
+      },
       "resumeCmd": {
-        "standard": "kimi --session {id}",
-        "fullAccess": "kimi --auto --session {id}"
+        "standard": "{binary} --session {id}",
+        "fullAccess": "{binary} {fullAccessFlags} --session {id}"
+      },
+      "subcli": {
+        "canSpawn": false,
+        "canBeSubcli": false
+      },
+      "rotate": {
+        "supportsInPlaceNew": true,
+        "newSessionCommand": "/new",
+        "postNewCommandTemplate": "",
+        "newIdSource": "screen_regex",
+        "newIdScreenRegex": "Started a new session \\(([^)\\s]+)\\)",
+        "allowedEfforts": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "effortObservable": false
+      }
+    },
+    "opencode": {
+      "kind": "herdrNative",
+      "seat": true,
+      "hcAgent": "opencode",
+      "binary": "opencode",
+      "matchArgv": "(?:^|[\\s/])opencode(?:\\s|$)",
+      "trustKeys": [
+        "enter"
+      ],
+      "argvIdRegex": "(?:^|\\s)(?:--session(?:=|\\s+)|-s\\s+)([A-Za-z0-9._-]+)",
+      "fullAccessFlags": [
+        "--auto"
+      ],
+      "sessionStore": {
+        "type": "sqlite",
+        "dbPath": "~/.local/share/opencode/opencode.db",
+        "table": "session_v2",
+        "idCol": "id",
+        "cwdCol": "directory",
+        "timeCol": "time_updated",
+        "whereSql": "parent_id IS NULL AND time_archived IS NULL"
+      },
+      "liveness": {
+        "type": "procFdDb",
+        "dbPath": "~/.local/share/opencode/opencode.db"
+      },
+      "mail": {
+        "channels": [
+          "opencode-http",
+          "opencode-plugin",
+          "pty"
+        ],
+        "retryWaitMs": 3000,
+        "maxFailRounds": 3,
+        "unreadAlertMs": 1800000,
+        "slashProbe": false,
+        "channel": {
+          "opencode-http": {
+            "enabled": true,
+            "ackTimeoutMs": 8000,
+            "followupAckTimeoutMs": 1000,
+            "visibleTimeoutMs": 5000,
+            "idleTimeoutMs": 30000,
+            "username": "opencode"
+          },
+          "opencode-plugin": {
+            "enabled": true,
+            "ackTimeoutMs": 2000,
+            "visibleTimeoutMs": 5000,
+            "pollMs": 300,
+            "pluginName": "codinghub-mail"
+          },
+          "pty": {
+            "enabled": true,
+            "ackTimeoutMs": 15000,
+            "visibleTimeoutMs": 10000
+          }
+        }
+      },
+      "halfDeadRules": {
+        "tailLines": 30,
+        "patterns": []
+      },
+      "input": {
+        "status": {
+          "source": "herdr-7501",
+          "holdStates": [
+            "blocked",
+            "error"
+          ],
+          "allowUnreported": true
+        },
+        "prompt": {
+          "glyphs": [
+            "┃"
+          ],
+          "prefix": "^\\s*"
+        },
+        "body": {
+          "end": "blank",
+          "endPattern": "^\\s*$",
+          "continuation": "^\\s*┃\\s*\\S",
+          "footerPatterns": [],
+          "stripLeft": "^\\s*┃\\s?",
+          "stripRight": "\\s+$",
+          "maxRows": 200
+        },
+        "menu": {
+          "rowPattern": "^PREFIX(?:GLYPH)\\s*\\d+[.)](?:\\s|$)"
+        },
+        "placeholder": {
+          "patterns": [
+            "^ask anything.*$"
+          ],
+          "dropIfUnclearable": true
+        },
+        "clear": {
+          "moveToEnd": [],
+          "keys": [
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u"
+          ],
+          "maxRounds": 3
+        },
+        "paste": {
+          "mode": "bracketed-no-enter",
+          "collapsed": {
+            "pattern": "^\\[Pasted ~(?<lines>\\d+) lines\\]$"
+          }
+        },
+        "submit": {
+          "keys": [
+            "enter"
+          ],
+          "timeoutMs": 5000,
+          "pollMs": 200
+        },
+        "read": {
+          "source": "herdr-read"
+        },
+        "adapter": {
+          "enabled": false,
+          "dirEnv": "CODINGHUB_INPUT_ADAPTER_DIR",
+          "timeoutMs": 2000,
+          "pollMs": 50
+        }
+      },
+      "sessionArg": {
+        "kind": "flag",
+        "flag": "--session",
+        "aliases": [
+          "-s"
+        ]
+      },
+      "launchCmd": {
+        "standard": "{binary}",
+        "fullAccess": "{binary} {fullAccessFlags}"
+      },
+      "resumeCmd": {
+        "standard": "{binary} --session {id}",
+        "fullAccess": "{binary} {fullAccessFlags} --session {id}"
+      },
+      "subcli": {
+        "canSpawn": false,
+        "canBeSubcli": true,
+        "adapter": "opencode",
+        "run": [
+          "run",
+          "--standalone",
+          "--format",
+          "json",
+          "--auto"
+        ],
+        "resume": [
+          "run",
+          "--standalone",
+          "--format",
+          "json",
+          "--auto",
+          "--session",
+          "{sessionId}"
+        ],
+        "modelFlag": "--model",
+        "effortFormat": "hashVariant",
+        "agentFlag": "--agent",
+        "efforts": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "envPassthrough": [
+          "OPENCODE_API_KEY",
+          "OPENCODE_CONFIG_CONTENT",
+          "XDG_DATA_HOME",
+          "XDG_CONFIG_HOME",
+          "XDG_CACHE_HOME",
+          "XDG_STATE_HOME",
+          "DEEPSEEK_API_KEY",
+          "OPENROUTER_API_KEY",
+          "MINIMAX_API_KEY",
+          "MOONSHOT_API_KEY",
+          "KIMI_API_KEY",
+          "ZAI_API_KEY",
+          "XAI_API_KEY",
+          "GROQ_API_KEY",
+          "MISTRAL_API_KEY"
+        ],
+        "tools": {
+          "read": "read,grep,glob,list",
+          "write": "read,edit,write,patch,bash,shell,grep,glob,list"
+        },
+        "agents": {
+          "read": "subcli-read",
+          "write": "subcli-write"
+        },
+        "env": {
+          "OPENCODE_DISABLE_AUTOUPDATE": "1"
+        },
+        "errorPatterns": {
+          "quota": [
+            "\\b429\\b",
+            "rate[_ -]?limit",
+            "too many requests",
+            "quota",
+            "insufficient_quota",
+            "billing",
+            "credit balance"
+          ],
+          "config": [
+            "\\b(400|401|403|404)\\b",
+            "provider\\.no-route",
+            "model unavailable",
+            "invalid[_ -]?api[_ -]?key",
+            "invalid credential",
+            "unauthorized",
+            "authentication",
+            "no api key"
+          ]
+        }
+      },
+      "rotate": {
+        "supportsInPlaceNew": false,
+        "newSessionCommand": "",
+        "postNewCommandTemplate": "",
+        "newIdSource": "relaunch",
+        "allowedEfforts": [
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "supportsCliModelFlag": false
+      }
+    },
+    "omp": {
+      "kind": "herdrNative",
+      "seat": true,
+      "hcAgent": "omp",
+      "binary": "omp",
+      "matchArgv": "(?:^|[\\s/])omp(?:\\s|$)",
+      "trustKeys": [
+        "enter"
+      ],
+      "modelFlag": "--model",
+      "effortFlag": "--thinking",
+      "argvIdRegex": "(?:^|\\s)(?:--resume(?:=|\\s+)|-r\\s+)([A-Za-z0-9._-]+)",
+      "fullAccessFlags": [
+        "--auto-approve"
+      ],
+      "sessionStore": {
+        "type": "piSessions",
+        "sessionsDir": "~/.omp/agent/sessions"
+      },
+      "liveness": {
+        "type": "piProc"
+      },
+      "halfDeadRules": {
+        "tailLines": 30,
+        "patterns": []
+      },
+      "input": {
+        "status": {
+          "source": "herdr-7501",
+          "holdStates": [
+            "blocked",
+            "error"
+          ],
+          "allowUnreported": true
+        },
+        "prompt": {
+          "glyphs": [
+            "╰─",
+            ">"
+          ],
+          "prefix": "^\\s*"
+        },
+        "body": {
+          "end": "rule",
+          "endPattern": "^\\s*[─━]{8,}\\s*$",
+          "continuation": "^\\s{3,}\\S",
+          "footerPatterns": [],
+          "stripLeft": "^\\s{3}",
+          "stripRight": "\\s+$",
+          "maxRows": 200
+        },
+        "menu": {
+          "rowPattern": "^PREFIX(?:GLYPH)\\s*\\d+[.)](?:\\s|$)"
+        },
+        "placeholder": {
+          "patterns": [
+            "^type your message$",
+            "^send a message$"
+          ],
+          "dropIfUnclearable": true
+        },
+        "clear": {
+          "moveToEnd": [],
+          "keys": [
+            "ctrl+a",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+k",
+            "delete",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace",
+            "ctrl+u",
+            "backspace"
+          ],
+          "maxRounds": 3
+        },
+        "paste": {
+          "mode": "bracketed-no-enter",
+          "collapsed": {
+            "pattern": "^\\[paste #\\d+ \\+(?<lines>\\d+) lines\\]$"
+          }
+        },
+        "submit": {
+          "keys": [
+            "enter"
+          ],
+          "timeoutMs": 5000,
+          "pollMs": 200,
+          "queuedEvidence": {
+            "requireInputEmpty": true,
+            "requireAnchor": true,
+            "aboveLinePatterns": [
+              "^\\s*(?:Steering|Follow-up):\\s*"
+            ]
+          }
+        },
+        "read": {
+          "source": "herdr-read"
+        },
+        "adapter": {
+          "enabled": false,
+          "dirEnv": "CODINGHUB_INPUT_ADAPTER_DIR",
+          "timeoutMs": 2000,
+          "pollMs": 50
+        }
+      },
+      "sessionArg": {
+        "kind": "flag",
+        "flag": "--resume",
+        "aliases": [
+          "-r"
+        ]
+      },
+      "launchCmd": {
+        "standard": "{binary}",
+        "fullAccess": "{binary} {fullAccessFlags}"
+      },
+      "resumeCmd": {
+        "standard": "{binary} --resume {id}",
+        "fullAccess": "{binary} {fullAccessFlags} --resume {id}"
+      },
+      "mail": {
+        "channels": [
+          "ext-inbox",
+          "watch",
+          "pty"
+        ],
+        "retryWaitMs": 3000,
+        "maxFailRounds": 3,
+        "unreadAlertMs": 1800000,
+        "slashProbe": false,
+        "channel": {
+          "ext-inbox": {
+            "enabled": true,
+            "ackTimeoutMs": 1000,
+            "visibleTimeoutMs": 10000,
+            "pollMs": 100,
+            "deliverAsBusy": "followUp"
+          },
+          "watch": {
+            "enabled": true,
+            "ackTimeoutMs": 5000,
+            "visibleTimeoutMs": 10000,
+            "pollMs": 100,
+            "heartbeatStaleMs": 30000,
+            "notifyPattern": "^NEWMAIL"
+          },
+          "editor": {
+            "enabled": false,
+            "ackTimeoutMs": 3000,
+            "visibleTimeoutMs": 10000,
+            "hotkey": "ctrl+g",
+            "submitKey": "enter",
+            "wrapperTimeoutSec": 10,
+            "filePatterns": [
+              "/tmp/omp-editor-*.omp.md"
+            ]
+          },
+          "pty": {
+            "enabled": true,
+            "ackTimeoutMs": 15000,
+            "visibleTimeoutMs": 10000
+          }
+        }
+      },
+      "subcli": {
+        "canSpawn": false,
+        "canBeSubcli": true,
+        "adapter": "omp",
+        "run": [
+          "-p",
+          "--mode",
+          "json",
+          "--no-extensions",
+          "--no-skills",
+          "--no-rules",
+          "--no-context-files",
+          "--no-lsp",
+          "--no-tools",
+          "--no-title",
+          "--auto-approve"
+        ],
+        "resume": [
+          "-p",
+          "--mode",
+          "json",
+          "--no-extensions",
+          "--no-skills",
+          "--no-rules",
+          "--no-context-files",
+          "--no-lsp",
+          "--no-tools",
+          "--no-title",
+          "--auto-approve",
+          "--resume",
+          "{sessionId}"
+        ],
+        "toolsFlag": "--tools",
+        "modelFlag": "--model",
+        "effortFlag": "--thinking",
+        "sessionDirFlag": "--session-dir",
+        "rolePromptFlag": "--append-system-prompt",
+        "efforts": [
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "auto"
+        ],
+        "envPassthrough": [
+          "PI_CODING_AGENT_DIR",
+          "PI_PACKAGE_DIR",
+          "OMP_PROFILE",
+          "OPENCODE_API_KEY",
+          "KIMI_API_KEY",
+          "ZAI_API_KEY",
+          "DEEPSEEK_API_KEY",
+          "OPENROUTER_API_KEY",
+          "MINIMAX_API_KEY",
+          "MOONSHOT_API_KEY",
+          "XAI_API_KEY",
+          "GROQ_API_KEY",
+          "MISTRAL_API_KEY",
+          "CEREBRAS_API_KEY"
+        ],
+        "tools": {
+          "read": "read,grep,glob",
+          "write": "read,edit,write,bash,grep,glob"
+        },
+        "env": {
+          "PI_NO_PTY": "1"
+        },
+        "errorPatterns": {
+          "quota": [
+            "\\b429\\b",
+            "rate[_ -]?limit",
+            "too many requests",
+            "quota",
+            "insufficient_quota",
+            "billing",
+            "credit balance",
+            "max-cost"
+          ],
+          "config": [
+            "\\b(400|401|403|404)\\b",
+            "invalid[_ -]?api[_ -]?key",
+            "invalid credential",
+            "authentication_error",
+            "unauthorized",
+            "model.*not found",
+            "no api key found"
+          ]
+        }
+      },
+      "rotate": {
+        "supportsInPlaceNew": false,
+        "newSessionCommand": "",
+        "postNewCommandTemplate": "",
+        "newIdSource": "relaunch",
+        "allowedEfforts": [
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "preserveConfigYml": true,
+        "supportsCliModelFlag": true
       }
     }
   }

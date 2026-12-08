@@ -4,8 +4,8 @@ import { AgentBrandIcon } from './AgentIcons';
 import type { GlobalRuntimeSettingsResponse } from '../types/api';
 
 export interface PiGlobalRuntimeCardProps {
-  /** 目标 CLI（仅 Pi 家族：'pi' | 'omp'） */
-  agent: 'pi' | 'omp';
+  /** 目标 CLI（088/D4：OMP 退出配置体系后仅剩 pi） */
+  agent: 'pi';
   /** 卡片标题（两页固定传 `⚙️ ${AGENTS[agent].shortLabel} 全局运行配置`） */
   title: string;
   /** 全局运行配置摘要（静默加载失败/未到货时为 null → 各行显示占位） */
@@ -25,10 +25,11 @@ function formatCompactTokens(tokens: number): string {
 }
 
 /**
- * I-074（052）：Pi/OMP「全局运行配置」常驻卡片——永远固定在该平台第三方 API
+ * I-074（052）：Pi「全局运行配置」常驻卡片——永远固定在该平台第三方 API
  * 卡片网格第一张（0 张 API 卡也照常展示）；展示默认主模型/思考、已启用模型
  * X / 10 及精简标签、已接入厂商数与 Subagent/Compact 简要信息；仅编辑入口
  *（onOpenEdit → 既有全局弹窗），绝无删除/停用按钮。
+ * 088（S2-B/D4）：OMP 退出配置体系，本卡仅服务 pi。
  */
 export function PiGlobalRuntimeCard({
   agent,
@@ -63,12 +64,16 @@ export function PiGlobalRuntimeCard({
   ].filter((v): v is string => Boolean(v));
   const subagentLabel =
     subagentParts.length > 0 ? subagentParts.join(' · ') : t('自动选择');
+  // 088/S9-B：优先展示符号化表达式（opencode 百分比 / agy K/M），空串再回落 tokens
+  const compactExpr = runtime?.autoCompactTriggerExpr?.trim() ?? '';
   const compactLabel =
     runtime?.autoCompactEnabled === false
       ? t('已关闭')
-      : runtime && runtime.autoCompactTriggerTokens != null
-        ? t('触发 {tokens}', { tokens: formatCompactTokens(runtime.autoCompactTriggerTokens) })
-        : t('CLI 默认');
+      : compactExpr
+        ? t('触发 {tokens}', { tokens: compactExpr })
+        : runtime && runtime.autoCompactTriggerTokens != null
+          ? t('触发 {tokens}', { tokens: formatCompactTokens(runtime.autoCompactTriggerTokens) })
+          : t('CLI 默认');
 
   return (
     <div

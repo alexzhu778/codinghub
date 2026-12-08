@@ -4,6 +4,7 @@ import {
   Layers,
   LayoutDashboard,
   Moon,
+  RefreshCw,
   Settings,
   Sun,
   TerminalSquare,
@@ -24,6 +25,12 @@ interface SidebarProps {
   version: string;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
+  /** 074/S2：平台 → 本机 CLI 是否已安装（undefined = 未探测/探测中，灰点占位）；App 挂载与「↻ 检测」后填充 */
+  cliInstalledMap?: Partial<Record<AgentKind, boolean>>;
+  /** 074/S2：手动重扫进行中（↻ 图标旋转、按钮禁用防重入） */
+  cliScanning?: boolean;
+  /** 074/S2：点击「↻ 检测」→ App 调 getOverview({ refresh: true }) 重探并递增 cliScanRevision */
+  onScanClis?: () => void;
 }
 
 const FOOTER_NAV_ITEMS: {
@@ -48,6 +55,9 @@ export function Sidebar({
   version,
   theme,
   onToggleTheme,
+  cliInstalledMap,
+  cliScanning,
+  onScanClis,
 }: SidebarProps) {
   const { lang, toggleLang, t } = useI18n();
   const isOverviewActive = activeTab === 'overview';
@@ -103,14 +113,28 @@ export function Sidebar({
           <span>{t('仪表盘')}</span>
         </button>
 
-        {/* Agent 平台直达列表 */}
-        <div className="hidden px-3 pb-1 pt-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500/80 dark:text-slate-500 md:block">
-          {t('AI 平台账号 ({count})', { count: AGENT_ORDER.length })}
+        {/* Agent 平台直达列表：标题行左标题 + 右「↻ 检测」手动重扫钮（074/S2，零后台轮询） */}
+        <div className="hidden items-center justify-between gap-2 px-3 pb-1 pt-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500/80 dark:text-slate-500 md:flex">
+          <span className="min-w-0 truncate">
+            {t('AI 平台账号 ({count})', { count: AGENT_ORDER.length })}
+          </span>
+          <button
+            type="button"
+            disabled={cliScanning}
+            onClick={() => onScanClis?.()}
+            title={t('刷新本机 Agent 安装状态')}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium normal-case tracking-normal text-slate-600 transition-colors hover:bg-white/70 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          >
+            <RefreshCw className={`h-3 w-3 ${cliScanning ? 'animate-spin' : ''}`} />
+            {t('↻ 检测')}
+          </button>
         </div>
 
         {AGENT_ORDER.map((kind) => {
           const meta = AGENTS[kind];
           const active = activeTab === 'profiles' && activeAgentFilter === kind;
+          // 074/S2：本机安装态（undefined = 未探测/探测中）
+          const cliInstalled = cliInstalledMap?.[kind];
           return (
             <button
               key={kind}
@@ -126,11 +150,18 @@ export function Sidebar({
                 <AgentBrandIcon agent={kind} size={17} />
                 <span className="truncate">{meta.label}</span>
               </span>
-              <span
-                className={`hidden h-1.5 w-1.5 shrink-0 rounded-full md:inline-block ${
-                  active ? meta.accentDotClass : 'bg-sky-300/80 dark:bg-slate-700'
-                }`}
-              />
+              {/* 074/S2：安装态徽章取代旧蓝点（已安装 emerald / 未安装 rose / 探测中灰点占位） */}
+              {cliInstalled === true ? (
+                <span className="hidden shrink-0 items-center rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-emerald-500/25 dark:bg-emerald-500/15 dark:text-emerald-300 md:inline-flex">
+                  {t('已安装')}
+                </span>
+              ) : cliInstalled === false ? (
+                <span className="hidden shrink-0 items-center rounded-full bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 ring-1 ring-rose-500/25 dark:bg-rose-500/15 dark:text-rose-400 md:inline-flex">
+                  {t('未安装')}
+                </span>
+              ) : (
+                <span className="hidden h-1.5 w-1.5 shrink-0 rounded-full bg-slate-300 dark:bg-slate-700 md:inline-block" />
+              )}
             </button>
           );
         })}

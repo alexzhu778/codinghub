@@ -1183,11 +1183,13 @@ pub fn extract_hint_from_auth_bytes(bytes: &[u8]) -> Option<String> {
 /// - `subagents.defaultModel` / `subagents.defaultThinking` → the subagent
 ///   model / thinking slots;
 /// - compaction: only the faithfully round-trippable fields are echoed
-///   (`enabled` → `auto_compact_enabled`, `keepRecentTokens` →
-///   `auto_compact_keep_recent_tokens`). `reserveTokens` / `modelOverrides`
-///   are derived values (window-minus-trigger reserves), never user inputs,
-///   so echoing them back into the trigger/override slots would corrupt the
-///   next write — they stay unset by design.
+///   (`enabled` → `auto_compact_enabled` including `false`, `keepRecentTokens`
+///   → `auto_compact_keep_recent_tokens`, and every
+///   `modelOverrides.<provider/id>.keepRecentTokens` →
+///   `model_keep_recent_overrides`). `reserveTokens` is a derived value
+///   (window-minus-trigger reserve), never a user input, so echoing it back
+///   into the trigger/override slots would corrupt the next write — the
+///   global trigger and `model_compact_overrides` stay unset by design.
 pub fn read_runtime_settings_from_settings_path(settings_path: &Path) -> ProfileRuntimeSettings {
     let bytes = match fs::read(settings_path) {
         Ok(bytes) if !bytes.is_empty() => bytes,
@@ -1259,6 +1261,27 @@ pub fn read_runtime_settings_from_settings_path(settings_path: &Path) -> Profile
         None => (None, None),
     };
 
+    // D3 (S6): per-model `keepRecentTokens` is a faithful user input (unlike
+    // the derived `reserveTokens`), so it round-trips through the echo.
+    let model_keep_recent_overrides: HashMap<String, u64> = obj
+        .get("compaction")
+        .and_then(|comp| comp.get("modelOverrides"))
+        .and_then(Value::as_object)
+        .map(|overrides| {
+            overrides
+                .iter()
+                .filter_map(|(model, entry)| {
+                    let model = model.trim();
+                    if model.is_empty() {
+                        return None;
+                    }
+                    let keep = entry.get("keepRecentTokens").and_then(Value::as_u64)?;
+                    Some((model.to_string(), keep))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     ProfileRuntimeSettings {
         default_model,
         default_thinking_level: str_field("defaultThinkingLevel"),
@@ -1271,14 +1294,78 @@ pub fn read_runtime_settings_from_settings_path(settings_path: &Path) -> Profile
         auto_compact_trigger_tokens: None,
         auto_compact_keep_recent_tokens,
         model_compact_overrides: HashMap::new(),
+        model_keep_recent_overrides,
         // Never auto-populate from a disk echo: the enabled list is owned
         // by the saved global configuration only.
         enabled_models: None,
+        ..Default::default()
     }
 }
 
 /// Pi compaction floor: Pi always keeps at least this many tokens in reserve.
 pub const PI_MIN_RESERVE_TOKENS: u64 = 16_384;
+
+/// D3 (S6) / R27 P13: Pi 1.6.0 accepts seven thinking levels. The write
+/// channel passes levels through verbatim; this is the canonical list shared
+/// with the API/UI capability matrix (S9 wiring).
+#[cfg_attr(not(test), allow(dead_code))]
+pub const PI_THINKING_LEVELS: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// D3 (S6): resolve the context window for `model`, falling back to Pi's 1M
+/// default when the map has no entry. Qualified ids (`<provider>/<model>`)
+/// also try the provider-stripped bare id.
+fn resolve_model_window(ctx: &RuntimeApplyContext, model: &str) -> u64 {
+    let model = model.trim();
+    ctx.model_windows
+        .get(model)
+        .copied()
+        .or_else(|| {
+            model
+                .rsplit_once('/')
+                .map(|(_, bare)| bare.trim())
+                .filter(|bare| !bare.is_empty())
+                .and_then(|bare| ctx.model_windows.get(bare).copied())
+        })
+        .filter(|window| *window > 0)
+        .unwrap_or(1_000_000)
+}
+
+/// D3 (S6): trigger tokens → Pi `reserveTokens` conversion, shared by the
+/// global trigger and every per-model override.
+fn reserve_from_trigger(window: u64, trigger: u64) -> u64 {
+    window.saturating_sub(trigger).max(PI_MIN_RESERVE_TOKENS)
+}
+
+/// D3 (S6) / R27 P14: canonical `compaction.modelOverrides` key. Qualified
+/// ids stay verbatim; bare ids are prefixed with the profile provider when
+/// known, otherwise they are skipped (never write a bare `<model>` key).
+fn override_model_key(provider_id: Option<&str>, model: &str) -> Option<String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if model.contains('/') {
+        return Some(model.to_string());
+    }
+    provider_id
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .map(|provider| format!("{provider}/{model}"))
+}
+
+/// D3 (S6): fetch (or create) one `modelOverrides.<key>` object so
+/// `reserveTokens` and `keepRecentTokens` for the same model merge instead of
+/// overwriting each other.
+fn override_entry<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+    let entry = map.entry(key.to_string()).or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    entry
+        .as_object_mut()
+        .expect("modelOverrides entry is a JSON object")
+}
 
 /// I-083: pi-subagents v0.90.0 ships 6 builtin roles whose frontmatter
 /// hard-codes `thinking:` (scout=low / researcher=medium / worker=high /
@@ -1298,6 +1385,188 @@ pub fn qualify_model_key(provider_id: Option<&str>, model: &str) -> String {
         Some(pid) if !model.contains('/') => format!("{pid}/{model}"),
         _ => model.to_string(),
     }
+}
+
+/// D3 (S6): strict read-only snapshot of the `pi-subagents` extension in one
+/// Pi-family agent directory. `settings.json.subagents` is runtime config and
+/// is NEVER treated as installation evidence.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PiSubagentsProbe {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub source: Option<String>,
+    pub runtime_config_present: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_json_object(path: &Path) -> Option<Map<String, Value>> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.as_object().cloned())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn non_empty_str(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Parse `pi-subagents`, `pi-subagents@1.2.3` or `npm:pi-subagents@1.2.3`
+/// into its version (when pinned). Any other package spec yields `None`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_pi_subagents_package_spec(spec: &str) -> Option<Option<String>> {
+    let trimmed = spec.trim();
+    let without_npm = trimmed.strip_prefix("npm:").unwrap_or(trimmed).trim();
+    if without_npm.is_empty() {
+        return None;
+    }
+    let (name, version) = match without_npm.rsplit_once('@') {
+        Some((name, version)) if !name.trim().is_empty() => (name.trim(), Some(version.trim())),
+        _ => (without_npm, None),
+    };
+    if !name.eq_ignore_ascii_case("pi-subagents") {
+        return None;
+    }
+    Some(version.filter(|v| !v.is_empty()).map(str::to_string))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn version_from_probe_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(_) => non_empty_str(value),
+        Value::Object(obj) => ["version", "lastSeenVersion", "lastSeen", "lastUsedVersion"]
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(non_empty_str)),
+        _ => None,
+    }
+}
+
+/// D3 (S6): purely read-only `pi-subagents` install probe for one agent dir.
+/// Evidence (any one installs):
+/// 1. `settings.json.packages[]` string or `{ "source": ... }`;
+/// 2. `npm/package.json` `dependencies` / `devDependencies`;
+/// 3. `npm/node_modules/pi-subagents/package.json` with `name == "pi-subagents"`;
+/// 4. `pi-subagents/last-seen-version.json` (also under `extensions/`) or
+///    `extensionChangelogVersions` combined with `extensions/subagent/config.json`.
+/// The function never creates, modifies or deletes a file.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn detect_pi_subagents_in_agent_dir(agent_dir: &Path) -> PiSubagentsProbe {
+    let mut probe = PiSubagentsProbe::default();
+    let settings = read_json_object(&agent_dir.join("settings.json"));
+    probe.runtime_config_present = settings
+        .as_ref()
+        .is_some_and(|settings| settings.contains_key("subagents"));
+
+    // Evidence 3: an installed package manifest inside node_modules.
+    if let Some(package) = read_json_object(
+        &agent_dir
+            .join("npm")
+            .join("node_modules")
+            .join("pi-subagents")
+            .join("package.json"),
+    ) {
+        if package.get("name").and_then(Value::as_str) == Some("pi-subagents") {
+            probe.installed = true;
+            probe.version = package.get("version").and_then(non_empty_str);
+            probe.source = Some("npm.node_modules".to_string());
+            return probe;
+        }
+    }
+
+    // Evidence 2: declared npm dependency.
+    if let Some(package) = read_json_object(&agent_dir.join("npm").join("package.json")) {
+        for field in ["dependencies", "devDependencies"] {
+            let Some(dependency) = package
+                .get(field)
+                .and_then(Value::as_object)
+                .and_then(|deps| deps.get("pi-subagents"))
+            else {
+                continue;
+            };
+            probe.installed = true;
+            probe.version = non_empty_str(dependency);
+            probe.source = Some("npm.package.json".to_string());
+            return probe;
+        }
+    }
+
+    // Evidence 1: Pi's settings.json packages list.
+    if let Some(package) = settings
+        .as_ref()
+        .and_then(|settings| settings.get("packages"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|package| match package {
+            Value::String(spec) => parse_pi_subagents_package_spec(spec),
+            Value::Object(obj) => obj
+                .get("source")
+                .and_then(Value::as_str)
+                .and_then(parse_pi_subagents_package_spec),
+            _ => None,
+        })
+    {
+        probe.installed = true;
+        probe.version = package;
+        probe.source = Some("settings.packages".to_string());
+        return probe;
+    }
+
+    // Evidence 4a: last-seen version marker (file presence alone installs).
+    for relative in [
+        "pi-subagents/last-seen-version.json",
+        "extensions/pi-subagents/last-seen-version.json",
+    ] {
+        let path = agent_dir.join(relative);
+        if !path.is_file() {
+            continue;
+        }
+        probe.installed = true;
+        probe.version = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .as_ref()
+            .and_then(version_from_probe_value);
+        probe.source = Some("last-seen-version".to_string());
+        return probe;
+    }
+
+    // Evidence 4b: extension changelog + the subagent runtime config dir.
+    if let Some(version) = settings
+        .as_ref()
+        .and_then(|settings| settings.get("extensionChangelogVersions"))
+        .and_then(Value::as_object)
+        .and_then(|versions| {
+            versions
+                .iter()
+                .find(|(name, _)| {
+                    let name = name.to_ascii_lowercase();
+                    name.contains("pi-subagents") || name.contains("subagent")
+                })
+                .map(|(_, version)| version)
+        })
+        .and_then(version_from_probe_value)
+    {
+        if agent_dir.join("extensions/subagent/config.json").is_file() {
+            probe.installed = true;
+            probe.version = Some(version);
+            probe.source = Some("extension-changelog".to_string());
+        }
+    }
+
+    probe
+}
+
+/// D3 (S6): host Pi directory delegate for the write-path gate
+/// (`RuntimeApplyContext::pi_subagents_installed`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn detect_pi_subagents_extension(user_home: &Path) -> bool {
+    detect_pi_subagents_in_agent_dir(&pi_family_dir(user_home, AgentKind::Pi)).installed
 }
 
 /// Pure-config channel shared by Pi (`~/.pi/agent/settings.json`) and OMP
@@ -1331,8 +1600,10 @@ pub fn apply_runtime_settings_to_settings_path(
     // `extensionChangelogVersions` are never touched by this function.
     // I-064: a `"<provider>/<model>"` value (contains `/`, both sides
     // non-empty) splits into `defaultProvider` + `defaultModel` so the
-    // qualified rotate id locks the target vendor; anything else keeps the
-    // previous single-key behavior (`defaultProvider` untouched).
+    // qualified rotate id locks the target vendor. D3 (S6): a bare model id
+    // with a known profile provider also writes the provider/default pair
+    // (never a bare `defaultModel` that leaves the previous provider stale);
+    // a provider-less ctx keeps the historical single-key behavior.
     if let Some(model) = settings
         .default_model
         .as_deref()
@@ -1352,6 +1623,22 @@ pub fn apply_runtime_settings_to_settings_path(
             }
             _ => {
                 obj.insert("defaultModel".to_string(), Value::String(model.to_string()));
+                // Only a truly bare id (no `/` at all) is paired with the
+                // known provider; malformed `/model` / `provider/` values keep
+                // the historical single-key behavior.
+                if !model.contains('/') {
+                    if let Some(provider) = ctx
+                        .provider_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|provider| !provider.is_empty())
+                    {
+                        obj.insert(
+                            "defaultProvider".to_string(),
+                            Value::String(provider.to_string()),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1434,6 +1721,9 @@ pub fn apply_runtime_settings_to_settings_path(
 
     // subagents: only enter when a setting or an existing `subagents` block is
     // present, so a clean settings.json never gains an empty `subagents: {}`.
+    // D3 (S6): a probed-missing pi-subagents extension (`Some(false)`) gates
+    // the whole block off — never create or mutate `subagents.*` when the
+    // extension is absent. `None` (not probed) keeps the historical behavior.
     let sub_model = settings
         .subagent_model
         .as_deref()
@@ -1444,7 +1734,9 @@ pub fn apply_runtime_settings_to_settings_path(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if sub_model.is_some() || sub_thinking.is_some() || obj.contains_key("subagents") {
+    if ctx.pi_subagents_installed != Some(false)
+        && (sub_model.is_some() || sub_thinking.is_some() || obj.contains_key("subagents"))
+    {
         let subagents = obj
             .entry("subagents".to_string())
             .or_insert_with(|| json!({}));
@@ -1519,12 +1811,12 @@ pub fn apply_runtime_settings_to_settings_path(
     let comp_keep = settings.auto_compact_keep_recent_tokens;
     let comp_trigger = settings.auto_compact_trigger_tokens;
     let has_overrides = !settings.model_compact_overrides.is_empty();
-    // Y2: 面板无表态（None）时清掉历史 `enabled: false` 残留的标记。
-    let mut removed_stale_enabled = false;
+    let has_keep_recent = !settings.model_keep_recent_overrides.is_empty();
     if comp_enabled.is_some()
         || comp_keep.is_some()
         || comp_trigger.is_some()
         || has_overrides
+        || has_keep_recent
         || obj.contains_key("compaction")
     {
         let compaction = obj
@@ -1538,12 +1830,9 @@ pub fn apply_runtime_settings_to_settings_path(
             .expect("compaction is a JSON object");
         if let Some(enabled) = comp_enabled {
             comp.insert("enabled".to_string(), Value::Bool(enabled));
-        } else if comp.get("enabled").and_then(Value::as_bool) == Some(false) {
-            // Y2: 仅在原值恰为 false 时清理（true/缺省不动），Pi 默认
-            // 语义 = 键缺席，历史 false 不再每轮重写。
-            comp.remove("enabled");
-            removed_stale_enabled = true;
         }
+        // D3 (S6) red line 5: `None` means "the panel has no opinion" — never
+        // touch a user-authored `compaction.enabled` (true OR false).
         match comp_keep {
             Some(tokens) => {
                 comp.insert("keepRecentTokens".to_string(), Value::from(tokens));
@@ -1552,6 +1841,27 @@ pub fn apply_runtime_settings_to_settings_path(
                 comp.remove("keepRecentTokens");
             }
         }
+
+        // Canonical per-model keys, computed once. Bare ids in a
+        // provider-less context cannot be qualified and are skipped (R27
+        // P14: never write a bare `<model>` key into `modelOverrides`).
+        let compact_override_entries: Vec<(String, u64)> = settings
+            .model_compact_overrides
+            .iter()
+            .filter_map(|(model, trigger)| {
+                override_model_key(ctx.provider_id.as_deref(), model)
+                    .map(|key| (key, *trigger))
+            })
+            .collect();
+        let keep_recent_entries: Vec<(String, u64)> = settings
+            .model_keep_recent_overrides
+            .iter()
+            .filter_map(|(model, keep)| {
+                override_model_key(ctx.provider_id.as_deref(), model)
+                    .map(|key| (key, *keep))
+            })
+            .collect();
+
         match comp_trigger {
             Some(trigger) => {
                 // Reference window: the configured main model's context window,
@@ -1561,44 +1871,50 @@ pub fn apply_runtime_settings_to_settings_path(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .and_then(|m| ctx.model_windows.get(m).copied())
+                    .map(|model| resolve_model_window(ctx, model))
                     .unwrap_or(1_000_000);
-                let reserve = window
-                    .saturating_sub(trigger)
-                    .max(PI_MIN_RESERVE_TOKENS);
+                let reserve = reserve_from_trigger(window, trigger);
                 // A second model with a window at or below the derived global
                 // reserve would trip compaction on every turn; in that case (or
                 // when the user declared per-model overrides) the global reserve
                 // stays at Pi's floor and each bigger model gets its own
                 // `<provider>/<model>` override instead.
-                let has_small_window = ctx
-                    .model_windows
-                    .values()
-                    .any(|w| *w <= reserve);
-                if has_small_window || has_overrides {
+                let has_small_window = ctx.model_windows.values().any(|w| *w <= reserve);
+                if has_small_window
+                    || !compact_override_entries.is_empty()
+                    || !keep_recent_entries.is_empty()
+                {
                     comp.insert(
                         "reserveTokens".to_string(),
                         Value::from(PI_MIN_RESERVE_TOKENS),
                     );
                     let mut overrides_map = Map::new();
                     for (model, w) in &ctx.model_windows {
-                        let model_reserve = w.saturating_sub(trigger).max(PI_MIN_RESERVE_TOKENS);
+                        let model_reserve = reserve_from_trigger(*w, trigger);
                         if model_reserve > PI_MIN_RESERVE_TOKENS {
-                            overrides_map.insert(
-                                qualify_model_key(ctx.provider_id.as_deref(), model),
-                                json!({ "reserveTokens": model_reserve }),
-                            );
+                            if let Some(key) =
+                                override_model_key(ctx.provider_id.as_deref(), model)
+                            {
+                                override_entry(&mut overrides_map, &key)
+                                    .insert("reserveTokens".to_string(), Value::from(model_reserve));
+                            }
                         }
                     }
-                    for (model, tokens) in &settings.model_compact_overrides {
-                        let model = model.trim();
-                        if model.is_empty() {
-                            continue;
-                        }
-                        overrides_map.insert(
-                            qualify_model_key(ctx.provider_id.as_deref(), model),
-                            json!({ "reserveTokens": tokens }),
-                        );
+                    // D3 (S6) bug 1: `model_compact_overrides` values are
+                    // TRIGGER tokens, not reserves — convert with the same
+                    // window-minus-trigger formula as the global trigger.
+                    for (key, trigger) in &compact_override_entries {
+                        let model_window = resolve_model_window(ctx, key);
+                        let model_reserve = reserve_from_trigger(model_window, *trigger);
+                        override_entry(&mut overrides_map, key)
+                            .insert("reserveTokens".to_string(), Value::from(model_reserve));
+                    }
+                    // D3 (S6) bug 4: per-model `keepRecentTokens` merges into
+                    // the same model object as its reserve, and creates the
+                    // object when only the keep value is configured.
+                    for (key, keep) in &keep_recent_entries {
+                        override_entry(&mut overrides_map, key)
+                            .insert("keepRecentTokens".to_string(), Value::from(*keep));
                     }
                     if overrides_map.is_empty() {
                         comp.remove("modelOverrides");
@@ -1614,17 +1930,17 @@ pub fn apply_runtime_settings_to_settings_path(
                 }
             }
             None => {
-                if has_overrides {
+                if !compact_override_entries.is_empty() || !keep_recent_entries.is_empty() {
                     let mut overrides_map = Map::new();
-                    for (model, tokens) in &settings.model_compact_overrides {
-                        let model = model.trim();
-                        if model.is_empty() {
-                            continue;
-                        }
-                        overrides_map.insert(
-                            qualify_model_key(ctx.provider_id.as_deref(), model),
-                            json!({ "reserveTokens": tokens }),
-                        );
+                    for (key, trigger) in &compact_override_entries {
+                        let model_window = resolve_model_window(ctx, key);
+                        let model_reserve = reserve_from_trigger(model_window, *trigger);
+                        override_entry(&mut overrides_map, key)
+                            .insert("reserveTokens".to_string(), Value::from(model_reserve));
+                    }
+                    for (key, keep) in &keep_recent_entries {
+                        override_entry(&mut overrides_map, key)
+                            .insert("keepRecentTokens".to_string(), Value::from(*keep));
                     }
                     if overrides_map.is_empty() {
                         comp.remove("modelOverrides");
@@ -1641,17 +1957,6 @@ pub fn apply_runtime_settings_to_settings_path(
                 }
             }
         }
-    }
-
-    // Y2: 清理后 `compaction` 变成空对象则一并移除（comp 借用已随上一
-    // 块结束，此处可安全改写 obj）。
-    if removed_stale_enabled
-        && obj
-            .get("compaction")
-            .and_then(Value::as_object)
-            .is_some_and(|m| m.is_empty())
-    {
-        obj.remove("compaction");
     }
 
     let obj_after = root.as_object().expect("root is a JSON object");
@@ -2859,6 +3164,7 @@ mod tests {
                 ("glm-5.4".to_string(), 1_048_576),
                 ("glm-5.3-flash".to_string(), 128_000),
             ]),
+            ..Default::default()
         };
 
         let touched = PiProvider
@@ -2921,6 +3227,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("zai-coding-cn".into()),
             model_windows: HashMap::from([("glm-5.4".to_string(), 1_048_576)]),
+            ..Default::default()
         };
         PiProvider
             .apply_runtime_settings_only(&home, &settings, &ctx)
@@ -2934,7 +3241,9 @@ mod tests {
         assert_eq!(val["compaction"]["reserveTokens"], 448_576);
         assert!(val["compaction"].get("modelOverrides").is_none());
 
-        // Manual per-model overrides are written verbatim as reserveTokens.
+        // D3 (S6): manual per-model values are TRIGGER tokens; with no known
+        // window for glm-5.3 the 1M default applies, so reserve =
+        // 1_000_000 - 120_000 = 880_000 (never written verbatim).
         let with_overrides = ProfileRuntimeSettings {
             auto_compact_trigger_tokens: Some(600_000),
             model_compact_overrides: HashMap::from([("glm-5.3".to_string(), 120_000)]),
@@ -2948,7 +3257,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(val["compaction"]["reserveTokens"], 16_384);
-        assert_eq!(val["compaction"]["modelOverrides"]["zai-coding-cn/glm-5.3"]["reserveTokens"], 120_000);
+        assert_eq!(
+            val["compaction"]["modelOverrides"]["zai-coding-cn/glm-5.3"]["reserveTokens"],
+            880_000
+        );
 
         // All-clear settings remove the managed keys but preserve user blocks.
         let cleared = ProfileRuntimeSettings::default();
@@ -2995,20 +3307,21 @@ mod tests {
         assert!(!fresh.path().join("home").join(".pi").join("agent").join("auth.json").exists());
     }
 
-    // Y2 回归：面板无表态（autoCompactEnabled=None）时，历史
-    // `compaction.enabled: false` 被清理（仅 false；true/缺省不动），
-    // 非托管兄弟键保留，清成空对象后 `compaction` 整键移除。
+    // D3 (S6) red line 5：面板无表态（autoCompactEnabled=None）时，用户手设的
+    // `compaction.enabled: false` 必须原样保留（true/缺省同样不动），
+    // 非托管兄弟键保留；只有面板显式 Some(bool) 才覆盖。
     #[test]
-    fn pi_runtime_settings_none_cleans_stale_compaction_enabled_false() {
+    fn pi_runtime_settings_none_preserves_manual_compaction_enabled_false() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("settings.json");
         let ctx = RuntimeApplyContext {
             is_third_party_api: true,
             provider_id: Some("zai-coding-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
 
-        // ① 历史 false 被清理；Pi 自有键 keepSystemPrompt 保留。
+        // ① 用户手设的 false 保留；Pi 自有键 keepSystemPrompt 也保留。
         fs::write(
             &path,
             r#"{"compaction":{"enabled":false,"keepSystemPrompt":true},"defaultProjectTrust":"keep"}"#,
@@ -3022,11 +3335,11 @@ mod tests {
         .unwrap());
         let val: Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(val["compaction"].get("enabled").is_none());
+        assert_eq!(val["compaction"]["enabled"], false);
         assert_eq!(val["compaction"]["keepSystemPrompt"], true);
         assert_eq!(val["defaultProjectTrust"], "keep");
 
-        // ② 清理后 compaction 变空对象 → 整键移除。
+        // ② 只有 enabled:false 的 compaction 也原样保留（绝不整键移除）。
         fs::write(&path, r#"{"compaction":{"enabled":false}}"#).unwrap();
         assert!(apply_runtime_settings_to_settings_path(
             &path,
@@ -3036,7 +3349,7 @@ mod tests {
         .unwrap());
         let val: Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(val.get("compaction").is_none());
+        assert_eq!(val["compaction"]["enabled"], false);
 
         // ③ 原值 true 不动。
         fs::write(&path, r#"{"compaction":{"enabled":true}}"#).unwrap();
@@ -3050,7 +3363,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(val["compaction"]["enabled"], true);
 
-        // ④ 面板显式 Some(false) 仍写 enabled=false（面板表态优先，不清理）。
+        // ④ 面板显式 Some(false) 仍写 enabled=false（面板表态优先）。
         fs::write(&path, r#"{"compaction":{"enabled":true}}"#).unwrap();
         let explicit_off = ProfileRuntimeSettings {
             auto_compact_enabled: Some(false),
@@ -3060,6 +3373,16 @@ mod tests {
         let val: Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(val["compaction"]["enabled"], false);
+
+        // ⑤ 面板显式 Some(true) 可重新打开用户手设的 false。
+        let explicit_on = ProfileRuntimeSettings {
+            auto_compact_enabled: Some(true),
+            ..Default::default()
+        };
+        apply_runtime_settings_to_settings_path(&path, &explicit_on, &ctx).unwrap();
+        let val: Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(val["compaction"]["enabled"], true);
     }
 
     #[test]
@@ -3075,6 +3398,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("zai-coding-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         PiProvider
             .apply_runtime_settings_to_isolated_dir(&inst_dir, &settings, &ctx)
@@ -3111,6 +3435,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("zai-coding-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         // Only enabled_models is set: the settings.json channel stays a no-op
         // (no file, nothing to clear), so models.json is the only touch.
@@ -3216,6 +3541,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: Some("zai-coding-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let models_before = file_stamp(&agent_dir.join("models.json"));
         let touched = PiProvider
@@ -3243,6 +3569,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let om = |id: &str| RuntimeModelOption {
             id: id.to_string(),
@@ -3323,6 +3650,7 @@ mod tests {
                 is_third_party_api: is_third_party,
                 provider_id: Some("zai-coding-cn".into()),
                 model_windows: HashMap::new(),
+                ..Default::default()
             };
             assert!(
                 apply_runtime_settings_to_settings_path(&path, &write_five, &card_ctx).unwrap(),
@@ -3356,6 +3684,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("zai-coding-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         PiProvider
             .apply_runtime_settings_to_isolated_dir(&inst_dir, &settings, &ctx)
@@ -3951,6 +4280,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
 
         // ① 拆分。
@@ -4038,6 +4368,7 @@ mod tests {
                     ..Default::default()
                 },
             ]),
+            ..Default::default()
         };
 
         assert!(prune_pi_provider_from_runtime_settings(&mut settings, "zai-coding-cn"));
@@ -4253,6 +4584,7 @@ mod tests {
             is_third_party_api: true,
             provider_id: Some("zai-coding-cn".into()),
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         fs::write(
             &path,
@@ -4292,5 +4624,435 @@ mod tests {
             );
         }
         assert_eq!(sub["agentOverrides"]["custom"]["model"], "keep");
+    }
+
+    // ==================== D3 (088 S6) AT6 pi regression ====================
+
+    /// D3 bug 1：`model_compact_overrides` 的值是「触发上限」，写入时必须
+    /// 换算出 `reserveTokens`（window - trigger，地板 PI_MIN_RESERVE_TOKENS），
+    /// 与全局触发值同一公式；带 provider 前缀的 key 也能剥离前缀找窗口。
+    #[test]
+    fn pi_runtime_settings_model_compact_override_converts_trigger_to_reserve() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: Some("zai-coding-cn".into()),
+            model_windows: HashMap::from([
+                ("glm-5.4".to_string(), 1_048_576),
+                ("glm-5.3".to_string(), 200_000),
+                ("tiny".to_string(), 100_000),
+                ("below-floor".to_string(), 40_000),
+            ]),
+            ..Default::default()
+        };
+        let settings = ProfileRuntimeSettings {
+            default_model: Some("zai-coding-cn/glm-5.4".into()),
+            auto_compact_trigger_tokens: Some(600_000),
+            model_compact_overrides: HashMap::from([
+                ("glm-5.3".to_string(), 120_000),
+                ("glm-5.4".to_string(), 500_000),
+                ("tiny".to_string(), 50_000),
+                ("below-floor".to_string(), 50_000),
+            ]),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_settings_path(&path, &settings, &ctx).unwrap());
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let comp = &val["compaction"];
+        // Two small windows force the global reserve to Pi's floor.
+        assert_eq!(comp["reserveTokens"], PI_MIN_RESERVE_TOKENS);
+        let overrides = &comp["modelOverrides"];
+        assert_eq!(overrides["zai-coding-cn/glm-5.3"]["reserveTokens"], 80_000);
+        assert_eq!(overrides["zai-coding-cn/glm-5.4"]["reserveTokens"], 548_576);
+        assert_eq!(overrides["zai-coding-cn/tiny"]["reserveTokens"], 50_000);
+        assert_eq!(
+            overrides["zai-coding-cn/below-floor"]["reserveTokens"],
+            PI_MIN_RESERVE_TOKENS
+        );
+        // The raw trigger values must never leak verbatim.
+        assert_ne!(overrides["zai-coding-cn/glm-5.3"]["reserveTokens"], 120_000);
+        assert_ne!(overrides["zai-coding-cn/glm-5.4"]["reserveTokens"], 500_000);
+    }
+
+    /// D3 bug 4：逐模型 `keepRecentTokens` 与同一模型的 `reserveTokens` 合并
+    /// 到同一个对象；仅配置 keep 的模型也会被创建。
+    #[test]
+    fn pi_runtime_settings_model_keep_recent_merges_with_reserve_and_creates_object() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: Some("zai-coding-cn".into()),
+            model_windows: HashMap::from([
+                ("glm-5.4".to_string(), 1_048_576),
+                ("glm-5.3".to_string(), 128_000),
+            ]),
+            ..Default::default()
+        };
+        let settings = ProfileRuntimeSettings {
+            auto_compact_trigger_tokens: Some(600_000),
+            model_compact_overrides: HashMap::from([("glm-5.4".to_string(), 500_000)]),
+            model_keep_recent_overrides: HashMap::from([
+                ("glm-5.4".to_string(), 12_000),
+                ("glm-5.3".to_string(), 7_000),
+            ]),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_settings_path(&path, &settings, &ctx).unwrap());
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let overrides = &val["compaction"]["modelOverrides"];
+        assert_eq!(overrides["zai-coding-cn/glm-5.4"]["reserveTokens"], 548_576);
+        assert_eq!(overrides["zai-coding-cn/glm-5.4"]["keepRecentTokens"], 12_000);
+        assert_eq!(overrides["zai-coding-cn/glm-5.3"]["keepRecentTokens"], 7_000);
+        // Keep-only model: the key object exists and carries no reserve.
+        assert!(overrides["zai-coding-cn/glm-5.3"].get("reserveTokens").is_none());
+    }
+
+    /// D3 / R27 P14：全局 ctx（provider_id=None）绝不批量写裸键；无法确定
+    /// provider 的裸模型键跳过，已限定的键正常写入且不会与裸键重复。
+    #[test]
+    fn pi_runtime_settings_global_ctx_never_writes_bare_model_override_keys() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: false,
+            provider_id: None,
+            model_windows: HashMap::from([
+                ("zai-coding-cn/glm-5.4".to_string(), 1_048_576),
+                ("glm-5.4".to_string(), 1_048_576),
+            ]),
+            ..Default::default()
+        };
+        let settings = ProfileRuntimeSettings {
+            default_model: Some("zai-coding-cn/glm-5.4".into()),
+            auto_compact_trigger_tokens: Some(600_000),
+            model_compact_overrides: HashMap::from([
+                ("glm-5.3".to_string(), 120_000),
+                ("kimi-coding/kimi-k3".to_string(), 100_000),
+            ]),
+            model_keep_recent_overrides: HashMap::from([
+                ("glm-5.2".to_string(), 5_000),
+                ("deepseek/deepseek-chat".to_string(), 9_000),
+            ]),
+            ..Default::default()
+        };
+        assert!(apply_runtime_settings_to_settings_path(&path, &settings, &ctx).unwrap());
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let overrides = val["compaction"]["modelOverrides"].as_object().unwrap();
+        assert!(
+            overrides.keys().all(|key| key.contains('/')),
+            "modelOverrides must never contain bare keys: {overrides:?}"
+        );
+        assert_eq!(overrides.len(), 3, "{overrides:?}");
+        assert_eq!(
+            overrides["zai-coding-cn/glm-5.4"]["reserveTokens"],
+            448_576
+        );
+        assert_eq!(
+            overrides["kimi-coding/kimi-k3"]["reserveTokens"],
+            900_000
+        );
+        assert_eq!(
+            overrides["deepseek/deepseek-chat"]["keepRecentTokens"],
+            9_000
+        );
+        assert!(overrides.get("glm-5.3").is_none());
+        assert!(overrides.get("glm-5.2").is_none());
+        assert!(overrides.get("glm-5.4").is_none());
+    }
+
+    /// D3 bug 2：裸模型 id + 已知 provider → `defaultProvider` 与
+    /// `defaultModel` 成对写入；provider 未知时保持原有单键行为。
+    #[test]
+    fn pi_runtime_settings_bare_default_model_pairs_provider() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"defaultProvider":"moonshotai-cn","defaultModel":"old-model"}"#,
+        )
+        .unwrap();
+        let with_provider = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: Some("zai-coding-cn".into()),
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        apply_runtime_settings_to_settings_path(
+            &path,
+            &ProfileRuntimeSettings {
+                default_model: Some("glm-5.4".into()),
+                ..Default::default()
+            },
+            &with_provider,
+        )
+        .unwrap();
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(val["defaultProvider"], "zai-coding-cn");
+        assert_eq!(val["defaultModel"], "glm-5.4");
+
+        // Provider-less ctx: historical single-key behavior, stale provider stays.
+        let without_provider = RuntimeApplyContext {
+            is_third_party_api: false,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        apply_runtime_settings_to_settings_path(
+            &path,
+            &ProfileRuntimeSettings {
+                default_model: Some("kimi-k3".into()),
+                ..Default::default()
+            },
+            &without_provider,
+        )
+        .unwrap();
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(val["defaultProvider"], "zai-coding-cn");
+        assert_eq!(val["defaultModel"], "kimi-k3");
+    }
+
+    /// D3 bug 5：`pi_subagents_installed == Some(false)` 时整个 `subagents`
+    /// 块被门控（不创建、不改写）；`Some(true)` / `None` 照常写入。
+    #[test]
+    fn pi_runtime_settings_gates_subagents_on_extension_probe() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let settings = ProfileRuntimeSettings {
+            subagent_model: Some("glm-5.3-flash".into()),
+            subagent_thinking_level: Some("low".into()),
+            ..Default::default()
+        };
+        let ctx_with = |installed: Option<bool>| RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: Some("zai-coding-cn".into()),
+            model_windows: HashMap::new(),
+            pi_subagents_installed: installed,
+            ..Default::default()
+        };
+
+        // Missing extension: no subagents block is created.
+        fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        apply_runtime_settings_to_settings_path(&path, &settings, &ctx_with(Some(false))).unwrap();
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(val.get("subagents").is_none());
+        assert_eq!(val["theme"], "dark");
+
+        // Missing extension: existing user values stay byte-for-value untouched.
+        fs::write(
+            &path,
+            r#"{"subagents":{"defaultModel":"old","defaultProvider":"old-provider","defaultThinking":"high","agentOverrides":{"plan":{"model":"keep"}}}}"#,
+        )
+        .unwrap();
+        apply_runtime_settings_to_settings_path(&path, &settings, &ctx_with(Some(false))).unwrap();
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let sub = &val["subagents"];
+        assert_eq!(sub["defaultModel"], "old");
+        assert_eq!(sub["defaultProvider"], "old-provider");
+        assert_eq!(sub["defaultThinking"], "high");
+        assert_eq!(sub["agentOverrides"]["plan"]["model"], "keep");
+
+        // Installed (true) and not-probed (None) both write normally.
+        for installed in [Some(true), None] {
+            fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+            apply_runtime_settings_to_settings_path(&path, &settings, &ctx_with(installed)).unwrap();
+            let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(val["subagents"]["defaultModel"], "glm-5.3-flash", "{installed:?}");
+            assert_eq!(val["subagents"]["defaultThinking"], "low", "{installed:?}");
+            assert!(val["subagents"].get("defaultProvider").is_none());
+        }
+    }
+
+    /// D3 / R27 P13：7 档思考档位全量 passthrough（全局与逐模型）。
+    #[test]
+    fn pi_runtime_settings_all_seven_thinking_levels_round_trip() {
+        assert_eq!(
+            PI_THINKING_LEVELS,
+            &["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: Some("zai-coding-cn".into()),
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        for level in PI_THINKING_LEVELS {
+            let settings = ProfileRuntimeSettings {
+                default_thinking_level: Some((*level).to_string()),
+                model_thinking_levels: HashMap::from([
+                    ("glm-5.4".to_string(), (*level).to_string()),
+                ]),
+                ..Default::default()
+            };
+            apply_runtime_settings_to_settings_path(&path, &settings, &ctx).unwrap();
+            let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(val["defaultThinkingLevel"], *level, "level={level}");
+            assert_eq!(
+                val["modelThinkingLevels"]["zai-coding-cn/glm-5.4"],
+                *level,
+                "level={level}"
+            );
+        }
+    }
+
+    /// D3 bug 3 回显：`compaction.enabled`（含 false）与逐模型
+    /// `keepRecentTokens` 读回；派生 `reserveTokens` 仍不回填 trigger。
+    #[test]
+    fn read_runtime_settings_echoes_compaction_false_and_per_model_keep_recent() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{
+                "compaction": {
+                    "enabled": false,
+                    "keepRecentTokens": 1000,
+                    "modelOverrides": {
+                        "zai-coding-cn/glm-5.4": {"reserveTokens": 448576, "keepRecentTokens": 20000},
+                        "kimi-coding/kimi-k3": {"reserveTokens": 60000},
+                        "bare": {"keepRecentTokens": 5}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let echo = read_runtime_settings_from_settings_path(&path);
+        assert_eq!(echo.auto_compact_enabled, Some(false));
+        assert_eq!(echo.auto_compact_keep_recent_tokens, Some(1_000));
+        assert_eq!(
+            echo.model_keep_recent_overrides.get("zai-coding-cn/glm-5.4"),
+            Some(&20_000)
+        );
+        assert_eq!(echo.model_keep_recent_overrides.get("bare"), Some(&5));
+        assert!(echo
+            .model_keep_recent_overrides
+            .get("kimi-coding/kimi-k3")
+            .is_none());
+        assert!(echo.model_compact_overrides.is_empty());
+        assert_eq!(echo.auto_compact_trigger_tokens, None);
+    }
+
+    /// D3 bug 5：4 类只读安装证据的正负用例；`settings.json.subagents`
+    /// 本身绝不作为安装证据（仅回填 runtime_config_present）。
+    #[test]
+    fn detect_pi_subagents_in_agent_dir_evidence_matrix() {
+        let tmp = tempdir().unwrap();
+
+        // 空目录 + 仅 subagents 运行时配置 → 未安装。
+        let only_runtime = tmp.path().join("only-runtime");
+        fs::create_dir_all(&only_runtime).unwrap();
+        fs::write(
+            only_runtime.join("settings.json"),
+            r#"{"subagents":{"defaultModel":"glm-5.3-flash"}}"#,
+        )
+        .unwrap();
+        let probe = detect_pi_subagents_in_agent_dir(&only_runtime);
+        assert!(!probe.installed);
+        assert!(probe.runtime_config_present);
+        assert!(probe.version.is_none());
+
+        // ① settings.json packages：字符串。
+        let packages_string = tmp.path().join("packages-string");
+        fs::create_dir_all(&packages_string).unwrap();
+        fs::write(
+            packages_string.join("settings.json"),
+            r#"{"packages":["npm:pi-subagents@0.90.0"]}"#,
+        )
+        .unwrap();
+        let probe = detect_pi_subagents_in_agent_dir(&packages_string);
+        assert!(probe.installed);
+        assert_eq!(probe.version.as_deref(), Some("0.90.0"));
+        assert_eq!(probe.source.as_deref(), Some("settings.packages"));
+        assert!(!probe.runtime_config_present);
+
+        // ① settings.json packages：{ source } 对象。
+        let packages_object = tmp.path().join("packages-object");
+        fs::create_dir_all(&packages_object).unwrap();
+        fs::write(
+            packages_object.join("settings.json"),
+            r#"{"packages":[{"source":"pi-subagents"},{"source":"other-package"}]}"#,
+        )
+        .unwrap();
+        let probe = detect_pi_subagents_in_agent_dir(&packages_object);
+        assert!(probe.installed);
+        assert!(probe.version.is_none());
+
+        // ② npm/package.json dependencies。
+        let npm_dependency = tmp.path().join("npm-dependency");
+        fs::create_dir_all(npm_dependency.join("npm")).unwrap();
+        fs::write(
+            npm_dependency.join("npm/package.json"),
+            r#"{"dependencies":{"pi-subagents":"^0.91.0"}}"#,
+        )
+        .unwrap();
+        let probe = detect_pi_subagents_in_agent_dir(&npm_dependency);
+        assert!(probe.installed);
+        assert_eq!(probe.version.as_deref(), Some("^0.91.0"));
+        assert_eq!(probe.source.as_deref(), Some("npm.package.json"));
+
+        // ③ npm/node_modules manifest：name 不匹配 → 非证据；匹配 → 证据。
+        let node_modules = tmp.path().join("node-modules");
+        let manifest_dir = node_modules.join("npm/node_modules/pi-subagents");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::write(
+            manifest_dir.join("package.json"),
+            r#"{"name":"not-pi-subagents","version":"9.9.9"}"#,
+        )
+        .unwrap();
+        assert!(!detect_pi_subagents_in_agent_dir(&node_modules).installed);
+        fs::write(
+            manifest_dir.join("package.json"),
+            r#"{"name":"pi-subagents","version":"0.92.1"}"#,
+        )
+        .unwrap();
+        let probe = detect_pi_subagents_in_agent_dir(&node_modules);
+        assert!(probe.installed);
+        assert_eq!(probe.version.as_deref(), Some("0.92.1"));
+        assert_eq!(probe.source.as_deref(), Some("npm.node_modules"));
+
+        // ④ last-seen-version.json 文件存在即安装。
+        let last_seen = tmp.path().join("last-seen");
+        fs::create_dir_all(last_seen.join("pi-subagents")).unwrap();
+        fs::write(
+            last_seen.join("pi-subagents/last-seen-version.json"),
+            r#"{"version":"0.93.0"}"#,
+        )
+        .unwrap();
+        let probe = detect_pi_subagents_in_agent_dir(&last_seen);
+        assert!(probe.installed);
+        assert_eq!(probe.version.as_deref(), Some("0.93.0"));
+        assert_eq!(probe.source.as_deref(), Some("last-seen-version"));
+
+        // ④ extensionChangelogVersions 必须与 extensions/subagent/config.json
+        // 同时存在；只有 changelog 不构成安装证据。
+        let changelog = tmp.path().join("changelog");
+        fs::create_dir_all(&changelog).unwrap();
+        fs::write(
+            changelog.join("settings.json"),
+            r#"{"extensionChangelogVersions":{"pi-subagents":"0.94.0"}}"#,
+        )
+        .unwrap();
+        assert!(!detect_pi_subagents_in_agent_dir(&changelog).installed);
+        fs::create_dir_all(changelog.join("extensions/subagent")).unwrap();
+        fs::write(changelog.join("extensions/subagent/config.json"), "{}").unwrap();
+        let probe = detect_pi_subagents_in_agent_dir(&changelog);
+        assert!(probe.installed);
+        assert_eq!(probe.version.as_deref(), Some("0.94.0"));
+        assert_eq!(probe.source.as_deref(), Some("extension-changelog"));
+
+        // user_home 委托走 `~/.pi/agent`。
+        let home = tmp.path().join("home");
+        let agent_dir = home.join(".pi/agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        assert!(!detect_pi_subagents_extension(&home));
+        fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"packages":["pi-subagents"]}"#,
+        )
+        .unwrap();
+        assert!(detect_pi_subagents_extension(&home));
     }
 }

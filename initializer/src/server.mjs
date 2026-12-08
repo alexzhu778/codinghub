@@ -2,11 +2,13 @@
 // 默认端口：INITIALIZER_PORT || PORTAL_PORT || 7320（绑 0.0.0.0 供本机与局域网）
 //   - `/`（顶层） / `/portal` → 顶部导航壳页（Ovis 工作台 ↔ Initializer 配置 + 配对码生成 + 看门狗告警横幅）
 //   - `/_init/*`              → 进程内直跑 Initializer 页面与 API（复用 Ovis 原生 Token / 设备 Cookie 鉴权 + 同源 CSRF 守卫）
+//   - `/_internal/mail/system-now` → 本机脚本同步投递（仅 loopback + 本机 Host；投递已入局信件，Ovis 透传前接管）
 //   - 其余路径与 `/ws`        → 透传至 Ovis（127.0.0.1:7317，由 Ovis 原生鉴权与持久设备信任把关）
 
 import http from 'node:http';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
 import {
   readdirSync,
   readFileSync,
@@ -34,10 +36,12 @@ import {
   readWatchdogRegistry,
   registerWatchdogProject,
   unregisterWatchdogProject,
+  ensureMemberRuntimeDirs,
+  SUPERVISOR_SLOT_NAMES,
 } from './scaffold.mjs';
 import { hcLsAsync, hcRunAsync } from './sessions.mjs';
-import { engineFromHcAgent, matchCustomShellEngine, extractIdFromArgv, measureSessionStorage } from '../../scripts/engines.mjs';
-import { isRoleRotating } from '../../scripts/rotate.mjs';
+import { engineFromHcAgent, matchCustomShellEngine, extractIdFromArgv, measureSessionStorage, loadEngines, listSubcliClis, canSpawnSubcli, getSubcliSpec } from '../../scripts/engines.mjs';
+import { isRoleRotating, buildRotateWriteInstruction } from '../../scripts/rotate.mjs';
 import {
   DEFAULT_ROTATE_SETTINGS,
   getRotateSettingsPath,
@@ -45,10 +49,18 @@ import {
   resetRotateSettings,
   writeRotateSettings,
 } from '../../scripts/rotate-config.mjs';
-import { PTY_SEND_TIMEOUT_MS, STASHED_DRAFT_FILENAME, captureAndClearTerminalDraftAsync } from '../../scripts/pty-lock.mjs';
+import { PTY_SEND_TIMEOUT_MS } from '../../scripts/pty-lock.mjs';
+import { parseRoster, isContractClosed, isContractAssignedToSupervisor, validateSubcliRows, SUBCLI_NAME_RE, SUBCLI_RESERVED_NAMES } from '../../scripts/roster.mjs';
+// I-235：对账消警与看门狗共用同一份契约结案/多 supervisor 归属判定（真身已下沉 roster.mjs，100% 同源，禁止另写口径）。
+import { buildCourierCtx, deliverSystemNow, runCourierTick, recoverInFlight, manualSend, markCopied, EMPTY_GATE, MAIL_STUCK_LEDGER, SERVER_MAIL_HC_TIMEOUT_MS } from '../../scripts/courier.mjs';
+import { readMail, listQueue, MAIL_ID_RE, normalizeNativeId } from '../../scripts/mail.mjs';
+import { recallMail } from '../../scripts/mail-admin.mjs';
+import { createWsGate } from './ws-gate.mjs';
 import { forBrowse, forTarget, forSaveFile, allowedRoots } from './allowlist.mjs';
 import { readProject } from './project.mjs';
 import { rosterMd } from './render.mjs';
+import { syncAllActiveProjectsSeatEnv, syncProjectSeatEnv } from '../../scripts/seat-env.mjs';
+import { isTestMode } from '../../scripts/test-guard.mjs';
 import { createOvisProxy, checkSameOrigin, parseCookies } from './portal.mjs';
 import { createAgyProxy } from './agy-proxy.mjs';
 import { createAgentPanelProxy } from './panel-proxy.mjs';
@@ -61,6 +73,7 @@ import {
   changePassword,
   clearPasswordStepCookie,
   closePairingToken,
+  completeFirstDeviceBootstrapPassword,
   consumePairingToken,
   ensureAuthState,
   generatePairingToken,
@@ -71,13 +84,14 @@ import {
   matchWhitelistedToken,
   revokeWhitelistedDevice,
   signPasswordStepToken,
-  syncWhitelistsBidirectional,
   verifyCredentials,
   verifyPasswordStepToken,
 } from './auth.mjs';
 import { runLogGuard } from './log-guard.mjs';
 
 const PORT = Number(process.env.INITIALIZER_PORT || process.env.PORTAL_PORT || 7320);
+// 监听地址（079 S6）：缺省 0.0.0.0 供本机与局域网；测试实例用 INITIALIZER_HOST=127.0.0.1
+const HOST = process.env.INITIALIZER_HOST || '0.0.0.0';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER_LOG_PATH = join(HERE, '..', 'logs', 'server.log');
 const PKG_VERSION = JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8')).version || '3.9.0';
@@ -86,10 +100,143 @@ const AGENT_ICONS_JS = join(HERE, '..', 'web', 'agent-icons.js');
 const I18N_JS = join(HERE, '..', 'web', 'i18n.js');
 const PORTAL_HTML = join(HERE, '..', 'web', 'portal.html');
 const WATCHDOG_STOP = join(HERE, '..', '..', 'scripts', 'watchdog-stop.mjs');
+const WATCHDOG_STOP_TIMEOUT_MS = 15_000;
 const TOOLBOX_WATCHDOG = join(HERE, '..', '..', 'scripts', 'watchdog.mjs');
 const TOOLBOX_ROTATE = join(HERE, '..', '..', 'scripts', 'rotate.mjs');
 const WATCHDOG_INTERVAL_MS = Number(process.env.CODINGHUB_WATCHDOG_INTERVAL_MS || process.env.MULTI_CLI_WATCHDOG_INTERVAL_MS || 5 * 60 * 1000);
+
+// ---------- 阶段 098（T449）：席位环境定时巡查 / 面板实例操作触发 ----------
+const SEAT_ENV_AUDIT_DEFAULT_INTERVAL_MS = 10 * 60 * 1000;
+const SEAT_ENV_AUDIT_MIN_INTERVAL_MS = 5_000;
+const PANEL_SEAT_ENV_TRIGGER_RE = /^\/_panel\/api\/v1\/instances\/(?:resume|[^/]+\/(?:restart|switch-profile))$/;
+const PANEL_SEAT_ENV_SYNC_DELAY_MS = 1_500;
+let seatEnvAuditTimer = null;
+let seatEnvAuditRunning = false;
+let panelSeatEnvSyncTimer = null;
+
+function noListenRequested(env = process.env) {
+  return (env.CODINGHUB_NO_LISTEN ?? env.MULTI_CLI_NO_LISTEN) === '1';
+}
+
+/**
+ * 解析独立席位环境巡查周期：缺省 600_000ms；`0` 关闭；非法值回落缺省；其余下限 5000ms。
+ * 支持 `CODINGHUB_SEAT_ENV_AUDIT_INTERVAL_MS` 覆盖（纯函数，供单测零副作用 import）。
+ */
+export function resolveSeatEnvAuditIntervalMs(env = process.env) {
+  const raw = env?.CODINGHUB_SEAT_ENV_AUDIT_INTERVAL_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return SEAT_ENV_AUDIT_DEFAULT_INTERVAL_MS;
+  const n = Number(String(raw).trim());
+  if (!Number.isFinite(n) || n < 0) return SEAT_ENV_AUDIT_DEFAULT_INTERVAL_MS;
+  if (n === 0) return 0;
+  return Math.max(SEAT_ENV_AUDIT_MIN_INTERVAL_MS, Math.floor(n));
+}
+
+/** 面板实例操作触发路径：仅 POST 的 resume / <id>/restart / <id>/switch-profile；`/launch` 与 GET 绝不命中。 */
+export function isPanelSeatEnvTriggerPath(method, pathname) {
+  if (String(method ?? '').toUpperCase() !== 'POST') return false;
+  return PANEL_SEAT_ENV_TRIGGER_RE.test(String(pathname ?? ''));
+}
+
+/**
+ * 面板实例操作成功后短延迟（1500ms）合并触发一轮全项目席位环境同步；测试态 / NO_LISTEN 直接跳过，
+ * 定时器 `.unref?.()` 且 `syncFn` 异常静默——绝不拖住或影响代理响应。
+ */
+export function scheduleSeatEnvSyncAfterPanelAction({
+  env = process.env,
+  delayMs = PANEL_SEAT_ENV_SYNC_DELAY_MS,
+  syncFn = syncAllActiveProjectsSeatEnv,
+} = {}) {
+  if (noListenRequested(env) || isTestMode(env)) return null;
+  if (panelSeatEnvSyncTimer) return panelSeatEnvSyncTimer;
+  const delay = Number.isFinite(Number(delayMs)) ? Math.max(0, Number(delayMs)) : PANEL_SEAT_ENV_SYNC_DELAY_MS;
+  panelSeatEnvSyncTimer = setTimeout(() => {
+    panelSeatEnvSyncTimer = null;
+    try { syncFn(); } catch { /* 探测失败不影响服务 */ }
+  }, delay);
+  panelSeatEnvSyncTimer.unref?.();
+  return panelSeatEnvSyncTimer;
+}
+
+/**
+ * 独立 10 分钟席位环境巡查：仅在 `server.listen` 回调内挂载（NO_LISTEN=1 / EADDRINUSE 重复实例绝不启动）；
+ * 周期由 `CODINGHUB_SEAT_ENV_AUDIT_INTERVAL_MS` 控制（`0` 关闭，下限 5000ms），定时器 `.unref?.()`。
+ * 返回定时器句柄（关闭/已挂载/测试态时为 null），供 shutdown 清理。
+ */
+export function setupSeatEnvAuditScheduler({
+  env = process.env,
+  intervalMs = resolveSeatEnvAuditIntervalMs(env),
+  syncFn = syncAllActiveProjectsSeatEnv,
+} = {}) {
+  if (noListenRequested(env) || isTestMode(env)) return null;
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) return null;
+  if (seatEnvAuditTimer && seatEnvAuditTimer._destroyed !== true) return seatEnvAuditTimer;
+  seatEnvAuditTimer = null;
+  seatEnvAuditTimer = setInterval(() => {
+    if (seatEnvAuditRunning) return; // 防重入：上一轮探测未结束时跳过本轮
+    seatEnvAuditRunning = true;
+    try { syncFn(); } catch { /* 探测失败不影响服务 */ }
+    finally { seatEnvAuditRunning = false; }
+  }, intervalMs);
+  seatEnvAuditTimer.unref?.();
+  return seatEnvAuditTimer;
+}
+
+/** shutdown 清理：停巡查与面板触发合并定时器（幂等）。 */
+function stopSeatEnvSchedulers() {
+  if (seatEnvAuditTimer) {
+    clearInterval(seatEnvAuditTimer);
+    seatEnvAuditTimer = null;
+  }
+  if (panelSeatEnvSyncTimer) {
+    clearTimeout(panelSeatEnvSyncTimer);
+    panelSeatEnvSyncTimer = null;
+  }
+  seatEnvAuditRunning = false;
+}
 const expandHome = (p) => (p === '~' || p.startsWith('~/') ? join(homedir(), p.slice(1)) : p);
+
+/**
+ * 084 S2（I-158 / D2）：异步拉起 watchdog-stop（有界超时 15s；超时先 SIGTERM 再 SIGKILL 兜底），
+ * 绝不使用同步外部命令阻塞事件循环。返回 { ok, code, signal, timedOut, error? }（调用方按原语义忽略失败）。
+ * scriptPath / timeoutMs / killGraceMs / spawnImpl 仅测试注入用，生产沿用默认值。
+ */
+export function stopWatchdogProjectAsync(
+  projectDir,
+  { scriptPath = WATCHDOG_STOP, timeoutMs = WATCHDOG_STOP_TIMEOUT_MS, killGraceMs = 2_000, spawnImpl = spawn } = {},
+) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let timeoutHandle = null;
+    let killHandle = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (killHandle) clearTimeout(killHandle);
+      resolve(result);
+    };
+    let child;
+    try {
+      child = spawnImpl(process.execPath, [scriptPath, '--project-root', projectDir], { stdio: 'ignore' });
+    } catch (e) {
+      finish({ ok: false, timedOut: false, error: e?.message ?? String(e) });
+      return;
+    }
+    child.on('error', (e) => finish({ ok: false, timedOut, error: e?.message ?? String(e) }));
+    child.on('close', (code, signal) => finish({ ok: !timedOut && code === 0, code, signal, timedOut }));
+    timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGTERM'); } catch { /* 已退 */ }
+      killHandle = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* 已退 */ }
+        finish({ ok: false, timedOut: true, error: 'timeout' });
+      }, Math.max(1, killGraceMs));
+      killHandle.unref?.();
+    }, Math.max(1, timeoutMs));
+    timeoutHandle.unref?.();
+  });
+}
 
 async function readBody(req) {
   let data = '';
@@ -97,22 +244,160 @@ async function readBody(req) {
   return data ? JSON.parse(data) : {};
 }
 
-/** 校验 save 的成员表：S=恰一个 agent；M=leader+supervisor（verifier 可选）；禁止同终端多角色。 */
-function validateMembers(mode, members) {
+/** 校验 save 的成员表：显式 S=恰一个 agent；统一架构=恰 1 位 leader + 0–3 位 supervisor + 0–1 位 verifier；禁止同终端多角色。 */
+export function validateMembers(mode, members) {
   if (!Array.isArray(members) || members.length === 0) return 'members 不能为空';
-  const allowed = mode === 'S' ? ['agent'] : ['leader', 'supervisor', 'verifier'];
-  const roles = members.map((m) => m.role);
-  for (const r of roles) if (!allowed.includes(r)) return `${mode} 模式不支持角色 ${r}`;
-  if (new Set(roles).size !== roles.length) return '角色名不能重复';
-  const want = mode === 'S' ? ['agent'] : ['leader', 'supervisor'];
-  for (const w of want) if (!roles.includes(w)) return `${mode} 模式必须包含角色 ${w}`;
+  const positions = members.map((m) => m.position || m.role);
+  const names = members.map((m) => m.name || m.role);
+  if (String(mode).toUpperCase() === 'S') {
+    const allowed = ['agent'];
+    for (const p of positions) if (!allowed.includes(p)) return `${mode} 模式不支持角色 ${p}`;
+    if (new Set(names).size !== names.length) return '角色名不能重复';
+    if (!positions.includes('agent')) return `${mode} 模式必须包含角色 agent`;
+  } else {
+    const allowed = ['leader', 'supervisor', 'verifier'];
+    for (const p of positions) if (!allowed.includes(p)) return `统一项目不支持角色 ${p}`;
+    const leaderIdx = positions.map((p, i) => (p === 'leader' ? i : -1)).filter((i) => i >= 0);
+    if (leaderIdx.length !== 1) return '统一项目必须包含恰 1 位 leader';
+    if (names[leaderIdx[0]] !== 'leader') return 'leader 席位的名字必须为 leader';
+    const supervisorIdx = positions.map((p, i) => (p === 'supervisor' ? i : -1)).filter((i) => i >= 0);
+    if (supervisorIdx.length > SUPERVISOR_SLOT_NAMES.length) {
+      return 'supervisor 最多 3 位（超过 3 位建议引入独立架构师角色）';
+    }
+    const seenSupervisorNames = new Set();
+    for (const i of supervisorIdx) {
+      const name = names[i];
+      if (!SUPERVISOR_SLOT_NAMES.includes(name)) {
+        return `supervisor 席位名必须为 ${SUPERVISOR_SLOT_NAMES.join(' / ')} 之一`;
+      }
+      if (seenSupervisorNames.has(name)) return `supervisor 席位名不能重复：${name}`;
+      seenSupervisorNames.add(name);
+    }
+    const verifierIdx = positions.map((p, i) => (p === 'verifier' ? i : -1)).filter((i) => i >= 0);
+    if (verifierIdx.length > 1) return 'verifier 最多 1 位';
+    for (const i of verifierIdx) {
+      if (names[i] !== 'verifier') return 'verifier 席位的名字必须为 verifier';
+    }
+  }
   const seenTerms = new Map();
-  for (const m of members) {
-    if (!m.hcTerm || m.hcTerm === '—') return `角色 ${m.role} 缺 hc 终端名`;
-    if (seenTerms.has(m.hcTerm)) return `角色 ${seenTerms.get(m.hcTerm)} 与 ${m.role} 不能绑定同一 hc 终端 "${m.hcTerm}"`;
-    seenTerms.set(m.hcTerm, m.role);
+  for (let i = 0; i < members.length; i += 1) {
+    const m = members[i];
+    const mName = names[i];
+    if (!m.hcTerm || m.hcTerm === '—') return `角色 ${mName} 缺 hc 终端名`;
+    if (seenTerms.has(m.hcTerm)) return `角色 ${seenTerms.get(m.hcTerm)} 与 ${mName} 不能绑定同一 hc 终端 "${m.hcTerm}"`;
+    seenTerms.set(m.hcTerm, mName);
   }
   return null;
+}
+
+/** subcli 能力清单 + 席位引擎清单（I-215：/api/sessions 与 /api/project 同源下发，前端零写死）。 */
+export function buildSubcliCapabilitiesPayload() {
+  const engines = loadEngines().engines || {};
+  const subcliCapabilities = {};
+  for (const id of Object.keys(engines)) {
+    const spec = getSubcliSpec(id);
+    subcliCapabilities[id] = {
+      id,
+      canSpawn: canSpawnSubcli(id),
+      canBeSubcli: Boolean(spec?.canBeSubcli === true),
+      efforts: Array.isArray(spec?.efforts) ? [...spec.efforts] : null,
+    };
+  }
+  return { subcliCapabilities, subcliClis: listSubcliClis(), seatEngines: seatEngines() };
+}
+
+/** roster 表格单元格安全化：render.mjs 以 `|` 分隔列，任何单元格内不得出现 `|` 或换行。 */
+function sanitizeTableNote(text) {
+  return String(text ?? '').replace(/\|/g, '／').replace(/[\r\n]+/g, ' ').trim();
+}
+
+/** 去掉上次保存时追写的「（已停用：…）」尾巴，避免反复保存时备注无限增长。 */
+function stripPreviousDisableNote(note) {
+  return String(note ?? '').replace(/（已停用：[^（）]*）\s*$/u, '').trim();
+}
+
+/**
+ * I-194 保存侧（088 S18 / D6 + C159）：**只有**「因环境变化而失效」的行才自动停用——即该行全部错误都是
+ * `父级 "X" 的引擎 "Y" 不允许派发 subcli（canSpawn=false）`（D6 原文：「某成员换引擎后若其 subcli 行变为不合法（如父级 canSpawn=false）」）。
+ * 其它一切错误（名字非法 / 保留名 / 重名、行不是对象、字段含 `|` 或换行、CLI 不能做 subcli、模型或档位不合法）
+ * 都属于用户输入错误，仍整表 400 让用户改正——不替用户静默保存坏行。
+ */
+const ENGINE_CAPABILITY_ERROR = /^subcli\[\d+\]: 父级 "[^"]*" 的引擎 "[^"]*" 不允许派发 subcli（canSpawn=false）$/u;
+
+/**
+ * 把因父级引擎能力而失效的 subcli 行置为停用（`status = '⏸'`、备注追写原因）。
+ * 返回 `{ rows, warnings, blocked }`：`blocked` 非空 ⇒ 存在停用也消不掉的问题，调用方应整表 400。
+ */
+function disableInvalidSubcliRows(rows, rowReports) {
+  const out = rows.map((row) => (row && typeof row === 'object' ? { ...row } : row));
+  const warnings = [];
+  const blocked = [];
+  for (const rep of Array.isArray(rowReports) ? rowReports : []) {
+    if (!rep || rep.ok) continue;
+    const errors = rep.errors || [];
+    const row = out[rep.index];
+    const disableable = Array.isArray(row) === false && row && typeof row === 'object'
+      && errors.length > 0 && errors.every((e) => ENGINE_CAPABILITY_ERROR.test(String(e)));
+    if (!disableable) {
+      blocked.push(...errors);
+      continue;
+    }
+    const reason = sanitizeTableNote(errors.join('；')) || '配置不合法';
+    const prevNote = stripPreviousDisableNote(row.note);
+    row.status = '⏸';
+    row.note = sanitizeTableNote(prevNote ? `${prevNote}（已停用：${reason}）` : `（已停用：${reason}）`);
+    warnings.push(`subcli${rep.index} ${String(row.name || '(无名)')}（父级 ${String(row.parentName || '—')}）已停用：${reason}`);
+  }
+  return { rows: out, warnings, blocked };
+}
+
+function normalizeSubclisForSave(rawSubclis, resolvedMembers) {
+  if (!Array.isArray(rawSubclis)) return rawSubclis;
+  const memberByName = new Map(resolvedMembers.map((m) => [m.name || m.role, m]));
+  const usedNames = new Set([...memberByName.keys(), ...SUBCLI_RESERVED_NAMES]);
+  for (const row of rawSubclis) {
+    if (row && typeof row === 'object' && typeof row.name === 'string') {
+      const trimmed = row.name.trim();
+      if (trimmed && !/[|\r\n]/.test(row.name)) usedNames.add(trimmed);
+    }
+  }
+  let autoIdx = 1;
+  const nextAutoName = () => {
+    while (usedNames.has(`subcli${autoIdx}`) || !SUBCLI_NAME_RE.test(`subcli${autoIdx}`)) {
+      autoIdx += 1;
+    }
+    const n = `subcli${autoIdx}`;
+    usedNames.add(n);
+    autoIdx += 1;
+    return n;
+  };
+  return rawSubclis.map((row) => {
+    if (!row || typeof row !== 'object') return row;
+    const rawName = row.name === undefined || row.name === null ? '' : row.name;
+    const needsAutoName = typeof rawName === 'string' && rawName.trim() === '' && !/[|\r\n]/.test(rawName);
+    const name = needsAutoName ? nextAutoName() : rawName;
+    const parentKey = typeof row.parentName === 'string' ? row.parentName.trim() : '';
+    const parent = memberByName.get(parentKey);
+    const parentTerm = parent ? (parent.hcTerm || '—') : '';
+    const rawStatus = row.status;
+    const status = (
+      rawStatus === undefined ||
+      rawStatus === null ||
+      (typeof rawStatus === 'string' && rawStatus.trim() === '' && !/[|\r\n]/.test(rawStatus))
+    ) ? '🟢' : rawStatus;
+    const note = (row.note === undefined || row.note === null) ? '' : row.note;
+    return {
+      ...row,
+      name,
+      parentName: row.parentName === undefined || row.parentName === null ? '' : row.parentName,
+      parentTerm,
+      cli: row.cli === undefined || row.cli === null ? '' : row.cli,
+      model: row.model === undefined || row.model === null ? '' : row.model,
+      effort: row.effort === undefined || row.effort === null ? '' : row.effort,
+      status,
+      note,
+    };
+  });
 }
 
 /** 将文件备份到目标仓外的用户缓存目录（保留最新 10 份；I-013 / G-009 ③）。 */
@@ -151,8 +436,7 @@ export function triggerProjectWatchdogTick(projectDir) {
   let mode = null;
   try {
     const rText = readFileSync(rosterPath, 'utf8');
-    mode = /^mode:\s*([SM])\s*$/m.exec(rText)?.[1] ?? null;
-    if (!mode) return false;
+    mode = /^mode:\s*([SM])\s*$/m.exec(rText)?.[1] ?? 'M';
   } catch {
     return false;
   }
@@ -198,35 +482,62 @@ function resolveWatchdogLedgerPath(dir, mode) {
 const activeRotateProcs = new Map();
 
 /**
- * auto 模式 --prepare 成功后向目标终端发送的固定大字喊话（D-014 第 3 条：文案由代码固定生成，
- * 首行大字喊话 + .pending-handoff.md 写作说明 + 写完 --exec 指令；经 server.mjs 既有 hc 封装直发，
- * 不走类型化 send.mjs）。
+ * auto 模式大字喊话发送（阶段 058 · I-097 → 079 S7 / C078 改走投递员库；087 D1 文案统一由
+ * rotate.mjs buildRotateWriteInstruction 生成）：喊话以 system 信入邮局并经 deliverSystemNow 同步投递一轮
+ * （D3 状态机：草稿先落邮局 .stash/ 0600 → 清空 → 投递 → D1 重生期暂缓贴回 → 解锁，享有暂存保障）；
+ * 留局时 watchdog/常驻投递员补投。0 秒入局后 awaitMs 内未到终态返回 timeout（信件仍在局，不丢）。
+ * 响应形状兼容：{ ok, error, letterId, draftStashed }，draftStashed = 本次投递在邮局 .stash/ 新增的
+ * 暂存数 > 0（旧 .stashed-draft.txt 路径零触碰）。
+ * { hc, gate, now, sleep, readStyled, awaitMs } 全部可注入（单测与 CLI 模式）；term/engine 显式钉住
+ * 老会话窗格与引擎（与强制重生同一 C097 规则；未传时退回 roster）。
  */
-function buildRotateShout(role) {
-  return [
-    '# 🔄 正在进行会话新生，请稍候约 1 分钟',
-    '',
-    `[会话新生] 你已进入全自动重生流程。请立即把交接写进 work/handoffs/${role}/.pending-handoff.md` +
-      `（核心段：目标与精确断点／口头偏好／已改文件与验证现状／死胡同与被否方案／未决问题与硬护栏），` +
-      `写完执行 rotate.mjs ${role} --exec。`,
-  ].join('\n');
+/** 服务端内邮局 hc 子进程异步超时上限（≤2s，I-158 / G6）；可经 CODINGHUB_MAIL_HC_TIMEOUT_MS 调小，绝不超过 2000ms。 */
+function serverMailHcTimeoutMs() {
+  const raw = Number(process.env.CODINGHUB_MAIL_HC_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw > 0) return Math.min(SERVER_MAIL_HC_TIMEOUT_MS, Math.max(100, Math.trunc(raw)));
+  return SERVER_MAIL_HC_TIMEOUT_MS;
 }
 
-/**
- * auto 模式大字喊话发送（阶段 058 · I-097；059 增抓屏暂存）：先经 `hc read` 抓取活 TUI 提示符后的真实
- * 未发文字原子暂存到 work/handoffs/<role>/.stashed-draft.txt（0o600，解锁后自动无回车还回），再发
- * ctrl+u 清掉桌面端直接敲进 xterm 的未发草稿（仅 ctrl+u 清当前输入行，严禁 ctrl+c），最后以
- * PTY_SEND_TIMEOUT_MS（75s ≥ herdr-core draft_wait=60s）异步发喊话——旧 30s 超时 < draft_wait 会撞
- * 超时失败、席位卡死 preparing 锁屏态。keys/read 失败/异常一律静默容错（cleared=false、不暂存）绝不
- * 阻断后续 send；projectRoot 为空则不暂存（stashPath=null，仅清行）；全程异步（严禁 spawnSync 阻塞
- * 事件循环）。{ runHc, timeoutMs, projectRoot, engine } 供单测注入（collectActivePtyLocks 同款先例）。
- */
-export async function sendAutoRotateShout(term, role, { runHc = hcRunAsync, timeoutMs = PTY_SEND_TIMEOUT_MS, projectRoot = null, engine = '' } = {}) {
-  const stashPath = projectRoot ? join(projectRoot, 'work', 'handoffs', role, STASHED_DRAFT_FILENAME) : null;
-  const cap = await captureAndClearTerminalDraftAsync(term, { runHc, stashPath, engine });
-  const sent = await runHc(['send', term, buildRotateShout(role)], Number(timeoutMs) || PTY_SEND_TIMEOUT_MS);
-  const ok = !sent?.error && sent?.status === 0;
-  return { ok, error: ok ? null : (sent?.error || `hc send 退出码 ${sent?.status ?? '?'}`), cleared: cap.cleared, draftStashed: Boolean(cap.stashed) };
+export async function sendAutoRotateShout(term, role, { runHc = null, projectRoot = null, engine = '', hc = null, hcAsync = null, hcTimeoutMs = null, gate = null, now = null, sleep = null, readStyled = null, claudeSocketSend = null, awaitMs = null } = {}) {
+  void runHc; // 旧签名兼容：投递路由由 term/engine 显式指定，未传时退回 roster
+  if (!projectRoot) return { ok: false, error: 'no_project_root', letterId: null, draftStashed: false };
+  const stashDir = join(projectRoot, 'work', 'mail', role, '.stash');
+  const stashCount = () => { try { return readdirSync(stashDir).filter((f) => f.endsWith('.md') && !f.startsWith('.')).length; } catch { return 0; } };
+  const before = stashCount();
+  const ctx = buildCourierCtx({
+    root: projectRoot,
+    ...(hc ? { hc } : {}),
+    ...(hcAsync ? { hcAsync } : {}),
+    hcTimeoutMs: hcTimeoutMs ?? serverMailHcTimeoutMs(),
+    gate: gate ?? EMPTY_GATE,
+    ...(now ? { now } : {}),
+    ...(sleep ? { sleep } : {}),
+    ...(readStyled ? { readStyled } : {}),
+    // C105：允许测试显式注入假 claude socket，绝不依赖“假 pid 恰好不存在”。
+    ...(typeof claudeSocketSend === 'function' ? { claudeSocketSend } : {}),
+  });
+  // C264 + C266：auto 写作指令绑定该席位当前原生会话（roster 缺文件/未锁会话时 boundNativeId=null）。
+  let boundNativeId = null;
+  try {
+    const member = parseRoster(projectRoot)?.members?.find((m) => m.role === role || m.name === role);
+    boundNativeId = normalizeNativeId(member?.nativeId);
+  } catch { boundNativeId = null; }
+  const r = await deliverSystemNow(ctx, role, buildRotateWriteInstruction(role, { mode: 'auto' }), {
+    // C085：0 在 deliverSystemNow 里等价 60s 默认；HC_BIN 测试档用 1ms 表达「零真实等待」
+    awaitMs: awaitMs ?? (process.env.HC_BIN ? 1 : PTY_SEND_TIMEOUT_MS),
+    from: 'rotate',
+    // C264 + C266：写作指令只服务于当前会话，换会话即作废；urgent 让投递员优先处理。
+    sessionScoped: true,
+    boundNativeId,
+    urgent: true,
+    // D1 / C097：显式钉住老会话窗格与引擎；未传时退回 roster 默认路由。
+    ...(term ? { term } : {}),
+    ...(engine ? { engine } : {}),
+  });
+  const ok = Boolean(r.ok);
+  const error = ok ? null : (r.dead ? `dead:${r.dead}` : r.timeout ? 'courier_timeout' : String(r.error ?? 'courier_hold'));
+  const draftStashed = stashCount() > before;
+  return { ok, error, letterId: r.id ?? null, draftStashed };
 }
 
 /**
@@ -242,20 +553,29 @@ function resolveRotateScriptPath(projectDir, mode) {
 // ---------- 换 Agent 重生目标字段（阶段 042 · I-029）：严格安全字符白名单，非空才透传 ----------
 
 const ROTATE_TARGET_VALUE_RE = /^[A-Za-z0-9._:/@-]{1,128}$/;
-const ROTATE_TARGET_ENGINES = ['claude', 'codex', 'agy', 'pi', 'kimi'];
+
+/**
+ * 席位引擎清单（I-215 / AT6b）：由 engines.json 的 `[engine] seat = true` 按注册表顺序动态生成，
+ * 供「换 Agent 重生」目标校验与前端下拉消费；绝不再写死引擎名单。
+ */
+export function seatEngines() {
+  const engines = loadEngines().engines || {};
+  return Object.entries(engines).filter(([, spec]) => spec?.seat === true).map(([id]) => id);
+}
 
 /**
  * 可选 target* 入参校验：空/未提供 → { ok, value: null }（不透传）；非法 → { ok: false, reason }（调用方 400）。
- * engine 另须 ∈ 固定五引擎集合（claude/codex/agy/pi/kimi）；model/effort 仅字符白名单。
+ * engine 另须 ∈ 配置声明的席位引擎集合（engines.json `seat = true`）；model/effort 仅字符白名单。
  */
-function sanitizeRotateTargetArg(raw, { isEngine = false } = {}) {
+export function sanitizeRotateTargetArg(raw, { isEngine = false } = {}) {
   const s = String(raw ?? '').trim();
   if (!s) return { ok: true, value: null };
   if (!ROTATE_TARGET_VALUE_RE.test(s)) {
     return { ok: false, reason: '仅允许字符 [A-Za-z0-9._:/@-] 且长度 ≤ 128' };
   }
-  if (isEngine && !ROTATE_TARGET_ENGINES.includes(s)) {
-    return { ok: false, reason: `仅支持 ${ROTATE_TARGET_ENGINES.join(' / ')}` };
+  if (isEngine) {
+    const seats = seatEngines();
+    if (!seats.includes(s)) return { ok: false, reason: `仅支持 ${seats.join(' / ')}` };
   }
   return { ok: true, value: s };
 }
@@ -288,6 +608,102 @@ async function collectRotateCapabilities() {
   return { ok: true, updatedAt: null, agents: [] };
 }
 
+// ---------- subcli omp 模型清单（阶段 094 S8a · I-214：只读消费本机 omp CLI，绝不写 ~/.omp/agent） ----------
+
+const execFileAsync = promisify(execFile);
+const OMP_MODELS_TIMEOUT_MS = 5000;
+const OMP_MODELS_CACHE_TTL_MS = 60_000;
+let ompModelsCache = null; // { bin, at, result }
+
+/** 归一 `omp models --json` 文档：支持 `{ models: [...] }` 与顶层数组，按 id 去重保序。 */
+function normalizeOmpModelsDoc(doc) {
+  const items = Array.isArray(doc) ? doc : (doc && Array.isArray(doc.models) ? doc.models : []);
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const rawId = item.selector
+      || (item.provider && item.id ? `${item.provider}/${item.id}` : item.id);
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const rawName = typeof item.name === 'string' ? item.name.trim() : '';
+    const label = rawName && rawName !== id ? `${rawName} (${id})` : id;
+    const efforts = Array.isArray(item.thinking)
+      ? item.thinking.map((v) => String(v)).filter((v) => v.length > 0)
+      : [];
+    out.push({ id, label, efforts });
+  }
+  return out;
+}
+
+/**
+ * 纯函数：解析 `omp models --json` 的 stdout。
+ * 坏 JSON / 空输出一律友好降级为空数组（不抛错）；真正的“坏 JSON 要带 error”由
+ * collectOmpSubcliModels 在调用侧判定，保证端点永不 500。
+ */
+export function parseOmpModelsJson(stdout) {
+  const text = String(stdout ?? '').trim();
+  if (!text) return [];
+  try {
+    return normalizeOmpModelsDoc(JSON.parse(text));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 只读采集 subcli 可选 omp 模型（GET /api/subcli/omp-models 支撑层）。
+ * - 异步 `execFile` 运行 `<bin> models --json`（绝不 shell 拼接），超时默认 5000ms；
+ * - 结果带 60s 内存缓存；`CODINGHUB_OMP_BIN` 变化或 forceRefresh=true 时绕过缓存；
+ * - omp 缺失 / 超时 / 坏 JSON 一律降级 `{ ok:true, models:[], source:'omp-cli', error }`，绝不抛 500。
+ */
+export async function collectOmpSubcliModels({
+  bin = '',
+  timeoutMs = OMP_MODELS_TIMEOUT_MS,
+  cacheTtlMs = OMP_MODELS_CACHE_TTL_MS,
+  forceRefresh = false,
+} = {}) {
+  const resolvedBin = String(bin || process.env.CODINGHUB_OMP_BIN || 'omp').trim() || 'omp';
+  const timeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : OMP_MODELS_TIMEOUT_MS;
+  const ttl = Number.isFinite(Number(cacheTtlMs)) && Number(cacheTtlMs) >= 0
+    ? Number(cacheTtlMs)
+    : OMP_MODELS_CACHE_TTL_MS;
+  const now = Date.now();
+  if (
+    !forceRefresh
+    && ompModelsCache
+    && ompModelsCache.bin === resolvedBin
+    && now - ompModelsCache.at < ttl
+  ) {
+    return { ...ompModelsCache.result };
+  }
+  let result;
+  try {
+    const { stdout } = await execFileAsync(resolvedBin, ['models', '--json'], {
+      timeout,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+      env: process.env,
+    });
+    let doc;
+    try {
+      doc = JSON.parse(String(stdout ?? '').trim());
+    } catch {
+      throw new Error('omp models --json 输出不是合法 JSON');
+    }
+    result = { ok: true, models: normalizeOmpModelsDoc(doc), source: 'omp-cli' };
+  } catch (e) {
+    const timedOut = Boolean(e && (e.killed === true || e.signal === 'SIGTERM' || e.code === 'ETIMEDOUT'));
+    const message = timedOut ? `omp models --json 超时（${timeout}ms）` : (e?.message || String(e));
+    result = { ok: true, models: [], source: 'omp-cli', error: message };
+  }
+  ompModelsCache = { bin: resolvedBin, at: now, result };
+  return { ...result };
+}
+
 /**
  * 扫描总台在管项目的会话新生活跃项（阶段 042 · I-031：:7320 门户顶栏常驻新生标数据源）。
  * - 先查 work/handoffs/<role>/.rotate.lock：无锁项目零 hc 调用；命中锁的角色才单次 hc get 取标签；
@@ -296,6 +712,7 @@ async function collectRotateCapabilities() {
  */
 async function collectActiveRotates({ now = null, runHc = hcRunAsync } = {}) {
   const active = [];
+  const rotatingPaneIds = [];
   let registered;
   try { registered = readWatchdogRegistry(); } catch { return active; }
   const rotateOpts = { now };
@@ -324,19 +741,28 @@ async function collectActiveRotates({ now = null, runHc = hcRunAsync } = {}) {
       let lifecycle = null;
       try { lifecycle = isRoleRotating(dir, role, detail?.labels ?? {}, rotateOpts) ?? null; } catch { lifecycle = null; }
       if (lifecycle !== 'rotating' && lifecycle !== 'rotating_blocked') continue;
+      const paneId = typeof lock.hcTerm === 'string' && lock.hcTerm ? lock.hcTerm : hcTerm;
       active.push({
         project: basename(dir),
         dir,
         role,
         hcTerm,
-        address: typeof lock.hcTerm === 'string' && lock.hcTerm ? lock.hcTerm : hcTerm,
+        address: paneId,
         engine: (typeof lock.engine === 'string' && lock.engine) ? lock.engine : (member?.engine || null),
         lifecycle,
         phase: typeof lock.phase === 'string' ? lock.phase : null,
         mode: typeof lock.mode === 'string' ? lock.mode : null,
         startedAt: lock.startedAt ?? null,
       });
+      // I-125：只有正常 lifecycle==='rotating' 拒收输入；rotating_blocked 需人工介入，必须放开。
+      if (lifecycle === 'rotating') rotatingPaneIds.push(paneId);
     }
+  }
+  // I-125：轮询刷新时同步到 ws-gate（退出 rotating 的窗格自动恢复输入）。
+  try {
+    syncRotatingGatePanes(rotatingPaneIds);
+  } catch {
+    /* gate 异常不影响活跃新生清单 */
   }
   return active;
 }
@@ -398,13 +824,754 @@ export async function collectActivePtyLocks({ now = null, runHc = hcRunAsync } =
 }
 
 /** GET /_portal/api/rotate/active：门户会话鉴权（与 /_portal/api/pane/keys 同链），只读，watch 角色放行。 */
-async function handlePortalRotateActive(req, res, json) {
+async function handlePortalRotateActive(req, _res, json) {
   if (req.method !== 'GET') return json(405, { error: '仅支持 GET' });
   const auth = await verifyPortalAuth(req);
   if (!auth.authenticated) {
     return json(401, { error: '未鉴权：请先完成门户设备白名单认证', code: 'unauthorized' });
   }
   return json(200, { ok: true, active: await collectActiveRotates(), locks: await collectActivePtyLocks() });
+}
+
+// ---------- 079 S6 邮局：进程内常驻投递员（contract S6-1） ----------
+
+/** 邮局投递员开关：CODINGHUB_MAIL_COURIER=0 显式关闭（测试/特殊部署），缺省常驻。 */
+const mailCourierEnabled = () => (process.env.CODINGHUB_MAIL_COURIER ?? '') !== '0';
+/**
+ * 投递周期：默认 3 秒（contract S6-1）；CODINGHUB_MAIL_COURIER_TICK_MS 仅供测试实例调速
+ * （沿 CODINGHUB_WATCHDOG_INTERVAL_MS 先例），下限 250ms 防误配打满。
+ */
+const mailCourierTickMs = () => Math.max(250, Number(process.env.CODINGHUB_MAIL_COURIER_TICK_MS) || 3000);
+
+/**
+ * 邮局串行链：同一时刻全服务只跑一个 tick / 一次手动投递（contract S6-1「全服务同时只一个 tick 串行」）。
+ * 周期 tick、.kick 触发 tick 与 POST manual-send 共用同一条链，绝不并发操作同一收件人的锁与暂存。
+ */
+let mailChainTail = Promise.resolve();
+export function runMailExclusive(fn) {
+  const run = mailChainTail.catch(() => {}).then(fn);
+  mailChainTail = run.catch(() => {});
+  return run;
+}
+
+/**
+ * 创建邮局投递员循环（079 S6）：对注册表中每个项目（CODINGHUB_PROJECTS_FILE 可隔离）跑
+ * runCourierTick；每 intervalMs 及 .kick 文件变化（fs.watch）触发；同一时刻全服务只一个 tick。
+ * 全部依赖可注入（readRegistryList / runTickFn / recoverFn / gate / intervalMs）供单测驱动。
+ */
+export function createMailCourierLoop({
+  gate = null,
+  readRegistryList = readWatchdogRegistry,
+  runTickFn = runCourierTick,
+  recoverFn = recoverInFlight,
+  intervalMs = null,
+  log = (m) => console.log(`[courier] ${m}`),
+} = {}) {
+  const tickEvery = Math.max(250, Number(intervalMs) || mailCourierTickMs());
+  const timers = [];
+  const watchers = new Map(); // projectDir -> FSWatcher（watch work/mail 递归，只认 .kick 事件）
+  let tickQueued = false; // 已排队未开跑的合并位：tick 排队期间重复触发只补一轮，不开多轮
+  let tickRunning = false; // 084 S2：当前是否有一轮 tick 在跑（卡顿自检日志上下文）
+  let stopped = false; // stop() 后 start() 不再生效（防异步 recoverNow 迟到重启泄漏定时器）
+
+  const isProjectRoot = (dir) => Boolean(dir) && existsSync(join(dir, 'ledger', 'roster.md'));
+  const courierCtx = (dir) => buildCourierCtx({ root: dir, gate, hcTimeoutMs: serverMailHcTimeoutMs() });
+
+  // I-125：常驻邮局循环内低开销同步 rotating 门禁（仅挂 .rotate.lock 的角色才单次 hc get；
+  // 默认 10s 节流，故障静默，不匹配真实 hc 的注入式测试因 gate 缺省为 null 而零开销）。
+  const ROTATING_GATE_SYNC_MS = 10_000;
+  let rotatingGateSyncedAt = 0;
+  let rotatingGateSyncing = false;
+  async function syncRotatingGateSafe(force = false) {
+    if (!gate || typeof gate.setRotating !== 'function' || rotatingGateSyncing) return;
+    const at = Date.now();
+    if (!force && at - rotatingGateSyncedAt < ROTATING_GATE_SYNC_MS) return;
+    rotatingGateSyncedAt = at;
+    rotatingGateSyncing = true;
+    try {
+      await collectActiveRotates(); // 内部按 lifecycle==='rotating' 调用 syncRotatingGatePanes
+    } catch { /* 下一轮周期重试 */ } finally {
+      rotatingGateSyncing = false;
+    }
+  }
+
+  function readRegistrySafe() {
+    try {
+      const rows = readRegistryList();
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** 给项目根挂 .kick 监听（work/mail 递归）：仅 .kick 文件事件触发 tick，避免 tick 自身写邮局目录自触发风暴。 */
+  function syncKickWatcher(dir) {
+    if (stopped) return; // stop() 后不得再挂监听（异步 recoverNow 迟到也不得复活循环）
+    if (watchers.has(dir)) return;
+    const mailDir = join(dir, 'work', 'mail');
+    try {
+      mkdirSync(mailDir, { recursive: true });
+    } catch {
+      return; // 目录建不了（只读等）：放弃监听，由周期 tick 兜底
+    }
+    try {
+      const w = watch(mailDir, { recursive: true }, (_ev, filename) => {
+        const f = String(filename ?? '');
+        if (f === '.kick' || f.endsWith('/.kick') || f.endsWith('\\.kick')) scheduleTick();
+      });
+      w.on('error', () => {
+        try { w.close(); } catch { /* ignore */ }
+        watchers.delete(dir);
+      });
+      watchers.set(dir, w);
+    } catch {
+      /* 下一轮 tick 重试 */
+    }
+  }
+
+  function pruneStaleWatchers(rows) {
+    const alive = new Set(rows.map((p) => p?.dir).filter(Boolean));
+    for (const [dir, w] of watchers) {
+      if (alive.has(dir)) continue;
+      try { w.close(); } catch { /* ignore */ }
+      watchers.delete(dir);
+    }
+  }
+
+  /** 一轮：逐在册项目 runCourierTick（单项目异常不阻断其余项目）；顺带补挂/清退 kick 监听。 */
+  async function tickAllProjects() {
+    tickRunning = true;
+    try {
+      void syncRotatingGateSafe(); // I-125：不等 hc 探测，绝不拖慢投递 tick
+      const rows = readRegistrySafe();
+      for (const p of rows) {
+        const dir = p?.dir;
+        if (!isProjectRoot(dir)) continue; // 只处理注册表中的项目（AT8 隔离注册表项目限定）
+        try {
+          await runTickFn(courierCtx(dir));
+        } catch (e) {
+          log(`tick 失败（${dir}）：${e?.message ?? e}`);
+        }
+        try { syncKickWatcher(dir); } catch { /* ignore */ }
+      }
+      pruneStaleWatchers(rows);
+    } finally {
+      tickRunning = false;
+    }
+  }
+
+  /**
+   * 触发一轮 tick：经串行链排队；已排队/运行中时合并丢弃（tick 自身写邮局目录的连锁事件、同一次
+   * 写入的多重 inotify 事件都只算一次）；运行中到来的新触发由周期 tick（≤3s）兕底，绝不叠加风暴。
+   */
+  function scheduleTick() {
+    if (stopped || tickQueued) return; // stop() 后已挂监听/迟到事件一律不得再跑 tick
+    tickQueued = true;
+    void runMailExclusive(async () => {
+      try {
+        await tickAllProjects();
+      } catch {
+        /* tickAllProjects 内部已逐项目容错 */
+      }
+      tickQueued = false; // 收尾才清合并位：运行期间的重复触发合并丢弃，由周期 tick 兕底
+    });
+  }
+
+  /** 启动恢复（contract S6-1）：逐在册项目 recoverInFlight（含清理无主 mail: 锁标签与 mail_phase 标签）。 */
+  async function recoverAllProjects() {
+    const rows = readRegistrySafe();
+    for (const p of rows) {
+      const dir = p?.dir;
+      if (!isProjectRoot(dir)) continue;
+      try {
+        await recoverFn(courierCtx(dir));
+      } catch (e) {
+        log(`启动恢复失败（${dir}）：${e?.message ?? e}`);
+      }
+      try { syncKickWatcher(dir); } catch { /* ignore */ }
+    }
+    // I-125：启动恢复后立即对齐一次 rotating 门禁（gate 缺省为 null 的测试零开销）。
+    await syncRotatingGateSafe(true);
+  }
+
+  function start() {
+    if (stopped || timers.length) return;
+    const timer = setInterval(() => scheduleTick(), tickEvery);
+    timer.unref?.();
+    timers.push(timer);
+    log(`邮局投递员已常驻（每 ${tickEvery}ms / .kick 触发，注册表 ${getWatchdogRegistryFile()}）`);
+  }
+
+  function stop() {
+    stopped = true;
+    for (const t of timers.splice(0)) {
+      try { clearInterval(t); } catch { /* ignore */ }
+    }
+    for (const w of watchers.values()) {
+      try { w.close(); } catch { /* ignore */ }
+    }
+    watchers.clear();
+  }
+
+  return { start, stop, recoverNow: recoverAllProjects, scheduleTick, tickAllProjects, isTickRunning: () => tickRunning };
+}
+
+/**
+ * 启动进程内常驻投递员（contract S6-1）：启动时逐项目 recoverInFlight + 清理无主 mail: 锁，
+ * 之后每 3 秒（CODINGHUB_MAIL_COURIER_TICK_MS 可调速）及 .kick 变化触发 runCourierTick，
+ * ctx.gate = S5 ws-gate 实例；CODINGHUB_MAIL_COURIER=0 关闭（返回 null）。返回循环句柄供 stop。
+ */
+export function startMailCourier(gate = mailGate) {
+  if (!mailCourierEnabled()) return null;
+  const loop = createMailCourierLoop({ gate });
+  loop
+    .recoverNow()
+    .catch(() => { /* 恢复失败不阻断常驻 */ })
+    .then(() => loop.start());
+  return loop;
+}
+
+// ---------- 079 S6 邮局：/_portal/api/mail/* 接口（contract S6-2，AT8） ----------
+
+/**
+ * POST 同源 JSON + 门户会话鉴权 + watch 403（与 handlePortalPaneKeys 同一鉴权链与顺序，contract S6-2）。
+ * 通过返回 null；不通过直接已写响应并返回结果。
+ */
+async function guardMailJsonPost(req, json) {
+  const og = checkSameOrigin(req);
+  if (!og.ok) return json(403, { error: og.reason, code: 'invalid_origin' });
+  const ct = String(req.headers['content-type'] || '');
+  if (!/^application\/json\b/i.test(ct)) {
+    return json(415, { error: 'POST 请求必须携带 Content-Type: application/json', code: 'unsupported_media_type' });
+  }
+  const auth = await verifyPortalAuth(req);
+  if (!auth.authenticated) {
+    return json(401, { error: '未鉴权：请先完成门户设备白名单认证', code: 'unauthorized' });
+  }
+  if (auth.role === 'watch') {
+    return json(403, { error: '只读观察设备无权操作邮局投递', code: 'forbidden_watch_role' });
+  }
+  return null;
+}
+
+/** 列出项目邮局某收件人的全部暂存（GET mail/state 用）：{stashId, meta, text}；坏档跳过、绝不抛错。 */
+function listProjectStashes(dir, role) {
+  const stashDir = join(dir, 'work', 'mail', String(role ?? ''), '.stash');
+  const out = [];
+  let files = [];
+  try {
+    files = readdirSync(stashDir);
+  } catch {
+    return out;
+  }
+  for (const f of files) {
+    if (!f.endsWith('.json') || f.startsWith('.')) continue;
+    try {
+      const meta = JSON.parse(readFileSync(join(stashDir, f), 'utf8'));
+      let text = '';
+      try { text = readFileSync(join(stashDir, f.replace(/\.json$/, '.md')), 'utf8'); } catch { /* 正文缺失按空 */ }
+      out.push({ stashId: String(meta?.stashId ?? f.slice(0, -'.json'.length)), meta: meta ?? {}, text: String(text) });
+    } catch {
+      /* 坏档跳过 */
+    }
+  }
+  return out;
+}
+
+/**
+ * 裸 hc ls 的 name→address 索引（窗格键统一用 address，roster 名只用于路由）。
+ * 不经 sessions.mjs hcLsAsync 的 engine 过滤（防丢裸壳终端）；失败返回 null（调用方 404 / 空态）。
+ */
+async function loadPaneAddressIndex(runHc = hcRunAsync) {
+  const r = await runHc(['ls'], 8_000);
+  if (!r || r.error || r.status !== 0) return null;
+  let j;
+  try { j = JSON.parse(r.out); } catch { return null; }
+  const rows = Array.isArray(j?.terminals) ? j.terminals : [];
+  const byName = new Map();
+  const addresses = new Set();
+  for (const t of rows) {
+    const address = String(t?.address ?? '').trim();
+    if (!address) continue; // 只接受真实 address；旧 hc 无 address 的窗格不参与映射
+    addresses.add(address);
+    const name = String(t?.name ?? '').trim();
+    if (name) byName.set(name, address);
+  }
+  return { byName, addresses };
+}
+
+/** roster 成员 → 真实窗格 address；roster 写地址也接受，其余一律 null。 */
+function memberPaneAddress(member, index) {
+  const term = String(member?.hcTerm ?? '').trim();
+  if (!term || term === '—') return null;
+  if (index.addresses.has(term)) return term;
+  if (index.byName.has(term)) return index.byName.get(term);
+  return null;
+}
+
+/**
+ * 遍历在册项目找绑定该窗格地址的项目根与角色；找不到返回 null（manual-send 路由用）。
+ * 只接受裸 hc ls 里的真实 address：hc ls 失败或传入 roster 名 → null（调用方 404）。
+ */
+async function findProjectByPane(paneId, { runHc = hcRunAsync } = {}) {
+  const id = String(paneId ?? '');
+  if (!id || id.startsWith('-')) return null;
+  const index = await loadPaneAddressIndex(runHc);
+  if (!index || !index.addresses.has(id)) return null;
+  let rows = [];
+  try {
+    rows = readWatchdogRegistry();
+  } catch {
+    return null;
+  }
+  for (const p of Array.isArray(rows) ? rows : []) {
+    const dir = p?.dir;
+    if (!dir || !existsSync(join(dir, 'ledger', 'roster.md'))) continue;
+    try {
+      for (const m of parseRoster(dir).members) {
+        if (memberPaneAddress(m, index) === id) return { dir, role: m.role };
+      }
+    } catch {
+      /* 下一个项目 */
+    }
+  }
+  return null;
+}
+
+/**
+ * GET /_portal/api/mail/state（contract S6-2 / 080 S1）：每窗格 {phase, until, manualClear, cards}。
+ * 窗格键统一为 hc address（roster 名只用于路由）；空闲态零 hc ls，仅在 gate 活动或邮局暂存活动时
+ * 才用裸 hc ls 做一次 name→address 映射。phase/until 以 S5 gate 真源（投递员 setPhase 写入）；
+ * manualClear 取 gate 阶段与 manual_clear 暂存并集；cards 为 state=card 暂存；卡片全文只返回给
+ * 非 watch 角色（watch 只给 stashId/createdAt）。只输出有邮局活动的窗格；未鉴权 401（watch 放行）。
+ */
+async function handlePortalMailState(req, _res, json) {
+  if (req.method !== 'GET') return json(405, { error: '仅支持 GET' });
+  const auth = await verifyPortalAuth(req);
+  if (!auth.authenticated) {
+    return json(401, { error: '未鉴权：请先完成门户设备白名单认证', code: 'unauthorized' });
+  }
+  const isWatch = auth.role === 'watch';
+  let snap = { panes: {} };
+  try { snap = mailGate.snapshot(); } catch { /* gate 异常按空阶段 */ }
+  let rows = [];
+  try { rows = readWatchdogRegistry(); } catch { /* 注册表读不了按空 */ }
+  const entries = [];
+  let hasMailActivity = false;
+  for (const p of Array.isArray(rows) ? rows : []) {
+    const dir = p?.dir;
+    if (!dir || !existsSync(join(dir, 'ledger', 'roster.md'))) continue;
+    let roster;
+    try {
+      roster = parseRoster(dir);
+    } catch {
+      continue;
+    }
+    for (const m of roster.members) {
+      if (!m.hcTerm || m.hcTerm === '—') continue;
+      const stashes = listProjectStashes(dir, m.role);
+      const hasVisible = stashes.some((s) => {
+        const st = String(s.meta?.state ?? '');
+        return st === 'manual_clear' || st === 'card';
+      });
+      entries.push({ dir, member: m, stashes });
+      if (hasVisible) hasMailActivity = true;
+      // 081 S6：仅 escalated 信（无暂存）也必须出卡信卡片；本地队列扫描不新增 hc ls。
+      if (!hasMailActivity && listQueue(dir, m.role).some((l) => String(l.state ?? '') === 'escalated')) hasMailActivity = true;
+    }
+  }
+  const gateActive = Object.values(snap?.panes ?? {}).some((p) => String(p?.phase ?? '') !== '');
+  if (!hasMailActivity && !gateActive) return json(200, { ok: true, panes: {} }); // 空闲态不新增 hc ls
+  const index = await loadPaneAddressIndex();
+  if (!index) return json(200, { ok: true, panes: {} });
+  // 080 C097 P1-2：带目标的信/暂存按它们自己的真实 address 出键；meta.term 不是地址的旧暂存
+  // 仍归 roster 窗格。目标 preview/lock 期间信件在 queue（claimed/sending），据此补出目标窗格。
+  const buckets = new Map();
+  const bucketFor = (pane) => {
+    let b = buckets.get(pane);
+    if (!b) { b = { manualClear: false, manualClearStashIds: [], cards: [], stuckCards: [] }; buckets.set(pane, b); }
+    return b;
+  };
+  /** 卡信提醒账本（work/status/mail-stuck.json）：只取提醒时间做展示，不出正文；不参与卡片生成。 */
+  const reminderAtById = (dir) => {
+    const map = new Map();
+    try {
+      const j = JSON.parse(readFileSync(join(dir, 'work', 'status', MAIL_STUCK_LEDGER), 'utf8'));
+      for (const r of Array.isArray(j?.reminders) ? j.reminders : []) {
+        if (String(r?.event ?? '') !== 'escalated') continue;
+        for (const id of Array.isArray(r?.ids) ? r.ids : []) map.set(String(id), Number(r.at) || null);
+      }
+    } catch { /* 账本缺失按无提醒时间 */ }
+    return map;
+  };
+  for (const e of entries) {
+    const rosterPane = memberPaneAddress(e.member, index);
+    for (const s of e.stashes) {
+      const st = String(s.meta?.state ?? '');
+      if (st !== 'manual_clear' && st !== 'card') continue;
+      const metaTerm = String(s.meta?.term ?? '').trim();
+      const pane = metaTerm && index.addresses.has(metaTerm) ? metaTerm : rosterPane;
+      if (!pane) continue;
+      const b = bucketFor(pane);
+      if (st === 'manual_clear') { b.manualClear = true; b.manualClearStashIds.push(s.stashId); }
+      else {
+        b.cards.push(isWatch
+          ? { stashId: s.stashId, createdAt: s.meta?.createdAt ?? null }
+          : { stashId: s.stashId, createdAt: s.meta?.createdAt ?? null, text: s.text });
+      }
+    }
+    const reminders = reminderAtById(e.dir);
+    for (const l of listQueue(e.dir, e.member.role)) {
+      const target = String(l.targetTerm ?? '').trim();
+      const pane = target && index.addresses.has(target) ? target : rosterPane;
+      if (!pane) continue;
+      const b = bucketFor(pane); // 目标 preview/lock 期间信件在 queue，据此补出目标窗格键
+      // 081 S6（C107/C108）：escalated 信已停止重传，门户用「卡信卡片」展示 ID/原因（绝不出正文）；
+      // 目标信归目标窗格，legacy 归 roster 默认窗格。
+      if (String(l.state ?? '') === 'escalated') {
+        b.stuckCards.push({
+          id: l.id,
+          reason: String(l.holdReason ?? 'unknown'),
+          heldSince: Number(l.holdSince) || null,
+          remindedAt: reminders.get(String(l.id)) ?? null,
+        });
+      }
+    }
+    if (rosterPane && String(snap.panes?.[rosterPane]?.phase ?? '') !== '') bucketFor(rosterPane);
+  }
+  const panes = {};
+  for (const [pane, b] of buckets) {
+    const gp = snap.panes?.[pane] ?? {};
+    const phase = String(gp.phase ?? '');
+    const until = gp.until ?? null;
+    const manualClear = b.manualClear || phase === 'manual_clear';
+    if (phase === '' && !manualClear && b.cards.length === 0 && b.stuckCards.length === 0) continue;
+    panes[pane] = { phase, until, manualClear, manualClearStashIds: b.manualClearStashIds, cards: b.cards, stuckCards: b.stuckCards };
+  }
+  return json(200, { ok: true, panes });
+}
+
+/**
+ * POST /_portal/api/mail/manual-send {pane_id}（contract S6-2）：CLEAR_FAILED 手动投递。
+ * 复查输入框为空才投（courier.mjs::manualSend）；经邮局串行链与 tick 互斥。
+ */
+async function handlePortalMailManualSend(req, _res, json) {
+  if (req.method !== 'POST') return json(405, { error: '仅支持 POST' });
+  const guard = await guardMailJsonPost(req, json);
+  if (guard) return guard;
+  let body;
+  try {
+    body = await readBody(req);
+  } catch {
+    return json(400, { error: '非法 JSON 请求体' });
+  }
+  const paneId = String(body?.pane_id || '').trim();
+  if (!paneId || paneId.startsWith('-') || !PANE_ID_RE.test(paneId)) {
+    return json(400, { error: '缺少或非法的 pane_id', code: 'invalid_pane_id' });
+  }
+  const route = await findProjectByPane(paneId);
+  if (!route) return json(404, { error: `未找到绑定终端地址 ${paneId} 的在册项目`, code: 'no_route' });
+  let result;
+  try {
+    result = await runMailExclusive(() => manualSend(buildCourierCtx({ root: route.dir, gate: mailGate, hcTimeoutMs: serverMailHcTimeoutMs() }), paneId, { role: route.role }));
+  } catch (e) {
+    return json(500, { ok: false, error: String(e?.message ?? e) });
+  }
+  return json(200, { ok: Boolean(result?.ok), ...result });
+}
+
+/** 在注册表项目里扫描暂存归属（recall by stash_id 用）；找不到返回 null。 */
+function findStashOwner(stashId) {
+  let rows = [];
+  try { rows = readWatchdogRegistry(); } catch { return null; }
+  for (const p of Array.isArray(rows) ? rows : []) {
+    const dir = p?.dir;
+    if (!dir || !existsSync(join(dir, 'ledger', 'roster.md'))) continue;
+    let roster;
+    try { roster = parseRoster(dir); } catch { continue; }
+    for (const m of roster.members) {
+      const s = listProjectStashes(dir, m.role).find((x) => x.stashId === stashId);
+      if (s) return { dir, role: m.role, stash: s };
+    }
+  }
+  return null;
+}
+
+/** 在注册表项目里找信件归属；重号或未找到返回 { error }。 */
+function findLetterOwner(id) {
+  const hits = [];
+  let rows = [];
+  try { rows = readWatchdogRegistry(); } catch { return { error: 'registry_unreadable' }; }
+  for (const p of Array.isArray(rows) ? rows : []) {
+    const dir = p?.dir;
+    if (!dir || !existsSync(join(dir, 'ledger', 'roster.md'))) continue;
+    let roster;
+    try { roster = parseRoster(dir); } catch { continue; }
+    for (const m of roster.members) {
+      let rec = null;
+      try { rec = readMail(dir, m.role, id); } catch { rec = null; }
+      if (rec) hits.push({ dir, role: m.role });
+    }
+  }
+  if (hits.length === 0) return { error: 'not_found' };
+  if (hits.length > 1) return { error: 'ambiguous' };
+  return hits[0];
+}
+
+/**
+ * POST /_portal/api/mail/recall {id} | {stash_id}（C107/C108 + I-134）：门户【丢弃】。
+ * 只做逻辑终结：信→dead/recalled，信体保留；关联暂存删除；mail.log 记 recalled。不物理删除。
+ * 在途 claimed/sending 拒绝；已读拒绝。watch/跨源由 guardMailJsonPost 拦。
+ */
+async function handlePortalMailRecall(req, _res, json) {
+  if (req.method !== 'POST') return json(405, { error: '仅支持 POST' });
+  const guard = await guardMailJsonPost(req, json);
+  if (guard) return guard;
+  let body;
+  try {
+    body = await readBody(req);
+  } catch {
+    return json(400, { error: '非法 JSON 请求体' });
+  }
+  const id = String(body?.id || '').trim();
+  const stashId = String(body?.stash_id || '').trim();
+  if ((!id && !stashId) || (id && stashId)) {
+    return json(400, { error: '必须且只能提供 id 或 stash_id', code: 'invalid_target' });
+  }
+  let owner;
+  let mailId = id;
+  if (stashId) {
+    const found = findStashOwner(stashId);
+    if (!found) return json(404, { error: `未找到暂存 ${stashId}`, code: 'stash_not_found' });
+    mailId = String(found.stash?.meta?.mailId ?? '').trim();
+    if (!mailId) return json(409, { error: '暂存未绑定信件，无法撤回', code: 'stash_without_mail' });
+    owner = { dir: found.dir, role: found.role };
+  } else {
+    owner = findLetterOwner(mailId);
+    if (owner?.error === 'ambiguous') return json(409, { error: '信件 ID 在多个项目重号，拒绝猜测', code: 'ambiguous_id' });
+    if (owner?.error) return json(404, { error: `未找到信件 ${mailId}`, code: 'not_found' });
+  }
+  let result;
+  try {
+    result = recallMail(owner.dir, owner.role, mailId);
+  } catch (e) {
+    return json(500, { ok: false, error: String(e?.message ?? e) });
+  }
+  if (!result.ok) {
+    const code = String(result.error ?? 'recall_failed');
+    const status = code === 'not_found' ? 404 : code === 'log_failed' || code === 'transition_refused' ? 500 : 409;
+    return json(status, { ok: false, error: code, code, state: result.state ?? null, deadReason: result.deadReason ?? null });
+  }
+  return json(200, {
+    ok: true,
+    id: mailId,
+    role: owner.role,
+    deadReason: 'recalled',
+    stashesDeleted: result.stashesDeleted ?? 0,
+    idempotent: result.idempotent === true,
+  });
+}
+
+/**
+ * POST /_portal/api/mail/copied {stash_id}（contract S6-2）：复制卡片回执（courier.mjs::markCopied，
+ * 打 copiedAt；满 10 分钟后由 sweepStashes 删除暂存）。
+ */
+async function handlePortalMailCopied(req, _res, json) {
+  if (req.method !== 'POST') return json(405, { error: '仅支持 POST' });
+  const guard = await guardMailJsonPost(req, json);
+  if (guard) return guard;
+  let body;
+  try {
+    body = await readBody(req);
+  } catch {
+    return json(400, { error: '非法 JSON 请求体' });
+  }
+  const stashId = String(body?.stash_id || '').trim();
+  if (!stashId) return json(400, { error: '缺少 stash_id', code: 'invalid_stash_id' });
+  let rows = [];
+  try { rows = readWatchdogRegistry(); } catch { /* 按空 */ }
+  for (const p of Array.isArray(rows) ? rows : []) {
+    const dir = p?.dir;
+    if (!dir || !existsSync(join(dir, 'ledger', 'roster.md'))) continue;
+    try {
+      const r = markCopied(buildCourierCtx({ root: dir, gate: mailGate, hcTimeoutMs: serverMailHcTimeoutMs() }), stashId);
+      if (r?.ok) return json(200, { ok: true, stashId, role: r.role });
+    } catch {
+      /* 下一个项目 */
+    }
+  }
+  return json(404, { error: `未找到暂存 ${stashId}`, code: 'stash_not_found' });
+}
+
+/**
+ * 本机内部同步投递接口（080 S1）：rotate / watchdog 经 server 的 gate 投递已在邮局里的信。
+ * 仅接受 loopback socket + 本机当前端口的 Host + checkSameOrigin；body 只收 {root,role,id,awaitMs,engine,term}，
+ * 不收正文 / from / type（接口是“已入局信件的投递触发器”，不是邮件注入 API）。
+ */
+const INTERNAL_MAIL_BODY_MAX_BYTES = 8 * 1024;
+const INTERNAL_MAIL_FIELDS = new Set(['root', 'role', 'id', 'awaitMs', 'engine', 'term']);
+const INTERNAL_MAIL_INFLIGHT = new Set();
+const LOOPBACK_REMOTE_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+/** 只信 req.socket.remoteAddress；绝不读 X-Forwarded-For / Forwarded / X-Real-IP。 */
+export function isLoopbackRequest(req) {
+  return LOOPBACK_REMOTE_ADDRESSES.has(String(req?.socket?.remoteAddress ?? ''));
+}
+
+/** Host 白名单：只允许本机当前端口（DNS rebinding / 同机反代纵深防御）。 */
+export function isAllowedInternalHost(req) {
+  const host = String(req?.headers?.host ?? '').trim().toLowerCase();
+  return host === `127.0.0.1:${PORT}` || host === `localhost:${PORT}` || host === `[::1]:${PORT}`;
+}
+
+/** 严格 JSON + 有限 body（声明长度时须 ≤ 8 KiB 且与实际一致；chunked 体按实际字节封顶）。 */
+async function readInternalMailBody(req) {
+  const rawLen = req.headers?.['content-length'];
+  let declared = null;
+  if (rawLen !== undefined) {
+    if (!/^\d+$/.test(String(rawLen).trim())) return { error: { status: 400, code: 'invalid_body' } };
+    declared = Number(rawLen);
+    if (!Number.isFinite(declared) || declared > INTERNAL_MAIL_BODY_MAX_BYTES) {
+      return { error: { status: 413, code: 'body_too_large' } };
+    }
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    size += buf.length;
+    if (size > INTERNAL_MAIL_BODY_MAX_BYTES) return { error: { status: 413, code: 'body_too_large' } };
+    chunks.push(buf);
+  }
+  if (declared !== null && size !== declared) return { error: { status: 400, code: 'invalid_body' } };
+  let body;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    return { error: { status: 400, code: 'invalid_json' } };
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: { status: 400, code: 'invalid_body' } };
+  }
+  for (const k of Object.keys(body)) {
+    if (!INTERNAL_MAIL_FIELDS.has(k)) return { error: { status: 400, code: 'unknown_field' } };
+  }
+  return { body };
+}
+
+/** 精确匹配注册表项目根（双侧 realpath）：防 .. / 前缀 / symlink 逃逸。 */
+function findRegisteredProjectRoot(rawRoot) {
+  const raw = String(rawRoot ?? '').trim();
+  if (!raw) return null;
+  let real;
+  try { real = realpathSync(raw); } catch { return null; }
+  let rows = [];
+  try { rows = readWatchdogRegistry(); } catch { return null; }
+  for (const p of Array.isArray(rows) ? rows : []) {
+    const dir = p?.dir;
+    if (!dir || !existsSync(join(dir, 'ledger', 'roster.md'))) continue;
+    try {
+      if (realpathSync(dir) === real) return real;
+    } catch { /* 下一个 */ }
+  }
+  return null;
+}
+
+/** 校验并归一内部投递参数；失败返回 { error:{status,code} }。 */
+function resolveInternalMailRequest(body) {
+  const dir = findRegisteredProjectRoot(body.root);
+  if (!dir) return { error: { status: 404, code: 'no_route' } };
+  const role = String(body.role ?? '').trim();
+  if (!role) return { error: { status: 400, code: 'invalid_role' } };
+  let roster;
+  try { roster = parseRoster(dir); } catch { return { error: { status: 404, code: 'no_route' } }; }
+  const member = roster.members.find((m) => m.role === role) ?? null;
+  if (!member || role === 'human' || !member.hcTerm || member.hcTerm === '—') {
+    return { error: { status: 404, code: 'no_route' } };
+  }
+  const id = String(body.id ?? '').trim();
+  if (!MAIL_ID_RE.test(id)) return { error: { status: 400, code: 'invalid_id' } };
+  const record = readMail(dir, role, id);
+  if (!record) return { error: { status: 404, code: 'unknown_id' } };
+  let engine = null;
+  if (body.engine !== undefined && body.engine !== null && body.engine !== '') {
+    engine = String(body.engine);
+    if (!/^[a-z0-9-]{1,16}$/.test(engine)) return { error: { status: 400, code: 'invalid_engine' } };
+  }
+  let term = null;
+  if (body.term !== undefined && body.term !== null && body.term !== '') {
+    term = String(body.term);
+    if (term.startsWith('-') || !PANE_ID_RE.test(term)) return { error: { status: 400, code: 'invalid_term' } };
+  }
+  let awaitMs = 60_000;
+  if (body.awaitMs !== undefined && body.awaitMs !== null) {
+    awaitMs = Number(body.awaitMs);
+    if (!Number.isFinite(awaitMs)) return { error: { status: 400, code: 'invalid_await_ms' } };
+    awaitMs = Math.min(90_000, Math.max(1, Math.trunc(awaitMs)));
+  }
+  return { dir, role, id, record, engine, term, awaitMs };
+}
+
+/** 响应白名单：只回投递结果，绝不回正文 / 绝对路径。 */
+function publicInternalMailResult(id, result) {
+  const out = { ok: Boolean(result?.ok), id };
+  // 080 F1（C097）：响应带回落盘目标，调用方可核对实际投递窗格（不泄正文/路径）。
+  for (const k of ['via', 'state', 'hold', 'dead', 'timeout', 'code', 'targetTerm', 'targetEngine']) {
+    const v = result?.[k];
+    if (v !== undefined && v !== null) out[k] = v;
+  }
+  return out;
+}
+
+/** POST /_internal/mail/system-now：loopback → Host → 同源 → 方法/体 → 串行链投递（client abort 不写已毁响应）。 */
+export async function handleInternalMailSystemNow(req, res, json) {
+  const send = (code, obj) => {
+    if (res.writableEnded || res.destroyed) return;
+    try { json(code, obj); } catch { /* client 已断开：不向已毁 response 补写 */ }
+  };
+  if (!isLoopbackRequest(req)) return send(403, { ok: false, code: 'forbidden' });
+  if (!isAllowedInternalHost(req)) return send(403, { ok: false, code: 'forbidden' });
+  const og = checkSameOrigin(req);
+  if (!og.ok) return send(403, { ok: false, code: 'invalid_origin' });
+  if (req.method !== 'POST') return send(405, { ok: false, code: 'method_not_allowed' });
+  const ct = String(req.headers?.['content-type'] || '');
+  if (!/^application\/json\b/i.test(ct)) return send(415, { ok: false, code: 'unsupported_media_type' });
+  let parsed;
+  try {
+    parsed = await readInternalMailBody(req);
+  } catch {
+    // 体未读完即 abort/流出错：不冒泡成外层 500，也不向已毁 response 补写
+    return send(400, { ok: false, code: 'invalid_body' });
+  }
+  if (parsed.error) return send(parsed.error.status, { ok: false, code: parsed.error.code });
+  const v = resolveInternalMailRequest(parsed.body);
+  if (v.error) return send(v.error.status, { ok: false, code: v.error.code });
+  const inflightKey = `${v.dir}::${v.role}`;
+  if (INTERNAL_MAIL_INFLIGHT.has(inflightKey)) return send(409, { ok: false, id: v.id, code: 'busy' });
+  INTERNAL_MAIL_INFLIGHT.add(inflightKey);
+  const startedAt = Date.now();
+  try {
+    const result = await runMailExclusive(() => deliverSystemNow(
+      buildCourierCtx({ root: v.dir, gate: mailGate, hcTimeoutMs: serverMailHcTimeoutMs() }),
+      v.role,
+      v.record.signed,
+      {
+        enqueuedId: v.id,
+        from: v.record.from,
+        type: v.record.type,
+        awaitMs: v.awaitMs,
+        engine: v.engine,
+        term: v.term,
+      },
+    ));
+    const out = publicInternalMailResult(v.id, result);
+    console.log(`[mail-internal] ${v.role}/${v.id} ${out.ok ? 'ok' : 'fail'} ${Date.now() - startedAt}ms`);
+    return send(200, out);
+  } catch {
+    return send(500, { ok: false, id: v.id, code: 'internal_error' });
+  } finally {
+    INTERNAL_MAIL_INFLIGHT.delete(inflightKey);
+  }
 }
 
 /**
@@ -420,7 +1587,7 @@ function buildRotateChildEnv() {
 
 /**
  * 异步拉起 rotate.mjs 并收集 stdout/stderr 至进程退出——门户是单线程服务且代理终端 WebSocket，
- * 严禁 spawnSync 阻塞事件循环（cancel 冲刷 .inbox 每封信都可能等 hc send，很容易撞满时限）。
+ * 严禁同步外部命令阻塞事件循环（cancel 冲刷 .inbox 每封信都可能等 hc send，很容易撞满时限）。
  * 超时先 SIGTERM，宽限 5s 仍不退再 SIGKILL；返回 { exitCode, stdout, stderr, timedOut, spawnError }。
  * （竞态说明：恰在超时边界完成的进程也按超时处理返回 502，宁可保守不猜边界结果。）
  */
@@ -524,6 +1691,29 @@ async function mapWithLimit(items, limit, worker) {
   return results;
 }
 
+/** 总台卡片阵容徽章统计：按 roster `position` 计实际非 human 成员（旧版 S 为 0/0/0）。 */
+function buildRegistryLineup(members) {
+  const lineup = { leaders: 0, supervisors: 0, verifiers: 0 };
+  for (const m of members || []) {
+    const name = String(m?.name || m?.role || '').trim();
+    if (!name || name === 'human') continue;
+    const position = String(m?.position || m?.role || '').trim();
+    if (position === 'leader') lineup.leaders += 1;
+    else if (position === 'supervisor') lineup.supervisors += 1;
+    else if (position === 'verifier') lineup.verifiers += 1;
+  }
+  return lineup;
+}
+
+function decorateRegistryEntry(base, mode, members) {
+  return {
+    ...base,
+    mode,
+    legacyModeS: mode === 'S',
+    lineup: buildRegistryLineup(members),
+  };
+}
+
 /**
  * 只读扫描总台在管项目记录表（~/.config/codinghub/projects.json）：
  * - 零静默删表副作用（目录或 roster 缺失时仅标记 health='missing'，由人工显式删表）；
@@ -541,22 +1731,25 @@ export async function scanWatchdogRegistry({ runTicks = false, liveTerminals = n
     const dir = item?.dir;
     if (!dir) continue;
     if (!existsSync(dir)) {
-      result.push({ ...item, mode: item.mode || '?', health: 'missing', warning: '项目目录不存在', members: [] });
+      const entryMode = item.mode || 'M';
+      result.push(decorateRegistryEntry({ ...item, health: 'missing', warning: '项目目录不存在', members: [] }, entryMode, []));
       continue;
     }
     const rosterPath = join(dir, 'ledger', 'roster.md');
     if (!existsSync(rosterPath)) {
-      result.push({ ...item, mode: item.mode || '?', health: 'missing', warning: '缺少 ledger/roster.md', members: [] });
+      const entryMode = item.mode || 'M';
+      result.push(decorateRegistryEntry({ ...item, health: 'missing', warning: '缺少 ledger/roster.md', members: [] }, entryMode, []));
       continue;
     }
     let proj;
     try {
       proj = readProject(dir);
     } catch {
-      result.push({ ...item, mode: item.mode || '?', health: 'error', warning: 'roster.md 解析失败', members: [] });
+      const entryMode = item.mode || 'M';
+      result.push(decorateRegistryEntry({ ...item, health: 'error', warning: 'roster.md 解析失败', members: [] }, entryMode, []));
       continue;
     }
-    const mode = proj.mode || item.mode || 'S';
+    const mode = proj.mode || item.mode || 'M';
     const wdPath = resolveWatchdogLedgerPath(dir, mode);
     let wdState = 'normal';
     if (existsSync(wdPath)) {
@@ -582,8 +1775,7 @@ export async function scanWatchdogRegistry({ runTicks = false, liveTerminals = n
       for (let i = 0; i < members.length; i++) Object.assign(members[i], extras[i]);
     }
     result.push({
-      ...item,
-      mode,
+      ...decorateRegistryEntry(item, mode, proj.members || []),
       health: wdState === 'paused' ? 'paused' : (wdState === 'stopped' ? 'stopped' : 'ok'),
       wdState,
       members,
@@ -601,30 +1793,37 @@ function statMtimeSafe(p) {
 }
 
 /**
- * 判定 contract.md 的「## 验收结论」段是否已有非空定稿内容（I-091）：
- * 段内为空或仅剩模板占位行（如「（待阶段 NNN 交付后由 leader 填写）」）不算定稿。
+ * I-235：取项目 roster 中的 supervisor 名字列表（按 `职位`，缺失时回落名字）。
+ * 无 roster.md / 解析失败 ⇒ 返回 []（安全降级：`isContractAssignedToSupervisor` 对 <=1 席恒 true，不误消警）。
  */
-function hasFinalAcceptanceSection(contractPath) {
-  let text = '';
-  try { text = readFileSync(contractPath, 'utf8'); } catch { return false; }
-  const m = /^##\s*验收结论.*$/m.exec(text);
-  if (!m) return false;
-  // I-095：先剥离 HTML 注释块，再逐行排除空行与纯待填占位行（（待）/(待)/待、（待填）/（待填写）/（待补）/（待补充）/
-  //（待定）/（待验收）/（待结论）、（待…填写|补充|验收）、TODO/TBD/N/A、—/---/... 等，允许可选前导 -/*/ >
-  // 与中英文括号），防止占位结论被误判定稿而误消警；真实定稿行（如「- **终验结果**：✅ 通过」）不受影响。
-  const PENDING_ACCEPTANCE_LINE_RE = /^(?:[-*>]\s*)?[（(]?\s*(?:待(?:填|填写|补|补充|定|验收|结论|完成)?|待[^\n。]*?(?:填写|补充|验收)|todo|tbd|n\/a|—+|-+|\.{3,})\s*[）)]?$/i;
-  const body = (text.slice(m.index + m[0].length).split(/\n##\s/)[0] || '').replace(/<!--[\s\S]*?-->/g, '');
-  const lines = body.split('\n').map((l) => l.trim()).filter((l) => l && !PENDING_ACCEPTANCE_LINE_RE.test(l));
-  return lines.length > 0;
+function reconcileSupervisorNames(dir) {
+  try {
+    return parseRoster(dir).members
+      .filter((m) => (m.position || m.role) === 'supervisor')
+      .map((m) => m.name || m.role)
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** I-235：从「待开工契约对账提醒」行解析目标 supervisor（优先 `execution-<name>.md`，次选事件名前缀）。 */
+function reconcileTargetSupervisorRole(text, supervisorNames) {
+  const mExe = /\bexecution(?:-([A-Za-z0-9_-]+))?\.md\b/.exec(text);
+  if (mExe) return mExe[1] ?? 'supervisor';
+  const mEvt = /(?:^|\|)\s*([A-Za-z0-9_-]+)\s+待开工契约对账提醒/.exec(text);
+  if (mEvt) return mEvt[1];
+  return supervisorNames[0] ?? 'supervisor';
 }
 
 /**
  * I-091：判断一条「对账提醒」看门狗行是否仍未闭环（collectWatchdogAlerts 的 isRowStillActive 专用，
  * 并 export 供 test-stage056.mjs 直接单测）。非对账提醒行原样返回 true 不影响既有判定链；
  * 对账提醒行按磁盘真实闭环状态核验：
- * 1) 命中 <slug>/submission.md：目录已不存在 / 已有更大序号阶段目录 / contract.md mtime >= submission.md mtime
- *    / contract.md 已含非空「## 验收结论」定稿段 ⇒ 已闭环 false；
- * 2) 命中 <slug>/contract.md：目录已不存在 / 更大序号阶段 / execution.md 存在且大于模板或 mtime >= contract.md mtime ⇒ false；
+ * 1) 命中 <slug>/submission.md：目录已不存在 / 已有更大序号阶段目录 / contract.md 已结案（I-235 同源）
+ *    / contract.md mtime >= submission.md mtime ⇒ 已闭环 false；
+ * 2) 命中 <slug>/contract.md：目录已不存在 / 更大序号阶段 / contract.md 已结案（I-235）/ 未分配给该 supervisor
+ *    （多 supervisor 单轨阶段，I-235）/ execution.md 存在且大于模板或 mtime >= contract.md mtime ⇒ false；
  * 3) 命中 C###-request.md：work/coordination/C###-reply.md 存在且 mtime >= request.md mtime ⇒ false；
  * 4) 其余未命中已知结构的行保守 true。
  */
@@ -632,7 +1831,7 @@ export function isReconcileAlertStillActive(dir, row) {
   const text = String(row ?? '');
   if (!/对账提醒/.test(text)) return true;
   const stagesDir = join(dir, 'work', 'stages');
-  const mSub = /([0-9]{3}-[^/\s|]+)\/submission\.md/.exec(text);
+  const mSub = /([0-9]{3}-[^/\s|]+)\/(submission(?:-[A-Za-z0-9_-]+)?\.md)/.exec(text);
   const mCon = mSub ? null : /([0-9]{3}-[^/\s|]+)\/contract\.md/.exec(text);
   const mReq = (mSub || mCon) ? null : /(C\d{3,})-request\.md/.exec(text);
   if (mSub || mCon) {
@@ -651,12 +1850,21 @@ export function isReconcileAlertStillActive(dir, row) {
     }
     const conPath = join(stageDir, 'contract.md');
     const conStat = statMtimeSafe(conPath);
+    // I-235：契约已结案（验收结论已定稿，含「不通过/打回」）⇒ 任何对账提醒均不再活跃。
+    if (isContractClosed(conPath)) return false;
     if (mSub) {
-      const subStat = statMtimeSafe(join(stageDir, 'submission.md'));
+      const subStat = statMtimeSafe(join(stageDir, mSub[2]));
       if (conStat && subStat && conStat.mtimeMs >= subStat.mtimeMs) return false;
-      if (hasFinalAcceptanceSection(conPath)) return false;
     } else {
-      const exeStat = statMtimeSafe(join(stageDir, 'execution.md'));
+      // I-235：多 supervisor 单轨阶段——合同未分配给本席时及时消警（无 roster.md 时安全降级不误消）。
+      if (/待开工契约对账提醒/.test(text)) {
+        const supervisorNames = reconcileSupervisorNames(dir);
+        const role = reconcileTargetSupervisorRole(text, supervisorNames);
+        if (!isContractAssignedToSupervisor(conPath, role, supervisorNames)) return false;
+      }
+      const mExe = /\b(execution(?:-[A-Za-z0-9_-]+)?\.md)\b/.exec(text);
+      const execFile = mExe ? mExe[1] : 'execution.md';
+      const exeStat = statMtimeSafe(join(stageDir, execFile));
       if (exeStat) {
         const tplSize = statMtimeSafe(join(stagesDir, '_template', 'execution.md'))?.size ?? 0;
         if (exeStat.size > tplSize || (conStat && exeStat.mtimeMs >= conStat.mtimeMs)) return false;
@@ -751,7 +1959,59 @@ export async function collectWatchdogAlerts() {
   return alerts;
 }
 
-const ovis = createOvisProxy();
+// ---------- 079 S6（AT8/T276）邮局服务端接入：代理门禁 + 进程内常驻投递员 + /_portal/api/mail/* 接口 ----------
+
+/**
+ * 邮局代理门禁（S5 ws-gate 实例，全服务单例）：attachUpgrade 帧拦截/在看登记、proxyHttp HTTP 423、
+ * 自有 POST /_portal/api/pane/keys 的 locked 423、投递员 ctx.gate（setPhase/isViewed/sawTypedInput）
+ * 与 GET /_portal/api/mail/state 的 phase/until 真源，共用同一份窗格阶段。
+ */
+export const mailGate = createWsGate({ log: (msg) => console.warn(`[mail-gate] ${msg}`) });
+
+/** I-125：当前已标记为 rotating 的门禁窗格（跨轮次比对；离开 rotating 集合时必须显式恢复输入）。 */
+const rotatingGatePaneIds = new Set();
+
+/**
+ * I-125：把 `lifecycle === 'rotating'` 的窗格集合同步到 ws-gate（严格排除 rotating_blocked）。
+ * 集合内新窗格 `setRotating(paneId,true)` 拒收浏览器 / Ovis 原生 App 输入；先前标记但已离开集合
+ * 的窗格 `setRotating(paneId,false)` 恢复。幂等、绝不抛错（gate 异常只跳过）。
+ */
+export function syncRotatingGatePanes(activeRotatingPaneIds, gate = mailGate) {
+  const next = new Set();
+  try {
+    const list = activeRotatingPaneIds instanceof Set ? Array.from(activeRotatingPaneIds) : activeRotatingPaneIds;
+    if (Array.isArray(list)) {
+      for (const raw of list) {
+        const id = String(raw ?? '').trim();
+        if (id) next.add(id);
+      }
+    }
+  } catch {
+    return { rotating: [], released: [] };
+  }
+  const released = [];
+  if (!gate || typeof gate.setRotating !== 'function') {
+    rotatingGatePaneIds.clear();
+    return { rotating: Array.from(next), released };
+  }
+  const apply = (id, active) => {
+    try { gate.setRotating(id, active); } catch { /* 单窗格失败不阻断其余 */ }
+  };
+  for (const id of rotatingGatePaneIds) {
+    if (next.has(id)) continue;
+    apply(id, false);
+    released.push(id);
+  }
+  for (const id of next) {
+    if (!rotatingGatePaneIds.has(id)) apply(id, true);
+  }
+  rotatingGatePaneIds.clear();
+  for (const id of next) rotatingGatePaneIds.add(id);
+  return { rotating: Array.from(next), released };
+}
+
+const ovis = createOvisProxy(undefined, mailGate);
+ovis.setCodingHubAuthResolver(resolveCodingHubDeviceAuth);
 const agyProxy = createAgyProxy({ fetchUpstreamJson: ovis.fetchUpstreamJson });
 const agentPanel = createAgentPanelProxy();
 
@@ -815,7 +2075,30 @@ export function resolveSteerKeyForEngine(engine) {
   return { key: null, skipped: false, error: `暂不支持对引擎 "${engine || 'unknown'}" 自动插话，请使用右侧快捷键下拉手动发送` };
 }
 
-async function handlePortalPaneKeys(req, res, json, { runHc = hcRunAsync } = {}) {
+/**
+ * 079 S6（D6/AT8）：自有 pane/keys 路由复用 S5 ws-gate 门禁读体。httpGuard 只对门禁路径生效且
+ * 会消费请求流：locked → {locked:true}（调用方回 423）；否则把已消费前缀 + 剩余流按原字节拼回
+ * 请求体 JSON（空体回 {}，与旧 readBody 行为一致；解析失败由调用方回 400）。
+ */
+async function readPaneBodyViaGate(req) {
+  const guard = await mailGate.httpGuard(req);
+  if (guard && guard.engaged && guard.locked) {
+    if (guard.rest) guard.rest.resume(); // 丢弃剩余请求体
+    // I-125：保留门禁原因码（rotating / mail_delivering），由调用方回 423 时原样带出。
+    return { locked: true, code: guard.code || 'mail_delivering' };
+  }
+  let text = guard && guard.prefix && guard.prefix.length ? guard.prefix.toString('utf8') : '';
+  if (guard && guard.rest) {
+    try {
+      for await (const chunk of guard.rest) text += chunk.toString('utf8');
+    } catch {
+      /* 截断体交由 JSON.parse 失败 → 400 */
+    }
+  }
+  return { locked: false, body: JSON.parse(text || '{}') };
+}
+
+async function handlePortalPaneKeys(req, _res, json, { runHc = hcRunAsync } = {}) {
   if (req.method !== 'POST') return json(405, { error: '仅支持 POST' });
   const og = checkSameOrigin(req);
   if (!og.ok) return json(403, { error: og.reason, code: 'invalid_origin' });
@@ -831,7 +2114,19 @@ async function handlePortalPaneKeys(req, res, json, { runHc = hcRunAsync } = {})
     return json(403, { error: '只读观察设备无权向终端发送快捷键', code: 'forbidden_watch_role' });
   }
   let body;
-  try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+  try {
+    // 079 S6（D6/AT8）：自有 POST /_portal/api/pane/keys 复用 S5 ws-gate 的 isGuardedMailPost/httpGuard
+    // 实现 locked 真锁——pane_id 处于 locked → 423 {ok:false, code:"mail_delivering"}；未拦截时把门禁
+    // 已消费的请求体前缀按原字节恢复（httpGuard 消费过流，旧 readBody 无法再读）。
+    const guarded = await readPaneBodyViaGate(req);
+    if (guarded.locked) {
+      if (guarded.code && guarded.code !== 'mail_delivering') return json(423, { ok: false, code: guarded.code });
+      return json(423, { ok: false, code: 'mail_delivering' });
+    }
+    body = guarded.body;
+  } catch {
+    return json(400, { error: '非法 JSON 请求体' });
+  }
   const paneId = String(body?.pane_id || '').trim();
   if (!paneId || paneId.startsWith('-') || !PANE_ID_RE.test(paneId)) {
     return json(400, { error: '缺少或非法的 pane_id', code: 'invalid_pane_id' });
@@ -874,26 +2169,43 @@ async function handlePortalPaneKeys(req, res, json, { runHc = hcRunAsync } = {})
   return json(200, { ok: true, pane_id: paneId, engine, key: resolvedKey });
 }
 
-/** 统一门户鉴权：优先核验 CodingHub 独立白名单（自动双向同步 Ovis），并向下兼容 Ovis 原生 Token/设备鉴权。 */
-async function verifyPortalAuth(req) {
+const PORTAL_DEVICE_COOKIE_NAMES = [
+  DEVICE_COOKIE_NAME,
+  'ch_ovis_device',
+  'mc_device',
+  'mc_ovis_device',
+  'ovis_device',
+  'ch_herdr_web_device',
+  'mc_herdr_web_device',
+  'herdr_web_device',
+];
+
+/** 提取与 verifyPortalAuth 完全一致的设备令牌候选（8 个 Cookie + Authorization: Device/Bearer）。 */
+function extractPortalDeviceCandidates(req) {
   const cookies = parseCookies(req.headers?.cookie || '');
   const authHdr = String(req.headers?.authorization || '').trim();
   const deviceHdr = /^device\s+(.+)$/i.exec(authHdr)?.[1]?.trim() ?? null;
   const bearerHdr = /^bearer\s+(.+)$/i.exec(authHdr)?.[1]?.trim() ?? null;
-  const candidates = [
-    cookies.get(DEVICE_COOKIE_NAME),
-    cookies.get('ch_ovis_device'),
-    cookies.get('mc_device'),
-    cookies.get('mc_ovis_device'),
-    cookies.get('ovis_device'),
-    cookies.get('ch_herdr_web_device'),
-    cookies.get('mc_herdr_web_device'),
-    cookies.get('herdr_web_device'),
+  return [
+    ...PORTAL_DEVICE_COOKIE_NAMES.map((name) => cookies.get(name)),
     deviceHdr,
     bearerHdr,
   ].filter(Boolean);
+}
 
-  const mcHit = matchWhitelistedToken(candidates);
+/**
+ * 086 S1（D4 / C144）：供 Ovis 代理代为鉴权使用——只查 CodingHub 白名单，绝不回落问 Ovis。
+ * 返回 { matched: true, role, deviceId } 或 null；watch 角色由调用方自行决定不注入主令牌。
+ */
+export function resolveCodingHubDeviceAuth(req) {
+  const hit = matchWhitelistedToken(extractPortalDeviceCandidates(req));
+  if (!hit) return null;
+  return { matched: true, role: hit.device.role || 'drive', deviceId: hit.device.id || null };
+}
+
+/** 统一门户鉴权：优先核验 CodingHub 独立白名单（绝不回落同步 Ovis 名单），并向下兼容 Ovis 原生 Token/设备鉴权。 */
+async function verifyPortalAuth(req) {
+  const mcHit = matchWhitelistedToken(extractPortalDeviceCandidates(req));
   if (mcHit) {
     return {
       required: true,
@@ -952,12 +2264,15 @@ async function handlePortalAuthApi(subPath, req, res, json) {
     const tokStatus = getPairingTokenStatus();
     const cookies = parseCookies(req.headers?.cookie || '');
     const pwStepPassed = verifyPasswordStepToken(cookies.get(PW_STEP_COOKIE_NAME));
+    const firstBootstrapAvailable = isFirstDeviceBootstrapAvailable();
     if (!auth.authenticated) {
       return json(200, {
         ok: true,
         authenticated: false,
         passwordStepPassed: pwStepPassed,
-        firstBootstrapAvailable: isFirstDeviceBootstrapAvailable(),
+        firstBootstrapAvailable,
+        // 阶段 097 / T448：首机仍为默认初始密码时，第一步通过后必须停留在强制改密框（刷新不回退、不错进 Token 框）。
+        bootstrapPasswordChangeRequired: Boolean(pwStepPassed && firstBootstrapAvailable && state.isDefaultPassword),
         tokenWindowOpen: tokStatus.open,
         tokenExpiresAt: tokStatus.expiresAt,
         tokenRemainingSeconds: tokStatus.remainingSeconds,
@@ -985,20 +2300,28 @@ async function handlePortalAuthApi(subPath, req, res, json) {
     const v = verifyCredentials(body.username, body.password, getClientIp(req));
     if (!v.ok) return json(v.status || 401, { error: v.error });
     // Docker 友好首设备免 SSH 直通（D-020 / 阶段 067）：全新安装态密码校验通过后免一次性 Token 直接入白名单。
-    // 任何 await 之前先同步抢占 markFirstDeviceClaimed() 锁死引导，杜绝双请求并发绕过。
+    // 阶段 097 / T448：全新安装仍为默认初始密码时必须先强制改密——绝不调用 markFirstDeviceClaimed()、
+    // 绝不入白名单、绝不签 ch_device，只签发短效 ch_pw_ok 供 /bootstrap-complete 完成改密。
+    // 任何 await 之前先同步判定引导可用性；非默认密码（管理员已 SSH 预先改密）保持原一步直入白名单。
     if (isFirstDeviceBootstrapAvailable()) {
+      if (v.isDefaultPassword === true) {
+        const pwStepToken = signPasswordStepToken(v.username);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Set-Cookie': buildPasswordStepCookie(pwStepToken),
+        });
+        return res.end(JSON.stringify({
+          ok: true,
+          step: 'bootstrap_change_password_required',
+          bootstrap: true,
+          username: v.username,
+          isDefaultPassword: true,
+        }));
+      }
       markFirstDeviceClaimed();
       const label = String(body.label || defaultDeviceLabel(req)).trim().slice(0, 48);
-      // 尽力同步向运行中 Ovis 正式注册该设备，避免 Ovis 内存缓存覆盖；Ovis 未运行或异常时独立生成 Token 照常工作
-      let ovisEnrolled = { ok: false };
-      try {
-        ovisEnrolled = await ovis.enrollDeviceInOvis(label);
-      } catch {
-        ovisEnrolled = { ok: false };
-      }
       const added = addWhitelistedDevice({
-        rawToken: ovisEnrolled.ok ? ovisEnrolled.rawToken : undefined,
-        id: ovisEnrolled.ok ? ovisEnrolled.id : undefined,
         label,
         role: 'drive',
         source: 'codinghub',
@@ -1013,7 +2336,6 @@ async function handlePortalAuthApi(subPath, req, res, json) {
         step: 'done',
         whitelisted: true,
         bootstrap: true,
-        ovisSyncedLive: Boolean(ovisEnrolled.ok),
         username: v.username,
         isDefaultPassword: v.isDefaultPassword,
         device: { id: added.device.id, label: added.device.label, role: added.device.role },
@@ -1049,16 +2371,7 @@ async function handlePortalAuthApi(subPath, req, res, json) {
       return json(403, { error: consumed.error, code: consumed.code });
     }
     const label = String(body.label || defaultDeviceLabel(req)).trim().slice(0, 48);
-    // 优先同步向运行中 Ovis 正式注册该设备，避免 Ovis 内存缓存覆盖；Ovis 未运行或异常时独立生成 Token 照常工作
-    let ovisEnrolled = { ok: false };
-    try {
-      ovisEnrolled = await ovis.enrollDeviceInOvis(label);
-    } catch {
-      ovisEnrolled = { ok: false };
-    }
     const added = addWhitelistedDevice({
-      rawToken: ovisEnrolled.ok ? ovisEnrolled.rawToken : undefined,
-      id: ovisEnrolled.ok ? ovisEnrolled.id : undefined,
       label,
       role: 'drive',
       source: 'codinghub',
@@ -1071,7 +2384,47 @@ async function handlePortalAuthApi(subPath, req, res, json) {
     return res.end(JSON.stringify({
       ok: true,
       whitelisted: true,
-      ovisSyncedLive: Boolean(ovisEnrolled.ok),
+      device: { id: added.device.id, label: added.device.label, role: added.device.role },
+    }));
+  }
+
+  // 阶段 097 / T448：全新安装首机强制改密并免配对码入永久白名单（仅接受第一步签发的短效 ch_pw_ok）。
+  if (req.method === 'POST' && subPath === '/bootstrap-complete') {
+    const cookies = parseCookies(req.headers?.cookie || '');
+    if (!verifyPasswordStepToken(cookies.get(PW_STEP_COOKIE_NAME))) {
+      return json(401, { error: '请先完成第一步账号密码验证', code: 'password_step_required' });
+    }
+    // ② 任何 await 之前先同步校验引导可用性：已被并发或既有设备锁闭则立刻 409，改密与入白名单都不发生。
+    if (!isFirstDeviceBootstrapAvailable()) {
+      return json(409, { error: '首机免配对码引导已关闭，请走标准两步配对登录', code: 'bootstrap_already_claimed' });
+    }
+    let body;
+    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    // ④ readBody 期间可能被另一请求抢占：await 之后再次同步复检，杜绝并发竞态。
+    if (!isFirstDeviceBootstrapAvailable()) {
+      return json(409, { error: '首机免配对码引导已关闭，请走标准两步配对登录', code: 'bootstrap_already_claimed' });
+    }
+    // ⑤ 零 await 同步完成改密与入白名单（改密不合规时尚未锁闭 firstDeviceClaimed，允许重填）。
+    const r = completeFirstDeviceBootstrapPassword(body.newPassword);
+    if (!r.ok) return json(r.status || 400, { error: r.error, code: r.code });
+    const label = String(body.label || defaultDeviceLabel(req)).trim().slice(0, 48);
+    const added = addWhitelistedDevice({
+      label,
+      role: 'drive',
+      source: 'codinghub',
+    });
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Set-Cookie': [clearPasswordStepCookie(), ...buildDeviceCookies(added.rawToken)],
+    });
+    return res.end(JSON.stringify({
+      ok: true,
+      step: 'done',
+      whitelisted: true,
+      bootstrap: true,
+      username: r.username,
+      isDefaultPassword: false,
       device: { id: added.device.id, label: added.device.label, role: added.device.role },
     }));
   }
@@ -1113,11 +2466,6 @@ async function handlePortalAuthApi(subPath, req, res, json) {
     return json(200, { ok: true, removed: r.removed, devices: listSafeDevices() });
   }
 
-  if (req.method === 'POST' && subPath === '/sync') {
-    const r = syncWhitelistsBidirectional();
-    return json(200, { ok: true, ...r, devices: listSafeDevices() });
-  }
-
   return json(404, { error: 'not found' });
 }
 
@@ -1153,7 +2501,7 @@ async function handleInitializer(subUrl, req, res, json) {
     }
   }
 
-  // 统一门户鉴权（独立 CodingHub 白名单 + 双向同步 Ovis 白名单）
+  // 统一门户鉴权（独立 CodingHub 白名单 + Ovis 原生鉴权兼容）
   const auth = await verifyPortalAuth(req);
   if (!auth.authenticated) {
     return json(401, {
@@ -1179,7 +2527,7 @@ async function handleInitializer(subUrl, req, res, json) {
     return json(200, { ok: true, alerts: await collectWatchdogAlerts(), projects: readWatchdogRegistry() });
   }
 
-  if (req.method === 'GET' && subPath === '/api/watchdogs') {
+  if (req.method === 'GET' && (subPath === '/api/watchdogs' || subPath === '/api/watchdog/registry')) {
     const ls = await hcLsAsync();
     return json(200, { ok: true, projects: await scanWatchdogRegistry({ runTicks: false, liveTerminals: ls.terminals }) });
   }
@@ -1192,7 +2540,7 @@ async function handleInitializer(subUrl, req, res, json) {
     const guard = forBrowse(dir);
     if (!guard.ok) return json(403, { error: guard.reason });
     const realTarget = existsSync(guard.resolved) ? realpathSync(guard.resolved) : guard.resolved;
-    spawnSync(process.execPath, [WATCHDOG_STOP, '--project-root', realTarget], { encoding: 'utf8' });
+    await stopWatchdogProjectAsync(realTarget);
     unregisterWatchdogProject(realTarget);
     const remaining = await scanWatchdogRegistry({ runTicks: false, enrich: false });
     return json(200, { ok: true, removed: realTarget, projects: remaining });
@@ -1237,8 +2585,15 @@ async function handleInitializer(subUrl, req, res, json) {
   }
 
   // 换 Agent 重生能力清单（阶段 042 · I-029）：纯只读消费 agent-panel 持久化数据，零鉴权管理、零上游网络拉模
+  // 红线：本端点返回结构（{ ok, updatedAt, agents }）是 test-stage042 V2/V3 逐字契约，绝不因新增端点改动。
   if (req.method === 'GET' && subPath === '/api/rotate/capabilities') {
     return json(200, await collectRotateCapabilities());
+  }
+
+  // subcli omp 模型清单（阶段 094 S8a · I-214）：只读、异步 execFile、60s 缓存；
+  // omp 缺失/超时/坏 JSON 一律优雅降级为空清单，绝不 500；watch 只读角色放行（同 capabilities 鉴权链）。
+  if (req.method === 'GET' && subPath === '/api/subcli/omp-models') {
+    return json(200, await collectOmpSubcliModels());
   }
 
   if (req.method === 'POST' && subPath === '/api/rotate/trigger') {
@@ -1333,7 +2688,7 @@ async function handleInitializer(subUrl, req, res, json) {
     }
 
     // auto / cancel：--prepare 与 --cancel 是秒级动作，但门户是单线程服务且代理终端 WebSocket，
-    // 严禁 spawnSync 阻塞事件循环（cancel 冲刷 .inbox 每封信都可能等 hc send）——一律异步拉起并
+    // 严禁同步外部命令阻塞事件循环（cancel 冲刷 .inbox 每封信都可能等 hc send）——一律异步拉起并
     // 收集输出，30s 超时 SIGTERM（5s 宽限后 SIGKILL）返回 502，返回真实退出码与输出。
     const actionFlag = mode === 'auto' ? '--prepare' : '--cancel';
     const r = await runRotateChild([...childArgs, actionFlag], guard.resolved, childEnv, 30_000);
@@ -1353,10 +2708,10 @@ async function handleInitializer(subUrl, req, res, json) {
     }
     const result = { ok: true, mode, role, hcTerm: member.hcTerm, exitCode: 0, output };
     if (mode === 'auto') {
-      // auto = --prepare + 大字喊话写作触发（D-014）；喊话经 sendAutoRotateShout 先抓屏暂存活 TUI 未发
-      // 草稿（059）再 ctrl+u 清行、75s 超时（I-097）。喊话失败不影响 prepare 已成功的事实（ok 仍 true），
-      // watchdog 重试链路会兜底重发写作提示。draftStashed 告知门户是否已暂存（解锁后自动无回车还回）。
-      const shout = await sendAutoRotateShout(member.hcTerm, role, { projectRoot: guard.resolved, engine: member.engine || '' });
+      // auto = --prepare + 大字喊话写作触发（D-014）；喊话经 sendAutoRotateShout 交给投递员暂存/清行
+      // （D1：未发草稿落邮局 .stash，重生期暂缓贴回，解锁后自动无回车还回）。喊话失败不影响 prepare
+      // 已成功的事实（ok 仍 true），watchdog 重试链路会兜底重发写作提示。draftStashed 告知门户是否暂存。
+      const shout = await sendAutoRotateShout(member.hcTerm, role, { projectRoot: guard.resolved, engine: member.engine, gate: mailGate });
       result.shoutSent = shout.ok;
       if (!result.shoutSent) result.shoutError = shout.error;
       result.draftStashed = shout.draftStashed;
@@ -1375,7 +2730,7 @@ async function handleInitializer(subUrl, req, res, json) {
 
   if (req.method === 'GET' && subPath === '/api/sessions') {
     const r = await hcLsAsync();
-    return json(200, { terminals: r.terminals, errors: r.error ? [r.error] : [] });
+    return json(200, { terminals: r.terminals, errors: r.error ? [r.error] : [], ...buildSubcliCapabilitiesPayload() });
   }
 
   if (req.method === 'GET' && subPath === '/api/browse') {
@@ -1400,24 +2755,31 @@ async function handleInitializer(subUrl, req, res, json) {
     const guard = forBrowse(dir);
     if (!guard.ok) return json(403, { error: guard.reason });
     if (!existsSync(guard.resolved)) return json(400, { error: `目录不存在: ${guard.resolved}` });
-    return json(200, readProject(guard.resolved));
+    const p = readProject(guard.resolved);
+    return json(200, { ...p, ...buildSubcliCapabilitiesPayload(), mode: p.mode || 'M', legacyModeS: p.mode === 'S' });
   }
 
   if (req.method === 'POST' && (subPath === '/api/preview' || subPath === '/api/scaffold')) {
     let body;
     try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
     if (!body.dir) return json(400, { error: '缺少 dir' });
+    if (body.members !== undefined && !Array.isArray(body.members)) {
+      return json(400, { error: 'members 必须为数组' });
+    }
     const targetDir = expandHome(body.dir);
     const guard = forTarget(targetDir);
     if (!guard.ok) return json(403, { error: guard.reason });
-    const opts = { targetDir: guard.resolved, mode: (body.mode ?? 'S').toUpperCase(), fullAccess: body.fullAccess !== false };
-    for (const k of ['agent', 'leader', 'supervisor', 'verifier']) {
+    const mode = body.mode ? String(body.mode).toUpperCase() : 'M';
+    if (!['S', 'M'].includes(mode)) return json(400, { error: `非法 mode: ${mode}` });
+    const opts = { targetDir: guard.resolved, mode, fullAccess: body.fullAccess !== false };
+    if (Array.isArray(body.members)) opts.members = body.members;
+    for (const k of ['agent', 'leader', 'supervisor', 'supervisor2', 'supervisor3', 'verifier']) {
       if (body[k]) opts[k] = body[k];
       if (body[`${k}Engine`]) opts[`${k}Engine`] = body[`${k}Engine`];
     }
     let plan;
     try {
-      plan = buildPlan(opts);
+      plan = await buildPlan(opts);
     } catch (e) {
       return json(400, { error: e.message });
     }
@@ -1426,10 +2788,10 @@ async function handleInitializer(subUrl, req, res, json) {
     }
     if (subPath === '/api/preview') return json(200, plan);
     const made = applyPlan(plan, opts.targetDir);
-    const v = validateTree(opts.targetDir, opts.mode);
+    const v = validateTree(opts.targetDir, plan.mode);
     let watchdogRegistered = null;
     if (v.ok) {
-      const regRes = registerWatchdogProject(opts.targetDir, { mode: opts.mode });
+      const regRes = registerWatchdogProject(opts.targetDir, { mode: plan.mode });
       triggerProjectWatchdogTick(regRes.entry.dir);
       watchdogRegistered = regRes.entry;
     }
@@ -1445,16 +2807,23 @@ async function handleInitializer(subUrl, req, res, json) {
     if (!guard.ok) return json(403, { error: guard.reason });
     const proj = readProject(guard.resolved);
     if (!proj.initialized) return json(409, { error: '目标未初始化（无 ledger/roster.md）——先铺设' });
-    const mode = (body.mode ?? proj.mode ?? 'S').toUpperCase();
+    const mode = body.mode ? String(body.mode).toUpperCase() : 'M';
     if (!['S', 'M'].includes(mode)) return json(400, { error: `非法 mode: ${mode}` });
+    const upgradedFromLegacyS = proj.mode === 'S' && mode === 'M';
     const fullAccess = body.fullAccess !== undefined ? Boolean(body.fullAccess) : (proj.fullAccess ?? true);
     const bad = validateMembers(mode, body.members);
     if (bad) return json(400, { error: bad });
     let resolvedMembers;
     try {
-      resolvedMembers = resolveMembersFromList(
+      resolvedMembers = await resolveMembersFromList(
         mode,
-        body.members.map((m) => ({ key: m.role, id: m.hcTerm.trim(), status: m.status })),
+        body.members.map((m) => ({
+          key: m.name || m.role,
+          name: m.name || m.role,
+          position: m.position || m.role,
+          id: m.hcTerm.trim(),
+          status: m.status,
+        })),
         proj.members ?? []
       );
     } catch (e) {
@@ -1463,9 +2832,65 @@ async function handleInitializer(subUrl, req, res, json) {
     const rosterPath = join(guard.resolved, 'ledger', 'roster.md');
     const escape = forSaveFile(rosterPath);
     if (!escape.ok) return json(403, { error: escape.reason });
+    const memberByName = new Map(resolvedMembers.map((m) => [m.name || m.role, m]));
+    const subcliConfig = (body.subcliConfig && typeof body.subcliConfig === 'object' && !Array.isArray(body.subcliConfig))
+      ? { ...(proj.subcliConfig ?? {}), ...body.subcliConfig }
+      : proj.subcliConfig;
+    const hasSubclisField = Object.prototype.hasOwnProperty.call(body, 'subclis') && body.subclis !== undefined;
+    let nextSubclis;
+    /** I-194 保存侧（088 S18 / D6 + C159）：本次被停用的 subcli 行说明；无则空数组。 */
+    const subcliWarnings = [];
+    if (hasSubclisField) {
+      const normalized = normalizeSubclisForSave(body.subclis, resolvedMembers);
+      if (!Array.isArray(normalized)) {
+        return json(400, { error: 'subcli 列表必须为数组', errors: ['subcli 列表必须为数组'] });
+      }
+      const capabilities = normalized.length > 0 ? await collectRotateCapabilities() : null;
+      const v = validateSubcliRows(resolvedMembers, normalized, { capabilities });
+      let acceptRows = normalized;
+      if (!v.ok) {
+        // 逐行裁定：能靠「停用」消除的问题（父级引擎不支持 / CLI 不能做 subcli / 模型或档位非法等）
+        // ⇒ 写 status='⏸' 并告警；不能靠停用消除的（名字非法或重复、行不是对象、表格分隔符）⇒ 整表 400。
+        const disabled = disableInvalidSubcliRows(normalized, v.rows);
+        if (disabled.blocked.length > 0) {
+          return json(400, { error: disabled.blocked[0], errors: disabled.blocked });
+        }
+        acceptRows = disabled.rows;
+        for (const w of disabled.warnings) subcliWarnings.push(w);
+      }
+      nextSubclis = acceptRows.map((s) => ({
+        name: String(s.name).trim(),
+        parentName: String(s.parentName).trim(),
+        parentTerm: String(s.parentTerm).trim() || '—',
+        cli: String(s.cli).trim(),
+        model: String(s.model).trim(),
+        effort: String(s.effort).trim(),
+        status: String(s.status).trim() || '🟢',
+        note: String(s.note).trim(),
+      }));
+    } else {
+      nextSubclis = (proj.subclis ?? []).map((s) => {
+        const parent = memberByName.get(s.parentName);
+        return parent ? { ...s, parentTerm: parent.hcTerm || s.parentTerm } : s;
+      });
+    }
     let backedUpTo = null;
     if (existsSync(rosterPath)) backedUpTo = backupRosterFile(guard.resolved, rosterPath);
-    writeFileAtomic(rosterPath, rosterMd(mode, resolvedMembers, proj.roleDefs ?? [], { fullAccess }));
+    writeFileAtomic(rosterPath, rosterMd(mode, resolvedMembers, proj.roleDefs ?? [], {
+      fullAccess,
+      subcliConfig,
+      subclis: nextSubclis,
+      // 阶段 098（T449）：保留既有 `## 席位环境` 未改席位与死壳记录，离职成员由 render 自动清行。
+      seatEnvs: proj.seatEnvs,
+    }));
+    // 阶段 098（T449）：roster 落盘后尽力刷新本次绑定/更新的活终端席位环境；测试态 / 无 hc 安全降级。
+    if (!isTestMode() && !process.env.HC_BIN) {
+      try { syncProjectSeatEnv(guard.resolved); } catch { /* 探测/回写失败不阻断保存 */ }
+    }
+    // 088 S18（D6 / C159）：roster 落盘后补齐各成员运行目录（交接区 / 状态文件首行），幂等不覆盖。
+    const runtimeDirsCreated = mode === 'M'
+      ? ensureMemberRuntimeDirs(guard.resolved, resolvedMembers)
+      : [];
 
     let watchdogStopped = null;
     let watchdogRegistered = null;
@@ -1488,6 +2913,20 @@ async function handleInitializer(subUrl, req, res, json) {
       watchdogRegistered = regRes.entry;
       triggerProjectWatchdogTick(realTarget);
     } else if (mode === 'M') {
+      // 存量旧 S 项目升级：旧 work/runtime/watchdog.md 标 stopped，避免旧看门狗继续巡检统一账本。
+      if (upgradedFromLegacyS) {
+        const legacyWd = join(realTarget, 'work', 'runtime', 'watchdog.md');
+        if (existsSync(legacyWd)) {
+          try {
+            let txt = readFileSync(legacyWd, 'utf8');
+            txt = /^state:\s*\w+/m.test(txt)
+              ? txt.replace(/^state:\s*\w+/m, 'state: stopped')
+              : `state: stopped\n${txt}`;
+            writeFileAtomic(legacyWd, txt);
+          } catch { /* ignore */ }
+        }
+        watchdogStopped = '已从旧版 S 升级为统一架构（旧 work/runtime/watchdog.md 已标记 stopped）';
+      }
       if (proj.mode !== 'M' || !existsSync(join(realTarget, 'scripts', 'send.mjs'))) {
         const sp = buildSyncPlan(realTarget);
         if (!sp.missing) {
@@ -1499,7 +2938,17 @@ async function handleInitializer(subUrl, req, res, json) {
       triggerProjectWatchdogTick(realTarget);
     }
     const after = readProject(guard.resolved);
-    return json(200, { saved: true, backedUpTo, watchdogStopped, watchdogRegistered, modeSynced, project: after });
+    return json(200, {
+      saved: true,
+      backedUpTo,
+      watchdogStopped,
+      watchdogRegistered,
+      modeSynced,
+      subcliWarnings,
+      runtimeDirsCreated,
+      project: after,
+      ...(upgradedFromLegacyS ? { upgradedFromLegacyS: true } : {}),
+    });
   }
 
   if (req.method === 'POST' && subPath === '/api/sync') {
@@ -1517,14 +2966,98 @@ async function handleInitializer(subUrl, req, res, json) {
   return json(404, { error: 'not found' });
 }
 
+// ---------- 084 S2（D2 / I-158）：主线程卡顿自检（只记录，不告警席位） ----------
+// 轻量登记「当前正在处理的 HTTP 请求」（纯内存 Map，零 I/O）；无请求时摘要为 none。
+const inFlightRequests = new Map();
+function currentRequestSummary() {
+  let last = null;
+  for (const v of inFlightRequests.values()) last = v;
+  return last ? `${last.method} ${last.path}` : 'none';
+}
+
+/**
+ * 事件循环卡顿自检器（可注入小阈值单测）：递归 setTimeout + unref 做定时漂移测量，精确捕获
+ * 单次阻塞 > thresholdMs，且不使用 setInterval（server.mjs 内 setInterval 位置受 047 静态断言保护）。
+ * 单次卡顿 ⇒ 累计计数 +1；同一 rateLimitMs 窗口最多写一行日志（绝不向席位发信 / 写账本）。
+ */
+export function createEventLoopStallMonitor({
+  sampleMs = 250,
+  thresholdMs = 2_000,
+  rateLimitMs = 60_000,
+  onStall = null,
+  getContext = () => ({ req: 'none', courierTick: false }),
+  log = (line) => console.warn(line),
+  now = Date.now,
+} = {}) {
+  const sample = Math.max(1, Number(sampleMs) || 250);
+  const threshold = Math.max(0, Number(thresholdMs) || 2_000);
+  const rateLimit = Math.max(0, Number(rateLimitMs) || 60_000);
+  let stalls = 0;
+  let lastLoggedAt = -Infinity;
+  let timer = null;
+  let running = false;
+  let expectedAt = 0;
+
+  function takeSample() {
+    timer = null;
+    if (!running) return;
+    const at = now();
+    const delayMs = Math.max(0, at - expectedAt);
+    expectedAt = at + sample;
+    if (delayMs > threshold) {
+      stalls += 1;
+      const ctx = getContext() || {};
+      const req = ctx.req || 'none';
+      const courierTick = ctx.courierTick === true;
+      const logged = at - lastLoggedAt >= rateLimit;
+      if (logged) {
+        lastLoggedAt = at;
+        log(`[event-loop] 卡顿 ${new Date(at).toISOString()} delay=${Math.round(delayMs)}ms req=${req} courierTick=${courierTick}`);
+      }
+      try { onStall?.({ delayMs, req, courierTick, at, logged }); } catch { /* 自检绝不影响服务 */ }
+    }
+    timer = setTimeout(takeSample, sample);
+    timer.unref?.();
+  }
+
+  function start() {
+    if (running) return;
+    running = true;
+    expectedAt = now() + sample;
+    timer = setTimeout(takeSample, sample);
+    timer.unref?.();
+  }
+
+  function stop() {
+    running = false;
+    if (timer) clearTimeout(timer);
+    timer = null;
+  }
+
+  return { start, stop, getStallCount: () => stalls, isRunning: () => running };
+}
+
+/** 079 S6：进程内常驻邮局投递员句柄（listen 成功后 startMailCourier() 赋值；shutdown 时 stop）。 */
+let mailCourierLoop = null;
+function courierTickRunning() {
+  try { return Boolean(mailCourierLoop?.isTickRunning?.()); } catch { return false; }
+}
+
+const eventLoopStallMonitor = createEventLoopStallMonitor({
+  getContext: () => ({ req: currentRequestSummary(), courierTick: courierTickRunning() }),
+});
+
 const server = http.createServer(async (req, res) => {
   const json = (code, obj) => {
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(obj));
+    return true; // 供 `if (guard) return guard` 真值判定：写完拒绝响应必须中止后续副作用
   };
   try {
     const url = new URL(req.url || '/', 'http://x');
     const pathname = url.pathname;
+    inFlightRequests.set(req, { method: req.method || 'GET', path: pathname });
+    res.on('close', () => { inFlightRequests.delete(req); });
 
     if (req.method === 'GET' && pathname === '/_portal/health') {
       const auth = await verifyPortalAuth(req);
@@ -1536,6 +3069,7 @@ const server = http.createServer(async (req, res) => {
         ovis: ovis.ovisOrigin,
         panel: agentPanel.panelOrigin,
         auth: { required: auth.required, authenticated: auth.authenticated, via: auth.via ?? null },
+        eventLoopStalls: eventLoopStallMonitor.getStallCount(),
         ...(auth.authenticated ? { homeDir: homedir(), allowedRoots: allowedRoots() } : {}),
       });
     }
@@ -1560,9 +3094,33 @@ const server = http.createServer(async (req, res) => {
       return await handlePortalRotateActive(req, res, json);
     }
 
+    // 079 S6（AT8）：邮局接口——POST 同源 JSON + watch 403（与 pane/keys 同鉴权链）；卡片全文只非 watch
+    if (pathname === '/_portal/api/mail/state') {
+      return await handlePortalMailState(req, res, json);
+    }
+    if (pathname === '/_portal/api/mail/manual-send') {
+      return await handlePortalMailManualSend(req, res, json);
+    }
+    if (pathname === '/_portal/api/mail/copied') {
+      return await handlePortalMailCopied(req, res, json);
+    }
+    if (pathname === '/_portal/api/mail/recall') {
+      return await handlePortalMailRecall(req, res, json);
+    }
+
+    // 080 S1：本机脚本同步投递接口（必须在 Ovis 透传前接管；loopback + 本机 Host 才放行）
+    if (pathname === '/_internal/mail/system-now') {
+      return await handleInternalMailSystemNow(req, res, json);
+    }
+
     // 契约 3 双路径别名：/api/rotate/capabilities 与 /_init/api/rotate/capabilities 同一处理函数与同一鉴权链
     if (req.method === 'GET' && pathname === '/api/rotate/capabilities') {
       return await handleInitializer('/api/rotate/capabilities', req, res, json);
+    }
+
+    // 094 S8a · I-214 双路径别名：/api/subcli/omp-models 与 /_init/api/subcli/omp-models 同一处理函数与同一鉴权链
+    if (req.method === 'GET' && pathname === '/api/subcli/omp-models') {
+      return await handleInitializer('/api/subcli/omp-models', req, res, json);
     }
 
     // 顶层访问 `/`（非 iframe 且非 Ovis 原生手机 App）或 `/portal` → 单端口三板块壳页
@@ -1599,6 +3157,13 @@ const server = http.createServer(async (req, res) => {
         }
         res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end('<!doctype html><meta charset="utf-8"><body style="background:#16181d;color:#dce1ea;font:14px monospace;padding:28px">🔒 请先在门户顶层完成设备白名单登录认证。</body>');
+      }
+      // 阶段 098（T449）：面板实例操作（resume / restart / switch-profile）成功后短延迟合并刷新席位环境。
+      // 必须在 proxyHttp 之前挂 finish 监听；任何非 2xx（含 4xx/5xx/网络失败）零触发，且绝不等待刷新完成。
+      if (isPanelSeatEnvTriggerPath(req.method, pathname)) {
+        res.once('finish', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) scheduleSeatEnvSyncAfterPanelAction();
+        });
       }
       return agentPanel.proxyHttp(req, res, pathname + url.search);
     }
@@ -1684,16 +3249,21 @@ function setupWatchdogScheduler() {
   timer.unref?.();
 }
 
-if ((process.env.CODINGHUB_NO_LISTEN ?? process.env.MULTI_CLI_NO_LISTEN) !== '1') {
+// 仅当以 `node src/server.mjs` 直接运行时才启动监听；被 `import()` 作为模块加载时零副作用
+// （验收/测试常只 import 导出面，绝不能因 7320 被现网实例占用而 EADDRINUSE 崩溃）。
+const IS_SERVER_MAIN = (() => {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch { return false; }
+})();
+
+if ((process.env.CODINGHUB_NO_LISTEN ?? process.env.MULTI_CLI_NO_LISTEN) !== '1' && IS_SERVER_MAIN) {
   ensureAuthState();
-  syncWhitelistsBidirectional();
-  const authSyncTimer = setInterval(() => {
-    try { syncWhitelistsBidirectional(); } catch { /* ignore */ }
-  }, 60_000);
-  authSyncTimer.unref?.();
 
   const shutdown = () => {
+    stopSeatEnvSchedulers();
     agentPanel.stopManaged();
+    try { mailCourierLoop?.stop(); } catch { /* ignore */ }
     try { server.close(); } catch { /* ignore */ }
     process.exit(0);
   };
@@ -1701,14 +3271,22 @@ if ((process.env.CODINGHUB_NO_LISTEN ?? process.env.MULTI_CLI_NO_LISTEN) !== '1'
   process.on('SIGINT', shutdown);
   process.on('exit', () => agentPanel.stopManaged());
 
-  server.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, HOST, () => {
     // I-082（C039）：startManaged 会先 unlinkSync 既有 agent-panel .sock（panel-proxy.mjs），必须等端口
     // 绑定成功后再执行——置于回调首部，任何重复实例撞 EADDRINUSE 时物理不可能触碰现网 socket；
     // 看门狗调度器同理（重复实例零触碰真实账本）。
     agentPanel.startManaged();
     setupWatchdogScheduler();
+    // 阶段 098（T449）：独立 10 分钟席位环境巡查——与看门狗调度器同级，端口绑定成功后才挂载
+    // （NO_LISTEN=1 / EADDRINUSE 重复实例物理不可能启动）；shutdown 时统一清理。
+    setupSeatEnvAuditScheduler();
+    // 079 S6（AT8）：进程内常驻投递员（启动 recover + 无主 mail: 锁清理；每 3s/.kick 触发 tick；
+    // CODINGHUB_MAIL_COURIER=0 关闭）——必须在端口绑定成功后启动，重复实例零触碰真实邮局。
+    mailCourierLoop = startMailCourier();
+    // 084 S2（D2）：主线程卡顿自检（只记录不告警；NO_LISTEN=1 时本回调不执行 ⇒ 零启动）
+    eventLoopStallMonitor.start();
     console.log(
-      `CodingHub v${PKG_VERSION}: http://0.0.0.0:${PORT}（/_init/ + /_panel/ [${agentPanel.panelOrigin}] + Ovis ${ovis.ovisOrigin} [auth=codinghub+ovis-dual]，总台看门狗表: ${getWatchdogRegistryFile()}，白名单根: ${allowedRoots().join(':')}）`
+      `CodingHub v${PKG_VERSION}: http://${HOST}:${PORT}（/_init/ + /_panel/ [${agentPanel.panelOrigin}] + Ovis ${ovis.ovisOrigin} [auth=codinghub+ovis-independent]，总台看门狗表: ${getWatchdogRegistryFile()}，白名单根: ${allowedRoots().join(':')}）`
     );
   });
 }

@@ -1,0 +1,6 @@
+{
+  "name": "codinghub-input-adapter",
+  "version": "0.1.0",
+  "description": "CodingHub 081 optional native composer adapter (terminal-local request/response files; default off).",
+  "author": { "name": "CodingHub" }
+}

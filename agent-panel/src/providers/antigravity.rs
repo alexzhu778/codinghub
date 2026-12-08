@@ -1,6 +1,8 @@
 use super::{
+    copy_path_materialized, ensure_empty_dir_materialized, ensure_empty_file_materialized,
     inspect_jwt, link_host_dev_env, mask_secret, now_iso, symlink_if_target_exists,
-    validate_api_key_basic, AgentProvider, RuntimeApplyContext,
+    unlink_symlink_only, validate_api_key_basic, AgentProvider, IsolatedDirOptions,
+    RuntimeApplyContext,
 };
 use crate::keyring_store;
 use crate::models::{ProfileCheckResult, ProfileRuntimeSettings, SecretPayload};
@@ -9,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const KEYRING_SERVICE: &str = "gemini";
 pub const KEYRING_ACCOUNT: &str = "antigravity";
@@ -32,6 +34,23 @@ pub const AGY_AUTO_COMPACT_ENV: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 pub const AGY_RUNTIME_THINKING_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Antigravity auto compact 触发 token 下限（与 profiles.rs 校验门同源）。
 pub const AGY_MIN_AUTO_COMPACT_TOKENS: u64 = 10_000;
+
+/// Stage-088 (D3)：`RuntimeApplyContext::agy_model_labels` 未命中时的内建
+/// 兜底展示名表（与 `agy models` 第二列现行展示名一致）。Orchestrator 变体
+/// 自带圆括号（如 `Orchestrator (Neon)`），该圆括号属于变体名而非思考档位。
+const AGY_FALLBACK_MODEL_LABELS: &[(&str, &str)] = &[
+    ("gemini-4-neon", "Gemini 4 Neon"),
+    ("gemini-4-carbon", "Gemini 4 Carbon"),
+    ("gemini-4-argon", "Gemini 4 Argon"),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ("claude-opus-5-5", "Claude Opus 5.5"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    ("gpt-oss-120b", "GPT-OSS 120B"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+];
 
 const SETTINGS_KEY: &str = ".gemini/antigravity-cli/settings.json";
 const SETTINGS_FILE: &str = "settings.json";
@@ -278,6 +297,158 @@ pub fn ensure_account_home_skeleton(account_home: &Path, user_home: &Path) -> Re
     Ok(())
 }
 
+/// Stage-094 (S4a): full-copy skeleton for a panel-managed secondary account
+/// home. Config artifacts are materialized as real files/directories, session
+/// data starts empty (never mirrors host history), credentials and per-device
+/// identity files are never copied, and every HOME-layer dev-toolchain symlink
+/// is kept except the `.config/codinghub` link.
+/// Reached through `prepare_isolated_dir_with_options` when `api/instances.rs`
+/// passes a card tagged `test-full-copy`.
+pub fn ensure_account_home_full_copy_skeleton(account_home: &Path, user_home: &Path) -> Result<()> {
+    if account_home == user_home {
+        return Ok(());
+    }
+    // 与 `ensure_account_home_skeleton` 完全一致的安全守卫（见该函数注释）。
+    if user_home.starts_with(account_home) {
+        bail!(
+            "独立账号目录不允许是宿主 HOME 的祖先目录（如 / 或 /home）: {}",
+            account_home.display()
+        );
+    }
+    let host_gemini = user_home.join(".gemini");
+    if account_home == host_gemini || account_home.starts_with(&host_gemini) {
+        bail!(
+            "独立账号目录不允许位于宿主 .gemini 目录内: {}",
+            account_home.display()
+        );
+    }
+
+    let gemini_dir = account_home.join(".gemini");
+    let app_dir = gemini_dir.join("antigravity-cli");
+    fs::create_dir_all(&app_dir)
+        .with_context(|| format!("failed to create account app dir {}", app_dir.display()))?;
+    let host_app_dir = user_home.join(".gemini").join("antigravity-cli");
+
+    // 官方目录配置类：从宿主实体复制为真实文件/目录（先摘旧软链，已存在真实
+    // 副本保留，绝不覆盖本副本自己的配置）。
+    copy_path_materialized(&host_gemini.join("config"), &gemini_dir.join("config"))?;
+    for item in ["bin", "builtin"] {
+        copy_path_materialized(&host_app_dir.join(item), &app_dir.join(item))?;
+    }
+    // settings.json：先摘软链；副本没有真实文件且宿主是文件时一次性复制。
+    let settings_path = app_dir.join(SETTINGS_FILE);
+    unlink_symlink_only(&settings_path)?;
+    if !settings_path.exists() {
+        let host_settings = host_app_dir.join(SETTINGS_FILE);
+        if host_settings.is_file() {
+            fs::copy(&host_settings, &settings_path).with_context(|| {
+                format!(
+                    "failed to seed account settings.json from {}",
+                    host_settings.display()
+                )
+            })?;
+        }
+    }
+
+    // 官方目录会话数据类：建空不复制（先摘旧软链，绝不镜像宿主历史）。
+    for item in ["conversations", "brain", "presence", "annotations", "implicit"] {
+        ensure_empty_dir_materialized(&app_dir.join(item))?;
+    }
+    ensure_empty_file_materialized(&app_dir.join("history.jsonl"))?;
+    // 会话库类：只摘软链，不复制宿主 DB（CLI 按需新建空库）。
+    for item in [
+        "conversation_summaries.db",
+        "conversation_summaries.db-wal",
+        "conversation_summaries.db-shm",
+    ] {
+        unlink_symlink_only(&app_dir.join(item))?;
+    }
+
+    // 每设备身份与凭据：只摘软链，绝不复制宿主凭据，也绝不触碰副本内已有
+    // 的真实凭据/身份文件。
+    for item in [
+        "installation_id",
+        "jetski_state.pbtxt",
+        "antigravity-oauth-token",
+        "jetski-standalone-oauth-token",
+    ] {
+        unlink_symlink_only(&app_dir.join(item))?;
+    }
+    unlink_symlink_only(&gemini_dir.join("jetski-standalone-oauth-token"))?;
+
+    // 防御性清理：两层顶层若仍有指向宿主 `~/.gemini` 的软链则只摘链自身，
+    // 保留指向副本内部的相对软链（如 `cli.log -> log/cli-*.log`）。
+    remove_symlinks_into_dir(&gemini_dir, &host_gemini)?;
+    remove_symlinks_into_dir(&app_dir, &host_gemini)?;
+
+    // HOME 层：保留开发工具链软链；显式摘除 codinghub 配置软链（绝不重建，
+    // 绝不改动宿主 `~/.config/codinghub`）。
+    link_host_dev_env(user_home, account_home)?;
+    unlink_symlink_only(&account_home.join(".config").join("codinghub"))?;
+
+    Ok(())
+}
+
+/// Stage-094 (S4a): lexically resolve `.`/`..` without requiring the path to
+/// exist (a dangling symlink target still has to be classified).
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Stage-094 (S4a): whether `link` (a symlink) resolves into `dir`.
+fn symlink_points_into(link: &Path, dir: &Path) -> bool {
+    let Ok(target) = fs::read_link(link) else {
+        return false;
+    };
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        match link.parent() {
+            Some(parent) => parent.join(target),
+            None => return false,
+        }
+    };
+    if let (Ok(resolved), Ok(dir)) = (fs::canonicalize(&resolved), fs::canonicalize(dir)) {
+        return resolved.starts_with(dir);
+    }
+    normalize_lexically(&resolved).starts_with(normalize_lexically(dir))
+}
+
+/// Stage-094 (S4a): unlink every top-level symlink under `root` that points into
+/// `dir`. Only the link itself is removed; the target is never modified.
+/// `pub(crate)` so `account_dirs::ensure_account_dir_full_copy_skeleton` reuses
+/// the exact same defensive cleanup.
+pub(crate) fn remove_symlinks_into_dir(root: &Path, dir: &Path) -> Result<()> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to read dir {}", root.display()));
+        }
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() && symlink_points_into(&path, dir) {
+            fs::remove_file(&path)
+                .with_context(|| format!("failed to remove symlink {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Resolve which account directory a card is bound to:
 /// `(target_home, is_host_default)`. Cards created before D-015 carry no
 /// `AGY_ACCOUNT_HOME` and are rejected with guidance (never silently routed to
@@ -442,8 +613,16 @@ pub fn inspect_account_home(
     )
 }
 
+/// Check whether the host Antigravity directory uses the 0600 file token
+/// (`<home>/.gemini/antigravity-cli/antigravity-oauth-token`).
+pub fn has_host_file_token(home: &Path) -> bool {
+    home.join(CLI_OAUTH_FILE_KEY).is_file()
+}
+
 /// Environment for launching `agy` bound to an account home. Host default keeps
-/// the real host HOME (keyring auth); secondaries force isolated file-token
+/// the real host HOME (auto-enabling file-token storage when
+/// `antigravity-oauth-token` exists under `<home>/.gemini/antigravity-cli/`,
+/// otherwise keeping keyring auth); secondaries force isolated file-token
 /// storage with the host keyring bus disabled. Automatically merges the
 /// account-home `.codinghub-env` whitelist value when present (035 S2), so the
 /// panel-written auto compact trigger threshold is live at every `agy` launch;
@@ -465,6 +644,11 @@ pub fn build_account_env(target_home: &Path, is_host_default: bool) -> HashMap<S
         env.insert(
             "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
             "true".to_string(),
+        );
+    } else if has_host_file_token(target_home) {
+        env.insert(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+            "1".to_string(),
         );
     }
     for (key, value) in read_account_runtime_env(target_home) {
@@ -502,6 +686,46 @@ fn is_valid_runtime_env_value(val: &str) -> bool {
     idx == bytes.len()
 }
 
+/// Stage-088 (D3)：auto compact 触发表达式校验。形状与
+/// [`is_valid_runtime_env_value`] 同源（`^[0-9]+(\.[0-9]+)?[KM%]?$`），并按
+/// 语义追加下限/区间约束：纯整数 ≥ [`AGY_MIN_AUTO_COMPACT_TOKENS`]，`K`/`M`
+/// 后缀折算后 ≥ 下限，百分比 ∈ (0, 100)。
+fn is_valid_auto_compact_expression(raw: &str) -> bool {
+    let raw = raw.trim();
+    if !is_valid_runtime_env_value(raw) {
+        return false;
+    }
+    let min = AGY_MIN_AUTO_COMPACT_TOKENS as f64;
+    let (number, suffix) = if let Some(number) = raw.strip_suffix('%') {
+        (number, Some('%'))
+    } else if let Some(number) = raw.strip_suffix('K') {
+        (number, Some('K'))
+    } else if let Some(number) = raw.strip_suffix('M') {
+        (number, Some('M'))
+    } else {
+        (raw, None)
+    };
+    match suffix {
+        Some('%') => number
+            .parse::<f64>()
+            .is_ok_and(|percent| percent > 0.0 && percent < 100.0),
+        Some('K') => number
+            .parse::<f64>()
+            .is_ok_and(|tokens| tokens * 1_000.0 + f64::EPSILON >= min),
+        Some('M') => number
+            .parse::<f64>()
+            .is_ok_and(|tokens| tokens * 1_000_000.0 + f64::EPSILON >= min),
+        // 无后缀只接受纯整数；小数 token 数不接受（旧 `12345.6` 写法不落盘）。
+        None => {
+            !number.contains('.')
+                && number
+                    .parse::<u64>()
+                    .is_ok_and(|tokens| tokens >= AGY_MIN_AUTO_COMPACT_TOKENS)
+        }
+        Some(_) => false,
+    }
+}
+
 /// Read-only parse of `<account_home>/.gemini/antigravity-cli/.codinghub-env`:
 /// only the `AGY_CLI_AUTO_COMPACT_OVERRIDE=<val>` whitelist key is recognized
 /// and `<val>` must match `^[0-9]+(\.[0-9]+)?[KM%]?$`. Missing files, foreign
@@ -527,18 +751,144 @@ pub fn read_account_runtime_env(account_home: &Path) -> HashMap<String, String> 
     out
 }
 
-/// 035 S2：把运行配置写进账号目录（纯本地、零网络）：
+/// Stage-088 (D3)：思考档位 → 官方展示名标题形式（`xhigh` → `XHigh`）。
+fn agy_level_title(level: &str) -> Option<&'static str> {
+    let canonical = AGY_RUNTIME_THINKING_LEVELS
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(level.trim()))?;
+    Some(match *canonical {
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "XHigh",
+        "max" => "Max",
+        _ => return None,
+    })
+}
+
+/// Stage-088 (D3)：内建兜底表合成官方展示名。变体名自带圆括号
+/// （Orchestrator (Neon)）时档位不参与合成；否则 `基座展示名 (档位标题)`。
+fn fallback_agy_display_label(base_id: &str, level: Option<&str>) -> Option<String> {
+    let base = base_id.trim();
+    let (_, label) = AGY_FALLBACK_MODEL_LABELS
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(base))?;
+    let level = level.map(str::trim).filter(|level| !level.is_empty());
+    if label.contains('(') {
+        return Some((*label).to_string());
+    }
+    match level {
+        Some(level) => agy_level_title(level).map(|title| format!("{label} ({title})")),
+        None => Some((*label).to_string()),
+    }
+}
+
+/// Stage-088 (D3)：`default_model` + 默认思考档位 → `settings.json.model` 的
+/// 官方展示名。优先实时映射 `ctx.agy_model_labels`，其次内建兜底表；已经是
+/// 含 `(` 的展示名或未知模型时原样写入，绝不丢失用户指定。
+fn compose_agy_settings_model(
+    default_model: &str,
+    level: Option<&str>,
+    ctx: &RuntimeApplyContext,
+) -> String {
+    let model = default_model.trim();
+    let level = level.map(str::trim).filter(|level| !level.is_empty());
+    if model.contains('(') {
+        return model.to_string();
+    }
+    if let Some(label) = ctx.resolve_agy_display_label(model, level) {
+        return label.to_string();
+    }
+    if let Some(label) = fallback_agy_display_label(model, level) {
+        return label;
+    }
+    // 实时映射只有基座键（无 `::level` 键）时仍尽量合成档位展示名。
+    if let Some(label) = ctx.resolve_agy_display_label(model, None) {
+        if level.is_none() || label.contains('(') {
+            return label.to_string();
+        }
+        if let Some(title) = level.and_then(agy_level_title) {
+            return format!("{label} ({title})");
+        }
+        return label.to_string();
+    }
+    model.to_string()
+}
+
+/// Stage-088 (D3)：`settings.json.model` 展示名反解为 `(基座 id, 档位)`。
+/// 仅识别内建兜底表（现行官方展示名 / 基座 slug / `slug-档位` 旧写法）；
+/// 无法反解时调用方保留原始值。
+fn reverse_agy_display_model(label: &str) -> Option<(String, Option<String>)> {
+    let label = label.trim();
+    for (id, display) in AGY_FALLBACK_MODEL_LABELS {
+        if id.eq_ignore_ascii_case(label) || display.eq_ignore_ascii_case(label) {
+            return Some(((*id).to_string(), None));
+        }
+        if !display.contains('(') {
+            for level in AGY_RUNTIME_THINKING_LEVELS {
+                let Some(title) = agy_level_title(level) else {
+                    continue;
+                };
+                if format!("{display} ({title})").eq_ignore_ascii_case(label) {
+                    return Some(((*id).to_string(), Some((*level).to_string())));
+                }
+            }
+        }
+        for level in AGY_RUNTIME_THINKING_LEVELS {
+            if format!("{id}-{level}").eq_ignore_ascii_case(label) {
+                return Some(((*id).to_string(), Some((*level).to_string())));
+            }
+        }
+    }
+    None
+}
+
+/// Stage-088 (D3)：解析本次保存要写入 `.codinghub-env` 的 auto compact 值。
+/// 优先 `auto_compact_trigger_expr`（合法才采用），否则回落
+/// `auto_compact_trigger_tokens`（≥ [`AGY_MIN_AUTO_COMPACT_TOKENS`]）。
+fn resolve_auto_compact_override(settings: &ProfileRuntimeSettings) -> Option<String> {
+    if let Some(expr) = settings
+        .auto_compact_trigger_expr
+        .as_deref()
+        .map(str::trim)
+        .filter(|expr| !expr.is_empty())
+    {
+        if is_valid_auto_compact_expression(expr) {
+            return Some(expr.to_string());
+        }
+    }
+    settings
+        .auto_compact_trigger_tokens
+        .filter(|tokens| *tokens >= AGY_MIN_AUTO_COMPACT_TOKENS)
+        .map(|tokens| tokens.to_string())
+}
+
+/// Stage-088 (D3)：把运行配置写进账号目录（纯本地、零网络）：
 /// ① `<account_home>/.gemini/antigravity-cli/settings.json` 保留既有全部其他键，
-///    仅同步 `model` ← `default_model`、`effort` ← `default_thinking_level`、
-///    `effortByBase` ← `model_thinking_levels`（对应设置缺省时移除该键，原子写回；
-///    既有文件损坏时直接报错，绝不覆盖破坏）；
-/// ② `.codinghub-env`：`auto_compact_trigger_tokens` ≥
-///    [`AGY_MIN_AUTO_COMPACT_TOKENS`] 时写 `AGY_CLI_AUTO_COMPACT_OVERRIDE=<n>\n`，
-///    缺省（或低于下限）时删除该文件。
+///    仅把 `default_model` + `default_thinking_level` 合成为官方展示名写入
+///    `model`（未设默认模型时 **绝不删除** 用户自己的 `model`）；每次保存都
+///    主动清理已废弃的 `effort` / `effortByBase` 旧键；
+/// ② `.codinghub-env`：`auto_compact_trigger_expr`（合法表达式）或
+///    `auto_compact_trigger_tokens` ≥ [`AGY_MIN_AUTO_COMPACT_TOKENS`] 时写
+///    `AGY_CLI_AUTO_COMPACT_OVERRIDE=<value>\n`，两者皆无时删除该文件。
 /// 返回本次实际写/删的文件路径列表。
 pub fn apply_runtime_settings_to_account_home(
     account_home: &Path,
     settings: &ProfileRuntimeSettings,
+) -> Result<Vec<PathBuf>> {
+    apply_runtime_settings_to_account_home_with(
+        account_home,
+        settings,
+        &RuntimeApplyContext::default(),
+    )
+}
+
+/// Stage-088 (D3)：带非密上下文（实时 `agy_model_labels`）的落盘实现；两参
+/// 兼容入口 [`apply_runtime_settings_to_account_home`] 委托至此。
+pub fn apply_runtime_settings_to_account_home_with(
+    account_home: &Path,
+    settings: &ProfileRuntimeSettings,
+    ctx: &RuntimeApplyContext,
 ) -> Result<Vec<PathBuf>> {
     let app_dir = account_home.join(".gemini").join("antigravity-cli");
     fs::create_dir_all(&app_dir)
@@ -549,10 +899,16 @@ pub fn apply_runtime_settings_to_account_home(
 
     let mut val: Value = if settings_path.is_file() {
         let bytes = fs::read(&settings_path).with_context(|| {
-            format!("failed to read account settings.json {}", settings_path.display())
+            format!(
+                "failed to read account settings.json {}",
+                settings_path.display()
+            )
         })?;
         serde_json::from_slice(&bytes).with_context(|| {
-            format!("account settings.json 不是合法 JSON：{}", settings_path.display())
+            format!(
+                "account settings.json 不是合法 JSON：{}",
+                settings_path.display()
+            )
         })?
     } else {
         Value::Object(serde_json::Map::new())
@@ -561,28 +917,21 @@ pub fn apply_runtime_settings_to_account_home(
     let obj = val
         .as_object_mut()
         .context("account settings.json 必须是 JSON 对象")?;
-    let sync_string = |obj: &mut serde_json::Map<String, Value>, key: &str, raw: Option<&str>| {
-        match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(v) => {
-                obj.insert(key.to_string(), Value::String(v.to_string()));
-            }
-            None => {
-                obj.remove(key);
-            }
-        }
-    };
-    sync_string(obj, "model", settings.default_model.as_deref());
-    sync_string(obj, "effort", settings.default_thinking_level.as_deref());
-    if settings.model_thinking_levels.is_empty() {
-        obj.remove("effortByBase");
-    } else {
-        let base: serde_json::Map<String, Value> = settings
-            .model_thinking_levels
-            .iter()
-            .map(|(model, level)| (model.clone(), Value::String(level.clone())))
-            .collect();
-        obj.insert("effortByBase".to_string(), Value::Object(base));
+    // 红线 5：只有用户显式设置了默认模型才改写 `model`；缺省时保留账号
+    // 目录里用户自己的既有值。
+    if let Some(model) = settings
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        let display =
+            compose_agy_settings_model(model, settings.default_thinking_level.as_deref(), ctx);
+        obj.insert("model".to_string(), Value::String(display));
     }
+    // D3：`effort` / `effortByBase` 已废弃，保存时无条件清理旧键。
+    obj.remove("effort");
+    obj.remove("effortByBase");
     if val != before {
         crate::backup::atomic_write_file(
             &settings_path,
@@ -594,10 +943,8 @@ pub fn apply_runtime_settings_to_account_home(
         touched.push(settings_path.clone());
     }
 
-    let override_line = settings
-        .auto_compact_trigger_tokens
-        .filter(|tokens| *tokens >= AGY_MIN_AUTO_COMPACT_TOKENS)
-        .map(|tokens| format!("{AGY_AUTO_COMPACT_ENV}={tokens}\n"));
+    let override_line = resolve_auto_compact_override(settings)
+        .map(|value| format!("{AGY_AUTO_COMPACT_ENV}={value}\n"));
     match override_line {
         Some(content) => {
             let already_matches =
@@ -618,11 +965,10 @@ pub fn apply_runtime_settings_to_account_home(
     Ok(touched)
 }
 
-/// 只读回显（零写入、零网络）：解析账号目录 settings.json 的
-/// `model` / `effort` / `effortByBase` 与 `.codinghub-env` 的
-/// `AGY_CLI_AUTO_COMPACT_OVERRIDE` 为运行配置初值。文件缺失或键不存在时对应
-/// 字段保持缺省；非纯数字的 `.codinghub-env` 值（如 `12.5K`）无法以 u64
-/// 表示，不回显且绝不报错。
+/// 只读回显（零写入、零网络）：解析账号目录 settings.json 的 `model` 展示名
+/// 与 `.codinghub-env` 的 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 为运行配置初值。
+/// `model` 可反解时回显基座 id + 档位；无法反解时原样保留。已废弃的
+/// `effort` / `effortByBase` 不再读取。文件缺失或键不存在时对应字段保持缺省。
 pub fn read_runtime_settings_from_account_home(account_home: &Path) -> ProfileRuntimeSettings {
     let mut out = ProfileRuntimeSettings::default();
     let settings_path = account_home
@@ -637,27 +983,19 @@ pub fn read_runtime_settings_from_account_home(account_home: &Path) -> ProfileRu
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                out.default_model = Some(model.to_string());
-            }
-            if let Some(effort) = val
-                .get("effort")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                out.default_thinking_level = Some(effort.to_string());
-            }
-            if let Some(base) = val.get("effortByBase").and_then(Value::as_object) {
-                for (model, level) in base {
-                    if let Some(level) = level.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        out.model_thinking_levels.insert(model.clone(), level.to_string());
+                match reverse_agy_display_model(model) {
+                    Some((base, level)) => {
+                        out.default_model = Some(base);
+                        out.default_thinking_level = level;
                     }
+                    None => out.default_model = Some(model.to_string()),
                 }
             }
         }
     }
     for (key, value) in read_account_runtime_env(account_home) {
         if key == AGY_AUTO_COMPACT_ENV {
+            out.auto_compact_trigger_expr = Some(value.clone());
             if let Ok(tokens) = value.parse::<u64>() {
                 out.auto_compact_trigger_tokens = Some(tokens);
             }
@@ -733,9 +1071,9 @@ impl AgentProvider for AntigravityProvider {
         &self,
         user_home: &Path,
         settings: &ProfileRuntimeSettings,
-        _ctx: &RuntimeApplyContext,
+        ctx: &RuntimeApplyContext,
     ) -> Result<Vec<PathBuf>> {
-        apply_runtime_settings_to_account_home(user_home, settings)
+        apply_runtime_settings_to_account_home_with(user_home, settings, ctx)
     }
 
     /// Launch preparation for an account-bound `agy` session. The instance dir
@@ -760,6 +1098,36 @@ impl AgentProvider for AntigravityProvider {
             let kt = k.trim();
             // The card-binding key is resolved above; never leak the sentinel
             // into the child process environment.
+            if !kt.is_empty() && kt != AGY_ACCOUNT_HOME_ENV {
+                env.insert(kt.to_string(), v.clone());
+            }
+        }
+        Ok(env)
+    }
+
+    /// Stage-094 (S4a): `full_copy == true` upgrades the account home from the
+    /// legacy shallow-symlink skeleton to the materialized full-copy layout;
+    /// `full_copy == false` keeps the old path 100% unchanged.
+    fn prepare_isolated_dir_with_options(
+        &self,
+        instance_dir: &Path,
+        user_home: &Path,
+        payload: &SecretPayload,
+        options: IsolatedDirOptions,
+    ) -> Result<HashMap<String, String>> {
+        if !options.full_copy {
+            return self.prepare_isolated_dir(instance_dir, user_home, payload);
+        }
+        let (target_home, is_host_default) = resolve_account_home(payload, user_home)?;
+        if !is_host_default {
+            ensure_account_home_full_copy_skeleton(&target_home, user_home)?;
+        }
+        fs::create_dir_all(instance_dir)
+            .with_context(|| format!("failed to create instance dir {}", instance_dir.display()))?;
+
+        let mut env = build_account_env(&target_home, is_host_default);
+        for (k, v) in &payload.extra_env {
+            let kt = k.trim();
             if !kt.is_empty() && kt != AGY_ACCOUNT_HOME_ENV {
                 env.insert(kt.to_string(), v.clone());
             }
@@ -1069,6 +1437,205 @@ mod tests {
         );
     }
 
+    /// AT6（D3）：`ctx.agy_model_labels` 命中时直接写官方展示名，且 provider
+    /// 两参兼容入口之外的 `apply_runtime_settings_only(..., ctx)` 已接通。
+    #[test]
+    fn apply_runtime_settings_uses_live_agy_display_label_from_context() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("acc-live-label");
+        let app = home.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+
+        let ctx = RuntimeApplyContext {
+            agy_model_labels: HashMap::from([(
+                "gemini-x-neon::high".to_string(),
+                "Gemini X Neon (High)".to_string(),
+            )]),
+            ..Default::default()
+        };
+        let settings = ProfileRuntimeSettings {
+            default_model: Some("gemini-x-neon".into()),
+            default_thinking_level: Some("high".into()),
+            ..Default::default()
+        };
+        let touched = AntigravityProvider
+            .apply_runtime_settings_only(&home, &settings, &ctx)
+            .unwrap();
+        assert!(touched.contains(&app.join("settings.json")));
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(app.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(written["model"], "Gemini X Neon (High)");
+        assert!(written.get("effort").is_none());
+        assert_eq!(written["theme"], "dark");
+    }
+
+    /// AT6（D3）：实时映射未命中时用内建兜底表合成展示名；已是展示名或未知
+    /// 模型原样写入，绝不丢失用户指定。
+    #[test]
+    fn compose_agy_settings_model_prefers_context_then_fallback() {
+        let ctx = RuntimeApplyContext {
+            agy_model_labels: HashMap::from([(
+                "gemini-x-neon::high".to_string(),
+                "Gemini X Neon (High)".to_string(),
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(
+            compose_agy_settings_model("gemini-x-neon", Some("high"), &ctx),
+            "Gemini X Neon (High)"
+        );
+        assert_eq!(
+            compose_agy_settings_model("gemini-4-neon", Some("high"), &ctx),
+            "Gemini 4 Neon (High)"
+        );
+        assert_eq!(
+            compose_agy_settings_model("gemini-4-neon", Some("xhigh"), &ctx),
+            "Gemini 4 Neon (XHigh)"
+        );
+        assert_eq!(
+            compose_agy_settings_model("gemini-pro-orchestrator-neon", Some("high"), &ctx),
+            "Orchestrator (Neon)"
+        );
+        // 已是展示名 → 绝不二次拼接。
+        assert_eq!(
+            compose_agy_settings_model("Custom Model (High)", Some("max"), &ctx),
+            "Custom Model (High)"
+        );
+        // 未知模型 → 原样保留。
+        assert_eq!(
+            compose_agy_settings_model("custom-unknown", Some("high"), &ctx),
+            "custom-unknown"
+        );
+        // ctx 只有基座键时仍合成档位展示名。
+        let base_only_ctx = RuntimeApplyContext {
+            agy_model_labels: HashMap::from([(
+                "gemini-y-neon".to_string(),
+                "Gemini Y Neon".to_string(),
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(
+            compose_agy_settings_model("gemini-y-neon", Some("medium"), &base_only_ctx),
+            "Gemini Y Neon (Medium)"
+        );
+    }
+
+    /// AT6（D3）：展示名可反解基座 + 档位；Orchestrator 变体圆括号不是档位。
+    #[test]
+    fn reverse_agy_display_model_recovers_base_and_level() {
+        assert_eq!(
+            reverse_agy_display_model("Gemini 4 Neon (High)"),
+            Some(("gemini-4-neon".to_string(), Some("high".to_string())))
+        );
+        assert_eq!(
+            reverse_agy_display_model("gemini-4-neon-xhigh"),
+            Some(("gemini-4-neon".to_string(), Some("xhigh".to_string())))
+        );
+        assert_eq!(
+            reverse_agy_display_model("Orchestrator (Neon)"),
+            Some(("gemini-pro-orchestrator-neon".to_string(), None))
+        );
+        assert_eq!(
+            reverse_agy_display_model("gemini-4-neon"),
+            Some(("gemini-4-neon".to_string(), None))
+        );
+        assert_eq!(reverse_agy_display_model("unknown-model"), None);
+    }
+
+    /// AT6（D3）②③⑤：保存时主动清理旧键 `effort` / `effortByBase`；未设默认
+    /// 模型时绝不删除用户 `model`；凭据 / `permissions` / `keyring` 零触碰。
+    #[test]
+    fn apply_without_default_model_preserves_user_model_and_strips_legacy_keys() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("acc-preserve-model");
+        let app = home.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(
+            app.join("settings.json"),
+            r#"{"model":"user-own-model","effort":"high","effortByBase":{"m":"low"},"permissions":{"allow":["Read"]},"keyring":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let credential_path = app.join("antigravity-oauth-token");
+        fs::write(&credential_path, "opaque-credential-bytes").unwrap();
+
+        let settings = ProfileRuntimeSettings {
+            default_thinking_level: Some("max".into()),
+            model_thinking_levels: HashMap::from([("m".to_string(), "low".to_string())]),
+            ..Default::default()
+        };
+        let touched = apply_runtime_settings_to_account_home(&home, &settings).unwrap();
+        assert!(touched.contains(&app.join("settings.json")));
+
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(app.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(written["model"], "user-own-model");
+        assert!(written.get("effort").is_none());
+        assert!(written.get("effortByBase").is_none());
+        assert_eq!(written["permissions"]["allow"][0], "Read");
+        assert_eq!(written["keyring"]["enabled"], true);
+        assert_eq!(
+            fs::read_to_string(&credential_path).unwrap(),
+            "opaque-credential-bytes"
+        );
+
+        // 旧 effort 不再回显为 default_thinking_level。
+        let echo = read_runtime_settings_from_account_home(&home);
+        assert_eq!(echo.default_model.as_deref(), Some("user-own-model"));
+        assert_eq!(echo.default_thinking_level, None);
+        assert!(echo.model_thinking_levels.is_empty());
+    }
+
+    /// AT6（D3）④：`80%` / `800K` / `0.5M` 等表达式写读 `.codinghub-env`；
+    /// 非法表达式回落 tokens 下限值；纯整数同时回显 tokens。
+    #[test]
+    fn auto_compact_expression_roundtrip_supports_percent_k_m() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("acc-compact-expr");
+        let env_path = home.join(AGY_RUNTIME_ENV_REL);
+
+        for (expr, expected_tokens) in [
+            ("80%", None),
+            ("800K", None),
+            ("0.5M", None),
+            ("20000", Some(20000u64)),
+        ] {
+            let settings = ProfileRuntimeSettings {
+                auto_compact_trigger_expr: Some(format!("  {expr}  ")),
+                ..Default::default()
+            };
+            apply_runtime_settings_to_account_home(&home, &settings).unwrap();
+            assert_eq!(
+                fs::read_to_string(&env_path).unwrap(),
+                format!("{AGY_AUTO_COMPACT_ENV}={expr}\n"),
+                "expr {expr} must be normalized and written verbatim"
+            );
+            let echo = read_runtime_settings_from_account_home(&home);
+            assert_eq!(echo.auto_compact_trigger_expr.as_deref(), Some(expr));
+            assert_eq!(echo.auto_compact_trigger_tokens, expected_tokens);
+        }
+
+        // 非法表达式（100% 越界）→ 回落合法 token 数。
+        let fallback = ProfileRuntimeSettings {
+            auto_compact_trigger_expr: Some("100%".into()),
+            auto_compact_trigger_tokens: Some(20000),
+            ..Default::default()
+        };
+        apply_runtime_settings_to_account_home(&home, &fallback).unwrap();
+        assert_eq!(
+            fs::read_to_string(&env_path).unwrap(),
+            format!("{AGY_AUTO_COMPACT_ENV}=20000\n")
+        );
+        // 表达式与 tokens 均非法 / 缺省 → 删除 env 文件。
+        let none = ProfileRuntimeSettings {
+            auto_compact_trigger_expr: Some("9999".into()),
+            auto_compact_trigger_tokens: Some(9999),
+            ..Default::default()
+        };
+        apply_runtime_settings_to_account_home(&home, &none).unwrap();
+        assert!(!env_path.exists());
+    }
+
     #[test]
     fn apply_runtime_settings_roundtrip_preserves_keys_and_two_accounts_isolated() {
         let tmp = tempdir().unwrap();
@@ -1079,13 +1646,13 @@ mod tests {
             fs::create_dir_all(&app).unwrap();
             fs::write(
                 app.join("settings.json"),
-                r#"{"theme":"dark","permissions":{"allow":["Read"]},"trustedWorkspaces":["/proj/a"]}"#,
+                r#"{"theme":"dark","permissions":{"allow":["Read"]},"trustedWorkspaces":["/proj/a"],"effort":"low","effortByBase":{"legacy":"low"}}"#,
             )
             .unwrap();
         }
         let app1 = a1.join(".gemini").join("antigravity-cli");
         let s1 = ProfileRuntimeSettings {
-            default_model: Some("gemini-3.1-pro-high".into()),
+            default_model: Some("gemini-4-neon".into()),
             default_thinking_level: Some("high".into()),
             model_thinking_levels: HashMap::from([(
                 "claude-sonnet-4-5".to_string(),
@@ -1101,9 +1668,10 @@ mod tests {
             &fs::read_to_string(app1.join("settings.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(settings1["model"], "gemini-3.1-pro-high");
-        assert_eq!(settings1["effort"], "high");
-        assert_eq!(settings1["effortByBase"]["claude-sonnet-4-5"], "medium");
+        // D3：基座 + 档位合成为官方展示名；旧 effort / effortByBase 主动清理。
+        assert_eq!(settings1["model"], "Gemini 4 Neon (High)");
+        assert!(settings1.get("effort").is_none());
+        assert!(settings1.get("effortByBase").is_none());
         // 其余全部键原样保留。
         assert_eq!(settings1["theme"], "dark");
         assert_eq!(settings1["permissions"]["allow"][0], "Read");
@@ -1113,14 +1681,12 @@ mod tests {
             format!("{AGY_AUTO_COMPACT_ENV}=20000\n")
         );
 
-        // 只读回显与写入内容一致。
+        // 只读回显：展示名反解回基座 + 档位；旧 effortByBase 不再回显。
         let echo = read_runtime_settings_from_account_home(&a1);
-        assert_eq!(echo.default_model.as_deref(), Some("gemini-3.1-pro-high"));
+        assert_eq!(echo.default_model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(echo.default_thinking_level.as_deref(), Some("high"));
-        assert_eq!(
-            echo.model_thinking_levels.get("claude-sonnet-4-5").map(String::as_str),
-            Some("medium")
-        );
+        assert!(echo.model_thinking_levels.is_empty());
+        assert_eq!(echo.auto_compact_trigger_expr.as_deref(), Some("20000"));
         assert_eq!(echo.auto_compact_trigger_tokens, Some(20000));
 
         // 卡 2 写入不同配置 → 卡 1 文件完全不受影响（两卡互不串扰）；
@@ -1135,8 +1701,8 @@ mod tests {
             &fs::read_to_string(app1.join("settings.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(settings1_again["model"], "gemini-3.1-pro-high");
-        assert_eq!(settings1_again["effort"], "high");
+        assert_eq!(settings1_again["model"], "Gemini 4 Neon (High)");
+        assert!(settings1_again.get("effort").is_none());
         let settings2: Value = serde_json::from_str(
             &fs::read_to_string(
                 a2.join(".gemini").join("antigravity-cli").join("settings.json"),
@@ -1144,18 +1710,19 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(settings2["model"], "gpt-oss-120b");
+        assert_eq!(settings2["model"], "GPT-OSS 120B");
         assert!(settings2.get("effort").is_none());
         assert!(settings2.get("effortByBase").is_none());
         assert_eq!(settings2["theme"], "dark");
 
-        // 清空卡 1：同步键全部移除 + env 文件删除，其他键仍保留。
+        // 清空卡 1：未设默认模型时绝不删除用户既有 `model`（红线 5），
+        // 仅清理废弃旧键 + 删除 env 文件，其他键仍保留。
         apply_runtime_settings_to_account_home(&a1, &ProfileRuntimeSettings::default()).unwrap();
         let cleared: Value = serde_json::from_str(
             &fs::read_to_string(app1.join("settings.json")).unwrap(),
         )
         .unwrap();
-        assert!(cleared.get("model").is_none());
+        assert_eq!(cleared["model"], "Gemini 4 Neon (High)");
         assert!(cleared.get("effort").is_none());
         assert!(cleared.get("effortByBase").is_none());
         assert_eq!(cleared["theme"], "dark");
@@ -1360,6 +1927,79 @@ mod tests {
         assert!(cmd.ends_with("agy"));
         assert!(cmd.contains("HOME="));
         assert!(!cmd.contains("__HOST_DEFAULT__"));
+    }
+
+    #[test]
+    fn build_account_env_host_file_token_vs_keyring_vs_isolated() {
+        let tmp = tempdir().unwrap();
+        let host_keyring = tmp.path().join("host-keyring");
+        let host_file = tmp.path().join("host-file");
+        let host_dir_as_token = tmp.path().join("host-dir-token");
+        let isolated = tmp.path().join("accounts").join("account-sub");
+
+        fs::create_dir_all(&host_keyring).unwrap();
+        fs::create_dir_all(host_file.join(".gemini").join("antigravity-cli")).unwrap();
+        fs::write(host_file.join(CLI_OAUTH_FILE_KEY), b"placeholder-token").unwrap();
+        fs::create_dir_all(host_dir_as_token.join(CLI_OAUTH_FILE_KEY)).unwrap();
+        fs::create_dir_all(&isolated).unwrap();
+
+        assert!(!has_host_file_token(&host_keyring));
+        assert!(has_host_file_token(&host_file));
+        assert!(
+            !has_host_file_token(&host_dir_as_token),
+            "directory at token path must not be treated as a token file"
+        );
+
+        // 分支 1：宿主默认无文件令牌（钥匙串态）
+        let keyring_env = build_account_env(&host_keyring, true);
+        assert_eq!(
+            keyring_env.get("HOME").map(String::as_str),
+            Some(host_keyring.to_string_lossy().as_ref())
+        );
+        assert_eq!(keyring_env.get("AGY_SHIM_BYPASS").map(String::as_str), Some("1"));
+        assert!(!keyring_env.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
+        assert!(!keyring_env.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!keyring_env.contains_key("AGY_CLI_DISABLE_AUTO_UPDATE"));
+
+        // 分支 2：宿主默认存在 antigravity-oauth-token（文件令牌态，保 DBUS 且不禁自动更新）
+        let file_env = build_account_env(&host_file, true);
+        assert_eq!(
+            file_env.get("HOME").map(String::as_str),
+            Some(host_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(file_env.get("AGY_SHIM_BYPASS").map(String::as_str), Some("1"));
+        assert_eq!(
+            file_env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!file_env.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!file_env.contains_key("AGY_CLI_DISABLE_AUTO_UPDATE"));
+
+        // 分支 3：隔离副号态（保持全部隔离环境变量不变）
+        let iso_env = build_account_env(&isolated, false);
+        assert_eq!(
+            iso_env.get("HOME").map(String::as_str),
+            Some(isolated.to_string_lossy().as_ref())
+        );
+        assert_eq!(iso_env.get("AGY_SHIM_BYPASS").map(String::as_str), Some("1"));
+        assert_eq!(
+            iso_env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            iso_env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some("disabled:")
+        );
+        assert_eq!(
+            iso_env
+                .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+                .map(String::as_str),
+            Some("true")
+        );
     }
 
     #[test]
@@ -1685,5 +2325,288 @@ mod tests {
         let check = AntigravityProvider.check_payload(&zero);
         assert!(check.ok);
         assert!(check.message.contains("零凭据入库"));
+    }
+
+    /// Stage-094 (S4a)：从旧版浅软链副号目录（模拟历史隔离副号目录 `account-abcd1234`）
+    /// 升级到完整副本 —— 配置实体化、会话数据建空、凭据/身份只摘链、内部
+    /// 相对软链保留、HOME 层开发工具链保留且 codinghub 软链摘除。
+    #[test]
+    fn antigravity_full_copy_upgrades_legacy_shallow_skeleton_without_host_leaks() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_gemini = home.join(".gemini");
+        let host_app = host_gemini.join("antigravity-cli");
+        fs::create_dir_all(host_app.join("conversations")).unwrap();
+        fs::create_dir_all(host_app.join("brain")).unwrap();
+        fs::create_dir_all(host_app.join("presence")).unwrap();
+        fs::create_dir_all(host_app.join("bin")).unwrap();
+        fs::create_dir_all(host_app.join("builtin")).unwrap();
+        fs::create_dir_all(host_gemini.join("config")).unwrap();
+        fs::create_dir_all(home.join(".cargo")).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::create_dir_all(home.join(".config").join("codinghub")).unwrap();
+        fs::write(host_app.join("conversations").join("c1.db"), b"conv-db").unwrap();
+        fs::write(host_app.join("brain").join("b1.bin"), b"brain").unwrap();
+        fs::write(host_app.join("presence").join("live.lock"), b"").unwrap();
+        fs::write(host_app.join("bin").join("agy-tool"), b"#!/bin/sh\n").unwrap();
+        fs::write(host_app.join("builtin").join("helper.py"), b"print(1)\n").unwrap();
+        fs::write(host_app.join("history.jsonl"), b"host-history\n").unwrap();
+        fs::write(host_app.join("conversation_summaries.db"), b"host-db").unwrap();
+        fs::write(host_app.join("conversation_summaries.db-wal"), b"host-wal").unwrap();
+        fs::write(host_app.join("conversation_summaries.db-shm"), b"host-shm").unwrap();
+        fs::write(host_app.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        fs::write(host_app.join("antigravity-oauth-token"), b"host-token").unwrap();
+        fs::write(host_app.join("installation_id"), b"host-install").unwrap();
+        fs::write(host_app.join("jetski_state.pbtxt"), b"host-state").unwrap();
+        fs::write(host_gemini.join("config").join("mcp.json"), b"{\"mcp\":1}").unwrap();
+        fs::write(
+            host_gemini.join("jetski-standalone-oauth-token"),
+            b"host-fallback-token",
+        )
+        .unwrap();
+        fs::write(home.join(".gitconfig"), "[user]\nname = Test\n").unwrap();
+        fs::write(
+            home.join(".config").join("codinghub").join("projects.json"),
+            r#"{"projects":[]}"#,
+        )
+        .unwrap();
+
+        let account = tmp.path().join("antigravity-accounts").join("account-abcd1234");
+        let app = account.join(".gemini").join("antigravity-cli");
+        // 先跑一次旧版骨架，制造全部浅软链。
+        ensure_account_home_skeleton(&account, &home).unwrap();
+        // 模拟该副号已用原版 agy 登录并生成每设备身份。
+        fs::write(app.join("antigravity-oauth-token"), b"account-token").unwrap();
+        fs::write(app.join("installation_id"), b"account-install").unwrap();
+        // 副本内部相对软链必须保留。
+        fs::create_dir_all(app.join("log")).unwrap();
+        fs::write(app.join("log").join("cli-1.log"), b"log").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("log/cli-1.log", app.join("cli.log")).unwrap();
+
+        let mut payload = SecretPayload::default();
+        payload.extra_env.insert(
+            AGY_ACCOUNT_HOME_ENV.to_string(),
+            account.display().to_string(),
+        );
+        payload
+            .extra_env
+            .insert("MY_EXTRA".to_string(), "v1".to_string());
+        let inst = tmp.path().join("inst-full-copy");
+        let env = AntigravityProvider
+            .prepare_isolated_dir_with_options(
+                &inst,
+                &home,
+                &payload,
+                IsolatedDirOptions { full_copy: true },
+            )
+            .unwrap();
+        assert_eq!(
+            env.get("HOME").map(String::as_str),
+            Some(account.to_string_lossy().as_ref())
+        );
+        assert_eq!(env.get("MY_EXTRA").map(String::as_str), Some("v1"));
+        assert!(!env.contains_key(AGY_ACCOUNT_HOME_ENV));
+        assert_eq!(fs::read_dir(&inst).unwrap().count(), 0);
+
+        // ① 配置类：真实目录且内容等于宿主。
+        for item in ["config", "bin", "builtin"] {
+            let path = if item == "config" {
+                account.join(".gemini").join("config")
+            } else {
+                app.join(item)
+            };
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{item} must be a real dir");
+        }
+        assert_eq!(
+            fs::read_to_string(account.join(".gemini").join("config").join("mcp.json")).unwrap(),
+            "{\"mcp\":1}"
+        );
+        assert_eq!(fs::read_to_string(app.join("bin").join("agy-tool")).unwrap(), "#!/bin/sh\n");
+        assert_eq!(fs::read_to_string(app.join("builtin").join("helper.py")).unwrap(), "print(1)\n");
+
+        // ② 会话数据目录：空真实目录，不含宿主历史。
+        for item in ["conversations", "brain", "presence", "annotations", "implicit"] {
+            let path = app.join(item);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{item} must be a real dir");
+            assert_eq!(fs::read_dir(&path).unwrap().count(), 0, "{item} must be empty");
+        }
+
+        // ③ history.jsonl 空真实文件；会话库软链已摘、宿主库未复制。
+        let history = app.join("history.jsonl");
+        let hist_meta = fs::symlink_metadata(&history).unwrap();
+        assert!(hist_meta.is_file() && !hist_meta.file_type().is_symlink());
+        assert_eq!(fs::metadata(&history).unwrap().len(), 0);
+        for item in [
+            "conversation_summaries.db",
+            "conversation_summaries.db-wal",
+            "conversation_summaries.db-shm",
+        ] {
+            assert!(
+                fs::symlink_metadata(app.join(item)).is_err(),
+                "{item} must not exist nor be a symlink"
+            );
+        }
+
+        // ④ 副本自己的凭据/身份原样保留；宿主凭据未被复制也未被改动。
+        assert_eq!(
+            fs::read_to_string(app.join("antigravity-oauth-token")).unwrap(),
+            "account-token"
+        );
+        assert_eq!(
+            fs::read_to_string(app.join("installation_id")).unwrap(),
+            "account-install"
+        );
+        assert!(!app.join("jetski_state.pbtxt").exists());
+        assert!(!app.join("jetski-standalone-oauth-token").exists());
+        assert!(!account.join(".gemini").join("jetski-standalone-oauth-token").exists());
+        assert_eq!(
+            fs::read_to_string(host_app.join("antigravity-oauth-token")).unwrap(),
+            "host-token"
+        );
+        assert_eq!(
+            fs::read_to_string(host_app.join("installation_id")).unwrap(),
+            "host-install"
+        );
+        assert_eq!(
+            fs::read_to_string(host_app.join("conversation_summaries.db")).unwrap(),
+            "host-db"
+        );
+        assert_eq!(
+            fs::read_to_string(host_app.join("conversations").join("c1.db")).unwrap(),
+            "conv-db"
+        );
+        assert_eq!(
+            fs::read_to_string(host_app.join("presence").join("live.lock")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            fs::read_to_string(host_app.join("history.jsonl")).unwrap(),
+            "host-history\n"
+        );
+        assert_eq!(
+            fs::read_to_string(host_app.join("settings.json")).unwrap(),
+            r#"{"theme":"dark"}"#
+        );
+        // 旧骨架种入的 settings.json 真实文件保留（不被覆盖）。
+        assert_eq!(fs::read_to_string(app.join("settings.json")).unwrap(), r#"{"theme":"dark"}"#);
+
+        // ⑤ 内部相对软链保留；`.gemini/` 树内零指向宿主 `.gemini` 的软链。
+        #[cfg(unix)]
+        {
+            let cli_log = app.join("cli.log");
+            assert!(fs::symlink_metadata(&cli_log).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read_link(&cli_log).unwrap(), PathBuf::from("log/cli-1.log"));
+
+            fn collect_symlinks(root: &Path, out: &mut Vec<PathBuf>) {
+                let Ok(entries) = fs::read_dir(root) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        out.push(path);
+                    } else if meta.is_dir() {
+                        collect_symlinks(&path, out);
+                    }
+                }
+            }
+            let mut links = Vec::new();
+            collect_symlinks(&account.join(".gemini"), &mut links);
+            let host_canonical = fs::canonicalize(&host_gemini).unwrap();
+            for link in &links {
+                let target = fs::read_link(link).unwrap();
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    link.parent().unwrap().join(target)
+                };
+                let canonical = fs::canonicalize(&resolved).unwrap_or(resolved);
+                assert!(
+                    !canonical.starts_with(&host_canonical),
+                    "symlink {} must not point into host .gemini",
+                    link.display()
+                );
+            }
+            assert!(links.iter().any(|p| p == &cli_log), "internal relative symlink must survive");
+        }
+
+        // ⑥ HOME 层：开发工具链软链保留；codinghub 软链摘除且宿主配置原样。
+        #[cfg(unix)]
+        {
+            for item in [".cargo", ".ssh", ".gitconfig"] {
+                let meta = fs::symlink_metadata(account.join(item)).unwrap();
+                assert!(meta.file_type().is_symlink(), "{item} dev-env link must survive");
+            }
+            assert!(
+                fs::symlink_metadata(account.join(".config").join("codinghub")).is_err(),
+                "codinghub symlink must be removed"
+            );
+            assert_eq!(
+                fs::read_to_string(home.join(".config").join("codinghub").join("projects.json"))
+                    .unwrap(),
+                r#"{"projects":[]}"#
+            );
+        }
+    }
+
+    /// Stage-094 (S4a)：`full_copy=false` 保持原有浅软链行为，零退化。
+    #[test]
+    fn antigravity_full_copy_false_keeps_legacy_shallow_symlinks() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_app = home.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(host_app.join("conversations")).unwrap();
+        fs::create_dir_all(host_app.join("brain")).unwrap();
+        fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+        fs::create_dir_all(home.join(".config").join("codinghub")).unwrap();
+        fs::write(host_app.join("history.jsonl"), b"host-history\n").unwrap();
+        fs::write(host_app.join("settings.json"), r#"{"theme":"light"}"#).unwrap();
+        fs::write(home.join(".gitconfig"), "[user]\n").unwrap();
+
+        let account = tmp.path().join("antigravity-accounts").join("account-legacy");
+        let mut payload = SecretPayload::default();
+        payload.extra_env.insert(
+            AGY_ACCOUNT_HOME_ENV.to_string(),
+            account.display().to_string(),
+        );
+        let inst = tmp.path().join("inst-shallow");
+        AntigravityProvider
+            .prepare_isolated_dir_with_options(
+                &inst,
+                &home,
+                &payload,
+                IsolatedDirOptions { full_copy: false },
+            )
+            .unwrap();
+
+        #[cfg(unix)]
+        {
+            let app = account.join(".gemini").join("antigravity-cli");
+            for item in ["conversations", "brain"] {
+                assert!(fs::symlink_metadata(app.join(item))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+            }
+            assert!(fs::symlink_metadata(account.join(".gemini").join("config"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(fs::symlink_metadata(account.join(".config").join("codinghub"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+        // 宿主数据原样。
+        assert_eq!(
+            fs::read_to_string(host_app.join("history.jsonl")).unwrap(),
+            "host-history\n"
+        );
     }
 }

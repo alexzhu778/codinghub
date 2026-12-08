@@ -12,28 +12,165 @@
 //     codinghub.lifecycle=rotating_blocked 标签（复活成功后原样回贴）
 // 退出码：0=已在线或复活成功 ｜ 2=用法错误 ｜ 3=无项目/无职位 ｜ 4=映射断裂/原生幸存/复活失败/新生中拒止
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { homedir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { findProjectRoot, parseRoster } from './roster.mjs';
+import { findProjectRoot, isMemberPaused, parseRoster, updateRosterMember, upsertRosterSeatEnv } from './roster.mjs';
+import { findPersistedSeatEnv, probeLiveSeatEnv } from './seat-env.mjs';
 import { hc, hcGet, resolveFromProcAncestry, stripAnsi } from './hc.mjs';
+import { assertNotInSubcli } from './identity.mjs';
+import { assertWritableRoot, isTestMode } from './test-guard.mjs';
 import {
+  applyMailInjectToCommand,
+  applyResumeRuntimeToTokens,
+  assembleMailChannelInjectSync,
+  buildAgyWatchRestartArgs,
+  captureOmpConfigSnapshot,
   getEngineSpec,
+  hasEnabledSubcliForMember,
   isEngineArgv,
   isPidAlive,
+  materializeMailInjectFiles,
   nativeFileExists,
   nativeProcessAlive,
   nativeCwd,
+  paneEnvPrefix,
+  resolveResumeRuntimeConfig,
   resumeArgv,
+  resumeArgvTokens,
+  restoreOmpConfigSnapshot,
+  wrapPaneLaunchCommand,
 } from './engines.mjs';
-import { isRoleRotating, resetShellPty, setHcLifecycle, wrapShellResetCommand } from './rotate.mjs';
+import { applyHostAccountEnvironment, hasHostAgyFileToken, isRoleRotating, prefixClaudeNoSuggestionCommand, readAgyDefaultHome, rebuildAgyLaunchCommand, resetShellPty, setHcLifecycle, syncRunSessionDisableFlags, wrapClaudeNoSuggestionCommand, wrapShellResetCommand } from './rotate.mjs';
 import { clearTerminalDraft } from './pty-lock.mjs';
+import { resetSeatNotificationsOnSessionChange } from './mail.mjs';
 
 export { nativeFileExists, nativeProcessAlive, nativeCwd, resumeArgv };
 
 const isIdleShell = (fgArgv) => !isEngineArgv(fgArgv) && /\b(sh|bash|zsh|fish)\b/.test(fgArgv || '');
+
+/**
+ * I-233：壳复用候选严格归属判定（纯函数，零 I/O）——只回收本席自有空壳，绝不劫持他人/已撤编席位。
+ * 候选：`t.cwd === cwd`、`t.state === 'live'`、不在 otherTerms、不在 usedCorpses、前台为 isIdleShell。
+ * 硬拒绝（优先级高于一切匹配）：
+ *  ① t.name 非空且既不等于 seat.hcTerm 也不等于 seat.role（例如已撤编 verifier 壳 t16p）；
+ *  ② lb['ovis.tab'] 非空且既不等于 seat.role 也不等于 seat.hcTerm；
+ *  ③ t.name 为空且 lb['ovis.tab'] / lb['codinghub.role'] 均未命中本席（例如仅带 ovis.workspace 的编外顾问壳 t19g）。
+ * 优先顺序：优先级 1（精确原壳：name/address === hcTerm 或 name === role）＞优先级 2（明确标签归属）。
+ * getTerminal(address) 返回 { fgArgv, labels }（或 { error }）；返回命中的终端对象（附加 labels），无命中返回 null。
+ */
+export function selectOwnedCorpseShell(terminals, seat, { cwd = null, otherTerms = new Set(), usedCorpses = new Set(), getTerminal = () => null } = {}) {
+  const list = Array.isArray(terminals) ? terminals : [];
+  const hcTerm = String(seat?.hcTerm ?? '').trim();
+  const role = String(seat?.role ?? '').trim();
+  if (!hcTerm && !role) return null;
+  const norm = (v) => (typeof v === 'string' ? v.trim() : '');
+  const other = otherTerms instanceof Set ? otherTerms : new Set(otherTerms ?? []);
+  const used = usedCorpses instanceof Set ? usedCorpses : new Set(usedCorpses ?? []);
+  const candidates = [];
+  for (const t of list) {
+    if (!t || typeof t !== 'object') continue;
+    if (t.cwd !== cwd || t.state !== 'live') continue;
+    const address = norm(t.address);
+    const name = norm(t.name);
+    if (other.has(name) || other.has(address)) continue;
+    if (used.has(address)) continue;
+    let gg;
+    try { gg = getTerminal(address || name); } catch { gg = null; }
+    // 容错：注入的取终端器未命中时回落到列表自带字段（生产 hcGet 始终返回对象）。
+    if (!gg) gg = { fgArgv: t.fgArgv, labels: t.labels };
+    if (!gg || gg.error) continue;
+    if (!isIdleShell(gg.fgArgv)) continue;
+    const labels = gg.labels && typeof gg.labels === 'object'
+      ? gg.labels
+      : (t.labels && typeof t.labels === 'object' ? t.labels : {});
+    const ovisTab = norm(labels['ovis.tab']);
+    const codinghubRole = norm(labels['codinghub.role']);
+    // 硬拒绝 ①：非本席命名（含已撤编壳/他人角色壳）。
+    if (name && name !== hcTerm && name !== role) continue;
+    // 硬拒绝 ②：ovis.tab 明确指向其他席位。
+    if (ovisTab && ovisTab !== role && ovisTab !== hcTerm) continue;
+    // 硬拒绝 ③：匿名壳（且非本席精确 address）且 ovis.tab / codinghub.role 均未命中本席（编外 human 壳等）。
+    if (!name && address !== hcTerm && ovisTab !== role && ovisTab !== hcTerm && codinghubRole !== role && codinghubRole !== hcTerm) continue;
+    const priority1 = (name !== '' && (name === hcTerm || name === role)) || (address !== '' && address === hcTerm);
+    const priority2 = (!name || name === role || name === hcTerm)
+      && (ovisTab === role || ovisTab === hcTerm || codinghubRole === role);
+    if (!priority1 && !priority2) continue;
+    candidates.push({ terminal: t, labels, priority1 });
+  }
+  const picked = candidates.find((c) => c.priority1) ?? candidates[0];
+  if (!picked) return null;
+  return { ...picked.terminal, labels: picked.labels };
+}
+
+/** G-035：宿主机 agy 钥匙串冷却标记（文件存在即视为上一轮探测到钥匙串锁定）。 */
+const AGY_KEYRING_CACHE_REL = join('.gemini', 'antigravity-cli', 'cache', 'antigravity-keyring-unavailable');
+
+/** 默认锁态探测：busctl 查 login collection 的 Locked 属性；任何失败/超时静默返回 'unknown'。 */
+function defaultProbeAgyKeyringLocked() {
+  try {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const xdg = String(process.env.XDG_RUNTIME_DIR || '').trim() || (uid != null ? `/run/user/${uid}` : '');
+    const rawDbus = String(process.env.DBUS_SESSION_BUS_ADDRESS || '').trim();
+    const dbus = rawDbus && rawDbus !== 'disabled:' ? rawDbus : (xdg ? `unix:path=${xdg}/bus` : '');
+    const probeEnv = { ...process.env };
+    if (xdg) probeEnv.XDG_RUNTIME_DIR = xdg;
+    if (dbus) probeEnv.DBUS_SESSION_BUS_ADDRESS = dbus;
+    const r = spawnSync('busctl', ['--user', 'get-property', 'org.freedesktop.secrets', '/org/freedesktop/secrets/collection/login', 'org.freedesktop.Secret.Collection', 'Locked'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: probeEnv,
+    });
+    if (r.error || r.status !== 0) return 'unknown';
+    const m = /(?:^|\s)(true|false)\s*$/.exec(String(r.stdout ?? '').trim());
+    if (!m) return 'unknown';
+    return m[1] === 'true';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * G-035：清理过期 agy 钥匙串冷却缓存（仅当标记存在且明确探测到钥匙串已解锁时删除）。
+ * 非文件令牌模式 + cache 标记存在才探测；probeLocked 返回 true（仍锁定）或 'unknown' 时保留文件不误删。
+ * 返回 { cleared, reason }（reason: 'no_marker' | 'file_token' | 'locked' | 'unknown' | 'cleared' | 'error'）。
+ */
+export function maybeClearStaleAgyKeyringCache(hostHome, { probeLocked = null, onLog = null } = {}) {
+  const host = String(hostHome ?? '').trim();
+  if (!host) return { cleared: false, reason: 'no_host' };
+  try {
+    if (hasHostAgyFileToken(host)) return { cleared: false, reason: 'file_token' };
+    const cacheFile = join(host, AGY_KEYRING_CACHE_REL);
+    if (!existsSync(cacheFile)) return { cleared: false, reason: 'no_marker' };
+    const probe = typeof probeLocked === 'function' ? probeLocked : defaultProbeAgyKeyringLocked;
+    let locked = 'unknown';
+    try { locked = probe(); } catch { locked = 'unknown'; }
+    if (locked === true) return { cleared: false, reason: 'locked' };
+    if (locked !== false) return { cleared: false, reason: 'unknown' };
+    rmSync(cacheFile, { force: true });
+    try { if (typeof onLog === 'function') onLog('清理过期 agy 钥匙串冷却缓存', cacheFile); } catch { /* 日志失败不阻断复活 */ }
+    return { cleared: true, reason: 'cleared' };
+  } catch {
+    return { cleared: false, reason: 'error' };
+  }
+}
+
+/**
+ * T420 / C258 裁决 2-1：席位换壳/重拉会话成功后重置邮局通知状态，让新拉起的进程能重新收到未读信提醒。
+ * 复活沿用同一原生会话（非写交接指令场景），保留 sessionScoped 告警（cancelSessionScoped=false），
+ * 仅清早于 beforeMs 的旧通知身份。只在有真实项目根与职位时静默调用；邮局不可用绝不阻断复活。
+ */
+function resetSeatNotificationsAfterRespawn(root, role, beforeMs = Date.now()) {
+  if (!root || !role) return;
+  try { resetSeatNotificationsOnSessionChange(root, role, { cancelSessionScoped: false, beforeMs }); } catch { /* 邮局不可用不阻断复活 */ }
+}
+
+/** A7（I-114）探测 /proc 根：与 watchdog.mjs 同名注入变量；默认真实 /proc（单测指向伪造目录树零碰宿主会话）。 */
+const PROC_ROOT = process.env.WATCHDOG_PROC_ROOT || '/proc';
 
 /** 目标席位当前新生两态（'rotating' | 'rotating_blocked' | null）。root/labels 缺失或判定异常一律 null（保守放行常规自愈）。 */
 export function memberLifecycleState(root, role, labels) {
@@ -45,47 +182,76 @@ export function memberLifecycleState(root, role, labels) {
   }
 }
 
-/** 检查成员是否被标记为暂停监控（roster 状态列含 ⏸/pause/hold，或存在 work/status/<role>.hold / work/runtime/<role>.hold）。 */
-export function isMemberPaused(root, member) {
-  if (!member) return false;
-  if (/⏸|pause|hold/i.test(String(member.status ?? ''))) return true;
-  if (root && member.role) {
-    if (existsSync(join(root, 'work', 'status', `${member.role}.hold`))) return true;
-    if (existsSync(join(root, 'work', 'runtime', `${member.role}.hold`))) return true;
-  }
-  return false;
-}
+export { isMemberPaused };
 
 export function shellSingleQuote(s) {
   return `'${String(s ?? '').replace(/'/g, `'\\''`)}'`;
 }
 
+/** 阶段 092 R1-1：续接词符 → shell 命令（与 resumeArgv 的 disable 旗标安全引用规则一致）。 */
+function formatResumeTokens(tokens) {
+  return (Array.isArray(tokens) ? tokens : [])
+    .map((t) => {
+      const s = String(t ?? '');
+      return /^[A-Za-z0-9_.,=:/@-]+$/.test(s) ? s : shellSingleQuote(s);
+    })
+    .join(' ');
+}
+
+/** 阶段 092 R1-1：只读当前终端屏幕文本（hc read --json；失败静默为空）。 */
+function readTerminalScreenText(term) {
+  if (!term) return '';
+  try {
+    const rd = hc(['read', '--json', term], 5_000);
+    if (!rd || rd.status !== 0) return '';
+    let screen = rd.out || '';
+    try {
+      const j = JSON.parse(screen);
+      if (j && typeof j.text === 'string') screen = j.text;
+    } catch { /* plain text */ }
+    return typeof screen === 'string' ? screen : '';
+  } catch {
+    return '';
+  }
+}
+
 /**
  * 识别 agent_panel 换号隔离实例脚本（run-session.sh）：
  * 1) 优先读终端标签 agent_panel.instance_dir -> <dir>/run-session.sh；
- * 2) 兜底从终端 argv / fgArgv 提取 run-session.sh 绝对路径。
+ * 2) 兜底从终端 argv / fgArgv 提取 run-session.sh 绝对路径；
+ * 3) 阶段 098：以上均无命中且传入持久化 `seatEnv`（引擎与原生会话id 严格匹配）时，
+ *    按 `## 席位环境` 记录的实例目录复活，并标 `fromPersistedSeatEnv: true`。
  * 命中时返回 { isolated: true, scriptPath, instanceDir, cmd }，避免崩溃复活串回宿主默认账号。
  */
-export function resolveIsolatedReviveCommand(obs, fallbackCmd) {
+export function resolveIsolatedReviveCommand(obs, fallbackCmd, seatEnv = null) {
   const labels = obs?.g?.labels ?? {};
   const instDir = typeof labels['agent_panel.instance_dir'] === 'string' ? labels['agent_panel.instance_dir'].trim() : '';
   if (instDir) {
     const scriptPath = join(instDir, 'run-session.sh');
     if (existsSync(scriptPath)) {
-      return { isolated: true, scriptPath, instanceDir: instDir, cmd: `bash ${shellSingleQuote(scriptPath)}` };
+      return { isolated: true, scriptPath, instanceDir: instDir, cmd: `bash ${shellSingleQuote(scriptPath)}`, fromPersistedSeatEnv: false };
     }
   }
   const argvHaystack = `${obs?.g?.argv || ''} ${obs?.g?.fgArgv || ''}`;
   const m = /(\/[^\s'"]+run-session\.sh)\b/.exec(argvHaystack);
   if (m && existsSync(m[1])) {
-    return { isolated: true, scriptPath: m[1], instanceDir: dirname(m[1]), cmd: `bash ${shellSingleQuote(m[1])}` };
+    return { isolated: true, scriptPath: m[1], instanceDir: dirname(m[1]), cmd: `bash ${shellSingleQuote(m[1])}`, fromPersistedSeatEnv: false };
+  }
+  if (seatEnv && typeof seatEnv === 'object'
+    && seatEnv.engine === obs?.engine && seatEnv.nativeId === obs?.nativeId
+    && typeof seatEnv.instanceDir === 'string' && seatEnv.instanceDir.trim()) {
+    const dir = seatEnv.instanceDir.trim();
+    const scriptPath = join(dir, 'run-session.sh');
+    if (existsSync(scriptPath)) {
+      return { isolated: true, scriptPath, instanceDir: dir, cmd: `bash ${shellSingleQuote(scriptPath)}`, fromPersistedSeatEnv: true };
+    }
   }
   return { isolated: false, scriptPath: null, instanceDir: instDir || null, cmd: fallbackCmd };
 }
 
-/** 构造新建壳时需保留的标签参数：除 herdr/ovis 布局标签外，完整保留 agent_panel.* 隔离元信息；
- * codinghub.lifecycle 仅从原终端标签（origLabels）继承（新生两态随会话走，壳重建不清除——S3/D-014；
- * 壳复用 corpse 的 inherit 不收 lifecycle，防陈旧标签串席）。 */
+/** 构造新建壳时需保留的标签参数：除 herdr/ovis 布局标签外，完整保留 agent_panel.* 隔离元信息与
+ * codinghub.agy_home（复活鉴权真源）；codinghub.lifecycle 仅从原终端标签（origLabels）继承
+ * （新生两态随会话走，壳重建不清除——S3/D-014；壳复用 corpse 的 inherit 不收 lifecycle，防陈旧标签串席）。 */
 export function buildPreservedLabelArgs(inherit, origLabels = {}) {
   const merged = {};
   if (inherit && typeof inherit === 'object') {
@@ -93,12 +259,12 @@ export function buildPreservedLabelArgs(inherit, origLabels = {}) {
       if (inherit[k]) merged[k] = inherit[k];
     }
     for (const [k, v] of Object.entries(inherit)) {
-      if (k.startsWith('agent_panel.') && v !== undefined && v !== null && v !== '') merged[k] = String(v);
+      if ((k.startsWith('agent_panel.') || k === 'codinghub.agy_home') && v !== undefined && v !== null && v !== '') merged[k] = String(v);
     }
   }
   if (origLabels && typeof origLabels === 'object') {
     for (const [k, v] of Object.entries(origLabels)) {
-      if ((k.startsWith('agent_panel.') || k === 'codinghub.lifecycle') && v !== undefined && v !== null && v !== '') merged[k] = String(v);
+      if ((k.startsWith('agent_panel.') || k === 'codinghub.lifecycle' || k === 'codinghub.agy_home') && v !== undefined && v !== null && v !== '') merged[k] = String(v);
     }
   }
   const args = ['--label', 'herdr.seen=0'];
@@ -173,44 +339,26 @@ export function acquireReviveLock(root, role, staleMs = 90_000) {
   };
 }
 
-/** 映射变更时原子回写 roster.md 的「hc终端」列（第 3 列），严格跳过 HTML 注释块。 */
+/** 映射变更时原子回写 roster.md 的「hc终端」列（updateRosterMember 薄包装，同步更新 subcli 父级终端）。 */
 export function updateRosterHcTerm(root, role, oldTerm, newTerm, onLog = () => {}) {
   try {
-    const rp = join(root, 'ledger', 'roster.md');
-    const rs = readFileSync(rp, 'utf8');
-    const escaped = role.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const rowRe = new RegExp(`^(\\|\\s*${escaped}\\s*\\|[^|]*\\|)[^|]+(\\|)`);
-    let inComment = false;
-    let matched = false;
-    const outLines = rs.split('\n').map((line) => {
-      let wasInComment = inComment;
-      if (line.includes('<!--')) {
-        wasInComment = true;
-        if (!line.includes('-->')) inComment = true;
+    const res = updateRosterMember(root, role, { hcTerm: newTerm });
+    if (!res.ok) {
+      if (!res.matched && res.error && res.error.includes('未找到非注释')) {
+        onLog(`${role} roster 回写未命中`, `未找到非注释 ${role} 行`);
+      } else {
+        onLog(`${role} roster 回写失败`, res.error || '回写失败');
       }
-      if (inComment && line.includes('-->')) {
-        inComment = false;
-      }
-      if (wasInComment || matched) return line;
-      if (rowRe.test(line)) {
-        matched = true;
-        return line.replace(rowRe, `$1 ${newTerm} $2`);
-      }
-      return line;
-    });
-    if (!matched) {
-      onLog(`${role} roster 回写未命中`, `未找到非注释 ${role} 行`);
       return;
     }
-    const tmp = join(dirname(rp), `.roster.md.tmp-${process.pid}-${Date.now()}`);
-    writeFileSync(tmp, outLines.join('\n'));
-    renameSync(tmp, rp);
     onLog(`${role} roster 映射回写`, `hcTerm ${oldTerm} → ${newTerm}`);
   } catch (e) { onLog(`${role} roster 回写失败`, e.message); }
 }
 
-/** 轮询确认 resume 命令打入后引擎进程已拉起且未报命令缺失/秒退回 shell。 */
-function verifyEngineStartup(term, o) {
+/** 轮询确认 resume 命令打入后引擎进程已拉起且未报命令缺失/秒退回 shell。
+ *  A7（I-114）：nativeProcessAlive 探测补齐与 healMember 一致的参数（claudeConfigDir / agyHome / home /
+ *  procRoot）——隔离实例与副号标签场景下不再漏判活进程。 */
+function verifyEngineStartup(term, o, { claudeConfigDir = null, agyHome = null, home = null, procRoot = null } = {}) {
   const maxPolls = Number(process.env.REVIVE_STARTUP_POLLS ?? 6);
   const pollWaitMs = Number(process.env.REVIVE_STARTUP_POLL_MS ?? 250);
   for (let i = 0; i < maxPolls; i++) {
@@ -218,7 +366,8 @@ function verifyEngineStartup(term, o) {
     if (g.error || g.state !== 'live') {
       return { ok: false, detail: `终端 ${term} 在拉起期间退出（${g.error || g.state}）` };
     }
-    if (g.status !== null || isEngineArgv(g.fgArgv || '') || nativeProcessAlive(o.engine, o.nativeId)) {
+    if (g.status !== null || isEngineArgv(g.fgArgv || '')
+      || nativeProcessAlive(o.engine, o.nativeId, { claudeConfigDir: claudeConfigDir ?? undefined, agyHome: agyHome ?? undefined, home: home ?? undefined, procRoot: procRoot ?? PROC_ROOT })) {
       return { ok: true };
     }
     if (pollWaitMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pollWaitMs);
@@ -278,6 +427,71 @@ export function waitForEngineReady(term, engine, opts = {}) {
 }
 
 /**
+ * 阶段 098：解析当前成员持久化的 `## 席位环境`（严格校验 engine + nativeId，防旧账串号）。
+ * 优先 ctx.seatEnvs（watchdog/rotate 透传），否则读 roster.md；任何异常一律 null。
+ */
+function resolvePersistedSeatEnv(o, ctx) {
+  try {
+    const name = o?.name || o?.role;
+    if (!name) return null;
+    const seatEnvs = Array.isArray(ctx?.seatEnvs)
+      ? ctx.seatEnvs
+      : (ctx?.root ? parseRoster(ctx.root)?.seatEnvs : null);
+    if (!Array.isArray(seatEnvs)) return null;
+    return findPersistedSeatEnv({ seatEnvs }, name, { engine: o.engine, nativeId: o.nativeId });
+  } catch {
+    return null;
+  }
+}
+
+/** 席位环境刷新是否启用：真实非 mock 环境，或调用方显式 ctx.seatEnvSync === true（测试/嵌入）。 */
+function seatEnvRefreshEnabled(ctx) {
+  if (ctx?.seatEnvSync === true || ctx?.deps?.seatEnvSync === true) return true;
+  if (ctx?.seatEnvSync === false || ctx?.deps?.seatEnvSync === false) return false;
+  return !process.env.HC_BIN && !isTestMode();
+}
+
+/** 复活/回收成功后尽力刷新 `## 席位环境`（任何异常静默降级，绝不阻断复活）。 */
+function refreshSeatEnvAfterRespawn(root, role, { engine, nativeId, term, persistedSeatEnv, ctx, onLog = () => {} } = {}) {
+  try {
+    if (!seatEnvRefreshEnabled(ctx) || !root || !role || !engine) return null;
+    const homeDir = ctx?.homeDir || homedir();
+    const getFn = typeof ctx?.deps?.hcGet === 'function' ? ctx.deps.hcGet : hcGet;
+    let info = null;
+    try {
+      info = term ? getFn(term) : null;
+    } catch {
+      info = null;
+    }
+    let entry = probeLiveSeatEnv(
+      { name: role, engine, nativeId },
+      info,
+      { homeDir, procRoot: PROC_ROOT, readProcEnvVar: ctx?.deps?.readProcEnvVar },
+    );
+    if (entry && !entry.accountHome && !entry.instanceDir && persistedSeatEnv) {
+      // 实测不到目录（/proc 不可读/标签缺失）时保留既有有效记录，绝不误抹。
+      entry = { ...entry, accountHome: persistedSeatEnv.accountHome ?? null, instanceDir: persistedSeatEnv.instanceDir ?? null };
+    }
+    if (!entry && persistedSeatEnv) {
+      entry = {
+        name: role,
+        engine,
+        nativeId,
+        accountHome: persistedSeatEnv.accountHome ?? null,
+        instanceDir: persistedSeatEnv.instanceDir ?? null,
+      };
+    }
+    if (!entry) return null;
+    const res = upsertRosterSeatEnv(root, [entry], { homeDir });
+    if (res?.changed) onLog(`${role} 席位环境回写`, `${res.count} 条（${engine}）`);
+    return res;
+  } catch (e) {
+    try { onLog(`${role} 席位环境刷新失败`, String(e?.message ?? e).slice(0, 160)); } catch { /* 日志失败不阻断 */ }
+    return null;
+  }
+}
+
+/**
  * 对单个 roster 成员执行安全自愈复活。
  * 返回：{ ok, reason: 'healed_reuse'|'healed_new'|'broken'|'survivor'|'down'|'bad_engine'|'rotating', detail }
  * ctx.allowRotatingRetry（内部参数，CLI 不暴露）：watchdog 新生接管分支同壳重试专用放行；
@@ -286,6 +500,7 @@ export function waitForEngineReady(term, engine, opts = {}) {
  *   （严禁清除或修改，交 human/leader 决策下一步）。
  */
 export function healMember(o, ctx) {
+  assertWritableRoot(ctx?.root, 'revive');
   const { root, members, fullAccess = true, usedCorpses = new Set(), onLog = () => {}, ignoreHold = false, skipLock = false, allowRotatingRetry = false } = ctx;
   if (!ignoreHold && isMemberPaused(root, o)) {
     return { ok: false, reason: 'paused', detail: `成员 ${o.role} 处于暂停监控态（roster ⏸ 或 work/status/${o.role}.hold）` };
@@ -304,50 +519,216 @@ export function healMember(o, ctx) {
   if (!lock.acquired) {
     return { ok: false, reason: 'locked', detail: `另一进程（pid=${lock.holderPid ?? '?'}）正在复活 ${o.role}，跳过并发重拉` };
   }
+  let ompSnapshot = null;
+  let ompGuardEnabled = false;
+  let ompGuardPath = null;
+  let ompHome = null;
+  const restoreOmpGuard = () => {
+    if (!ompSnapshot) return;
+    const snapshot = ompSnapshot;
+    ompSnapshot = null;
+    try {
+      const restore = typeof ctx?.deps?.restoreOmpConfigSnapshot === 'function'
+        ? ctx.deps.restoreOmpConfigSnapshot
+        : restoreOmpConfigSnapshot;
+      const res = restore(snapshot);
+      if (res && res.ok === false) onLog(`${o.role} omp config.yml 还原失败`, String(res.error ?? res.reason ?? 'unknown').slice(0, 160));
+      else if (res?.changed) onLog(`${o.role} omp config.yml 已还原`, '用户默认模型未被 --model 改写');
+    } catch (err) {
+      onLog(`${o.role} omp config.yml 还原失败`, String(err?.message ?? err).slice(0, 160));
+    }
+  };
   try {
-  const baseArgv = resumeArgv(o.engine, o.nativeId, fullAccess);
-  const iso = resolveIsolatedReviveCommand(o, baseArgv);
+  const persistedSeatEnv = resolvePersistedSeatEnv(o, ctx);
+  let effectiveRoster = ctx.roster ?? null;
+  if (!effectiveRoster && Array.isArray(ctx.subclis)) {
+    effectiveRoster = { members, subclis: ctx.subclis };
+  } else if (!effectiveRoster && root && existsSync(join(root, 'ledger', 'roster.md'))) {
+    try { effectiveRoster = parseRoster(root); } catch { effectiveRoster = null; }
+  }
+  const disableNative = hasEnabledSubcliForMember(effectiveRoster, o.name || o.role);
+  const baseTokens = resumeArgvTokens(o.engine, o.nativeId, fullAccess, { disableNativeSubagents: disableNative });
+  const rawBaseArgv = resumeArgv(o.engine, o.nativeId, fullAccess, { disableNativeSubagents: disableNative });
+  const iso = resolveIsolatedReviveCommand(o, rawBaseArgv, persistedSeatEnv);
   const claudeIsoDir = iso.instanceDir && existsSync(join(iso.instanceDir, 'claude'))
     ? join(iso.instanceDir, 'claude')
     : (iso.instanceDir || null);
-  if (!iso.isolated && !nativeFileExists(o.engine, o.nativeId, { claudeConfigDir: claudeIsoDir })) {
+  // A7（I-114）：agy 探测候选 HOME 含 codinghub.agy_home 标签与 roster 主目录（跨候选 HOME 展开后再 realpath 比较）。
+  // 阶段 098：标签为空时回落 `## 席位环境` 持久化的账号目录（仅非隔离 agy；严格匹配 engine + nativeId）。
+  const agyHomeLabel = (o.g?.labels?.['codinghub.agy_home'] ?? null)
+    || ((o.engine === 'agy' && !iso.isolated) ? (persistedSeatEnv?.accountHome ?? null) : null);
+  const agyHomeProbe = agyHomeLabel ?? undefined;
+  const homeProbe = o.home ?? undefined;
+  // 阶段 098：恢复出的鉴权/隔离标签（新建壳并入保留标签；壳复用成功时经 hc label 回写）。
+  const restoredSeatLabels = {};
+  if (agyHomeLabel) restoredSeatLabels['codinghub.agy_home'] = agyHomeLabel;
+  if (iso.isolated && iso.instanceDir) restoredSeatLabels['agent_panel.instance_dir'] = iso.instanceDir;
+  if (!iso.isolated && !nativeFileExists(o.engine, o.nativeId, { claudeConfigDir: claudeIsoDir, agyHome: agyHomeProbe, home: homeProbe, procRoot: PROC_ROOT })) {
     const detail = `roster 原生id ${String(o.nativeId).slice(0, 8)}… 在盘上找不到（不入职重绑即不恢复）`;
     return { ok: false, reason: 'broken', detail };
   }
-  if (nativeProcessAlive(o.engine, o.nativeId, { claudeConfigDir: claudeIsoDir })) {
+  if (nativeProcessAlive(o.engine, o.nativeId, { claudeConfigDir: claudeIsoDir, agyHome: agyHomeProbe, home: homeProbe, procRoot: PROC_ROOT })) {
     const detail = '不自动重拉（防双进程分叉）——人工收编（initializer 入职）或杀后由下个 tick 复活';
     return { ok: false, reason: 'survivor', detail };
   }
+  if (iso.isolated && iso.scriptPath) {
+    const syncRes = syncRunSessionDisableFlags(o.engine, iso.scriptPath, disableNative);
+    if (!syncRes.ok) onLog(`${o.role} 隔离脚本同步硬关参数失败`, syncRes.reason || '未知错误');
+  }
   const cwd = o.home || nativeCwd(o.engine, o.nativeId) || root || homedir();
-  const argv2 = iso.cmd;
+  // 阶段 092 R1-1：非隔离续接前用与重生相同的读取器取当前模型/档位（读屏 → rollout/transcript → 配置）；
+  // recycleMember 预先探测的结果随 o.resumeRuntime 透传（旧进程已死时仍保住 fgArgv/fgPid/屏幕）。
+  let runtimeRes = o.resumeRuntime ?? ctx?.resumeRuntime ?? null;
+  if (!iso.isolated && !runtimeRes) {
+    let screenText = '';
+    if (o.g && !o.g.error && o.g.state === 'live') screenText = readTerminalScreenText(o.hcTerm);
+    runtimeRes = resolveResumeRuntimeConfig(o.engine, {
+      nativeId: o.nativeId,
+      fgArgv: o.g?.fgArgv,
+      fgPid: o.g?.fgPid,
+      termPid: o.g?.pid,
+      cwd,
+      home: agyHomeProbe || homeProbe || undefined,
+      configDir: claudeIsoDir,
+      screenText,
+      procRoot: PROC_ROOT,
+    });
+  }
+  if (!iso.isolated && runtimeRes) {
+    if (Array.isArray(runtimeRes.extraArgs) && runtimeRes.extraArgs.length > 0) {
+      if (Array.isArray(baseTokens) && baseTokens.length > 0) {
+        iso.cmd = formatResumeTokens(applyResumeRuntimeToTokens(o.engine, baseTokens, runtimeRes));
+      }
+      onLog(`${o.role} 续接保留模型/档位`, `${o.engine} ${runtimeRes.extraArgs.join(' ')}`);
+    } else {
+      onLog(`${o.role} 续接未追加模型/档位（按原样）`, runtimeRes.reason || 'unreadable');
+    }
+  }
+  // 092 S5（AT8 / C239）：omp 的 --model 会回写 config.yml；与 rotate 同策略，启动前快照、拉起后还原。
+  // 仅真实宿主运行（非 HC_BIN 测试夹具/注入 hc）或显式可测试开关时启用。
+  if (!iso.isolated && runtimeRes?.preserveConfigYml) {
+    const testableGuard = ctx?.ompConfigGuard === true
+      || ctx?.deps?.ompConfigGuard === true
+      || typeof ctx?.deps?.captureOmpConfigSnapshot === 'function';
+    ompGuardEnabled = Boolean((!process.env.HC_BIN && !ctx?.hc) || testableGuard);
+    ompGuardPath = runtimeRes.ompConfigPath ?? null;
+    ompHome = agyHomeProbe || homeProbe || undefined;
+  }
+  const captureOmpGuard = () => {
+    if (!ompGuardEnabled || ompSnapshot) return;
+    try {
+      const capture = typeof ctx?.deps?.captureOmpConfigSnapshot === 'function'
+        ? ctx.deps.captureOmpConfigSnapshot
+        : captureOmpConfigSnapshot;
+      ompSnapshot = capture({ configPath: ompGuardPath, home: ompHome });
+      if (ompSnapshot?.error) {
+        onLog(`${o.role} omp config.yml 快照失败（降级继续）`, String(ompSnapshot.error).slice(0, 160));
+      }
+    } catch (err) {
+      ompSnapshot = null;
+      onLog(`${o.role} omp config.yml 快照失败（降级继续）`, String(err?.message ?? err).slice(0, 160));
+    }
+  };
+  if (!iso.isolated && o.engine === 'codex' && iso.cmd) {
+    iso.cmd = wrapPaneLaunchCommand(o.engine, iso.cmd);
+  }
+  let argv2 = iso.cmd;
   if (!argv2) return { ok: false, reason: 'bad_engine', detail: `不支持的引擎: ${o.engine}` };
+  // G-035：宿主机原生 agy（钥匙串模式）拉起前清理过期的钥匙串冷却标记；副号标签/指针一律不触发。
+  if (o.engine === 'agy' && !iso.isolated) {
+    const hostHome = String(process.env.HOME || '').trim() || homedir();
+    const sameHostDir = (p) => {
+      if (!p) return false;
+      try { return realpathSync(p) === realpathSync(hostHome); } catch { return p === hostHome; }
+    };
+    let useHostDefault = !agyHomeLabel || sameHostDir(agyHomeLabel);
+    if (!agyHomeLabel) {
+      try {
+        const pointer = readAgyDefaultHome({ hostHome });
+        if (pointer && !sameHostDir(pointer)) useHostDefault = false;
+      } catch { /* 指针不可读按宿主默认处理 */ }
+    }
+    if (useHostDefault) {
+      maybeClearStaleAgyKeyringCache(hostHome, { probeLocked: ctx?.deps?.probeKeyringLocked, onLog });
+    }
+  }
+  // 079 S7 / C077 / A6：claude 复活关闭提示建议；agy 无实例脚本按 codinghub.agy_home 标签重建鉴权环境。
+  // 隔离脚本路径（bash '<run-session.sh>'）：claude 仅前置赋值前缀（脚本与 exec 行零触碰，D-014）。
+  // I-216：非隔离宿主启动时不赌旧壳 PATH 顺序——agy 无标签按默认账号指针显式拉起（指针缺失/指向宿主时
+  // shim PATH 置顶）；claude/codex/kimi/grok 同样在 shims 目录存在时把 shims 前置到 PATH 首位。
+  // 阶段 098：agyHomeLabel 已在上方按标签 → 持久化账号目录回落解析（非隔离 agy）。
+  if (o.engine === 'claude') {
+    argv2 = iso.isolated ? prefixClaudeNoSuggestionCommand(argv2) : wrapClaudeNoSuggestionCommand(argv2);
+    if (!iso.isolated) argv2 = applyHostAccountEnvironment(argv2, o.engine);
+  } else if (o.engine === 'agy' && !iso.isolated) {
+    argv2 = agyHomeLabel
+      ? rebuildAgyLaunchCommand(argv2, agyHomeLabel)
+      : applyHostAccountEnvironment(argv2, 'agy');
+  } else if (!iso.isolated) {
+    argv2 = applyHostAccountEnvironment(argv2, o.engine);
+  }
+  const paneEnv = paneEnvPrefix(o.engine);
+  if (paneEnv) {
+    argv2 = `${paneEnv} ${argv2}`;
+  }
+  // 092 S8：非隔离宿主启动统一注入邮局通道（隔离脚本 / 测试假 HC_BIN / 注入假 ctx.hc 的单测一律跳过；
+  // ctx.mailInject 显式传入时直接采用）。任何注入失败只降级记录，绝不阻断复活流程。
+  let mailInject = ctx?.mailInject !== undefined ? ctx.mailInject : null;
+  if (ctx?.mailInject === undefined && !iso.isolated && !process.env.HC_BIN && ctx?.enableMailInject !== false && !ctx?.hc) {
+    try {
+      mailInject = assembleMailChannelInjectSync(o.engine, 'revive', { seatKey: o.role, projectRoot: root, cwd });
+    } catch (err) {
+      onLog(`${o.role} 邮局通道注入失败（降级继续）`, String(err?.message ?? err).slice(0, 200));
+      mailInject = null;
+    }
+  }
+  if (mailInject) {
+    try {
+      const written = materializeMailInjectFiles(mailInject.files, cwd);
+      if (written.length > 0) onLog(`${o.role} 邮局注入文件落盘`, `${written.length} 个：${written.join(', ')}`);
+      argv2 = applyMailInjectToCommand(argv2, mailInject);
+    } catch (err) {
+      onLog(`${o.role} 邮局通道注入失败（降级继续）`, String(err?.message ?? err).slice(0, 200));
+    }
+  }
+  // 094 S5（I-224）：agy 重启/复活时把一次幂等守望布防作为交互首句随续接命令下发，
+  // 无需来信即可完成首次布防；仅项目内席位触发，隔离脚本与无邮局注入路径零变化。
+  if (!iso.isolated && o.engine === 'agy') {
+    const watchRestartArgs = buildAgyWatchRestartArgs(mailInject);
+    if (watchRestartArgs.length > 0) {
+      const watchRestartTail = formatResumeTokens(watchRestartArgs);
+      if (watchRestartTail) argv2 = `${argv2} ${watchRestartTail}`;
+    }
+  }
 
   // 源0：roster 的 space 列；源1：死记录标签
   let inherit = o.space
     ? { 'herdr.space': o.space, 'ovis.workspace': basename(root), 'herdr.tab': `ovis-${randomUUID()}`, 'ovis.tab': o.role }
     : (o.g.labels && (o.g.labels['ovis.workspace'] || o.g.labels['ovis.tab'])) ? { ...o.g.labels } : null;
 
-  // 壳扫描（同主目录 + live + shell 前台 + ovis/keep 标记 + 非他人窗格）
+  // 壳扫描（严格归属：同主目录 + live + 空闲 shell + 本席自有命名/标签；绝不劫持他人或编外壳）
   let corpseAddr = null;
   let corpseName = null;
+  let corpseLabels = null;
   {
     const otherTerms = new Set(members.filter((m2) => m2.role !== o.role).map((m2) => m2.hcTerm));
     const ls2 = hc(['ls', '--all']);
     try {
-      for (const t of JSON.parse(ls2.out || '{"terminals":[]}').terminals ?? []) {
-        if (t.cwd !== cwd || t.state !== 'live' || otherTerms.has(t.name) || otherTerms.has(t.address)) continue;
-        const gg = hcGet(t.address);
-        const lb = gg.labels ?? {};
-        const isShell = isIdleShell(gg.fgArgv);
-        if (isShell && !usedCorpses.has(t.address) && (lb['ovis.workspace'] || lb['ovis.tab'] || lb['codinghub.keep'] || lb['multi_cli.keep'])) {
-          if (!inherit) inherit = lb;
-          corpseAddr = t.address;
-          corpseName = t.name || null;
-          break;
-        }
+      const terminals = JSON.parse(ls2.out || '{"terminals":[]}').terminals ?? [];
+      const picked = selectOwnedCorpseShell(terminals, { role: o.role, hcTerm: o.hcTerm }, {
+        cwd,
+        otherTerms,
+        usedCorpses,
+        getTerminal: (addr) => hcGet(addr),
+      });
+      if (picked) {
+        corpseAddr = picked.address;
+        corpseName = picked.name || null;
+        corpseLabels = picked.labels && Object.keys(picked.labels).length > 0 ? picked.labels : null;
       }
     } catch { /* 扫描失败不阻塞复活 */ }
   }
+  if (!inherit && corpseLabels) inherit = corpseLabels;
 
   // 源3：同主目录其他活终端抄 space
   if (!inherit) {
@@ -378,6 +759,7 @@ export function healMember(o, ctx) {
     if (!stillShell) {
       onLog(`${o.role} 壳复用放弃`, `${corpseAddr} 前台已非空闲 shell（${String(g3.fgArgv).slice(0, 30)}）——转造新`);
     } else {
+      captureOmpGuard();
       const s2 = sendShellCommandClean(corpseAddr, argv2, undefined, { shellPid: g3.pid }); // 壳复用：传终端常驻 shell pid（hcGet 失败时 undefined → resetShellPty 内 guard 跳过）；超时走 I-090 新默认 75s
       if (s2.status === 0) {
         const specReuse = getEngineSpec(o.engine);
@@ -387,12 +769,21 @@ export function healMember(o, ctx) {
           }
           for (const k of specReuse.postResumeKeys.keys) hc(['keys', corpseAddr, k]);
         }
-        const checkReuse = verifyEngineStartup(corpseAddr, o);
+        const checkReuse = verifyEngineStartup(corpseAddr, o, { claudeConfigDir: claudeIsoDir, agyHome: agyHomeProbe, home: homeProbe, procRoot: PROC_ROOT });
+        restoreOmpGuard();
         if (checkReuse.ok) {
           onLog(`${o.role} 壳复用复活`, `hc send → ${corpseAddr}：${argv2.slice(0, 60)}`);
           const actualTerm = corpseName || corpseAddr;
           if (actualTerm !== o.hcTerm) updateRosterHcTerm(root, o.role, o.hcTerm, actualTerm, onLog);
           assertLifecycle(actualTerm); // 壳复用路：复活席非原终端，补贴 lifecycle 保两态不丢
+          // 阶段 098：壳复用分支成功时回写恢复出的鉴权/隔离标签（只写实际有值的项）。
+          if (Object.keys(restoredSeatLabels).length > 0) {
+            try {
+              hc(['label', actualTerm, ...Object.entries(restoredSeatLabels).map(([k, v]) => `${k}=${v}`)], 15_000);
+            } catch { /* 标签回写失败不阻断复活 */ }
+          }
+          resetSeatNotificationsAfterRespawn(root, o.role);
+          refreshSeatEnvAfterRespawn(root, o.role, { engine: o.engine, nativeId: o.nativeId, term: actualTerm, persistedSeatEnv, ctx, onLog });
           return { ok: true, reason: 'healed_reuse', detail: `${corpseAddr} (${actualTerm})`, term: actualTerm };
         }
         onLog(`${o.role} 壳复用拉起失败`, checkReuse.detail);
@@ -402,8 +793,8 @@ export function healMember(o, ctx) {
     }
   }
 
-  // 官方模型兜底：keep shell + 等就绪 + 打入 resume 行（完整保留 herdr/ovis 与 agent_panel.* 标签）
-  const labelArgs = buildPreservedLabelArgs(inherit, o.g?.labels);
+  // 官方模型兜底：keep shell + 等就绪 + 打入 resume 行（完整保留 herdr/ovis、agent_panel.* 与 codinghub.agy_home 标签）
+  const labelArgs = buildPreservedLabelArgs(inherit, { ...(o.g?.labels ?? {}), ...restoredSeatLabels });
 
   if (!o.g.error) {
     hc(['kill', o.hcTerm]);
@@ -428,6 +819,7 @@ export function healMember(o, ctx) {
       if (!g2.error && /\b(sh|bash)\b/.test(g2.fgArgv || '')) break;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
     }
+    captureOmpGuard();
     const s3 = sendShellCommandClean(addr ?? newName, argv2, undefined, { shellPid: g2?.pid }); // I-090：超时走新默认 75s
     ok = s3.status === 0;
     if (!ok) onLog(`${o.role} 打行失败`, `send → ${addr ?? newName} ｜ err: ${String(s3.err || s3.out).slice(0, 100)}`);
@@ -441,7 +833,8 @@ export function healMember(o, ctx) {
   }
   let startupErr = '';
   if (ok) {
-    const chk = verifyEngineStartup(addr ?? newName, o);
+    const chk = verifyEngineStartup(addr ?? newName, o, { claudeConfigDir: claudeIsoDir, agyHome: agyHomeProbe, home: homeProbe, procRoot: PROC_ROOT });
+    restoreOmpGuard();
     if (!chk.ok) {
       ok = false;
       startupErr = chk.detail;
@@ -451,8 +844,11 @@ export function healMember(o, ctx) {
   onLog(`${o.role} ${ok ? '自愈复活（官方模型）' : '复活失败'}`, detail);
   if (ok && newName !== o.hcTerm) updateRosterHcTerm(root, o.role, o.hcTerm, newName, onLog);
   if (ok) assertLifecycle(newName); // 新建壳路：lifecycle 已随 buildPreservedLabelArgs 带入，此处幂等复核保标签
+  if (ok) resetSeatNotificationsAfterRespawn(root, o.role);
+  if (ok) refreshSeatEnvAfterRespawn(root, o.role, { engine: o.engine, nativeId: o.nativeId, term: newName, persistedSeatEnv, ctx, onLog });
   return { ok, reason: ok ? 'healed_new' : 'down', detail, term: newName };
   } finally {
+    restoreOmpGuard();
     lock.release();
   }
 }
@@ -478,18 +874,57 @@ function isMemberBusyForRecycle(o) {
   return { busy: false };
 }
 
-/** 安全减负换壳：预先校验磁盘原生会话并保护正忙回合，杀壳清退后原地 --resume 复活。 */
+/** 安全减负换壳：预先校验磁盘原生会话并保护正忙回合，杀壳清退后原地 --resume 复活。
+ *  A7（I-114）：探测参数与 healMember 一致（claudeConfigDir 取隔离实例 claude 目录；agy 另带
+ *  codinghub.agy_home 标签与 roster 主目录）——隔离 claude 实例回收不再误判 broken。
+ *  阶段 098：持久化 `## 席位环境` 参与隔离实例/agy 账号目录回落（严格 engine + nativeId 匹配）。 */
 export function recycleMember(o, ctx) {
+  assertWritableRoot(ctx?.root, 'revive');
   const { force = false, onLog = () => {} } = ctx;
-  if (!nativeFileExists(o.engine, o.nativeId)) {
+  const persistedSeatEnv = resolvePersistedSeatEnv(o, ctx);
+  const isoProbe = resolveIsolatedReviveCommand(o, null, persistedSeatEnv);
+  const claudeIsoDir = isoProbe.instanceDir && existsSync(join(isoProbe.instanceDir, 'claude'))
+    ? join(isoProbe.instanceDir, 'claude')
+    : (isoProbe.instanceDir || null);
+  const persistedAgyHome = !isoProbe.isolated ? (persistedSeatEnv?.accountHome ?? null) : null;
+  const agyHomeLabel = (o.g?.labels?.['codinghub.agy_home'] ?? null) || persistedAgyHome || undefined;
+  if (!nativeFileExists(o.engine, o.nativeId, {
+    claudeConfigDir: claudeIsoDir,
+    agyHome: agyHomeLabel,
+    home: o.home ?? undefined,
+    procRoot: PROC_ROOT,
+  })) {
     return { ok: false, reason: 'broken', detail: `roster 原生id ${String(o.nativeId).slice(0, 8)}… 在盘上找不到，拒绝销毁` };
   }
   if (!force) {
     const b = isMemberBusyForRecycle(o);
     if (b.busy) return { ok: false, reason: 'busy', detail: `成员正忙（${b.why}），拒绝对活跃回合强杀；空闲后再回收或加 --force` };
   }
-  const savedLabels = o.g?.labels ? { ...o.g.labels } : null;
+  let savedLabels = o.g?.labels ? { ...o.g.labels } : null;
+  if (agyHomeLabel || (isoProbe.isolated && persistedSeatEnv?.instanceDir)) {
+    savedLabels = savedLabels || {};
+    if (agyHomeLabel && !savedLabels['codinghub.agy_home']) savedLabels['codinghub.agy_home'] = agyHomeLabel;
+    if (isoProbe.isolated && persistedSeatEnv?.instanceDir && !savedLabels['agent_panel.instance_dir']) {
+      savedLabels['agent_panel.instance_dir'] = persistedSeatEnv.instanceDir;
+    }
+  }
   const savedPid = o.g?.fgPid || o.g?.pid || null;
+  // 阶段 092 R1-1：杀进程前用与重生相同的读取器取当前模型/档位（fgPid/fgArgv/屏幕随后会丢失），
+  // 结果随 deadObs 透传给 healMember，避免重启后回落到 settings.json 默认模型。
+  const preKillScreen = o.g && !o.g.error && o.g.state === 'live'
+    ? readTerminalScreenText(o.hcTerm)
+    : '';
+  const resumeRuntime = resolveResumeRuntimeConfig(o.engine, {
+    nativeId: o.nativeId,
+    fgArgv: o.g?.fgArgv,
+    fgPid: o.g?.fgPid,
+    termPid: o.g?.pid,
+    cwd: o.home || nativeCwd(o.engine, o.nativeId) || ctx.root || homedir(),
+    home: agyHomeLabel || o.home || undefined,
+    configDir: claudeIsoDir,
+    screenText: preKillScreen,
+    procRoot: PROC_ROOT,
+  });
   if (o.g && !o.g.error) {
     onLog(`${o.role} 减负回收`, `关闭 ${o.hcTerm}（释放 RSS 后原位 --resume ${String(o.nativeId).slice(0, 12)}…）`);
     hc(['kill', o.hcTerm], 15_000);
@@ -504,12 +939,19 @@ export function recycleMember(o, ctx) {
   const deadObs = {
     ...o,
     g: { error: 'recycled', state: 'dead', labels: savedLabels },
+    resumeRuntime,
   };
   return healMember(deadObs, ctx);
 }
 
 // ---------- CLI 入口 ----------
-if (process.argv[1] && process.argv[1].endsWith('revive.mjs')) {
+const IS_REVIVE_CLI = (() => {
+  try { return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url); }
+  catch { return false; }
+})();
+
+if (IS_REVIVE_CLI) {
+  assertNotInSubcli('revive.mjs');
   const args = process.argv.slice(2);
   let root = null;
   let recycle = false;
@@ -535,9 +977,9 @@ if (process.argv[1] && process.argv[1].endsWith('revive.mjs')) {
     console.error('用法：node scripts/revive.mjs <职位|all> [--recycle [--force]] [--project-root <目录>]');
     process.exit(2);
   }
-  root = root || findProjectRoot(dirname(fileURLToPath(import.meta.url)));
+  root = findProjectRoot(root);
   if (!root || !existsSync(join(root, 'ledger', 'roster.md'))) {
-    console.error('未找到项目根（ledger/roster.md）');
+    console.error('未找到项目根——请传 --project-root <dir>（或设置 CODINGHUB_PROJECT_ROOT）');
     process.exit(3);
   }
   const roster = parseRoster(root);
@@ -589,6 +1031,7 @@ if (process.argv[1] && process.argv[1].endsWith('revive.mjs')) {
     if (recycle) {
       const res = recycleMember(obs, {
         root,
+        roster,
         members: allMembers,
         fullAccess: roster.fullAccess,
         usedCorpses,
@@ -610,6 +1053,7 @@ if (process.argv[1] && process.argv[1].endsWith('revive.mjs')) {
     }
     const res = healMember(obs, {
       root,
+      roster,
       members: allMembers,
       fullAccess: roster.fullAccess,
       usedCorpses,

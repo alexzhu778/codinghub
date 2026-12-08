@@ -23,7 +23,8 @@ import type {
 import { useT } from '../../i18n';
 
 /**
- * 逐模型能力编辑器（阶段 022 S5）：服务 pi / omp / opencode / kimi / copilot。
+ * 逐模型能力编辑器（阶段 022 S5）：服务 pi / opencode / kimi / copilot。
+ * 088（S2-B/D4）：OMP 退出配置体系，不再走本编辑器的任何 Pi 家族配置分支。
  * 「支持扩展思考」开关 + 7 档三态 thinkingLevelMap + 图片输入开关 +
  * contextWindow/maxTokens + Pi 模型级 compat 常用预设 + builtinInherit 徽章。
  * 序列化输出按 agent 对齐后端 providers/*.rs 读取的键（pi 全量 canonical；
@@ -165,7 +166,7 @@ const BOOLEAN_COMPAT_FIELDS: Array<{
 export function configsKeyForAgent(
   agent: AgentKind,
 ): 'piModelConfigs' | 'opencodeModelConfigs' | 'kimiModelConfigs' | 'copilotModelConfigs' | null {
-  if (agent === 'pi' || agent === 'omp') return 'piModelConfigs';
+  if (agent === 'pi') return 'piModelConfigs';
   if (agent === 'opencode') return 'opencodeModelConfigs';
   if (agent === 'kimi') return 'kimiModelConfigs';
   if (agent === 'copilot') return 'copilotModelConfigs';
@@ -198,7 +199,7 @@ export function serializeModelConfigs(
   configs: PiModelConfig[],
   agent: AgentKind,
 ): string {
-  const isPiFamily = agent === 'pi' || agent === 'omp';
+  const isPiFamily = agent === 'pi';
   return JSON.stringify(
     configs.map((c) => {
       const id = c.id.trim();
@@ -206,8 +207,8 @@ export function serializeModelConfigs(
       const entry: Record<string, unknown> = { id };
       if (name) entry.name = name;
       if (typeof c.reasoning === 'boolean') entry.reasoning = c.reasoning;
-      if (agent === 'pi' || agent === 'omp' || agent === 'opencode') {
-        // pi/omp/opencode 始终保底输出 input（绝不省掉 text）
+      if (agent === 'pi' || agent === 'opencode') {
+        // pi/opencode 始终保底输出 input（绝不省掉 text）
         entry.input = c.input && c.input.length > 0 ? [...c.input] : ['text'];
       } else if (c.input && c.input.length > 0) {
         entry.input = [...c.input];
@@ -243,7 +244,7 @@ export function serializeModelConfigs(
 /**
  * 新增模型时的能力元数据合并：上游 /models 一手元数据（modelDetails）
  * > lookupKnownModelMeta(baseUrl, id) 预设表 > 安全默认值。
- * builtinInherit 条目仅对 pi/omp 保留，且不预填显式能力（转自定义覆写后再手改）。
+ * builtinInherit 条目仅对 pi 保留，且不预填显式能力（转自定义覆写后再手改）。
  */
 export function buildModelConfig(
   id: string,
@@ -257,7 +258,7 @@ export function buildModelConfig(
   const meta =
     lookupKnownModelMeta(opts.baseUrl, cleanId) ??
     lookupKnownModelMeta(opts.baseUrl, bare);
-  const isPiFamily = opts.agent === 'pi' || opts.agent === 'omp';
+  const isPiFamily = opts.agent === 'pi';
   const isInherit = isPiFamily && meta?.builtinInherit === true;
 
   const config: PiModelConfig = { id: cleanId };
@@ -347,7 +348,7 @@ function ModelConfigCard({
   const t = useT();
   const [open, setOpen] = useState(false);
   const [showCompatTuning, setShowCompatTuning] = useState(false);
-  const isPiFamily = agent === 'pi' || agent === 'omp';
+  const isPiFamily = agent === 'pi';
   const locked = isPiFamily && config.builtinInherit === true;
   const reasoning = config.reasoning === true;
   const hasImage = config.input?.includes('image') ?? false;
@@ -657,7 +658,7 @@ function ModelConfigCard({
             </label>
           </div>
 
-          {/* Pi / OMP 模型级 compat 常用预设 */}
+          {/* Pi 模型级 compat 常用预设 */}
           {isPiFamily ? (
             <div className="space-y-1.5 rounded-lg border border-rose-500/20 bg-rose-500/[0.04] p-2 dark:border-rose-500/15">
               <div className="flex flex-wrap items-center gap-1.5">

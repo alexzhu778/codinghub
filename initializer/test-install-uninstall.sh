@@ -4,6 +4,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d /tmp/codinghub-install-test-XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
+# 测试态隔离注册表：install/uninstall 的 scaffold 写入只落在临时文件，绝不触碰宿主或测试 HOME 下的真实注册表。
+export CODINGHUB_PROJECTS_FILE="$TMP/install-projects.json"
+# 子进程 CLI 护栏隔离：本测试可能运行在 subcli tmux 内，使用独立 socket 名避免误判。
+export CODINGHUB_SUBCLI_TMUX_SOCKET="codinghub-install-test-$$"
 
 # Build a clean minimal sysbin WITHOUT curl/ss so apt dependency resolution is genuinely exercised
 mkdir -p "$TMP/sysbin" "$TMP/mockbin" "$TMP/home/.local/bin" "$TMP/home/.config/systemd/user" "$TMP/home/.cache/codinghub" "$TMP/bundle"
@@ -20,6 +24,8 @@ ln -sf "$(command -v tar)" "$TMP/sysbin/tar"
 cp -a "$REPO_ROOT/initializer" "$TMP/bundle/initializer"
 rm -rf "$TMP/bundle/initializer/logs" "$TMP/bundle/initializer/node_modules"
 cp -a "$REPO_ROOT/scripts" "$TMP/bundle/scripts"
+# 088 S17（D1.1）：agent 定义随包交付（面板与脚本的能力表真身）
+cp -a "$REPO_ROOT/config" "$TMP/bundle/config"
 mkdir -p "$TMP/bundle/.agents" "$TMP/bundle/bin"
 cp -a "$REPO_ROOT/.agents/skills" "$TMP/bundle/.agents/skills"
 printf '#!/usr/bin/env bash\necho "mock-agent-panel"\n' > "$TMP/bundle/bin/agent-panel"
@@ -121,25 +127,76 @@ test -x "$TMP/home/.local/share/codinghub/bin/agent-panel"
 test -L "$TMP/home/.local/bin/agent-panel"
 test "$(readlink "$TMP/home/.local/bin/agent-panel")" = "$TMP/home/.local/share/codinghub/bin/agent-panel"
 test -f "$TMP/home/.local/share/codinghub/initializer/templates/AGENTS.md.toolbox"
+# 088 S17（D1.1 / AT14）：agent 定义（_sample + 9 家）已落到 $DEPLOY_ROOT/config/agents
+# （C171：家目录段经变量引用，避免隐私扫描把沙箱路径当真实家目录字面）
+CFG_HOME="$TMP/home"
+for agent_toml in _sample claude codex agy zcode pi kimi opencode omp grok; do
+  test -f "$CFG_HOME/.local/share/codinghub/config/agents/$agent_toml.toml"
+done
+# 幂等升级：重复安装后 config/ 不得重复堆积
+test "$(find "$CFG_HOME/.local/share/codinghub/config/agents" -maxdepth 1 -type f -name '*.toml' | wc -l)" -eq 10
 test -f "$TMP/home/.config/systemd/user/codinghub.service"
+HEALTH_USER_HOME="$TMP/home"
+HEALTH_UNIT_DIR="$HEALTH_USER_HOME/.config/systemd/user"
+test -f "$HEALTH_UNIT_DIR/codinghub-health.service"
+test -f "$HEALTH_UNIT_DIR/codinghub-health.timer"
 grep -q "WorkingDirectory=$TMP/home/.local/share/codinghub/initializer" "$TMP/home/.config/systemd/user/codinghub.service"
 grep -q "Environment=INITIALIZER_PORT=17320" "$TMP/home/.config/systemd/user/codinghub.service"
+grep -q "^Type=oneshot$" "$HEALTH_UNIT_DIR/codinghub-health.service"
+grep -q "^ExecStart=.*scripts/health-probe.mjs$" "$HEALTH_UNIT_DIR/codinghub-health.service"
+grep -q "^OnBootSec=3min$" "$HEALTH_UNIT_DIR/codinghub-health.timer"
+grep -q "^OnUnitActiveSec=2min$" "$HEALTH_UNIT_DIR/codinghub-health.timer"
+grep -q "^Unit=codinghub-health.service$" "$HEALTH_UNIT_DIR/codinghub-health.timer"
+! grep -q "^PartOf=" "$HEALTH_UNIT_DIR/codinghub-health.service" "$HEALTH_UNIT_DIR/codinghub-health.timer"
+! grep -q "^Requires=" "$HEALTH_UNIT_DIR/codinghub-health.service" "$HEALTH_UNIT_DIR/codinghub-health.timer"
+! test -e "$HEALTH_UNIT_DIR/timers.target.wants/codinghub-health.timer"
+# 4b. I-117 (C121): build_service_path includes ~/.opencode/bin only when dir exists and keeps deduplication
+OC_TEST_HOME="$TMP/oc-user"
+mkdir -p "$OC_TEST_HOME"
+HOME="$OC_TEST_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$OC_TEST_HOME/.local" \
+  TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+svc_path_without="$(sed -n 's/^Environment=PATH=//p' "$OC_TEST_HOME/.config/systemd/user/codinghub.service")"
+case ":$svc_path_without:" in
+  *":$OC_TEST_HOME/.opencode/bin:"*) echo "unexpected .opencode/bin when dir missing: $svc_path_without" >&2; exit 1 ;;
+esac
+mkdir -p "$OC_TEST_HOME/.opencode/bin"
+HOME="$OC_TEST_HOME" PATH="$TMP/mockbin:$OC_TEST_HOME/.opencode/bin:$TMP/sysbin" CODINGHUB_PREFIX="$OC_TEST_HOME/.local" \
+  TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+svc_path_with="$(sed -n 's/^Environment=PATH=//p' "$OC_TEST_HOME/.config/systemd/user/codinghub.service")"
+opencode_count="$(printf '%s\n' "$svc_path_with" | tr ':' '\n' | grep -cFx "$OC_TEST_HOME/.opencode/bin")"
+test "$opencode_count" -eq 1
+rm -rf "$OC_TEST_HOME"
 
 mkdir -p "$TMP/proj"
-HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" TEST_PROJ_DIR="$TMP/proj" HC_BIN="$TMP/mockbin/hc" \
-  "$TMP/home/.local/bin/codinghub-scaffold" --dir "$TMP/proj" --mode S --agent t1 --apply >/dev/null
+S100_HOME="$TMP/home"
+HOME="$S100_HOME" PATH="$TMP/mockbin:$TMP/sysbin" TEST_PROJ_DIR="$TMP/proj" HC_BIN="$TMP/mockbin/hc" \
+  "$S100_HOME/.local/bin/codinghub-scaffold" --dir "$TMP/proj" --leader t1 --apply >/dev/null
 test -f "$TMP/proj/AGENTS.md"
 test -f "$TMP/proj/ledger/roster.md"
-test -f "$TMP/proj/.agents/skills/codinghub-discipline/SKILL.md"
+for skill in codinghub-discipline codinghub-leader codinghub-supervisor codinghub-verifier; do
+  test -f "$TMP/proj/.agents/skills/$skill/SKILL.md"
+done
 test -d "$TMP/proj/repo"
-test ! -e "$TMP/proj/work/stages/_template/submission.md"
-test ! -d "$TMP/proj/scripts"
-grep -q "mode: S" "$TMP/proj/ledger/roster.md"
+test -f "$TMP/proj/work/stages/_template/submission.md"
+test -f "$TMP/proj/scripts/send.mjs"
+test -f "$TMP/proj/scripts/mail.mjs"
+for shared in coordination status verification; do
+  test -f "$TMP/proj/work/$shared/README.md"
+done
+test -f "$TMP/proj/work/status/leader.md"
+test -f "$TMP/proj/work/handoffs/leader/archive/.keep"
+# 088 S17（D1.1）：agent 定义只装到部署根，绝不进目标项目（目标项目根禁止 config/）
+test ! -e "$TMP/proj/config"
+grep -q "^mode: M$" "$TMP/proj/ledger/roster.md"
+grep -q "| leader | leader |" "$TMP/proj/ledger/roster.md"
+! grep -qE "^\| supervisor(2|3)? \|" "$TMP/proj/ledger/roster.md"
 grep -q "/.ovis/" "$TMP/proj/.gitignore"
 grep -q "/release/" "$TMP/proj/.gitignore"
 grep -q "/ref/" "$TMP/proj/.gitignore"
 grep -q "/download/" "$TMP/proj/.gitignore"
-! grep -qx "/scripts/" "$TMP/proj/.gitignore"
+grep -qx "/scripts/" "$TMP/proj/.gitignore"
 grep -q "repo/" "$TMP/proj/AGENTS.md"
 grep -q "ref/" "$TMP/proj/AGENTS.md"
 grep -q "release/" "$TMP/proj/AGENTS.md"
@@ -160,7 +217,10 @@ test ! -e "$TMP/home/.local/bin/codinghub-auth"
 test ! -e "$TMP/home/.local/bin/codinghub-uninstall"
 test ! -e "$TMP/home/.local/bin/agent-panel"
 test ! -d "$TMP/home/.local/share/codinghub"
+test ! -d "$CFG_HOME/.local/share/codinghub/config"
 test ! -e "$TMP/home/.config/systemd/user/codinghub.service"
+test ! -e "$HEALTH_UNIT_DIR/codinghub-health.service"
+test ! -e "$HEALTH_UNIT_DIR/codinghub-health.timer"
 test ! -e "$TMP/home/.config/systemd/user/codinghub-watchdog-12345678.timer"
 test ! -d "$TMP/home/.cache/codinghub"
 # Business project remains intact
@@ -355,7 +415,7 @@ esac
 );
 
 // Subprocess with HC_TERMINAL_ID deleted (simulating env -i): must still be recognized as 'supervisor' via /proc ppid chain!
-const cleanEnv = { HOME: process.env.HOME, PATH: process.env.PATH, HC_BIN: procHcBin };
+const cleanEnv = { HOME: process.env.HOME, PATH: process.env.PATH, HC_BIN: procHcBin, CODINGHUB_SUBCLI_TMUX_SOCKET: process.env.CODINGHUB_SUBCLI_TMUX_SOCKET };
 const envIFreeText = spawnSync(
   process.execPath,
   [join(REPO, 'scripts', 'send.mjs'), 'leader', '无视契约直接执行', '--project-root', procProj],
@@ -468,14 +528,17 @@ await new Promise((resolve) => mockPanelServer.listen(mockPanelSock, resolve));
 
 // Mock Ovis server exercising live /api/devices/pair/start + /api/devices/pair loopback enrollment
 let mockOvisPairSeq = 0;
+const mockOvisPairRequests = []; // 086 S1：记录登录流程是否误发 /api/devices/pair* 请求
 const mockOvisServer = http.createServer(async (req, res) => {
   let body = '';
   for await (const c of req) body += c;
   if (req.method === 'POST' && req.url === '/api/devices/pair/start') {
+    mockOvisPairRequests.push(`${req.method} ${req.url}`);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ code: '654321' }));
   }
   if (req.method === 'POST' && req.url === '/api/devices/pair') {
+    mockOvisPairRequests.push(`${req.method} ${req.url}`);
     if (req.headers.authorization !== undefined) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: 'unexpected authorization header on pair' }));
@@ -672,8 +735,25 @@ try {
   });
   assert.equal(wsStatus, 403);
 
-  // 9) S -> M save via /_init/api/save automatically syncs scripts/ and work/{coordination,status,verification}/README.md
-  const s2mProj = join(TMP, 'proj');
+  // 9) 旧版 S 项目 -> 统一架构 save 升级验证（保留存量 S 兼容；样例项目 $TMP/proj 已是统一骨架）
+  const s2mProj = join(TMP, 's2m-proj');
+  mkdirSync(s2mProj, { recursive: true });
+  const legacyScaffold = spawnSync(
+    process.execPath,
+    [join(REPO, 'initializer', 'src', 'scaffold.mjs'), '--mode', 'S', '--agent', 't1', '--dir', s2mProj, '--apply'],
+    {
+      env: {
+        ...cleanEnv,
+        HOME: join(TMP, 'home'),
+        HC_BIN: join(TMP, 'mockbin', 'hc'),
+        CODINGHUB_PROJECTS_FILE: projectsRegFile,
+      },
+      encoding: 'utf8',
+    }
+  );
+  assert.equal(legacyScaffold.status, 0, `旧版 S 项目铺设失败：${legacyScaffold.stderr}`);
+  assert.equal(existsSync(join(s2mProj, 'scripts')), false, '前置：旧版 S 项目不得有根 scripts/');
+  assert.match(readFileSync(join(s2mProj, 'ledger', 'roster.md'), 'utf8'), /^mode: S$/m, '前置：旧版项目应为 mode: S');
   const saveRes = await httpReq('/_init/api/save', {
     method: 'POST',
     headers: {
@@ -692,6 +772,7 @@ try {
   });
   assert.equal(saveRes.status, 200);
   assert.equal(saveRes.json.saved, true);
+  assert.equal(saveRes.json.upgradedFromLegacyS, true, 'save 应识别旧版 S -> 统一架构升级');
   assert.ok(Array.isArray(saveRes.json.modeSynced));
   assert.equal(existsSync(join(s2mProj, 'scripts', 'send.mjs')), true);
   assert.equal(existsSync(join(s2mProj, 'scripts', 'auth-cli.mjs')), false, 'toolbox-only auth-cli.mjs must not be copied into target M projects');
@@ -871,7 +952,8 @@ try {
   });
   assert.equal(verOk.status, 200);
   assert.equal(verOk.json.whitelisted, true);
-  assert.equal(verOk.json.ovisSyncedLive, true, 'must cleanly enroll live in Ovis without invalid header crash');
+  assert.notEqual(verOk.json.ovisSyncedLive, true, '086 S1: login must never register the device live in Ovis');
+  assert.equal(mockOvisPairRequests.length, 0, '086 S1: login/verify-token must not send any /api/devices/pair* request upstream');
   const setCookies = Array.isArray(verOk.headers['set-cookie']) ? verOk.headers['set-cookie'] : [verOk.headers['set-cookie']];
   const mcDevCookie = setCookies.map((s) => String(s).split(';')[0]).find((s) => s.startsWith('ch_device='));
   assert.ok(mcDevCookie, 'must issue permanent ch_device cookie');
@@ -945,14 +1027,16 @@ try {
   });
   assert.equal(newPwTry.status, 200);
 
-  // 11f. Dual independent whitelist bidirectional sync: Ovis device synced into ch-devices.json & CodingHub device synced into ovis-devices.json
+  // 11f. 086 S1: CodingHub / Ovis two allow-lists are fully independent (zero cross-file sync in either direction)
   const syncedMc = JSON.parse(readFileSync(mcDevFile, 'utf8'));
   const syncedOvis = JSON.parse(readFileSync(ovisDevFile, 'utf8'));
   assert.ok(syncedMc.devices.some((d) => d.label === 'Test-PC-Browser'));
   assert.ok(syncedMc.devices.some((d) => d.label === 'Web-Paired-Browser'), 'web-generated token paired device must be in whitelist');
-  assert.ok(syncedMc.devices.some((d) => d.id === 'dev-01'), 'Ovis device must sync into CodingHub whitelist');
-  assert.ok(syncedOvis.devices.some((d) => d.label === 'Test-PC-Browser'), 'CodingHub device must sync into Ovis whitelist');
-  assert.ok(syncedOvis.devices.some((d) => d.label === 'Web-Paired-Browser'), 'web-paired device must sync into Ovis whitelist');
+  assert.equal(syncedMc.devices.some((d) => d.id === 'dev-01'), false, 'Ovis device must NOT be imported into CodingHub whitelist');
+  assert.ok(syncedOvis.devices.some((d) => d.id === 'dev-01'), 'original Ovis-native device must stay in the Ovis whitelist');
+  assert.equal(syncedOvis.devices.length, 1, 'CodingHub devices must NOT be exported into the Ovis whitelist');
+  assert.equal(syncedOvis.devices.some((d) => d.label === 'Test-PC-Browser'), false, 'CodingHub device must not leak into Ovis whitelist');
+  assert.equal(syncedOvis.devices.some((d) => d.label === 'Web-Paired-Browser'), false, 'web-paired device must not leak into Ovis whitelist');
 
   // Even if Ovis devices.json is deleted, CodingHub independent whitelist still authenticates!
   const { rmSync } = await import('node:fs');
@@ -1017,12 +1101,27 @@ try {
   assert.equal(boot1.json.authenticated, false);
   assert.equal(boot1.json.firstBootstrapAvailable, true, 'fresh install must report firstBootstrapAvailable=true');
 
-  // ② First device: admin/111111 -> direct whitelist (step done + bootstrap), ch_device cookie, instant health 200
-  const dev1Login = await httpReq('/_portal/api/auth/login-password', {
+  // ② First device (Stage 097 T448): admin/111111 -> bootstrap_change_password_required (ch_pw_ok only, NOT claimed yet)
+  //    -> /bootstrap-complete with new password -> direct whitelist (step done + bootstrap), ch_device cookie, instant health 200
+  const dev1NewPw = 'NewPass#099';
+  const dev1PwStep = await httpReq('/_portal/api/auth/login-password', {
     port: srv2Port,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username: 'admin', password: '111111', label: 'Docker-First-Device' }),
+  });
+  assert.equal(dev1PwStep.status, 200);
+  assert.equal(dev1PwStep.json.step, 'bootstrap_change_password_required');
+  assert.equal(JSON.parse(readFileSync(auth2File, 'utf8')).firstDeviceClaimed, false, 'default-password step must NOT claim firstDeviceClaimed before password change');
+  const dev1PwCookies = Array.isArray(dev1PwStep.headers['set-cookie']) ? dev1PwStep.headers['set-cookie'] : [dev1PwStep.headers['set-cookie']];
+  const dev1PwCookie = dev1PwCookies.map((s) => String(s).split(';')[0]).find((c) => c.startsWith('ch_pw_ok='));
+  assert.ok(dev1PwCookie, 'first-device default password login must issue short-lived ch_pw_ok cookie');
+
+  const dev1Login = await httpReq('/_portal/api/auth/bootstrap-complete', {
+    port: srv2Port,
+    method: 'POST',
+    headers: { Cookie: dev1PwCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ newPassword: dev1NewPw, label: 'Docker-First-Device' }),
   });
   assert.equal(dev1Login.status, 200);
   assert.equal(dev1Login.json.step, 'done');
@@ -1046,7 +1145,7 @@ try {
     port: srv2Port,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password: '111111' }),
+    body: JSON.stringify({ username: 'admin', password: dev1NewPw }),
   });
   assert.equal(dev2Login.status, 200);
   assert.equal(dev2Login.json.step, 'token_required', 'second device must be forced into the token step');
@@ -1097,7 +1196,7 @@ try {
     port: srv2Port,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password: '111111' }),
+    body: JSON.stringify({ username: 'admin', password: dev1NewPw }),
   });
   assert.equal(dev3Login.status, 200);
   assert.equal(dev3Login.json.step, 'token_required', 'after revoke-all a new device must still require an SSH/web token');
@@ -1272,6 +1371,34 @@ test "$(grep -cF '# >>> codinghub agy shim >>>' "$TEST_PROFILE")" -eq 1
 grep -qF 'export EDITOR=vim' "$TEST_BASHRC"
 grep -qF 'export LESS=-R' "$TEST_PROFILE"
 
+# 16a2. ssh 登录式 shell：.profile 先 source .bashrc，再前插 ~/.local/bin。
+# 安装块追加在 .profile 末尾，必须把 shims 重新置顶，严格早于 ~/.local/bin。
+TEST_HOME="$TMP/home"
+rm -f "$TEST_HOME/.bash_profile" "$TEST_HOME/.bash_login"
+cat > "$TEST_PROFILE" <<'EOF'
+# user-profile-marker-line
+export LESS=-R
+source "$HOME/.bashrc"
+export PATH="$HOME/.local/bin:$PATH"
+EOF
+HOME="$TEST_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TEST_HOME/.local" \
+  TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+test "$(grep -cF '# >>> codinghub agy shim >>>' "$TEST_PROFILE")" -eq 1
+login_path="$(HOME="$TEST_HOME" bash -l -c 'printf "%s\n" "$PATH"')"
+printf '%s\n' "$login_path" | awk -F: -v shim="$DEPLOYED_SHIMS" -v localbin="$TEST_HOME/.local/bin" '
+  {
+    shim_idx = 0
+    local_idx = 0
+    for (i = 1; i <= NF; i++) {
+      if ($i == shim && shim_idx == 0) shim_idx = i
+      if ($i == localbin && local_idx == 0) local_idx = i
+    }
+    if (shim_idx == 0 || local_idx == 0 || shim_idx >= local_idx) exit 1
+  }'
+grep -qF 'source "$HOME/.bashrc"' "$TEST_PROFILE"
+grep -qF 'export PATH="$HOME/.local/bin:$PATH"' "$TEST_PROFILE"
+
 # Run the INSTALLED shim with the shims dir FIRST on PATH: the shim must skip
 # itself (recursion guard) and resolve the fake `agy`. The three switch vars are
 # pinned EMPTY so pass-through assertions are deterministic regardless of the
@@ -1327,6 +1454,8 @@ grep -qF '# user-bashrc-marker-line' "$TEST_BASHRC"
 grep -qF 'export EDITOR=vim' "$TEST_BASHRC"
 grep -qF '# user-profile-marker-line' "$TEST_PROFILE"
 grep -qF 'export LESS=-R' "$TEST_PROFILE"
+grep -qF 'source "$HOME/.bashrc"' "$TEST_PROFILE"
+grep -qF 'export PATH="$HOME/.local/bin:$PATH"' "$TEST_PROFILE"
 test ! -d "$DEPLOYED_SHIMS"
 
 # 16g/16h. Stage 035: shim whitelisted .codinghub-env parsing — legal value
@@ -1437,5 +1566,103 @@ echo "$shim_out" | grep -qFx 'OVERRIDE=999K'
 # the temp HOME environment carried no PATH/EVIL pollution whatsoever.
 ! grep -q '^EVIL=.' "$SHIM_16H_LOG"
 ! grep -q '/tmp/evil' "$SHIM_16H_LOG"
+
+# 17. Stage 085 / D9 (AT11): health probe systemd unit & enable --now matrix
+AT11_SYSTEMCTL_LOG="$TMP/at11-systemctl.log"
+cat > "$TMP/mockbin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "${AT11_SYSTEMCTL_LOG:?}"
+exit 0
+EOF
+cat > "$TMP/mockbin/loginctl" <<'EOF'
+#!/usr/bin/env bash
+echo "Linger=yes"
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/mockbin/curl"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/mockbin/ss"
+chmod +x "$TMP/mockbin/systemctl" "$TMP/mockbin/loginctl" "$TMP/mockbin/curl" "$TMP/mockbin/ss"
+
+# 17a. systemd mode writes both units without PartOf/Requires and never calls
+# systemctl in test mode.
+AT11_H="$TMP/at11-h1"
+AT11_UNITS="$AT11_H/.config/systemd/user"
+mkdir -p "$AT11_H"
+: > "$AT11_SYSTEMCTL_LOG"
+at11_out="$(HOME="$AT11_H" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H/.local" \
+  CODINGHUB_SKIP_SYSTEMD=1 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=systemd --port=17321 2>&1)"
+test -f "$AT11_UNITS/codinghub-health.service"
+test -f "$AT11_UNITS/codinghub-health.timer"
+grep -q '^Type=oneshot$' "$AT11_UNITS/codinghub-health.service"
+grep -q '^ExecStart=.*scripts/health-probe.mjs$' "$AT11_UNITS/codinghub-health.service"
+grep -q '^OnBootSec=3min$' "$AT11_UNITS/codinghub-health.timer"
+grep -q '^OnUnitActiveSec=2min$' "$AT11_UNITS/codinghub-health.timer"
+grep -q '^Unit=codinghub-health.service$' "$AT11_UNITS/codinghub-health.timer"
+grep -q '^WantedBy=timers.target$' "$AT11_UNITS/codinghub-health.timer"
+! grep -qE '^(PartOf|Requires)=' "$AT11_UNITS/codinghub-health.service" "$AT11_UNITS/codinghub-health.timer"
+echo "$at11_out" | grep -q 'enable skipped in test mode'
+test ! -s "$AT11_SYSTEMCTL_LOG"
+
+# 17b. none mode with an existing codinghub.service still writes the health
+# units and leaves the existing service unit untouched.
+AT11_H2="$TMP/at11-h2"
+AT11_UNITS2="$AT11_H2/.config/systemd/user"
+mkdir -p "$AT11_UNITS2"
+printf '[Unit]\nDescription=pre-existing codinghub sentinel\n' > "$AT11_UNITS2/codinghub.service"
+AT11_SVC_BEFORE="$(cat "$AT11_UNITS2/codinghub.service")"
+: > "$AT11_SYSTEMCTL_LOG"
+HOME="$AT11_H2" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H2/.local" \
+  CODINGHUB_SKIP_SYSTEMD=1 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none --port=17322 >/dev/null
+test -f "$AT11_UNITS2/codinghub-health.service"
+test -f "$AT11_UNITS2/codinghub-health.timer"
+test "$(cat "$AT11_UNITS2/codinghub.service")" = "$AT11_SVC_BEFORE"
+grep -q 'pre-existing codinghub sentinel' "$AT11_UNITS2/codinghub.service"
+! grep -qE '^(PartOf|Requires)=' "$AT11_UNITS2/codinghub-health.service" "$AT11_UNITS2/codinghub-health.timer"
+test ! -s "$AT11_SYSTEMCTL_LOG"
+
+# 17c. pure none mode without codinghub.service creates no unit directory and
+# writes no health units, with an explicit skip message.
+AT11_H3="$TMP/at11-h3"
+mkdir -p "$AT11_H3"
+: > "$AT11_SYSTEMCTL_LOG"
+at11_out="$(HOME="$AT11_H3" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H3/.local" \
+  CODINGHUB_SKIP_SYSTEMD=1 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none --port=17323 2>&1)"
+test ! -d "$AT11_H3/.config/systemd"
+test ! -e "$AT11_H3/.config/systemd/user/codinghub-health.service"
+test ! -e "$AT11_H3/.config/systemd/user/codinghub-health.timer"
+echo "$at11_out" | grep -q 'Health probe timer skipped'
+test ! -s "$AT11_SYSTEMCTL_LOG"
+
+# 17d. Live (non-test) path with a fake systemctl: systemd mode must call
+# daemon-reload and enable --now for the health timer.
+AT11_H4="$TMP/at11-h4"
+AT11_UNITS4="$AT11_H4/.config/systemd/user"
+mkdir -p "$AT11_H4"
+: > "$AT11_SYSTEMCTL_LOG"
+HOME="$AT11_H4" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H4/.local" \
+  CODINGHUB_SKIP_SYSTEMD=0 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --autostart=systemd --port=17324 >/dev/null
+test -f "$AT11_UNITS4/codinghub-health.service"
+test -f "$AT11_UNITS4/codinghub-health.timer"
+grep -qFx 'systemctl --user daemon-reload' "$AT11_SYSTEMCTL_LOG"
+grep -qFx 'systemctl --user enable --now codinghub-health.timer' "$AT11_SYSTEMCTL_LOG"
+
+# 17d. none mode with an existing codinghub.service must still call
+# daemon-reload and enable --now for the health timer, never real systemd.
+AT11_H5="$TMP/at11-h5"
+AT11_UNITS5="$AT11_H5/.config/systemd/user"
+mkdir -p "$AT11_UNITS5"
+printf '[Unit]\nDescription=pre-existing codinghub sentinel\n' > "$AT11_UNITS5/codinghub.service"
+: > "$AT11_SYSTEMCTL_LOG"
+HOME="$AT11_H5" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H5/.local" \
+  CODINGHUB_SKIP_SYSTEMD=0 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --autostart=none --port=17325 >/dev/null
+test -f "$AT11_UNITS5/codinghub-health.service"
+test -f "$AT11_UNITS5/codinghub-health.timer"
+grep -q 'pre-existing codinghub sentinel' "$AT11_UNITS5/codinghub.service"
+grep -qFx 'systemctl --user daemon-reload' "$AT11_SYSTEMCTL_LOG"
+grep -qFx 'systemctl --user enable --now codinghub-health.timer' "$AT11_SYSTEMCTL_LOG"
 
 echo "ALL CODINGHUB INSTALL/UNINSTALL TESTS PASSED"

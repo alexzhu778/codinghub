@@ -1,0 +1,303 @@
+# OMP (oh-my-pi)（omp）引擎定义 —— 阶段 088 轨道 2 · D1.1 / D1.2。
+# 各键的含义、可填值与使用者见同目录 `_sample.toml`（变量字典）。
+# 本文件：`[identity]` / `[engine]` 按 S15 定稿；`[runtime.*]` 与 `[models]` 为 S16 前的保守占位（全 no / none）。
+
+schema_version = 1
+
+[identity]
+id = "omp"
+display_name = "OMP (oh-my-pi)"
+panel_kind = "omp"
+herdr_names = ["omp"]
+registry_order = 8
+panel_config = false
+
+# [engine] 整节 1:1 映射 engines.json 的同名条目（键名与 engines.json 完全相同，供 gen-engines.mjs 原样搬运）。
+[engine]
+kind = "herdrNative"
+seat = true
+hcAgent = "omp"
+binary = "omp"
+matchArgv = '(?:^|[\s/])omp(?:\s|$)'
+trustKeys = ["enter"]
+modelFlag = "--model"
+effortFlag = "--thinking"
+argvIdRegex = '(?:^|\s)(?:--resume(?:=|\s+)|-r\s+)([A-Za-z0-9._-]+)'
+fullAccessFlags = ["--auto-approve"]
+
+[engine.sessionStore]
+type = "piSessions"
+sessionsDir = "~/.omp/agent/sessions"
+
+[engine.liveness]
+type = "piProc"
+
+[engine.halfDeadRules]
+tailLines = 30
+patterns = []
+
+[engine.input]
+
+[engine.input.status]
+source = "herdr-7501"
+holdStates = ["blocked", "error"]
+allowUnreported = true
+
+[engine.input.prompt]
+glyphs = ["╰─", ">"]
+prefix = '^\s*'
+
+[engine.input.body]
+end = "rule"
+endPattern = '^\s*[─━]{8,}\s*$'
+continuation = '^\s{3,}\S'
+footerPatterns = []
+stripLeft = '^\s{3}'
+stripRight = '\s+$'
+maxRows = 200
+
+[engine.input.menu]
+rowPattern = '^PREFIX(?:GLYPH)\s*\d+[.)](?:\s|$)'
+
+[engine.input.placeholder]
+patterns = ["^type your message$", "^send a message$"]
+dropIfUnclearable = true
+
+[engine.input.clear]
+moveToEnd = []
+keys = [
+  "ctrl+a",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+]
+maxRounds = 3
+
+[engine.input.paste]
+mode = "bracketed-no-enter"
+
+[engine.input.paste.collapsed]
+pattern = '^\[paste #\d+ \+(?<lines>\d+) lines\]$'
+
+[engine.input.submit]
+keys = ["enter"]
+timeoutMs = 5000
+pollMs = 200
+
+[engine.input.submit.queuedEvidence]
+requireInputEmpty = true
+requireAnchor = true
+aboveLinePatterns = ['^\s*(?:Steering|Follow-up):\s*']
+
+[engine.input.read]
+source = "herdr-read"
+
+[engine.input.adapter]
+enabled = false
+dirEnv = "CODINGHUB_INPUT_ADAPTER_DIR"
+timeoutMs = 2000
+pollMs = 50
+
+[engine.sessionArg]
+kind = "flag"
+flag = "--resume"
+aliases = ["-r"]
+
+[engine.launchCmd]
+standard = "{binary}"
+fullAccess = "{binary} {fullAccessFlags}"
+
+[engine.resumeCmd]
+standard = "{binary} --resume {id}"
+fullAccess = "{binary} {fullAccessFlags} --resume {id}"
+
+[engine.mail]
+channels = ["ext-inbox", "watch", "pty"]
+retryWaitMs = 3000
+maxFailRounds = 3
+unreadAlertMs = 1800000
+slashProbe = false
+
+[engine.mail.channel.ext-inbox]
+enabled = true
+ackTimeoutMs = 1000
+visibleTimeoutMs = 10000
+pollMs = 100
+deliverAsBusy = "followUp"
+
+[engine.mail.channel.watch]
+enabled = true
+ackTimeoutMs = 5000
+visibleTimeoutMs = 10000
+pollMs = 100
+heartbeatStaleMs = 30000
+notifyPattern = "^NEWMAIL"
+
+[engine.mail.channel.editor]
+enabled = false
+ackTimeoutMs = 3000
+visibleTimeoutMs = 10000
+hotkey = "ctrl+g"
+submitKey = "enter"
+wrapperTimeoutSec = 10
+filePatterns = ["/tmp/omp-editor-*.omp.md"]
+
+[engine.mail.channel.pty]
+enabled = true
+ackTimeoutMs = 15000
+visibleTimeoutMs = 10000
+
+[engine.subcli]
+canSpawn = false
+canBeSubcli = true
+adapter = "omp"
+run = [
+  "-p",
+  "--mode",
+  "json",
+  "--no-extensions",
+  "--no-skills",
+  "--no-rules",
+  "--no-context-files",
+  "--no-lsp",
+  "--no-tools",
+  "--no-title",
+  "--auto-approve",
+]
+resume = [
+  "-p",
+  "--mode",
+  "json",
+  "--no-extensions",
+  "--no-skills",
+  "--no-rules",
+  "--no-context-files",
+  "--no-lsp",
+  "--no-tools",
+  "--no-title",
+  "--auto-approve",
+  "--resume",
+  "{sessionId}",
+]
+toolsFlag = "--tools"
+modelFlag = "--model"
+effortFlag = "--thinking"
+sessionDirFlag = "--session-dir"
+rolePromptFlag = "--append-system-prompt"
+efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]
+envPassthrough = [
+  "PI_CODING_AGENT_DIR",
+  "PI_PACKAGE_DIR",
+  "OMP_PROFILE",
+  "OPENCODE_API_KEY",
+  "KIMI_API_KEY",
+  "ZAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "OPENROUTER_API_KEY",
+  "MINIMAX_API_KEY",
+  "MOONSHOT_API_KEY",
+  "XAI_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "CEREBRAS_API_KEY",
+]
+
+[engine.subcli.tools]
+read = "read,grep,glob"
+write = "read,edit,write,bash,grep,glob"
+
+[engine.subcli.env]
+PI_NO_PTY = "1"
+
+[engine.subcli.errorPatterns]
+quota = [
+  '\b429\b',
+  "rate[_ -]?limit",
+  "too many requests",
+  "quota",
+  "insufficient_quota",
+  "billing",
+  "credit balance",
+  "max-cost",
+]
+config = [
+  '\b(400|401|403|404)\b',
+  "invalid[_ -]?api[_ -]?key",
+  "invalid credential",
+  "authentication_error",
+  "unauthorized",
+  "model.*not found",
+  "no api key found",
+]
+
+[runtime.default_model]
+support = "no"
+evidence = "D-044：omp 退出配置体系，面板不提供任何配置与写入（R27 pi-omp.md §7.1 omp 仅供参考）"
+
+[runtime.default_thinking]
+support = "no"
+evidence = "D-044：omp 退出配置体系，面板不提供任何配置与写入（R27 pi-omp.md §7.1 omp 仅供参考）"
+
+[runtime.per_model_thinking]
+support = "no"
+evidence = "D-044：omp 退出配置体系，面板不提供任何配置与写入（R27 pi-omp.md §7.1 omp 仅供参考）"
+
+[runtime.subagent_model]
+support = "no"
+evidence = "D-044：omp 退出配置体系，面板不提供任何配置与写入（R27 pi-omp.md §7.1 omp 仅供参考）"
+
+[runtime.subagent_thinking]
+support = "no"
+evidence = "D-044：omp 退出配置体系，面板不提供任何配置与写入（R27 pi-omp.md §7.1 omp 仅供参考）"
+
+[runtime.compact_toggle]
+support = "no"
+evidence = "D-044：omp 退出配置体系，面板不提供任何配置与写入（R27 pi-omp.md §7.1 omp 仅供参考）"
+
+[runtime.compact_trigger]
+support = "no"
+evidence = "D-044：omp 退出配置体系，面板不提供任何配置与写入（R27 pi-omp.md §7.1 omp 仅供参考）"
+
+[runtime.compact_keep_recent]
+support = "no"
+evidence = "D-044：omp 退出配置体系，面板不提供任何配置与写入（R27 pi-omp.md §7.1 omp 仅供参考）"
+
+[runtime.compact_per_model]
+support = "no"
+evidence = "D-044：omp 退出配置体系，面板不提供任何配置与写入（R27 pi-omp.md §7.1 omp 仅供参考）"
+
+[models]
+live_source = "none"
+live_parser = "none"
+fallback_note = "omp 已退出配置体系；面板不读其模型目录（代码保留 omp-models-json 解析器但不再调用）"
+
+# 阶段 092 S5：omp 不支持会话内 /new，只能退出再启动；启动带 --model 会写回 config.yml 默认模型，需保护。
+[engine.rotate]
+supportsInPlaceNew = false
+newSessionCommand = ""
+postNewCommandTemplate = ""
+newIdSource = "relaunch"
+allowedEfforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+preserveConfigYml = true
+supportsCliModelFlag = true

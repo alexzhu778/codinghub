@@ -18,51 +18,145 @@
 // 仅影响只读探测，体积警示与死锁判定的单测隔离用）。
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSync, realpathSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
+import { homedir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { findProjectRoot, parseRoster } from './roster.mjs';
+import { findProjectRoot, parseRoster, isContractClosed, isContractAssignedToSupervisor } from './roster.mjs';
 import { hc, hcCoreReachable, hcGet, stripAnsi } from './hc.mjs';
 import { isMemberPaused, needsHeal, healMember, waitForEngineReady } from './revive.mjs';
-import { getEngineSpec, readPidRssMb, measureSessionStorage, extractIdFromArgv } from './engines.mjs';
+import { getEngineSpec, getMailSpec, readPidRssMb, measureSessionStorage, extractIdFromArgv, readProcEnvVar, getHalfDeadRules, matchHalfDeadScreen } from './engines.mjs';
 import { readRotateSettings } from './rotate-config.mjs';
-import { buildProtocolMessage } from './protocol.mjs';
+import { buildProtocolMessage, supervisorStageFiles } from './protocol.mjs';
+import { recognizeInputRow } from './input-row.mjs';
+import { enqueueMail, kickMail, listQueue, normalizeNativeId, readMail } from './mail.mjs';
 import { isRoleRotating, readRotateLock, writeRotateLock, flushInboxQueue, setHcLifecycle, LIFECYCLE_LABEL } from './rotate.mjs';
+import { assertNotInSubcli } from './identity.mjs';
+import { reapSubcliJobs } from './subcli/runner.mjs';
+import { gcProject } from './subcli/worktree.mjs';
+import { assertWritableRoot } from './test-guard.mjs';
 
-const argv = process.argv;
-const root = argv.includes('--project-root')
-  ? argv[argv.indexOf('--project-root') + 1]
-  : findProjectRoot(dirname(fileURLToPath(import.meta.url)));
-if (!root || !existsSync(join(root, 'ledger', 'roster.md'))) {
-  console.error('未找到项目根（ledger/roster.md）');
-  process.exit(3);
+// 精确路径判定（非后缀）：单测 test-stage093.mjs 等通过 ESM import 引用本模块时必须零 tick 副作用。
+export const IS_WATCHDOG_CLI = (() => {
+  try {
+    return Boolean(process.argv[1]) && existsSync(process.argv[1])
+      && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch { return false; }
+})();
+
+// CLI 上下文（模块导入态保持 null/false；tick 逻辑只能在 IS_WATCHDOG_CLI 分支内读取）。
+let root = null;
+let roster = null;
+let IS_S_MODE = false;
+let LEDGER = null;
+let L = null;
+
+if (IS_WATCHDOG_CLI) {
+  assertNotInSubcli('watchdog.mjs');
+
+  const argv = process.argv;
+  root = argv.includes('--project-root')
+    ? argv[argv.indexOf('--project-root') + 1]
+    : findProjectRoot(null);
+  if (!root || !existsSync(join(root, 'ledger', 'roster.md'))) {
+    console.error('未找到项目根——请传 --project-root <dir>（或设置 CODINGHUB_PROJECT_ROOT）');
+    process.exit(3);
+  }
+  assertWritableRoot(root, 'watchdog');
+  roster = parseRoster(root, { defaultMode: 'M' });
+  // 统一骨架：缺省 / 非显式 `mode: S` 一律按 `'M'` 运行（仅保留显式 S 遗留项目的兼容分支，不再静默退出）。
+  const effectiveMode = roster.mode === 'S' ? 'S' : 'M';
+  IS_S_MODE = effectiveMode === 'S';
+  LEDGER = IS_S_MODE
+    ? join(root, 'work', 'runtime', 'watchdog.md')
+    : join(root, 'work', 'status', 'watchdog.md');
 }
-const roster = parseRoster(root);
-if (roster.mode !== 'M' && roster.mode !== 'S') process.exit(0);
-const IS_S_MODE = roster.mode === 'S';
-
-const LEDGER = IS_S_MODE
-  ? join(root, 'work', 'runtime', 'watchdog.md')
-  : join(root, 'work', 'status', 'watchdog.md');
-const DEF = { suspiciousMin: 30, inquiryWindowMin: 10, workingTimeoutMin: 120, rssWarnMb: 2500 };
+/** 085 S4（D6）：成员职位（v3.5 roster）；缺失时回落名字，兼容旧格式。 */
+const memberPos = (m) => m?.position || m?.role;
+const DEF = { suspiciousMin: 30, inquiryWindowMin: 10, workingTimeoutMin: 120, rssWarnMb: 2500, waitDefaultMin: 60 };
 const NOW = Number(process.env.WATCHDOG_NOW_MS) || Date.now();
 const USED_CORPSES = new Set(); // tick 内壳消费登记（防多席抢同一壳）
 const MIN = 60000;
 // 存储体积探测 /proc 根（默认真实 /proc；单测注入 WATCHDOG_PROC_ROOT 指向伪造目录树，零碰宿主会话数据）
 const PROC_ROOT = process.env.WATCHDOG_PROC_ROOT || '/proc';
+// S7-2 draft_stuck（D4）：同一草稿连续 N 轮不变 → 告警一次（契约固定 10）
+const DRAFT_STUCK_ROUNDS = 10;
+// 085 S3（D3 / AT6）：subcli 每日自动清理节流窗口（默认 24h；WATCHDOG_SUBCLI_GC_INTERVAL_MS 仅供测试微调）。
+const SUBCLI_GC_INTERVAL_MS = (() => {
+  const raw = Number(process.env.WATCHDOG_SUBCLI_GC_INTERVAL_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 24 * 60 * 60 * 1000;
+})();
+
+/**
+ * D4 纯文本安全回退识别输入框草稿（S7-2 draft_stuck 专用；样式模式留给投递员，看门狗按纯文本口径：
+ * 找不到引擎提示符 → gone；找到且非空 → draft，安全方向 typed=false）。返回 recognizeInputRow 形状或 null。
+ */
+function recognizePlainDraft(engine, plain) {
+  try {
+    const rec = recognizeInputRow(engine, null, plain ?? '');
+    return rec && rec.state === 'draft' && rec.draftText ? rec : null;
+  } catch { return null; }
+}
+
+/** I-118：敲门信状态描述（账本原因用）——已投 / 留局（hold:<reason>）/ 死信 / 未知。 */
+function describeKnockLetter(role, letterId) {
+  if (!letterId) return '敲门信投递结果未知';
+  try {
+    const rec = readMail(root, role, letterId);
+    if (!rec) return '敲门信投递结果未知';
+    if (rec.state === 'delivered') return '敲门信已投';
+    if (rec.state === 'dead') return `敲门信死信（${rec.deadReason ?? '?'}）`;
+    return `敲门信留局（hold:${rec.holdReason ?? 'queued'}）`;
+  } catch { return '敲门信投递结果未知'; }
+}
+
+/**
+ * I-118 复审窗口收口（idle/done/null 与 blocked 分支共用）：
+ * lastActivityMs 已推进 → 复审通过清零（记「假闲置复审通过」）；窗口（inquiryWindowMin，默认 10min）到期
+ * 仍未刷新 → 恰一次 false_idle 告警（leader 本人发 human），原因附敲门信状态（已投 / 留局 hold:* / 死信）。
+ * 告警后同一段沉寂不再敲不再告警（idlePokeAlerted 锚）。
+ */
+function settleIdlePokeReview(o, st, L2) {
+  if (st.idlePokeAt == null) return;
+  const sfB = readRoleStatusFile(root, o.role);
+  const activityMs = Math.max(sfB.mtimeMs || 0, readRoleActivityMs(root, o.role, null, memberPos(o)) || 0);
+  if (activityMs > (st.idlePokeActivityMs ?? 0)) {
+    st.idlePokeAt = null; st.idlePokeActivityMs = null; st.idlePokeLetterId = null; st.idlePokeAlerted = false;
+    st.falseIdleMtimeMs = null; // I-118：复审通过清除 D2-4 / 门户消警标记
+    ev(L2, `${o.role} 假闲置复审通过`, `敲门后心跳/交付已刷新（lastActivity 推进），视为在场`);
+    return;
+  }
+  if (NOW - Number(st.idlePokeAt) >= L2.params.inquiryWindowMin * MIN && st.idlePokeAlerted !== true) {
+    st.idlePokeAlerted = true;
+    // I-118：到期告警写 falseIdleMtimeMs（D2-4 留局与门户告警活跃判定的事实源）；复审通过/working/活动刷新清零
+    st.falseIdleMtimeMs = Number(st.idlePokeActivityMs) || 0;
+    const ageMin = Math.round((NOW - (sfB.mtimeMs || NOW)) / MIN);
+    ev(
+      L2,
+      `${o.role} 疑似假闲置（撞限流/异常退回空闲）`,
+      `心跳「${(sfB.label || sfB.firstLine).slice(0, 40)}」已 ${ageMin}min 无活动；敲门复审 ${Math.round((NOW - Number(st.idlePokeAt)) / MIN)}min 无刷新——${describeKnockLetter(o.role, st.idlePokeLetterId)}`
+    );
+    sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', [
+      '--type', 'watchdog_alert', '--code', 'false_idle', '--role', o.role, '--metric', `${ageMin}min`,
+    ]);
+  }
+}
 
 // ---------- 账本读写（继承 D-003 结构） ----------
 function loadLedger() {
   let text = '';
   try { text = readFileSync(LEDGER, 'utf8'); } catch { /* 首次生成 */ }
   const params = { ...DEF };
-  const pm = /suspiciousMin=(\d+)\s+inquiryWindowMin=(\d+)(?:\s+workingTimeoutMin=(\d+))?(?:\s+rssWarnMb=(\d+))?/.exec(text);
+  const pm = /suspiciousMin=(\d+)\s+inquiryWindowMin=(\d+)(?:\s+workingTimeoutMin=(\d+))?(?:\s+rssWarnMb=(\d+))?(?:\s+waitDefaultMin=(\d+))?/.exec(text);
   if (pm) {
     params.suspiciousMin = +pm[1]; params.inquiryWindowMin = +pm[2];
     if (pm[3] !== undefined) params.workingTimeoutMin = +pm[3];
     if (pm[4] !== undefined) params.rssWarnMb = +pm[4];
+    if (pm[5] !== undefined) params.waitDefaultMin = +pm[5];
   }
+  const wm = /\bwaitDefaultMin=(\d+)\b/.exec(text);
+  if (wm) params.waitDefaultMin = +wm[1];
   const state = /^state:\s*(\w+)\s*$/m.exec(text)?.[1] ?? 'normal';
   let machine = {};
   try { machine = JSON.parse(/<!-- machine\n([\s\S]*?)\n-->/.exec(text)?.[1] ?? '{}'); } catch { /* 重置 */ }
@@ -71,16 +165,26 @@ function loadLedger() {
 }
 
 function saveLedger(L) {
+  assertWritableRoot(LEDGER, 'watchdog.saveLedger');
   const members = Object.entries(L.machine.members ?? {}).map(([k, v]) => `    "${k}": ${JSON.stringify(v)}`).join(',\n');
   // I-078：hcCoreDown 是机器级（非成员级）标记，须随账本持久化——供恢复首 tick 判定与 server.mjs::collectWatchdogAlerts 消警
+  const hpOffset = Number.isInteger(L.machine.healthProbeOffset) && L.machine.healthProbeOffset >= 0
+    ? L.machine.healthProbeOffset
+    : null;
+  const hpSuffix = hpOffset == null ? '' : `, "healthProbeOffset": ${hpOffset}`;
+  // 085 S3（D3 / AT6）：subcli 每日清理的节流锚点必须跨 tick 持久化（否则每轮都重跑清理）。
+  const subcliGcAt = Number.isFinite(L.machine.subcliGcAt) && L.machine.subcliGcAt > 0
+    ? L.machine.subcliGcAt
+    : null;
+  const gcSuffix = subcliGcAt == null ? '' : `, "subcliGcAt": ${subcliGcAt}`;
   const machineJson = typeof L.machine.hcCoreDown === 'boolean'
-    ? `{"hcCoreDown": ${L.machine.hcCoreDown}, "members":{\n${members}\n}}`
-    : `{"members":{\n${members}\n}}`;
+    ? `{"hcCoreDown": ${L.machine.hcCoreDown}, "members":{\n${members}\n}${hpSuffix}${gcSuffix}}`
+    : `{"members":{\n${members}\n}${hpSuffix}${gcSuffix}}`;
   const body = [
     '# watchdog 账本（程序独占写——agent 勿手编；human 可读）',
     '',
     '> v3.6（T020/T029/T034）：hc 状态机 + screenRules 兜底 + 假闲置交叉比对 + RSS 过载告警 + 对账自愈。参数（改本行即改本项目）：',
-    `> params: suspiciousMin=${L.params.suspiciousMin} inquiryWindowMin=${L.params.inquiryWindowMin} workingTimeoutMin=${L.params.workingTimeoutMin} rssWarnMb=${L.params.rssWarnMb}`,
+    `> params: suspiciousMin=${L.params.suspiciousMin} inquiryWindowMin=${L.params.inquiryWindowMin} workingTimeoutMin=${L.params.workingTimeoutMin} rssWarnMb=${L.params.rssWarnMb} waitDefaultMin=${L.params.waitDefaultMin}`,
     '',
     `state: ${L.state}`,
     '',
@@ -103,53 +207,169 @@ const ev = (L, event, detail) => {
   L.events.unshift(`| ${new Date(NOW).toLocaleString('sv').slice(0, 16)} | ${sanitizeCell(event)} | ${sanitizeCell(detail)} |`);
 };
 
-// ---------- 投递（结构化 --from watchdog --type ...；--bypass-rotate-queue 系统通道穿透新生信箱） ----------
-
-/** S 模式专用：把 rotate_warn / rotate_retry 同款提示正文直投目标代理 PTY（终验返工修 2，契约 S3 第 4 条：
- * 「S 模式直写账本与 PTY 提醒，M 模式经 sendTyped 发目标席」）。正文一律取 protocol.mjs
- * buildProtocolMessage 的 signed（不另写文案）；投递失败仅记 stderr 不崩溃；账本事件仍由调用点 ev() 负责。 */
-function deliverAgentPty(toRole, typeArgs) {
-  const getVal = (flag) => { const i = typeArgs.indexOf(flag); return i >= 0 ? typeArgs[i + 1] : null; };
-  const proto = buildProtocolMessage({
-    root, fromRole: 'watchdog', toRole, type: 'watchdog_alert',
-    code: getVal('--code'), role: toRole, metric: getVal('--metric'),
-  });
-  if (!proto.ok) {
-    console.error(`S 模式 PTY 提醒构建失败（${toRole}）：${proto.error || '未知错误'}`);
-    return;
+// ---------- 外部健康探测（084 D3）：读 health-probe.log 新增的卡死/重启/恢复行，按项目写账本事件 ----------
+const HEALTH_PROBE_LOG = process.env.CODINGHUB_HEALTH_PROBE_LOG_FILE
+  || join(homedir(), '.local', 'state', 'codinghub', 'health-probe.log');
+const HEALTH_PROBE_PORT = (() => {
+  const fromUrl = process.env.CODINGHUB_HEALTH_PROBE_URL;
+  if (fromUrl) {
+    try { return new URL(fromUrl).port || String(new URL(fromUrl).protocol === 'https:' ? 443 : 80); } catch { /* 回落默认端口 */ }
   }
-  let term = null;
-  try {
-    // 重新读盘解析 roster：新生同壳拉活可能已原子回写「hc终端」列（提醒须投到拉活后的终端）
-    const member = parseRoster(root).members.find((m) => m.role === toRole);
-    term = member?.hcTerm && member.hcTerm !== '—' ? member.hcTerm : null;
-  } catch { term = null; }
-  if (!term) return;
-  const r = hc(['send', term, proto.signed], 15_000);
-  if (r.status !== 0) console.error(`S 模式 PTY 提醒投递失败（${toRole} → ${term}）：${String(r.err || r.out).slice(0, 120)}`);
+  return process.env.INITIALIZER_PORT || process.env.PORTAL_PORT || '7320';
+})();
+
+/** 将探测日志行翻译为 leader 可读事件；非卡死/恢复行返回 null。 */
+function describeHealthProbeLine(line) {
+  if (line.includes('恢复') || line.includes('recovered')) {
+    return `外部探测恢复（:${HEALTH_PROBE_PORT} 探测成功）`;
+  }
+  if (!line.includes('stuck=true')) return null;
+  const fails = /\bfails=(\d+)\b/.exec(line)?.[1];
+  const restart = /\brestart=(ok|fail|skipped|none)\b/.exec(line)?.[1] ?? 'none';
+  let detail = `外部探测判定 :${HEALTH_PROBE_PORT} 卡死${fails ? `（连续 ${fails} 次）` : ''}`;
+  if (restart === 'ok') detail += ' → 已自动重启';
+  else if (restart === 'fail') detail += ' → 重启失败';
+  else if (restart === 'skipped') detail += '（autoRestart=false，仅记录）';
+  return detail;
 }
 
-function sendTyped(toRole, typeArgs) {
+/** 只消费 offset 之后的新行；首次无 offset 时读当前文件并落 offset，后续 tick 不重复记。 */
+function readHealthProbeEvents(L) {
+  let st;
+  try { st = statSync(HEALTH_PROBE_LOG); } catch { return; } // 日志不存在：零副作用，保持既有 tick 行为
+  if (!st.isFile()) return;
+  let offset = Number.isInteger(L.machine.healthProbeOffset) && L.machine.healthProbeOffset >= 0
+    ? L.machine.healthProbeOffset
+    : 0;
+  if (st.size < offset) offset = 0; // 已轮转（新文件更小）→ 从头读
+  if (st.size <= offset) return;
+  let buf;
+  try { buf = readFileSync(HEALTH_PROBE_LOG).subarray(offset); } catch { return; }
+  const lastNl = buf.lastIndexOf(0x0a);
+  if (lastNl < 0) return; // 只消费完整行；半行留待下一 tick，避免并发追加时丢事件
+  const text = buf.subarray(0, lastNl + 1).toString('utf8');
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    const detail = describeHealthProbeLine(line);
+    if (detail) ev(L, '外部健康探测', detail);
+  }
+  L.machine.healthProbeOffset = offset + lastNl + 1;
+}
+
+// ---------- 投递（结构化 --from watchdog --type ...；--bypass-rotate-queue 系统通道穿透新生信箱） ----------
+
+/** 会话作用域告警码（C264）：仅这些 watchdog_alert 跟随收件人当前原生会话，普通告警/普通信不打标。 */
+const SESSION_SCOPED_ALERT_CODES = new Set(['rotate_warn', 'rotate_retry', 'rotate_blocked', 'false_idle']);
+
+/** 收件人当前原生会话 ID（roster 第 4 列；'—'/空一律 null）。 */
+function nativeIdForRole(toRole, rosterArg = roster) {
+  try {
+    const member = (rosterArg?.members ?? []).find((m) => m.role === toRole || m.name === toRole);
+    return normalizeNativeId(member?.nativeId);
+  } catch { return null; }
+}
+
+/** 按信件类型/告警码生成结构化标（C264 + C266）：普通信一律 false/null。 */
+function mailRoutingFlags(type, code, toRole, rosterArg = roster) {
+  const urgent = type === 'watchdog_inquiry' || type === 'watchdog_alert';
+  const sessionScoped = type === 'watchdog_inquiry'
+    || (type === 'watchdog_alert' && SESSION_SCOPED_ALERT_CODES.has(String(code ?? '')));
+  return { urgent, sessionScoped, boundNativeId: sessionScoped ? nativeIdForRole(toRole, rosterArg) : null };
+}
+
+/** sendTyped 的 M 模式旗标追加：urgent / sessionScoped / boundNativeId（仅非空时）。 */
+function mailRoutingArgs(type, code, toRole, rosterArg = roster) {
+  const flags = mailRoutingFlags(type, code, toRole, rosterArg);
+  return [
+    ...(flags.urgent ? ['--urgent'] : []),
+    ...(flags.sessionScoped ? ['--session-scoped'] : []),
+    ...(flags.boundNativeId ? ['--bound-native-id', flags.boundNativeId] : []),
+  ];
+}
+
+/** S 模式允许账本之外入邮局的告警码（C077-A；093 R1-2 增补未读提醒 reconcile）。
+ * rotate_blocked 等其余告警仍仅写账本，供门户通知 human。 */
+export const S_MODE_MAIL_ALERT_CODES = new Set(['rotate_warn', 'rotate_retry', 'reconcile']);
+
+/** S 模式专用（079 S7 / C077-A）：把 rotate_warn / rotate_retry / reconcile 同款提示正文入邮局 system 信
+ * （watchdog 发件人、system:true、正文与 buildProtocolMessage.signed 逐字一致）并写 .kick 唤醒投递员；
+ * 投递经 D3 状态机享有暂存保障。投递/入局失败仅记 stderr 不崩溃；账本事件仍由调用点 ev() 负责。
+ * 返回信件 ID（供 I-118 敲门信状态复审），构建失败返回 null。 */
+function deliverAgentMail(toRole, typeArgs, ctx = {}) {
+  const ctxRoot = ctx.root ?? root;
+  const rosterArg = ctx.roster ?? roster;
+  const getVal = (flag) => { const i = typeArgs.indexOf(flag); return i >= 0 ? typeArgs[i + 1] : null; };
+  const code = getVal('--code');
+  const proto = buildProtocolMessage({
+    root: ctxRoot, fromRole: 'watchdog', toRole, type: 'watchdog_alert',
+    code, role: toRole, metric: getVal('--metric'),
+  });
+  if (!proto.ok) {
+    console.error(`S 模式 system 信构建失败（${toRole}）：${proto.error || '未知错误'}`);
+    return null;
+  }
+  try {
+    const flags = mailRoutingFlags('watchdog_alert', code, toRole, rosterArg);
+    const { id } = enqueueMail(ctxRoot, {
+      from: 'watchdog', to: toRole, type: 'watchdog_alert', system: true, signed: proto.signed,
+      sessionScoped: flags.sessionScoped, boundNativeId: flags.boundNativeId, urgent: flags.urgent,
+    });
+    try { kickMail(ctxRoot, toRole); } catch { /* kick 失败不阻塞（服务端/watchdog tick 兑底） */ }
+    return id;
+  } catch (e) {
+    console.error(`S 模式 system 信入局失败（${toRole}）：${String(e?.message ?? e).slice(0, 120)}`);
+    return null;
+  }
+}
+
+/** 按上下文构造投递函数（CLI tick 与模块导入态共用；ctx.root / ctx.isSMode 缺省回落 CLI 全局）。 */
+function createSendTyped({ root: ctxRoot, isSMode = false, roster: rosterArg = roster } = {}) {
+  return (toRole, typeArgs) => sendTypedWithContext(toRole, typeArgs, {
+    root: ctxRoot ?? root, isSMode, roster: rosterArg,
+  });
+}
+
+function sendTypedWithContext(toRole, typeArgs, { root: ctxRoot, isSMode, roster: rosterArg } = {}) {
+  const projectRoot = ctxRoot ?? root;
+  const sMode = isSMode ?? IS_S_MODE;
   if (process.env.WATCHDOG_NO_SEND) return console.log(`[NO_SEND] → ${toRole}: ${typeArgs.join(' ')}`);
-  if (IS_S_MODE || toRole === 'human') {
+  if (sMode || toRole === 'human') {
     console.log(`[报 human→账本] ${typeArgs.join(' ')}`);
-    // S 模式下 rotate_warn / rotate_retry 的收件方是目标代理自身：账本之外加投代理 PTY（rotate_blocked
-    // 等其余告警仍仅写账本，供门户通知 human）。M 模式与 human 收件的既有路径零改动。
-    if (IS_S_MODE && toRole !== 'human') {
+    // S 模式下 rotate_warn / rotate_retry / reconcile 的收件方是目标代理自身：账本之外入邮局 system 信
+    // （C077-A + 093 R1-2，投递员经 D3 暂存保障投递，C266 urgent 旁路 notified_unread；
+    // rotate_blocked 等其余告警仍仅写账本，供门户通知 human）。
+    if (sMode && toRole !== 'human') {
       const i = typeArgs.indexOf('--code');
       const code = i >= 0 ? typeArgs[i + 1] : null;
-      if (code === 'rotate_warn' || code === 'rotate_retry') deliverAgentPty(toRole, typeArgs);
+      if (S_MODE_MAIL_ALERT_CODES.has(code)) {
+        return deliverAgentMail(toRole, typeArgs, {
+          root: projectRoot, isSMode: sMode, roster: rosterArg, ledgerPath: LEDGER, now: NOW,
+        });
+      }
     }
-    return;
+    return null;
   }
   const cleanEnv = { ...process.env };
   delete cleanEnv.HC_TERMINAL_ID;
   const hereSend = join(dirname(fileURLToPath(import.meta.url)), 'send.mjs');
-  const sendScript = existsSync(join(root, 'scripts', 'send.mjs')) ? join(root, 'scripts', 'send.mjs') : hereSend;
-  const r = spawnSync(process.execPath, [sendScript, toRole, '--from', 'watchdog', '--bypass-rotate-queue', '--project-root', root, ...typeArgs], {
-    encoding: 'utf8', cwd: root, env: cleanEnv,
+  const sendScript = existsSync(join(projectRoot, 'scripts', 'send.mjs')) ? join(projectRoot, 'scripts', 'send.mjs') : hereSend;
+  // C264 + C266：watchdog 问询/告警按结构化标打标（普通信不打），供换会话时精确作废旧通知。
+  const typeVal = (() => { const i = typeArgs.indexOf('--type'); return i >= 0 ? typeArgs[i + 1] : null; })();
+  const codeVal = (() => { const i = typeArgs.indexOf('--code'); return i >= 0 ? typeArgs[i + 1] : null; })();
+  const routingArgs = mailRoutingArgs(typeVal, codeVal, toRole, rosterArg);
+  const r = spawnSync(process.execPath, [sendScript, toRole, '--from', 'watchdog', '--bypass-rotate-queue', '--project-root', projectRoot, ...typeArgs, ...routingArgs], {
+    encoding: 'utf8', cwd: projectRoot, env: cleanEnv,
   });
   if (r.status !== 0) console.error(`告警投递失败（${toRole}）：${(r.stderr || '').trim()}`);
+  // 079 S7（I-118）：send.mjs 入邮局 0 秒返回 `✉ 已投入邮局：<id>`——解析信件 ID 供敲门信状态复审。
+  // C085：去重时 send.mjs 在同印后紧跟 `（命中去重，复用既有信件）`（无空格分隔），ID 只取到中文括号前。
+  const m = /✉ 已投入邮局：([^\s（]+)/.exec(r.stdout || '');
+  return m ? m[1] : null;
+}
+
+/** CLI tick 的默认投递入口（模块导入态不调用；由 createSendTyped 显式注入上下文）。 */
+function sendTyped(toRole, typeArgs) {
+  return sendTypedWithContext(toRole, typeArgs, { root, isSMode: IS_S_MODE, roster });
 }
 
 // ---------- 会话新生联动（阶段 021 / D-014：接管判定一律置于崩溃自愈之前，防 watchdog 误抢拉） ----------
@@ -181,7 +401,7 @@ function transitionToRotatingBlocked(o, st, L2, reason) {
   st.rotateBlocked = true;
   if (first) {
     ev(L2, `${o.role} 会话新生阻塞（rotating_blocked）`, `blocked｜${reason}`);
-    sendTyped(o.role === 'leader' ? 'human' : 'leader', [
+    sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', [
       '--type', 'watchdog_alert', '--code', 'rotate_blocked', '--role', o.role, '--metric', String(reason).slice(0, 48),
     ]);
   }
@@ -190,7 +410,7 @@ function transitionToRotatingBlocked(o, st, L2, reason) {
 /** rotating 席新生接管：仅处理 preparing 超时三分支（force 硬切 / auto 同壳重试 / 重试耗尽切阻塞）。
  * 无锁或未超时一律不动作（等 rotate 进程自身推进或下轮 tick）。switching/awaiting_new 死锁不在此判
  * ——isRoleRotating 已将其合成为 rotating_blocked，由调用方切阻塞告警。 */
-function takeoverRotating(o, st, L2, settings) {
+function takeoverRotating(o, st, L2, settings, membersList = []) {
   const lock = readRotateLock(root, o.role);
   if (!lock || lock.phase !== 'preparing') return;
   if (NOW - Number(lock.phaseStartedAt ?? lock.startedAt ?? 0) < settings.prepareTimeoutMin * MIN) return;
@@ -206,7 +426,8 @@ function takeoverRotating(o, st, L2, settings) {
     ev(L2, `${o.role} 新生写作超时→同壳重试`, `第 ${retryCount + 1}/${settings.maxPrepareRetries} 次（保持 rotating，重计 ${settings.prepareTimeoutMin}min）`);
     healMember(o, {
       root,
-      members,
+      members: membersList,
+      seatEnvs: roster.seatEnvs,
       fullAccess: roster.fullAccess,
       usedCorpses: USED_CORPSES,
       allowRotatingRetry: true,
@@ -226,22 +447,127 @@ function rotateBlockedReason(projectRoot, role, settings) {
   return `phase=${lock?.phase ?? '?'} 死锁超 ${settings.switchDeadlockMin}min 且持锁进程已死`;
 }
 
-/** 分引擎体积阈值判定（D-014）：agy 比 dbBytes(含-wal)/agyDbMb 与 jsonlBytes/agyJsonlMb；
- * claude/codex/pi/kimi 比 jsonlBytes/jsonlMb；zcode 比 rssMb/zcodeRssMb。超标返回度量标签，否则 null。 */
-function storageOverThreshold(engine, s, settings) {
+/** 体积阈值判定（D-014 / C231 缺口 C）：只按存储度量选择阈值，绝不写死引擎名单。
+ * · 会话库度量 dbBytes（含 -wal）→ agyDbMb；同引擎旁路 jsonl → agyJsonlMb；
+ * · 仅有 jsonlBytes → jsonlMb；
+ * · 仅有 rssMb（只测 RSS 的引擎）→ zcodeRssMb。
+ * 超标返回度量标签，否则 null。 */
+function storageOverThreshold(_engine, s, settings) {
   if (!s) return null;
-  if (engine === 'agy') {
-    if (s.dbBytes != null && s.dbBytes >= settings.agyDbMb * 1024 * 1024) return s.displayLabel;
-    if (s.jsonlBytes != null && s.jsonlBytes >= settings.agyJsonlMb * 1024 * 1024) return s.displayLabel;
+  const mb = 1024 * 1024;
+  if (s.dbBytes != null) {
+    if (s.dbBytes >= Number(settings.agyDbMb) * mb) return s.displayLabel;
+    if (s.jsonlBytes != null && s.jsonlBytes >= Number(settings.agyJsonlMb) * mb) return s.displayLabel;
     return null;
   }
-  if (engine === 'claude' || engine === 'codex' || engine === 'pi' || engine === 'kimi') {
-    return s.jsonlBytes != null && s.jsonlBytes >= settings.jsonlMb * 1024 * 1024 ? s.displayLabel : null;
+  if (s.jsonlBytes != null) {
+    return s.jsonlBytes >= Number(settings.jsonlMb) * mb ? s.displayLabel : null;
   }
-  if (engine === 'zcode') {
-    return s.rssMb != null && s.rssMb >= settings.zcodeRssMb ? s.displayLabel : null;
+  if (s.rssMb != null) {
+    return s.rssMb >= Number(settings.zcodeRssMb) ? s.displayLabel : null;
   }
   return null;
+}
+
+// ---------- 092 S3 / AT4：已送达未读超时提醒（默认 30 分钟，活参数） ----------
+
+const DEFAULT_MAIL_UNREAD_ALERT_MS = 30 * 60_000;
+
+/** 未读提醒时限活参数：MAIL_UNREAD_ALERT_MS（测试） → [engine.mail].unreadAlertMs → 30 分钟。 */
+function resolveUnreadAlertMs(engine, env = process.env) {
+  const fromEnv = Number(env?.MAIL_UNREAD_ALERT_MS);
+  if (Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
+  const fromMailSpec = Number(getMailSpec(engine)?.unreadAlertMs);
+  if (Number.isFinite(fromMailSpec) && fromMailSpec > 0) return fromMailSpec;
+  const fromRaw = Number(getEngineSpec(engine)?.mail?.unreadAlertMs);
+  if (Number.isFinite(fromRaw) && fromRaw > 0) return fromRaw;
+  return DEFAULT_MAIL_UNREAD_ALERT_MS;
+}
+
+/**
+ * 已送达未读超时提醒（092 S3 / AT4）：遍历非 human 成员信箱，取最早 notifiedAt 作未读窗口起点
+ * （搭车新信/读走旧信都不重置起点），满时限后只提醒一次：
+ *   ① 提醒收件人本人；② 通知 human（watchdog 账本事件 + 既有 human 提醒链）；
+ *   ③ M 模式且收件人不是 leader 时同时知会 leader（避免给卡住的 leader 自己回投）。
+ * 幂等键 `${role}:${earliestNotifiedAt}` 记在 watchdog 成员 state（随账本持久化）；
+ * 信箱读空（已无 notifiedAt>0 信）时清除去重键，下一轮未读重新计时。
+ * state 建议直接传 L.machine.members（成员状态映射）；异常一律收在单个成员内，不中断 tick。
+ */
+export function checkUnreadMailAlerts(root, roster, state, {
+  now = Date.now(),
+  env = process.env,
+  sendTyped: send = null,
+  notifyHuman = null,
+  ev: recordEvent = null,
+  L = null,
+} = {}) {
+  const out = { checked: 0, alerts: [] };
+  const members = Array.isArray(roster?.members) ? roster.members : [];
+  const stateMap = state && typeof state === 'object' ? state : {};
+  const mode = roster?.mode === 'S' ? 'S' : 'M';
+  // 未显式注入时按项目根 + 模式构造投递函数：模块导入态也能自洽工作（IS_WATCHDOG_CLI=false 零全局 root）。
+  const sendFn = typeof send === 'function'
+    ? send
+    : createSendTyped({ root, isSMode: roster?.mode === 'S' });
+  const leaderExists = members.some((m) => String(m?.role ?? '') === 'leader');
+  for (const member of members) {
+    const role = String(member?.role ?? '');
+    if (!role || role === 'human') continue;
+    out.checked += 1;
+    try {
+      const st = (stateMap[role] ??= {});
+      let letters = [];
+      // 读信箱异常（权限/IO）不得当成“读空”清掉去重键，留待下一 tick；只有确实无信才清。
+      try { letters = listQueue(root, role); } catch { continue; }
+      const unread = letters.filter((l) => Number(l.notifiedAt) > 0 && l.state !== 'dead' && l.state !== 'delivered');
+      if (unread.length === 0) {
+        // 读空/retry 清 notifiedAt：清去重键，之后新信到达重新计时。
+        delete st.unreadMailAlertKey;
+        delete st.unreadMailAlertAt;
+        continue;
+      }
+      const currentEarliest = Math.min(...unread.map((l) => Number(l.notifiedAt)));
+      const prior = Number(st.unreadMailAlertAt) || 0;
+      // 同一未读窗口只保留最早起点：搭车新信不重置，读走最早信也不提前刷新。
+      const earliestNotifiedAt = prior > 0 ? Math.min(prior, currentEarliest) : currentEarliest;
+      st.unreadMailAlertAt = earliestNotifiedAt;
+      const unreadAlertMs = resolveUnreadAlertMs(String(member?.engine ?? ''), env);
+      if (now - earliestNotifiedAt < unreadAlertMs) continue;
+      const key = `${role}:${earliestNotifiedAt}`;
+      if (st.unreadMailAlertKey === key) continue;
+      const minutes = Math.max(1, Math.round((now - earliestNotifiedAt) / 60_000));
+      const detail = `未读信 ${role} 已送达未读超过 ${minutes}min（共 ${unread.length} 封，最早 ${new Date(earliestNotifiedAt).toISOString()}）——请尽快执行 node scripts/mail.mjs read`;
+      const sent = [];
+      const alert = (to, metric) => {
+        if (typeof sendFn !== 'function') return false;
+        try {
+          sendFn(to, ['--type', 'watchdog_alert', '--code', 'reconcile', '--role', role, '--metric', metric]);
+          return true;
+        } catch { return false; }
+      };
+      // ① 提醒对方一次（M 模式经 send.mjs；S 模式走账本/PTY 既有链路）。
+      if (alert(role, `未读信超时 ${minutes}min，请 read`)) sent.push('role');
+      // ② 通知 human：先写 watchdog 账本事件；再走 human 提醒链（测试可注入 notifyHuman）。
+      if (typeof recordEvent === 'function') {
+        try { recordEvent(L, '未读信超时提醒', detail); } catch { /* ignore */ }
+      }
+      if (typeof notifyHuman === 'function') {
+        try {
+          notifyHuman({ role, detail, earliestNotifiedAt, unreadAlertMs, count: unread.length });
+          sent.push('human');
+        } catch { /* 单通道失败不阻断其它提醒 */ }
+      } else if (alert('human', `${role} 未读信超时 ${minutes}min`)) {
+        sent.push('human');
+      }
+      // ③ M 模式：非 leader 的收件人同时知会 leader；leader 自己卡住绝不回投。
+      if (mode === 'M' && role !== 'leader' && leaderExists && alert('leader', `未读信超时 ${role} ${minutes}min`)) {
+        sent.push('leader');
+      }
+      st.unreadMailAlertKey = key;
+      out.alerts.push({ role, earliestNotifiedAt, unreadAlertMs, count: unread.length, sent });
+    } catch { /* 单个成员异常不影响其余成员与 tick */ }
+  }
+  return out;
 }
 
 // ---------- 状态探测（OSC 7501 优先，customShell 走 engines.json screenRules 兜底） ----------
@@ -299,10 +625,13 @@ function probeMemberStatus(o, g, st, spec) {
 function parseWaitingUntilMs(text, anchorMs) {
   const m = /^\s*(?:-\s*)?\*{0,2}(?:waiting_until|eta)\*{0,2}\s*[:：]\s*(.+?)\s*$/im.exec(text || '');
   if (!m) return null;
-  const raw = m[1].trim().replace(/^[`"'~约\s]+|[`"'\s]+$/g, '');
+  // C080（S7 第 7 条）解析容错：只取值开头的时间记号，忽略其后的空白、中英文括号注释与标点
+  //（心跳里常见 `2026-11-30T18:50:11Z（S7长测窗口…）；` 这类尾随注释，不再因整值不匹配而按无 waiting_until 处理）。
+  // 注意：不能先把标点统一替换成空格——那会把时间里的 `:` 一并吃掉（C080 回归抓到的真缺陷）。
+  const raw = m[1].trim().replace(/^[`"'~约\s]+/, '');
   if (!raw) return null;
 
-  const rel = /^\+(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i.exec(raw);
+  const rel = /^\+(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b/i.exec(raw);
   if (rel) {
     const n = Number(rel[1]);
     const u = rel[2].toLowerCase();
@@ -310,18 +639,22 @@ function parseWaitingUntilMs(text, anchorMs) {
     return Number.isFinite(n) && n > 0 ? Math.trunc(anchorMs + n * mult) : null;
   }
 
-  const dt = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?(?:\s*([Zz]|[+-]\d{2}:?\d{2}))?$/.exec(raw);
+  // 绝对时间：只匹配开头的日期/时间记号，尾随中文括号注释、`；` 等一律不参与解析。
+  // N1（C086）：ISO 毫秒与紧随其后的时区必须保留（`.123Z` 不得被截断后按本地时间解析）。
+  const dt = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?(?:\s*([Zz]|[+-]\d{2}:?\d{2}))?/.exec(raw);
   if (dt && dt[4] != null) {
-    if (dt[7]) {
-      const tz = /^[+-]\d{4}$/.test(dt[7]) ? `${dt[7].slice(0, 3)}:${dt[7].slice(3)}` : dt[7];
-      const parsed = Date.parse(`${dt[1]}-${dt[2]}-${dt[3]}T${dt[4]}:${dt[5]}:${dt[6] || '00'}${tz}`);
+    const fraction = dt[7] ? `.${dt[7]}` : '';
+    if (dt[8]) {
+      const tz = /^[+-]\d{4}$/.test(dt[8]) ? `${dt[8].slice(0, 3)}:${dt[8].slice(3)}` : dt[8];
+      const parsed = Date.parse(`${dt[1]}-${dt[2]}-${dt[3]}T${dt[4]}:${dt[5]}:${dt[6] || '00'}${fraction}${tz}`);
       return Number.isFinite(parsed) ? parsed : null;
     }
-    const t = new Date(Number(dt[1]), Number(dt[2]) - 1, Number(dt[3]), Number(dt[4]), Number(dt[5]), Number(dt[6] || 0), 0).getTime();
+    const ms = dt[7] ? Number(dt[7].padEnd(3, '0').slice(0, 3)) : 0;
+    const t = new Date(Number(dt[1]), Number(dt[2]) - 1, Number(dt[3]), Number(dt[4]), Number(dt[5]), Number(dt[6] || 0), ms).getTime();
     return Number.isFinite(t) ? t : null;
   }
 
-  const hm = /^(\d{1,2}):(\d{2})$/.exec(raw);
+  const hm = /^(\d{1,2}):(\d{2})(?!\d)/.exec(raw);
   if (hm) {
     const hh = Number(hm[1]);
     const mm = Number(hm[2]);
@@ -332,8 +665,8 @@ function parseWaitingUntilMs(text, anchorMs) {
     return t;
   }
 
-  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) {
-    const parsed = Date.parse(raw);
+  if (dt) {
+    const parsed = Date.parse(`${dt[1]}-${dt[2]}-${dt[3]}`);
     return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
@@ -412,26 +745,31 @@ function resolveActiveStageDir(projectRoot) {
   }
 }
 
-function readRoleActivityMs(projectRoot, role) {
+function readRoleActivityMs(projectRoot, role, stageDirArg = null, position = null) {
   let max = 0;
   const bump = (m) => { if (m > max) max = m; };
+  const pos = position
+    || memberPos(roster.members.find((m) => m.role === role || m.name === role))
+    || role;
   const coordDir = join(projectRoot, 'work', 'coordination');
   if (existsSync(coordDir)) {
-    const pat = role === 'leader' ? /-(?:reply|query)\.md$/ : /-(?:request|response|notify)\.md$/;
+    const pat = pos === 'leader' ? /-(?:reply|query)\.md$/ : /-(?:request|response|notify)\.md$/;
     try {
       for (const ent of readdirSync(coordDir, { withFileTypes: true })) {
         if (ent.isFile() && pat.test(ent.name)) bump(latestMtimeMs(join(coordDir, ent.name), 0));
       }
     } catch { /* 忽略 */ }
   }
-  const stageDir = resolveActiveStageDir(projectRoot);
-  if (role === 'supervisor' && stageDir) {
-    bump(latestMtimeMs(join(stageDir, 'execution.md'), 0));
-    bump(latestMtimeMs(join(stageDir, 'submission.md'), 0));
+  const stageDir = stageDirArg ?? resolveActiveStageDir(projectRoot);
+  if (pos === 'supervisor' && stageDir) {
+    // 085 S4（D6）：按职位识别，读该成员自己的执行/提交文件（supervisor2 → *-supervisor2.md）。
+    const { execFile, subFile } = supervisorStageFiles(role);
+    bump(latestMtimeMs(join(stageDir, execFile), 0));
+    bump(latestMtimeMs(join(stageDir, subFile), 0));
     bump(latestMtimeMs(join(stageDir, 'evidence'), 2));
-  } else if (role === 'verifier') {
+  } else if (pos === 'verifier') {
     bump(latestMtimeMs(join(projectRoot, 'work', 'verification'), 1));
-  } else if (role === 'leader') {
+  } else if (pos === 'leader') {
     if (stageDir) bump(latestMtimeMs(join(stageDir, 'contract.md'), 0));
     for (const f of ['tasks.md', 'log.md', 'issues.md', 'decisions.md', 'gotchas.md', 'params.md']) {
       bump(latestMtimeMs(join(projectRoot, 'ledger', f), 0));
@@ -451,9 +789,13 @@ function isEditedStageDoc(fp) {
   }
 }
 
+// ---------- I-235：契约结案与多 supervisor 归属判定（真身已下沉 roster.mjs，此处原样再导出保持向后兼容） ----------
+export { isContractClosed, isContractAssignedToSupervisor };
+
 function reconcileIdleMailbox(projectRoot, o, st, L2, lastActivityMs) {
   const graceMs = Math.min(5, Math.max(1, L2.params.suspiciousMin)) * MIN;
-  if (o.role === 'leader') {
+  const pos = memberPos(o);
+  if (pos === 'leader') {
     const coordDir = join(projectRoot, 'work', 'coordination');
     if (existsSync(coordDir)) {
       try {
@@ -480,34 +822,74 @@ function reconcileIdleMailbox(projectRoot, o, st, L2, lastActivityMs) {
     }
     const stageDir = resolveActiveStageDir(projectRoot);
     if (stageDir) {
-      const subPath = join(stageDir, 'submission.md');
       const conPath = join(stageDir, 'contract.md');
-      if (isEditedStageDoc(subPath) && existsSync(conPath)) {
-        const subMtime = Math.trunc(statSync(subPath).mtimeMs);
+      if (existsSync(conPath)) {
         const conMtime = Math.trunc(statSync(conPath).mtimeMs);
-        if (subMtime > conMtime && NOW - subMtime >= graceMs && lastActivityMs < subMtime) {
-          if (st.reconciledSub !== subMtime) {
-            st.reconciledSub = subMtime;
-            const slug = basename(stageDir);
-            ev(L2, 'leader 待验收提交对账提醒', `${slug}/submission.md 新于 contract.md 且 leader 空闲——自动补发提醒`);
-            sendTyped('leader', ['--type', 'watchdog_alert', '--code', 'reconcile', '--role', 'leader', '--metric', `${slug} submission.md 待验收`]);
+        const slug = basename(stageDir);
+        let picked = null;
+        // 单 supervisor 主通道优先：submission.md 的判定与文案保持逐字不变。
+        const subPath = join(stageDir, 'submission.md');
+        if (isEditedStageDoc(subPath)) {
+          const subMtime = Math.trunc(statSync(subPath).mtimeMs);
+          if (subMtime > conMtime && NOW - subMtime >= graceMs && lastActivityMs < subMtime && st.reconciledSub !== subMtime) {
+            picked = { file: 'submission.md', mtime: subMtime };
           }
+        }
+        // 085 S4（D6）：多 supervisor 并行交付——任意 submission-*.md 新于 contract.md 也须对账。
+        if (!picked) {
+          try {
+            const extras = readdirSync(stageDir)
+              .filter((f) => /^submission-.+\.md$/.test(f))
+              .sort();
+            for (const file of extras) {
+              const fp = join(stageDir, file);
+              if (!isEditedStageDoc(fp)) continue;
+              const mtime = Math.trunc(statSync(fp).mtimeMs);
+              if (mtime <= conMtime || NOW - mtime < graceMs || lastActivityMs >= mtime) continue;
+              if ((st.reconciledSubByFile ?? {})[file] === mtime) continue;
+              picked = { file, mtime };
+              break;
+            }
+          } catch { /* 目录读取失败不影响单 supervisor 通道 */ }
+        }
+        if (picked) {
+          if (picked.file === 'submission.md') {
+            st.reconciledSub = picked.mtime;
+          } else {
+            st.reconciledSubByFile ??= {};
+            st.reconciledSubByFile[picked.file] = picked.mtime;
+          }
+          ev(L2, 'leader 待验收提交对账提醒', `${slug}/${picked.file} 新于 contract.md 且 leader 空闲——自动补发提醒`);
+          sendTyped('leader', ['--type', 'watchdog_alert', '--code', 'reconcile', '--role', 'leader', '--metric', `${slug} ${picked.file} 待验收`]);
         }
       }
     }
-  } else if (o.role === 'supervisor') {
+  } else if (pos === 'supervisor') {
     const stageDir = resolveActiveStageDir(projectRoot);
     if (stageDir) {
       const conPath = join(stageDir, 'contract.md');
-      const exePath = join(stageDir, 'execution.md');
-      if (isEditedStageDoc(conPath) && !isEditedStageDoc(exePath)) {
+      const { execFile } = supervisorStageFiles(o.role);
+      const exePath = join(stageDir, execFile);
+      // I-235：阶段已结案（含验收结论定稿）或本合同未分配给本席（单轨多 supervisor）⇒ 不发待开工对账。
+      const supervisorNames = (roster?.members ?? [])
+        .filter((m) => memberPos(m) === 'supervisor')
+        .map((m) => m.name ?? m.role)
+        .filter(Boolean);
+      if (isEditedStageDoc(conPath) && !isEditedStageDoc(exePath)
+        && !isContractClosed(conPath)
+        && isContractAssignedToSupervisor(conPath, o.role, supervisorNames)) {
         const conMtime = Math.trunc(statSync(conPath).mtimeMs);
         if (NOW - conMtime >= graceMs && lastActivityMs < conMtime) {
-          if (st.reconciledContract !== conMtime) {
-            st.reconciledContract = conMtime;
+          st.reconciledContractByRole ??= {};
+          const already = o.role === 'supervisor'
+            ? st.reconciledContract === conMtime
+            : st.reconciledContractByRole[o.role] === conMtime;
+          if (!already) {
+            if (o.role === 'supervisor') st.reconciledContract = conMtime;
+            st.reconciledContractByRole[o.role] = conMtime;
             const slug = basename(stageDir);
-            ev(L2, 'supervisor 待开工契约对账提醒', `${slug}/contract.md 已立项但 execution.md 仍未初始化且 supervisor 空闲——自动补发提醒`);
-            sendTyped('supervisor', ['--type', 'watchdog_alert', '--code', 'reconcile', '--role', 'supervisor', '--metric', `${slug} contract.md 待接单`]);
+            ev(L2, `${o.role} 待开工契约对账提醒`, `${slug}/contract.md 已立项但 ${execFile} 仍未初始化且 ${o.role} 空闲——自动补发提醒`);
+            sendTyped(o.role, ['--type', 'watchdog_alert', '--code', 'reconcile', '--role', o.role, '--metric', `${slug} contract.md 待接单`]);
           }
         }
       }
@@ -516,8 +898,11 @@ function reconcileIdleMailbox(projectRoot, o, st, L2, lastActivityMs) {
 }
 
 // ---------- 主逻辑 ----------
-const L = loadLedger();
+// 模块导入态（IS_WATCHDOG_CLI=false）绝不进入 tick：零 assertNotInSubcli / 零账本读写 / 零 process.exit。
+if (IS_WATCHDOG_CLI) {
+L = loadLedger();
 L.machine.members ??= {};
+readHealthProbeEvents(L);
 const allRosterMembers = roster.members.filter((m) => m.hcTerm && m.hcTerm !== '—');
 const members = allRosterMembers.filter((m) => !isMemberPaused(root, m));
 if (members.length === 0 && allRosterMembers.length > 0) {
@@ -564,7 +949,7 @@ for (const o of obs) {
     transitionToRotatingBlocked(o, st, L, rotateBlockedReason(root, o.role, rotateSettings));
     continue;
   }
-  takeoverRotating(o, st, L, rotateSettings);
+  takeoverRotating(o, st, L, rotateSettings, members);
 }
 
 function tryHeal(o, L2) {
@@ -575,6 +960,7 @@ function tryHeal(o, L2) {
   const res = healMember(o, {
     root,
     members,
+    seatEnvs: roster.seatEnvs,
     fullAccess: roster.fullAccess,
     usedCorpses: USED_CORPSES,
     onLog: (evName, detail) => ev(L2, evName, detail),
@@ -595,7 +981,7 @@ function tryHeal(o, L2) {
       }
     }
     sendTyped(o.role, ['--type', 'watchdog_revived', '--role', o.role]);
-    if (o.role !== 'leader') {
+    if (memberPos(o) !== 'leader') {
       sendTyped('leader', ['--type', 'watchdog_alert', '--code', 'revived', '--role', o.role]);
     }
     return true;
@@ -608,7 +994,7 @@ function tryHeal(o, L2) {
     if (st.st !== 'broken') {
       st.st = 'broken';
       ev(L2, `${o.role} 映射断裂`, res.detail);
-      sendTyped(o.role === 'leader' ? 'human' : 'leader', ['--type', 'watchdog_alert', '--code', 'broken', '--role', o.role]);
+      sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', ['--type', 'watchdog_alert', '--code', 'broken', '--role', o.role]);
     }
     return false;
   }
@@ -616,14 +1002,14 @@ function tryHeal(o, L2) {
     if (st.st !== 'survivor') {
       st.st = 'survivor';
       ev(L2, `${o.role} 终端死但原生进程幸存`, res.detail);
-      sendTyped(o.role === 'leader' ? 'human' : 'leader', ['--type', 'watchdog_alert', '--code', 'survivor', '--role', o.role]);
+      sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', ['--type', 'watchdog_alert', '--code', 'survivor', '--role', o.role]);
     }
     return false;
   }
   st.healFailures = (st.healFailures || 0) + 1;
   if (st.st !== 'down') {
     st.st = 'down';
-    sendTyped(o.role === 'leader' ? 'human' : 'leader', ['--type', 'watchdog_alert', '--code', 'down', '--role', o.role]);
+    sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', ['--type', 'watchdog_alert', '--code', 'down', '--role', o.role]);
   }
   return false;
 }
@@ -661,6 +1047,33 @@ for (const o of obs) {
     st.st = 'normal'; st.healFailures = 0; ev(L, `${o.role} 回到在线`, '');
   }
 
+  // —— A6（I-114）：live agy 席每轮以前台进程 /proc/<pid>/environ 的 HOME 校准 codinghub.agy_home 标签
+  //（重生/复活的无实例脚本重建以此标签为准，指针/进程死亡前后均可用）；environ 不可读不动标签。
+  if (o.engine === 'agy' && g.fgPid) {
+    const envHome = readProcEnvVar(g.fgPid, 'HOME', PROC_ROOT);
+    const cur = (g.labels ?? {})['codinghub.agy_home'] ?? null;
+    if (envHome && envHome !== cur) {
+      const r = hc(['label', o.hcTerm, `codinghub.agy_home=${envHome}`], 15_000);
+      if (r.status === 0) {
+        g.labels = { ...(g.labels ?? {}), 'codinghub.agy_home': envHome };
+        ev(L, `${o.role} agy_home 标签校准`, `${cur ?? '（无）'} → ${envHome}（前台进程 environ HOME）`);
+      }
+    }
+  }
+
+  // —— S7-2：live claude 席读 /proc/<pid>/environ，缺 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false 时
+  // 记一次 ghost_suggestion_on（每进程一次：st.ghostSuggestionPid 锚 pid；pid 变化重新记账）。
+  if (o.engine === 'claude' && g.fgPid) {
+    const pid = Number(g.fgPid);
+    if (Number.isInteger(pid) && pid > 0 && readProcEnvVar(pid, 'HOME', PROC_ROOT)) {
+      const off = readProcEnvVar(pid, 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION', PROC_ROOT);
+      if (off !== 'false' && st.ghostSuggestionPid !== pid) {
+        st.ghostSuggestionPid = pid;
+        ev(L, `${o.role} ghost_suggestion_on`, `pid=${pid} 前台 claude 缺 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false（提示建议未关闭；rotate/revive 拉起已自动关闭，此为面板/手工拉起路径）`);
+      }
+    }
+  }
+
   // —— S3 新生联动：rotating/rotating_blocked 席不进常规状态机（接管/停手分支已前置处理） ——
   const lifeLabel = (g.labels ?? {})[LIFECYCLE_LABEL] ?? null;
   if (lifeLabel === 'rotating' || lifeLabel === 'rotating_blocked') continue;
@@ -671,9 +1084,55 @@ for (const o of obs) {
     ev(L, `${o.role} 会话新生阻塞告警解除`, 'lifecycle 标签已清，恢复正常监控');
   }
   {
+    // 079 S7：每轮迁移 + 唤醒（flushInboxQueue 兼容包装；信入邮局交投递员，零直投）
     const f = flushInboxQueue(root, o.role, o.hcTerm, { onLog: () => {} });
     if (f.flushed > 0 || f.corrupt > 0 || f.failed > 0) {
-      ev(L, `${o.role} .inbox 遗留队列补发`, `投递 ${f.flushed} 封${f.corrupt ? `，坏信让路 ${f.corrupt}` : ''}${f.failed ? `，失败停冲剩余 ${f.remaining}（下轮续冲）` : '，已清空'}`);
+      ev(L, `${o.role} 旧信箱迁移入邮局`, `迁移 ${f.flushed} 封入 work/mail/${o.role}/queue${f.corrupt ? `，坏信留置 ${f.corrupt}` : ''}，已唤醒投递员`);
+    }
+  }
+
+  // —— 084 D4（I-158 查）：半死屏幕识别 —— live 席读屏尾部匹配 halfDeadRules（codex 断连 / agy 额度耗尽等）。
+  // 仅配置了非空规则的引擎才读屏（其余零额外开销）；读屏失败/超时按既有语义忽略，不阻塞 tick。
+  // 同一命中（规则原文 + 屏尾哈希）只告警一次；屏幕不再命中即清除并记解除。绝不重启、绝不发键、不自动处置。
+  // 本块位于 rotating 跳过之后、IS_S_MODE 跳过之前，S/M 模式均生效；读屏缓存供 draft_stuck 同 tick 复用。
+  let screenCache = null;
+  const readScreenOnce = () => {
+    if (screenCache) return screenCache;
+    const rd = hc(['read', '--json', o.hcTerm], 10_000);
+    if (rd.status !== 0) {
+      screenCache = { ok: false, text: '' };
+      return screenCache;
+    }
+    let plain = rd.out;
+    try {
+      const j = JSON.parse(rd.out);
+      if (j && typeof j.text === 'string') plain = j.text;
+    } catch { /* 兼容非 --json 纯文本输出 */ }
+    screenCache = { ok: true, text: plain };
+    return screenCache;
+  };
+  const halfDeadRules = getHalfDeadRules(o.engine);
+  if (halfDeadRules.patterns.length > 0) {
+    const scr = readScreenOnce();
+    if (scr.ok) {
+      let hit = null;
+      try { hit = matchHalfDeadScreen(o.engine, scr.text); } catch { hit = null; }
+      if (hit?.matched) {
+        const key = `${hit.pattern}|${hit.tailHash}`;
+        if (st.halfDeadKey !== key) {
+          st.halfDeadKey = key;
+          st.halfDeadSummary = hit.line || hit.pattern;
+          ev(L, `${o.role} 半死屏幕：${st.halfDeadSummary}`, `引擎 ${o.engine} 命中规则「${hit.pattern}」（屏尾摘要 ${hit.tailHash}）；不自动处置：未重启、未发键`);
+          // protocol.mjs 的 watchdog_alert --code 为白名单，未含 half_dead；blocked 是允许值且支持 --metric 摘要。
+          sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', [
+            '--type', 'watchdog_alert', '--code', 'blocked', '--role', o.role, '--metric', st.halfDeadSummary.slice(0, 48),
+          ]);
+        }
+      } else if (st.halfDeadKey != null) {
+        st.halfDeadKey = null;
+        st.halfDeadSummary = null;
+        ev(L, `${o.role} 半死屏幕告警解除`, '屏面已恢复正常');
+      }
     }
   }
 
@@ -685,7 +1144,7 @@ for (const o of obs) {
       if (st.rssWarned !== true) {
         st.rssWarned = true;
         ev(L, `${o.role} 内存占用偏高（${rssMb} MiB）`, `pid=${trackPid} 超过 rssWarnMb=${L.params.rssWarnMb} MiB 阈值，建议在闲态用 revive.mjs ${o.role} --recycle 重建释放`);
-        sendTyped(o.role === 'leader' ? 'human' : 'leader', [
+        sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', [
           '--type', 'watchdog_alert', '--code', 'rss_high', '--role', o.role, '--metric', `${rssMb}MiB/${L.params.rssWarnMb}MiB`,
         ]);
       }
@@ -704,6 +1163,8 @@ for (const o of obs) {
       nativeId,
       cwd: g.cwd || o.home || root,
       fgPid: g.fgPid,
+      termPid: g.pid,
+      fgArgv: g.fgArgv,
       procRoot: PROC_ROOT,
     });
     const over = storageOverThreshold(o.engine, storage, rotateSettings);
@@ -730,10 +1191,13 @@ for (const o of obs) {
     if (st.bl !== true) {
       st.bl = true;
       ev(L, `${o.role} blocked（权限框等人）`, msg);
-      sendTyped(o.role === 'leader' ? 'human' : 'leader', [
+      sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', [
         '--type', 'watchdog_alert', '--code', 'blocked', '--role', o.role, '--metric', msg.slice(0, 48) || 'blocked',
       ]);
     }
+    // I-118：敲门复审收口不因 herdr blocked 中断——到期仍未刷新 → 恰一次告警（敲门信因 blocked 留局时
+    // 原因含 hold:blocked）；刷新 → 复审通过清零。
+    settleIdlePokeReview(o, st, L);
     continue;
   }
   if (S.state !== null && S.state !== 'blocked') {
@@ -741,12 +1205,36 @@ for (const o of obs) {
     st.bl = false;
     st.trustTried = false;
   }
+  // —— S7-2 draft_stuck（D4）：herdr 非 working/blocked 态读屏识别输入框草稿（纯文本安全回退口径），
+  // 同一草稿连续 10 轮不变 → 恰告警一次（draft_stuck）；草稿变化/消失即复位，新一段重新计数。
+  if (S.state !== 'working' && S.state !== 'blocked') {
+    try {
+      const scr = readScreenOnce(); // 同 tick 复用半死屏幕检查的读屏结果，不重复多调一次 hc read
+      const plain = scr.ok ? scr.text : '';
+      const rec = recognizePlainDraft(o.engine, plain);
+      if (rec && rec.draftText) {
+        const txt = rec.draftText;
+        if (st.draftStuckText === txt) st.draftStuckRounds = (st.draftStuckRounds || 0) + 1;
+        else { st.draftStuckText = txt; st.draftStuckRounds = 1; st.draftStuckAlerted = false; }
+        if (st.draftStuckRounds >= DRAFT_STUCK_ROUNDS && st.draftStuckAlerted !== true) {
+          st.draftStuckAlerted = true;
+          ev(L, `${o.role} draft_stuck（草稿停滞告警）`, `同一草稿连续 ${st.draftStuckRounds} 轮未变（${Array.from(txt).length} 字符）——疑似未发送，请核实输入框`);
+          sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', [
+            '--type', 'watchdog_alert', '--code', 'false_idle', '--role', o.role, '--metric', `draft_stuck×${st.draftStuckRounds}`,
+          ]);
+        }
+      } else if (st.draftStuckText) {
+        st.draftStuckText = null; st.draftStuckRounds = 0; st.draftStuckAlerted = false;
+      }
+    } catch { /* 读屏失败不阻塞状态机 */ }
+  }
+
 
   // S 模式：仅负责崩溃自愈、RSS 过载告警、blocked 权限/信任框处理（告警经账本直达门户横幅），跳过多角色催办与盘面对账
   if (IS_S_MODE) continue;
 
   const sf = readRoleStatusFile(root, o.role);
-  const roleWorkMs = readRoleActivityMs(root, o.role);
+  const roleWorkMs = readRoleActivityMs(root, o.role, null, memberPos(o));
   const lastActivityMs = Math.max(sf.mtimeMs || 0, roleWorkMs || 0);
   const inWaitWindow = sf.waitingUntilMs != null && NOW < sf.waitingUntilMs;
 
@@ -756,6 +1244,8 @@ for (const o of obs) {
 
   if (S.state === 'working') {
     if (st.falseIdleMtimeMs != null) st.falseIdleMtimeMs = null;
+    // I-118：herdr 转 working 清除假闲置敲门复审状态（working 分支照旧，不另记事件）
+    st.idlePokeAt = null; st.idlePokeActivityMs = null; st.idlePokeLetterId = null; st.idlePokeAlerted = false;
     if (st.st === 'normal' && suspiciousWorking) {
       st.st = 'inquiry';
       st.inquiryAt = NOW;
@@ -777,7 +1267,7 @@ for (const o of obs) {
       if (NOW - st.inquiryAt > L.params.inquiryWindowMin * MIN) {
         st.st = 'stuck';
         ev(L, `${o.role} 判定卡死/死循环`, `问询 ${L.params.inquiryWindowMin}min 窗口内零活动（质询排队消息未被消化）`);
-        sendTyped(o.role === 'leader' ? 'human' : 'leader', ['--type', 'watchdog_alert', '--code', 'stuck', '--role', o.role]);
+        sendTyped(memberPos(o) === 'leader' ? 'human' : 'leader', ['--type', 'watchdog_alert', '--code', 'stuck', '--role', o.role]);
       }
       continue;
     }
@@ -796,32 +1286,158 @@ for (const o of obs) {
   // —— I-005 / I-019：终端空闲/无任务态，交叉校验心跳文件状态、waiting_until 窗口与交付文件 mtime + 盘面对账 ——
   if (S.state === null || S.state === 'idle' || S.state === 'done') {
     const staleMs = sf.exists ? Math.max(0, NOW - lastActivityMs) : 0;
+    const waitDefaultMin = L.params.waitDefaultMin ?? DEF.waitDefaultMin;
+    const waitMtimeAgeMs = sf.exists ? Math.max(0, NOW - (sf.mtimeMs || 0)) : 0;
+    const isDefaultWait = sf.waiting && sf.waitingUntilMs == null;
+    const inDefaultWaitWindow = isDefaultWait && waitMtimeAgeMs < waitDefaultMin * MIN;
     const waitExpired = sf.waiting && (
       (sf.waitingUntilMs != null && NOW >= sf.waitingUntilMs && sf.mtimeMs < sf.waitingUntilMs) ||
-      (sf.waitingUntilMs == null && staleMs > L.params.suspiciousMin * MIN)
+      (isDefaultWait && waitMtimeAgeMs >= waitDefaultMin * MIN)
     );
     const effectiveBusy = sf.busy || waitExpired;
-    if (sf.exists && effectiveBusy && !inWaitWindow && staleMs > L.params.suspiciousMin * MIN) {
-      if (st.falseIdleMtimeMs !== lastActivityMs) {
-        st.falseIdleMtimeMs = lastActivityMs;
-        const ageMin = Math.round(staleMs / MIN);
-        const shown = (sf.label || sf.firstLine).slice(0, 40);
-        ev(
-          L,
-          `${o.role} 疑似假闲置（撞限流/异常退回空闲）`,
-          `终端=${S.state ?? 'null'}，但 work/status/${o.role}.md 仍为「${shown}」且已 ${ageMin}min 无活动（阈值 ${L.params.suspiciousMin}min${waitExpired ? (sf.waitingUntilMs != null ? '；已过 waiting_until' : '；等待态无 waiting_until 超期') : ''}）`
-        );
-        sendTyped(o.role === 'leader' ? 'human' : 'leader', [
-          '--type', 'watchdog_alert', '--code', 'false_idle', '--role', o.role, '--metric', `${ageMin}min`,
-        ]);
+    const triggerIdleReview = isDefaultWait
+      ? (waitExpired && staleMs >= waitDefaultMin * MIN)
+      : (effectiveBusy && !inWaitWindow && staleMs > L.params.suspiciousMin * MIN);
+    if (sf.exists && triggerIdleReview) {
+      // —— I-118（079 S7 第 7 条）假闲置敲门复审：herdr 状态为主、心跳作复审凭据，不再直接告警 leader。
+      // 触发（与现行相同 + 非重生中 + 非暂停）；同一段沉寂（以触发时 lastActivityMs 为键）只敲一次
+      // watchdog_inquiry（入邮局 system 信），窗口（inquiryWindowMin，默认 10min）内心跳/交付刷新 →
+      // 复审通过清零；到期未刷新才发 false_idle（leader 本人发 human），原因附敲门信状态（已投/留局 holdReason）；
+      // 告警后同沉寂不再敲不再告警；working 分支清除复审；刷新后新一段沉寂重新走敲门 → 复审。
+      const rotNow = (() => { try { return isRoleRotating(root, o.role, g.labels ?? {}); } catch { return 'rotating_blocked'; } })();
+      const pausedNow = isMemberPaused(root, o);
+      const ageMin = Math.round((isDefaultWait ? waitMtimeAgeMs : staleMs) / MIN);
+      const thresholdMin = isDefaultWait ? waitDefaultMin : L.params.suspiciousMin;
+      const shown = (sf.label || sf.firstLine).slice(0, 40);
+      if (st.idlePokeAt == null) {
+        if (!rotNow && !pausedNow) {
+          const letterId = sendTyped(o.role, ['--type', 'watchdog_inquiry', '--role', o.role]);
+          st.idlePokeAt = NOW;
+          st.idlePokeActivityMs = lastActivityMs;
+          st.idlePokeLetterId = letterId ?? null;
+          st.idlePokeAlerted = false;
+          ev(L, `${o.role} 疑似假闲置→敲门复审`, `终端=${S.state ?? 'null'}，心跳「${shown}」已 ${ageMin}min 无活动（阈值 ${thresholdMin}min）——已投 watchdog_inquiry 敲门信，${L.params.inquiryWindowMin}min 内刷新即复审通过`);
+        }
+      } else if (lastActivityMs > st.idlePokeActivityMs) {
+        st.idlePokeAt = null; st.idlePokeActivityMs = null; st.idlePokeLetterId = null; st.idlePokeAlerted = false;
+        st.falseIdleMtimeMs = null;
+        ev(L, `${o.role} 假闲置复审通过`, `敲门后心跳/交付已刷新（lastActivity 推进），视为在场`);
+      } else {
+        // 到期未刷新 → 恰一次告警（与 blocked 分支共用收口助手，原因含敲门信状态）
+        settleIdlePokeReview(o, st, L);
       }
-    } else if (st.falseIdleMtimeMs != null) {
+    } else if (st.idlePokeAt != null && (lastActivityMs > (st.idlePokeActivityMs ?? 0))) {
+      // 条件不再成立（含 waiting_until 进入窗口等）：若已有刷新同样按复审通过收口
+      st.idlePokeAt = null; st.idlePokeActivityMs = null; st.idlePokeLetterId = null; st.idlePokeAlerted = false;
       st.falseIdleMtimeMs = null;
-      ev(L, `${o.role} 假闲置告警解除`, `status=${sf.exists ? (sf.label || sf.firstLine).slice(0, 30) : '无'} / term=${S.state ?? 'null'}`);
+      ev(L, `${o.role} 假闲置复审通过`, `敲门后心跳/交付已刷新（lastActivity 推进），视为在场`);
+    } else if (st.falseIdleMtimeMs != null) {
+      // N2（C086）：旧账本升级路径——只有 falseIdleMtimeMs 机器标记、没有新版 idlePoke 复审状态；
+      // 一旦心跳新鲜/非忙条件不再成立，必须清零并记解除（否则 D2-4 与门户「疑似假闲置」横幅永久卡住）。
+      st.falseIdleMtimeMs = null;
+      ev(L, `${o.role} 假闲置告警解除`, '旧账本 falseIdleMtimeMs 已清：心跳/状态不再满足假闲置条件');
     }
-    if (!inWaitWindow) {
+    if (!inWaitWindow && !inDefaultWaitWindow) {
       reconcileIdleMailbox(root, o, st, L, lastActivityMs);
     }
   }
 }
+// 092 S3 / AT4：已送达未读超时提醒（默认 30 分钟；同一未读窗口只提醒一次）。异常绝不阻断 tick。
+try {
+  checkUnreadMailAlerts(root, roster, (L.machine.members ??= {}), {
+    now: NOW,
+    env: process.env,
+    sendTyped,
+    ev,
+    L,
+  });
+} catch (e) {
+  ev(L, '未读信超时提醒异常', String(e?.message ?? e).slice(0, 200));
+}
+// ---------- 085 S3（D3 / AT6）：subcli 每日自动清理（持久化节流 + 账本事件，异常绝不阻断 tick） ----------
+} // end IS_WATCHDOG_CLI tick body
+
+/** 目录存在且为目录（jobs 被破坏成普通文件时不做清理，也不刷异常噪声）。 */
+function isDirPath(p) {
+  try { return statSync(p).isDirectory(); } catch { return false; }
+}
+
+/**
+ * 每日一次 subcli 清理：存在 `<root>/work/subcli/jobs` 目录，且 NOW 距上次清理（L.machine.subcliGcAt）
+ * 已满窗口才跑。成功与异常都会推进 subcliGcAt（防连续 tick 反复刷错），异常只写账本事件、绝不抛出。
+ * 导出 + deps 注入（gcProject / intervalMs）便于单测直测异常分支；
+ * WATCHDOG_SUBCLI_GC_INJECT_ERROR 仅供回归模拟 gcProject 抛错（AT6-4）。
+ */
+export function runDailySubcliGc(projectRoot, L2, rosterArg, nowMs, deps = {}) {
+  const rawNow = Number(nowMs);
+  const tickNow = Number.isFinite(rawNow) ? rawNow : Date.now();
+  const injectedInterval = Number(deps?.intervalMs);
+  const intervalMs = Number.isFinite(injectedInterval) && injectedInterval > 0
+    ? injectedInterval
+    : SUBCLI_GC_INTERVAL_MS;
+  const record = (name, detail) => {
+    try { ev(L2, name, detail); } catch { /* 账本不可写不影响看门狗其余流程 */ }
+  };
+  const anchor = () => {
+    try {
+      if (!L2 || typeof L2 !== 'object') return;
+      L2.machine ??= {};
+      L2.machine.subcliGcAt = tickNow;
+    } catch { /* 忽略：memory 结构异常不阻断 tick */ }
+  };
+
+  try {
+    if (!isDirPath(join(projectRoot, 'work', 'subcli', 'jobs'))) {
+      return { skipped: true, reason: 'no_jobs_dir' };
+    }
+    const lastAt = Number(L2?.machine?.subcliGcAt);
+    const elapsed = tickNow - lastAt;
+    if (Number.isFinite(lastAt) && lastAt > 0 && elapsed >= 0 && elapsed < intervalMs) {
+      return { skipped: true, reason: 'throttled', lastAt, elapsedMs: elapsed };
+    }
+    const cfgDays = Number(rosterArg?.subcliConfig?.gcDays);
+    const gcDays = Number.isInteger(cfgDays) && cfgDays > 0 ? cfgDays : 3;
+    const injectedError = String(process.env.WATCHDOG_SUBCLI_GC_INJECT_ERROR ?? '').trim();
+    const gc = typeof deps?.gcProject === 'function'
+      ? deps.gcProject
+      : (injectedError ? () => { throw new Error(injectedError); } : gcProject);
+    const res = gc(projectRoot, { days: gcDays, force: false, nowMs: tickNow, timeoutMs: 15_000 });
+    if (res && res.ok === false) {
+      throw new Error(res.detail || res.reason || 'gcProject 失败');
+    }
+    const deleted = Array.isArray(res?.deletedJobs) ? res.deletedJobs.length : 0;
+    const kept = Array.isArray(res?.protectedJobs) ? res.protectedJobs.length : 0;
+    let detail = `删 ${deleted} 个、保护 ${kept} 个（窗口 ${gcDays} 天）`;
+    if (res?.timedOut) detail += '；已达时间上限提前结束';
+    if (Array.isArray(res?.errors) && res.errors.length > 0) detail += `；错误 ${res.errors.length} 项`;
+    record('subcli 每日清理', detail);
+    anchor();
+    return { ran: true, days: gcDays, deleted, protected: kept, result: res };
+  } catch (e) {
+    record('subcli 每日清理异常', String(e?.message ?? e).slice(0, 200));
+    anchor();
+    return { ran: true, error: true, detail: String(e?.message ?? e) };
+  }
+}
+
+if (IS_WATCHDOG_CLI) {
+if (existsSync(join(root, 'work', 'subcli', 'jobs'))) {
+  try {
+    const { reaped } = reapSubcliJobs(root, { nowMs: NOW });
+    if (Array.isArray(reaped) && reaped.length > 0) {
+      ev(L, 'subcli 孤儿任务回收', `已收割 ${reaped.length} 项：${reaped.map((r) => `${r.job}(${r.reason || 'runner_died'})`).join(', ')}`);
+    }
+  } catch (e) {
+    ev(L, 'subcli reap 异常', e?.message ?? String(e));
+  }
+}
+// 085 S3（D3 / AT6）：每日一次 subcli 自动清理（紧随 reap 之后；异常与本 tick 其余检查/落盘完全隔离）。
+try {
+  runDailySubcliGc(root, L, roster, NOW);
+} catch (e) {
+  // runDailySubcliGc 自身不抛；此处仅末端兜底，仍保证 saveLedger 落盘。
+  ev(L, 'subcli 每日清理异常', String(e?.message ?? e).slice(0, 200));
+  L.machine.subcliGcAt = NOW;
+}
 saveLedger(L);
+} // end IS_WATCHDOG_CLI subcli gc / ledger save

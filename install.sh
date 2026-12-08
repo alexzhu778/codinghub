@@ -258,13 +258,29 @@ if [[ "$IN_PLACE" -eq 1 ]]; then
   mkdir -p "$DEPLOY_ROOT/initializer/logs"
 else
   DEPLOY_ROOT="$SHARE_DIR"
-  rm -rf "$DEPLOY_ROOT/initializer" "$DEPLOY_ROOT/scripts" "$DEPLOY_ROOT/.agents"
+  # 088 S17（D1.1）：agent 定义 `config/agents/*.toml`（`_sample.toml` + 9 家）是面板能力表与
+  # engines.json 的真身，随包交付；缺任一即中止，绝不装出「面板读不到能力表」的半套环境。
+  if [[ ! -d "$SCRIPT_DIR/config/agents" ]]; then
+    echo "error: missing $SCRIPT_DIR/config/agents (agent definition TOMLs are required)" >&2
+    exit 1
+  fi
+  config_toml_count=0
+  for config_toml in "$SCRIPT_DIR/config/agents/"*.toml; do
+    [[ -f "$config_toml" ]] && config_toml_count=$((config_toml_count + 1))
+  done
+  if [[ ! -f "$SCRIPT_DIR/config/agents/_sample.toml" || "$config_toml_count" -ne 10 ]]; then
+    echo "error: expected 10 agent TOMLs (_sample + 9) in $SCRIPT_DIR/config/agents, found $config_toml_count" >&2
+    exit 1
+  fi
+  rm -rf "$DEPLOY_ROOT/initializer" "$DEPLOY_ROOT/scripts" "$DEPLOY_ROOT/.agents" "$DEPLOY_ROOT/config"
   mkdir -p "$DEPLOY_ROOT/initializer/logs" "$DEPLOY_ROOT/.agents"
   cp -a "$SCRIPT_DIR/initializer/." "$DEPLOY_ROOT/initializer/"
   rm -rf "$DEPLOY_ROOT/initializer/logs" "$DEPLOY_ROOT/initializer/node_modules"
   mkdir -p "$DEPLOY_ROOT/initializer/logs"
   find "$DEPLOY_ROOT/initializer" -name '*.bak*' -delete
   cp -a "$SCRIPT_DIR/scripts" "$DEPLOY_ROOT/scripts"
+  cp -a "$SCRIPT_DIR/config" "$DEPLOY_ROOT/config"
+  echo "  [OK] Deployed agent definitions -> $DEPLOY_ROOT/config/agents ($config_toml_count TOMLs)"
   cp -a "$SCRIPT_DIR/.agents/." "$DEPLOY_ROOT/.agents/"
   if [[ -f "$SCRIPT_DIR/CHANGELOG.md" ]]; then
     install -m 0644 "$SCRIPT_DIR/CHANGELOG.md" "$DEPLOY_ROOT/CHANGELOG.md"
@@ -299,8 +315,13 @@ for shim_agent in claude codex kimi grok; do
 done
 
 # Idempotently maintain the agy-shim PATH block in user shell rc files so
-# interactive shells resolve `agy` to $DEPLOY_ROOT/shims/agy (removed by
-# uninstall.sh; only prepends when the shims dir is absent from PATH).
+# interactive shells resolve `agy`/`claude`/`codex`/`kimi`/`grok` to
+# $DEPLOY_ROOT/shims/<cli> (removed by uninstall.sh). I-216: the block must
+# keep the shims dir FIRST on PATH -- rc files routinely prepend other dirs
+# (~/.local/bin, ~/.opencode/bin, ...) AFTER this block, so merely checking
+# "already present" let the shims sink below the real binaries and silently
+# bypassed the zero-copy default. Skip only when it is already first; when it
+# exists lower down, drop the stale copy and prepend the live one.
 AGY_SHIM_RC_START='# >>> codinghub agy shim >>>'
 AGY_SHIM_RC_END='# <<< codinghub agy shim <<<'
 ensure_agy_shim_rc_block() {
@@ -316,10 +337,31 @@ ensure_agy_shim_rc_block() {
     cat <<EOF
 
 $AGY_SHIM_RC_START
+_codinghub_shims="$DEPLOY_ROOT/shims"
 case ":\$PATH:" in
-  *":$DEPLOY_ROOT/shims:"*) ;;
+  ":\$_codinghub_shims:"*) ;;
+  *":\$_codinghub_shims:"*)
+    _codinghub_old_ifs="\$IFS"
+    IFS=':'
+    _codinghub_path=""
+    for _codinghub_dir in \$PATH; do
+      [ -n "\$_codinghub_dir" ] || continue
+      if [ "\$_codinghub_dir" = "\$_codinghub_shims" ]; then
+        continue
+      fi
+      if [ -n "\$_codinghub_path" ]; then
+        _codinghub_path="\$_codinghub_path:\$_codinghub_dir"
+      else
+        _codinghub_path="\$_codinghub_dir"
+      fi
+    done
+    IFS="\$_codinghub_old_ifs"
+    export PATH="\$_codinghub_shims:\$_codinghub_path"
+    unset _codinghub_path _codinghub_old_ifs
+    ;;
   *) export PATH="$DEPLOY_ROOT/shims:\$PATH" ;;
 esac
+unset _codinghub_shims
 $AGY_SHIM_RC_END
 EOF
   } > "$tmp_rc"
@@ -440,7 +482,7 @@ echo "[4/4] Finalizing systemd autostart..."
 build_service_path() {
   local out="" rest="$PATH" d
   local -a items=("$@")
-  for d in "$HOME/.kimi-code/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.volta/bin" "$HOME/.local/share/pnpm"; do
+  for d in "$HOME/.kimi-code/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.volta/bin" "$HOME/.local/share/pnpm" "$HOME/.opencode/bin"; do
     if [[ -d "$d" ]]; then
       items+=("$d")
     fi
@@ -465,6 +507,7 @@ build_service_path() {
   printf '%s\n' "$out"
 }
 
+SYSTEMD_DAEMON_RELOADED=0
 if [[ "$RESOLVED_AUTOSTART" == "systemd" ]]; then
   mkdir -p "$SYSTEMD_USER_DIR" "$DEPLOY_ROOT/initializer/logs"
   if [[ "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SKIP_SYSTEMD" != "1" ]]; then
@@ -499,6 +542,7 @@ WantedBy=default.target
 EOF
   if [[ "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SKIP_SYSTEMD" != "1" ]]; then
     systemctl --user daemon-reload
+    SYSTEMD_DAEMON_RELOADED=1
     systemctl --user enable codinghub.service >/dev/null
     echo "  [OK] Enabled systemd user service: $SYSTEMD_USER_DIR/codinghub.service"
   else
@@ -508,6 +552,53 @@ else
   echo "  [OK] Systemd autostart skipped (mode=$RESOLVED_AUTOSTART)"
 fi
 
+# Stage 085 / D9: health probe units are independent of codinghub.service
+# autostart mode. Write them when systemd is explicitly selected, or when a
+# codinghub.service unit already exists and the user systemd directory is
+# available. In pure `none` mode without an existing unit nothing is created
+# and systemctl is never invoked.
+if [[ "$RESOLVED_AUTOSTART" == "systemd" ]] \
+   || [[ ( -d "$SYSTEMD_USER_DIR" || -d "$HOME/.config/systemd" ) && -f "$SYSTEMD_USER_DIR/codinghub.service" ]]; then
+  mkdir -p "$SYSTEMD_USER_DIR"
+  SERVICE_PATH="$(build_service_path "$DEPLOY_ROOT/shims" "$HOME/.local/bin")"
+  cat > "$SYSTEMD_USER_DIR/codinghub-health.service" <<EOF
+[Unit]
+Description=CodingHub external health probe (oneshot, :$PORT)
+
+[Service]
+Type=oneshot
+Environment=HOME=$HOME
+Environment=PATH=$SERVICE_PATH
+Environment=INITIALIZER_PORT=$PORT
+ExecStart=$NODE_BIN $DEPLOY_ROOT/scripts/health-probe.mjs
+EOF
+  cat > "$SYSTEMD_USER_DIR/codinghub-health.timer" <<EOF
+[Unit]
+Description=CodingHub external health probe timer (every 2 minutes)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+Unit=codinghub-health.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  if [[ "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SKIP_SYSTEMD" != "1" ]] \
+     && command -v systemctl >/dev/null 2>&1; then
+    if [[ "$SYSTEMD_DAEMON_RELOADED" -eq 0 ]]; then
+      systemctl --user daemon-reload
+      SYSTEMD_DAEMON_RELOADED=1
+    fi
+    systemctl --user enable --now codinghub-health.timer || true
+    echo "  [OK] Enabled systemd user health timer: $SYSTEMD_USER_DIR/codinghub-health.timer"
+  else
+    echo "  [OK] Wrote systemd user health timer (enable skipped in test mode): $SYSTEMD_USER_DIR/codinghub-health.timer"
+  fi
+else
+  echo "  [OK] Health probe timer skipped (mode=$RESOLVED_AUTOSTART, no codinghub.service)"
+fi
+
 if [[ "$START_NOW" -eq 1 && "$SKIP_RUNTIME_CHECKS" -eq 0 ]]; then
   INITIALIZER_PORT="$PORT" "$DEPLOY_ROOT/initializer/start.sh" --restart
 fi
@@ -515,6 +606,11 @@ fi
 echo
 echo "== CodingHub installation complete! =="
 echo "  Deploy root : $DEPLOY_ROOT"
+config_deployed_count=0
+if [[ -d "$DEPLOY_ROOT/config/agents" ]]; then
+  config_deployed_count=$(find "$DEPLOY_ROOT/config/agents" -maxdepth 1 -type f -name '*.toml' | wc -l)
+fi
+echo "  Agent config: $DEPLOY_ROOT/config/agents ($config_deployed_count TOMLs)"
 echo "  Commands    : $BIN_DIR/codinghub-start"
 echo "                $BIN_DIR/codinghub-scaffold"
 echo "                $BIN_DIR/codinghub-auth"

@@ -26,6 +26,8 @@ export interface AgentMeta {
 
 // 049（T177/D-016）：ZCode 收口——可见平台列表移除 zcode（AGENTS.zcode 记录保留以维持
 // Record<AgentKind, …> 完整性；任何可见列表不得再出现 zcode）
+// 088（S2-B/D4）：OMP 退出配置体系——移到最后一位，仅保留历史档案展示与已有实例启动
+//（AGENTS.omp 记录保留以维持 Record<AgentKind, …> 完整性，任何配置入口不得再出现 omp）
 export const AGENT_ORDER: AgentKind[] = [
   'antigravity',
   'claude',
@@ -37,11 +39,11 @@ export const AGENT_ORDER: AgentKind[] = [
   'devin',
   'muse',
   'pi',
-  'omp',
   'opencode',
+  'omp',
 ];
 
-/** 049：Pi/OMP 全局运行配置「已启用模型」硬上限（与后端 MAX_GLOBAL_ENABLED_MODELS 同源；超限前端拦截 + 后端 400） */
+/** 049：Pi 全局运行配置「已启用模型」硬上限（与后端 MAX_GLOBAL_ENABLED_MODELS 同源；超限前端拦截 + 后端 400） */
 export const MAX_GLOBAL_ENABLED_MODELS = 10;
 
 // 053（T191/I-076）：单卡隔离换号 / 选鉴权恢复「前后端同源双表」防呆（Deny 绝对优先于 Allow）。
@@ -294,7 +296,10 @@ export const AGENTS: Record<AgentKind, AgentMeta> = {
     label: 'OMP (oh-my-pi)',
     shortLabel: 'OMP',
     binary: 'omp',
-    description: 'oh-my-pi 增强版 CLI，支持多厂商 API 预设与独立目录隔离',
+    // 088（S2-B/D4）：OMP 退出配置体系——仅保留历史档案展示与已有实例启动，
+    // 已存在的 omp 档案行与用户 ~/.omp/ 文件一律不删不改。
+    description:
+      'oh-my-pi 增强版 CLI（已退出配置体系：仅保留历史档案展示与已有实例启动，已有 ~/.omp/ 文件不做任何改动）',
     defaultAuthPaths: '~/.omp/agent/models.json · auth.json · config.yml',
     isolationEnv: 'PI_CODING_AGENT_DIR + OMP_CONFIG_DIR',
     badgeClass:
@@ -303,8 +308,9 @@ export const AGENTS: Record<AgentKind, AgentMeta> = {
     supportsWebOAuth: false,
     supportsOAuthImport: false,
     supportsQuota: false,
+    supportsTokenRefresh: false,
     authStyle: 'api_first',
-    supportsApiPreset: true,
+    supportsApiPreset: false,
   },
   opencode: {
     id: 'opencode',

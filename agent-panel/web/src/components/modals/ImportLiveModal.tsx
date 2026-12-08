@@ -9,11 +9,12 @@ import { useT } from '../../i18n';
 
 // 063/D-017（T218）：五家零拷贝平台（antigravity/claude/codex/kimi/grok）不再提供
 // 本机快照导入入口——快照导入弹窗平台列表排除全部 supportsZeroCopyAccountDir 平台
+// 088（S2-B/D4）：OMP 退出配置体系——候选平台列表永久排除 omp（仅历史档案可展示）
 const IMPORT_LIVE_AGENTS: AgentKind[] = AGENT_ORDER.filter(
-  (kind) => !AGENTS[kind].supportsZeroCopyAccountDir,
+  (kind) => kind !== 'omp' && !AGENTS[kind].supportsZeroCopyAccountDir,
 );
 
-/** 063（T218）：initialAgent 若落入零拷贝平台则自动回退到首个可用快照导入平台 */
+/** 063（T218）：initialAgent 若落入零拷贝平台或已退出配置的 omp 则自动回退到首个可用快照导入平台 */
 function resolveImportLiveAgent(initial: AgentKind): AgentKind {
   return IMPORT_LIVE_AGENTS.includes(initial)
     ? initial

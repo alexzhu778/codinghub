@@ -6,7 +6,7 @@ A clean, single-binary, pure-Web control plane for multi-AI-Agent authentication
 
 ## Hard Design Principles
 - **Zero AI Inference Reverse Proxy**: All API presets write directly to native CLI configuration files or isolated process environments — never proxying inference traffic.
-- **Zero Background Quota Polling / Zero Wakeup Tasks**: Quota queries and endpoint probes are 100% manual and on-demand (`setInterval` = 0 in frontend).
+- **Zero Background Quota Polling / Zero Wakeup Tasks**: Quota queries and endpoint probes are on-demand; the panel runs no scheduled quota polling or wakeup tasks.
 - **Zero Ads / Zero Affiliate Links / Zero Telemetry**: All secrets and OAuth tokens are encrypted locally in `~/.agent-panel/agent_panel.db` using **AES-256-GCM** (`0600` master key).
 
 ## Supported 12 AI Agent Platforms
@@ -31,20 +31,13 @@ Account creation modes and single / multi-account combinations:
 
 > Third-party `ApiKey` preset cards are unaffected by the five platforms' zero-copy official accounts; non-D-017 platforms keep their existing login / import flows unchanged; legacy credential cards already in the vault can still be viewed and deleted as usual.
 
-## D-018 Antigravity Private tmux 4-Tier Quota Monitor Tree (Hot-Reload Roster + Single Watchdog)
+## Antigravity On-Demand Quota (Official `agy usage --json`)
 
-Antigravity on-demand quota monitoring runs inside a CodingHub-private single `tmux` cluster organized as a 4-tier tree (zero-network / zero-OAuth-refresh red lines unchanged; automatic first-run theme onboarding skip fully retained):
+Antigravity quota is read on demand through the unmodified official CLI command `agy usage --json` (requires **agy 1.5.22+**). Opening the Resume session dialog also triggers an on-demand refresh for that platform. The panel does not proxy inference or quota traffic and runs no scheduled quota polling; on an older `agy`, the card reports an upgrade notice instead of a snapshot.
 
-- **`-L codinghub` (private session cluster)**: all quota monitoring shares one private socket `tmux -L codinghub` (prefers `AGENT_PANEL_TMUX_SOCKET`, falls back to legacy `AGENT_PANEL_AGY_TMUX_SOCKET` for test isolation); before any window/pane creation the daemon runs a clean `start-server \; set-option -s exit-empty off`, so the tmux server's `/proc/<pid>/cmdline` never contains any account directory and deleted accounts release their directories immediately via the `/proc` liveness check;
-- **`session=quota` (function tier)**: dedicated to session quota queries;
-- **`window=agy` (agent tier)**: i.e. `quota:agy`, distinguishing agents;
-- **account `pane` (account tier)**: each logged-in account owns one dedicated pane (`%n`) precisely bound via the native tmux pane user option `@codinghub_account=<id8>`; the window is pinned to `window-size manual` + `even-vertical` with dynamic height so **every pane stays a constant `200×40` with zero line wrapping**.
-
-Watchdog and card-deletion safety:
-
-- **Hot-reload roster, single watchdog**: exactly one `agent-panel` background watchdog coroutine hot-reads `~/.agent-panel/tmux-quota-roster.json` (`0600` atomic writes, account metadata only — zero credentials / zero emails) every pass, no monitor restarts required; if a pane of an `enabled: true` account is accidentally closed or crashes, the next pass re-spawns it in place; hot-editing the JSON to `enabled: false` pauses auto-respawn for that account;
-- **Pane-level precise removal**: card deletion never runs `kill-server`; it resolves the exact pane ID via `@codinghub_account=<id8>` and executes `tmux -L codinghub kill-pane -t %n`, leaving all other account panes in the same window untouched;
-- **Race-free 4-step card deletion**: ① remove the account from `tmux-quota-roster.json` first (prevents watchdog race re-spawn) → ② precise `kill-pane` → ③ `/proc` live-process occupancy check → ④ delete the account directory and DB record.
+- **Refresh quota**: click the refresh action on an Antigravity account card, or use **Refresh all quotas** / **Refresh current quotas** on the Overview Dashboard or All Accounts pages. Each refresh runs `agy usage --json` per selected account and saves the resulting snapshots; no timer or daemon queries quota.
+- **Official login and renewal**: account login and token renewal remain in the original `agy` CLI's official flow; the panel does not issue OAuth or refresh tokens on its behalf.
+- **Subcli pool**: on the Multi-Instance page, the read-only **Subcli pool (subclis)** tab groups running subcli panes by project/parent window. Its manual refresh and 10-second visible-page refresh only read tmux pane metadata and task metadata; they never query Antigravity quota.
 
 ## Key Capabilities
 - **Encrypted Auth Vault & Atomic Switching**: D-017 zero-copy account directories for `Antigravity` / `Claude` / `Codex` / `Kimi` / `Grok` (bind host primary / isolated secondary, zero token ingestion); legacy OAuth & live-snapshot import retained only for non-zero-copy platforms (e.g. GitHub Device Flow); GNOME Keyring read/write with non-blocking locked fallback; automatic pre-switch backup & one-click rollback.

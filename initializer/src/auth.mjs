@@ -1,8 +1,8 @@
-// CodingHub 独立鉴权与双向白名单同步引擎（阶段 016 / T048）
+// CodingHub 独立鉴权与设备白名单引擎（阶段 016 / T048；阶段 086 S1 起与 Ovis 白名单彻底分家）
 //
 // 文件定位（均在用户态 ~/.config/codinghub/，永不进入仓库或发布产物）：
 //   - auth.json    (0600)：账号（默认 admin）、scrypt 加盐密码哈希（初始 111111）、首设备认领锁（firstDeviceClaimed）、签名密钥、10 分钟一次性配对 Token 哈希（默认 null=关闭）
-//   - devices.json (0600)：CodingHub 独立设备白名单 + 撤销墓碑（与 ~/.config/ovis/devices.json 各自独立、双向合并）
+//   - devices.json (0600)：CodingHub 独立设备白名单 + 撤销墓碑（与 ~/.config/ovis/devices.json 各自独立；Ovis 侧名单只做只读统计，绝不写入）
 
 import {
   createHash,
@@ -18,6 +18,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -104,9 +105,16 @@ export function verifyPasswordHash(password, storedHash) {
 function writeJsonAtomic0600(filePath, obj) {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(3).toString('hex')}`;
-  writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { mode: 0o600 });
-  try { chmodSync(tmp, 0o600); } catch { /* ignore */ }
-  renameSync(tmp, filePath);
+  try {
+    writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { mode: 0o600 });
+    try { chmodSync(tmp, 0o600); } catch { /* ignore */ }
+    renameSync(tmp, filePath);
+  } catch (err) {
+    // I-190（088 S20）：原子写任一步失败（写入阶段 ENOSPC / 改名失败等）都必须删临时文件，
+    // 否则 ~/.config/ 下会按每次失败累积 `*.tmp-<pid>-<ts>-<hex>` 0 字节残留（实况：I-063 磁盘写满）。
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 export function ensureAuthState(authPath = getAuthFilePath()) {
@@ -164,17 +172,29 @@ export function markFirstDeviceClaimed(authPath = getAuthFilePath()) {
 
 /**
  * 首设备免 SSH 直通引导是否可用：严格要求全新安装态——
- * !firstDeviceClaimed 且双向同步后有效设备数为 0 且无任何 revoked 历史记录。
+ * !firstDeviceClaimed 且 CodingHub 白名单无有效设备且无任何 revoked 历史记录，
+ * 且 Ovis 只读名单中也不存在任何未撤销设备。
  * 任一已有设备或撤销史立即永久锁闭（markFirstDeviceClaimed）并返回 false。
+ * 阶段 086 S1：两侧名单彻底分家——本函数只读统计 Ovis 名单，只写 auth.json，绝不写 CodingHub devices.json，更不写 Ovis devices.json。
  */
 export function isFirstDeviceBootstrapAvailable({ authPath = getAuthFilePath(), mcPath = getMcDevicesFilePath(), ovisPath = getOvisDevicesFilePath() } = {}) {
-  syncWhitelistsBidirectional({ mcPath, ovisPath });
   const state = ensureAuthState(authPath);
   if (state.firstDeviceClaimed === true) return false;
   const mc = readMcDevices(mcPath);
   if (mc.devices.length > 0 || mc.revoked.length > 0) {
     markFirstDeviceClaimed(authPath);
     return false;
+  }
+  // Ovis 名单仅只读统计：剔除 CodingHub 撤销墓碑（token_hash / id）后仍存活即永久锁死引导，绝不导入。
+  const ovis = readOvisDevicesRaw(ovisPath);
+  if (ovis) {
+    const revokedHashes = new Set(mc.revoked.map((r) => r.token_hash).filter(Boolean));
+    const revokedIds = new Set(mc.revoked.map((r) => r.id).filter(Boolean));
+    const alive = ovis.devices.filter((d) => !revokedHashes.has(d.token_hash) && !(d.id && revokedIds.has(d.id)));
+    if (alive.length > 0) {
+      markFirstDeviceClaimed(authPath);
+      return false;
+    }
   }
   return true;
 }
@@ -322,6 +342,28 @@ export function resetPasswordDirect(newPassword, authPath = getAuthFilePath()) {
   return { ok: true, username: state.username, isDefaultPassword: state.isDefaultPassword };
 }
 
+/**
+ * 首机强制改密一次性原子落盘（阶段 097 / T448）：
+ * 校验通过后同一同步调用内完成「更新密码哈希 + isDefaultPassword=false + firstDeviceClaimed=true」，
+ * 中途零 await / 零外部 I/O 分支，杜绝并发重填或「改密成功但未锁闭引导」的半完成态。
+ * 密码不合规只返回 400 结果，绝不动盘（调用方据此允许用户重填）。
+ */
+export function completeFirstDeviceBootstrapPassword(newPassword, authPath = getAuthFilePath()) {
+  const next = String(newPassword || '');
+  if (next.length < 6 || next.length > 128) {
+    return { ok: false, status: 400, code: 'invalid_password', error: '新密码长度需在 6 到 128 位之间' };
+  }
+  if (next === DEFAULT_INITIAL_PASSWORD) {
+    return { ok: false, status: 400, code: 'default_password_forbidden', error: '新密码不能仍为默认初始密码（111111），请设置新的管理密码' };
+  }
+  const state = ensureAuthState(authPath);
+  state.passwordHash = hashPassword(next);
+  state.isDefaultPassword = false;
+  state.firstDeviceClaimed = true;
+  saveAuthState(state, authPath);
+  return { ok: true, username: state.username, isDefaultPassword: false, firstDeviceClaimed: true };
+}
+
 /** 签发/校验第一步密码通过后的短效签名 Cookie（仅允许进入第二步 Token 校验，不可访问业务 API）。 */
 export function signPasswordStepToken(username, authPath = getAuthFilePath()) {
   const state = ensureAuthState(authPath);
@@ -360,7 +402,7 @@ export function buildDeviceCookies(rawToken) {
   ];
 }
 
-// ---------- 独立白名单读写与 Ovis 双向同步 ----------
+// ---------- 独立白名单读写（CodingHub 自有名单；Ovis 名单仅只读统计） ----------
 
 export function readMcDevices(mcPath = getMcDevicesFilePath()) {
   if (!existsSync(mcPath)) return { version: 1, devices: [], revoked: [] };
@@ -397,99 +439,7 @@ function readOvisDevicesRaw(ovisPath = getOvisDevicesFilePath()) {
   }
 }
 
-function writeOvisDevicesRaw(data, ovisPath = getOvisDevicesFilePath()) {
-  writeJsonAtomic0600(ovisPath, {
-    gate_closed_at: data.gate_closed_at || (data.devices[0]?.created_at ?? new Date().toISOString()),
-    devices: data.devices || [],
-  });
-}
-
-/**
- * 双向同步 CodingHub 与 Ovis 两份独立白名单文件：
- * - Ovis 新增（如手机 App 配对）→ 合并进 ~/.config/codinghub/devices.json
- * - CodingHub 新增 → 若 Ovis 文件存在则合并补齐至 ~/.config/ovis/devices.json
- * - 已记录在 revoked 墓碑中的设备不会因双向同步复活
- * - 任一方文件缺失时另一方照常独立工作、互不阻塞
- */
-export function syncWhitelistsBidirectional({
-  mcPath = getMcDevicesFilePath(),
-  ovisPath = getOvisDevicesFilePath(),
-} = {}) {
-  const mc = readMcDevices(mcPath);
-  const ovis = readOvisDevicesRaw(ovisPath);
-  const revokedHashes = new Set(mc.revoked.map((r) => r.token_hash).filter(Boolean));
-  const revokedIds = new Set(mc.revoked.map((r) => r.id).filter(Boolean));
-
-  const mcByHash = new Map(mc.devices.map((d) => [d.token_hash, d]));
-  let mcChanged = false;
-  let ovisChanged = false;
-  let importedFromOvis = 0;
-  let exportedToOvis = 0;
-
-  if (ovis) {
-    // 1) Ovis -> CodingHub
-    for (const od of ovis.devices) {
-      if (!od?.token_hash) continue;
-      if (revokedHashes.has(od.token_hash) || (od.id && revokedIds.has(od.id))) continue;
-      if (!mcByHash.has(od.token_hash)) {
-        const entry = {
-          id: od.id || randomBytes(8).toString('hex'),
-          label: od.label || 'Ovis Device',
-          role: od.role || 'drive',
-          token_hash: od.token_hash,
-          created_at: od.created_at || new Date().toISOString(),
-          last_seen_at: od.last_seen_at || null,
-          source: 'ovis',
-        };
-        mc.devices.push(entry);
-        mcByHash.set(entry.token_hash, entry);
-        mcChanged = true;
-        importedFromOvis += 1;
-      }
-    }
-
-    // 2) CodingHub -> Ovis (过滤掉已撤销墓碑，并补齐 Ovis 磁盘中缺失的 CodingHub 设备)
-    const filteredOvis = ovis.devices.filter((od) => {
-      const dead = revokedHashes.has(od.token_hash) || (od.id && revokedIds.has(od.id));
-      if (dead) ovisChanged = true;
-      return !dead;
-    });
-    const ovisHashes = new Set(filteredOvis.map((d) => d.token_hash));
-    for (const md of mc.devices) {
-      if (!md?.token_hash || revokedHashes.has(md.token_hash)) continue;
-      if (!ovisHashes.has(md.token_hash)) {
-        filteredOvis.push({
-          id: md.id || randomBytes(8).toString('hex'),
-          label: md.label || 'CodingHub Browser',
-          role: md.role || 'drive',
-          token_hash: md.token_hash,
-          created_at: md.created_at || new Date().toISOString(),
-          last_seen_at: md.last_seen_at || md.created_at || new Date().toISOString(),
-        });
-        ovisHashes.add(md.token_hash);
-        ovisChanged = true;
-        exportedToOvis += 1;
-      }
-    }
-    if (ovisChanged) {
-      try {
-        writeOvisDevicesRaw({ gate_closed_at: ovis.gate_closed_at, devices: filteredOvis }, ovisPath);
-      } catch { /* Ovis 目录不可写不影响 CodingHub */ }
-    }
-  }
-
-  if (mcChanged || (!existsSync(mcPath) && mc.devices.length > 0)) {
-    writeMcDevices(mc, mcPath);
-  }
-  return {
-    mcCount: mc.devices.length,
-    ovisPresent: Boolean(ovis),
-    importedFromOvis,
-    exportedToOvis,
-  };
-}
-
-/** 将新认证通过的设备永久写入 CodingHub 白名单（并触发与 Ovis 文件同步；同时永久锁闭首设备免 SSH 引导）。 */
+/** 将新认证通过的设备永久写入 CodingHub 白名单（同时永久锁闭首设备免 SSH 引导；绝不写 Ovis 设备文件）。 */
 export function addWhitelistedDevice({
   rawToken,
   id,
@@ -498,7 +448,6 @@ export function addWhitelistedDevice({
   source = 'codinghub',
   authPath = getAuthFilePath(),
   mcPath = getMcDevicesFilePath(),
-  ovisPath = getOvisDevicesFilePath(),
 }) {
   const token = rawToken || randomBytes(32).toString('base64url');
   const tokenHash = sha256Hex(token);
@@ -524,17 +473,15 @@ export function addWhitelistedDevice({
     };
     mc.devices.push(entry);
   }
-  // 无论通过哪种入口（两步 Token / 首设备直通 / Ovis 同步）加入首台设备，都永久关闭免 Token 引导
+  // 无论通过哪种入口（两步 Token / 首设备直通）加入首台设备，都永久关闭免 Token 引导
   markFirstDeviceClaimed(authPath);
   writeMcDevices(mc, mcPath);
-  syncWhitelistsBidirectional({ mcPath, ovisPath });
   return { rawToken: token, device: entry };
 }
 
-/** 撤销指定设备（写墓碑 + 从 CodingHub 与 Ovis 磁盘白名单移除，防双向同步复活）。 */
+/** 撤销指定设备（只在 CodingHub 名单写墓碑并移除；Ovis 侧历史副本由调用方按需清理，绝不整文件同步）。 */
 export function revokeWhitelistedDevice(deviceId, {
   mcPath = getMcDevicesFilePath(),
-  ovisPath = getOvisDevicesFilePath(),
 } = {}) {
   const mc = readMcDevices(mcPath);
   const idx = mc.devices.findIndex((d) => d.id === deviceId);
@@ -546,16 +493,14 @@ export function revokeWhitelistedDevice(deviceId, {
     revoked_at: new Date().toISOString(),
   });
   writeMcDevices(mc, mcPath);
-  syncWhitelistsBidirectional({ mcPath, ovisPath });
   return { ok: true, removed: { id: removed.id, label: removed.label } };
 }
 
 const lastSeenTouchAt = new Map();
 
-/** 根据原始设备 Token 核验是否在 CodingHub 或 Ovis 双向白名单中（命中 Ovis 新设备时自动同步入 CodingHub）。 */
+/** 根据原始设备 Token 核验是否在 CodingHub 白名单中（只查本名单，绝不回落问 Ovis / 绝不触发跨文件同步）。 */
 export function matchWhitelistedToken(rawCandidates, {
   mcPath = getMcDevicesFilePath(),
-  ovisPath = getOvisDevicesFilePath(),
 } = {}) {
   const cands = (rawCandidates || []).filter((c) => typeof c === 'string' && c.length > 0);
   if (cands.length === 0) return null;
@@ -572,14 +517,8 @@ export function matchWhitelistedToken(rawCandidates, {
     return null;
   };
 
-  let mc = readMcDevices(mcPath);
-  let hit = findIn(mc.devices);
-  if (!hit) {
-    // 若未在 CodingHub 命中，尝试拉一次 Ovis 双向同步（覆盖刚在手机 App 配对的新设备）
-    syncWhitelistsBidirectional({ mcPath, ovisPath });
-    mc = readMcDevices(mcPath);
-    hit = findIn(mc.devices);
-  }
+  const mc = readMcDevices(mcPath);
+  const hit = findIn(mc.devices);
   if (!hit) return null;
 
   // 限频刷新 last_seen_at（每 60s 最多写一次磁盘）
@@ -593,9 +532,8 @@ export function matchWhitelistedToken(rawCandidates, {
   return hit;
 }
 
-/** 列出脱敏后的白名单设备列表（绝不返回 token_hash）。 */
-export function listSafeDevices({ mcPath = getMcDevicesFilePath(), ovisPath = getOvisDevicesFilePath() } = {}) {
-  syncWhitelistsBidirectional({ mcPath, ovisPath });
+/** 列出脱敏后的 CodingHub 白名单设备列表（绝不返回 token_hash；不触碰 Ovis 名单）。 */
+export function listSafeDevices({ mcPath = getMcDevicesFilePath() } = {}) {
   const mc = readMcDevices(mcPath);
   return mc.devices.map((d) => ({
     id: d.id,

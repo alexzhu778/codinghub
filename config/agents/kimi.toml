@@ -1,0 +1,225 @@
+# Kimi CLI（kimi）引擎定义 —— 阶段 088 轨道 2 · D1.1 / D1.2。
+# 各键的含义、可填值与使用者见同目录 `_sample.toml`（变量字典）。
+# 本文件：`[identity]` / `[engine]` 按 S15 定稿；`[runtime.*]` 与 `[models]` 为 S16 前的保守占位（全 no / none）。
+
+schema_version = 1
+
+[identity]
+id = "kimi"
+display_name = "Kimi CLI"
+panel_kind = "kimi"
+herdr_names = ["kimi-code", "kimi"]
+registry_order = 6
+panel_config = true
+
+# [engine] 整节 1:1 映射 engines.json 的同名条目（键名与 engines.json 完全相同，供 gen-engines.mjs 原样搬运）。
+[engine]
+kind = "herdrNative"
+seat = true
+hcAgent = "kimi-code"
+hcAgentAliases = ["kimi"]
+matchArgv = '(?:^|[\s/])kimi(?:-code)?(?:\s|$)'
+trustKeys = ["enter"]
+modelFlag = "--model"
+argvIdRegex = '(?:^|\s)(?:--session(?:=|\s+)|-S\s+)((?:session_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+binary = "kimi"
+fullAccessFlags = ["--auto"]
+
+[engine.sessionStore]
+type = "kimiWire"
+homeDir = "~/.kimi-code"
+sessionsDir = "~/.kimi-code/sessions"
+indexFile = "~/.kimi-code/session_index.jsonl"
+locksDir = "~/.kimi-code/locks/sessions"
+
+[engine.liveness]
+type = "kimiProc"
+
+[engine.halfDeadRules]
+tailLines = 30
+patterns = []
+
+[engine.mail]
+adapter = "pty"
+clear = ["ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"]
+foldChars = 1023
+foldMarkers = ["[paste #"]
+channels = ["pty"]
+retryWaitMs = 3000
+maxFailRounds = 3
+unreadAlertMs = 1800000
+slashProbe = false
+
+[engine.mail.channel.pty]
+enabled = true
+ackTimeoutMs = 3000
+visibleTimeoutMs = 10000
+
+[engine.input]
+
+[engine.input.status]
+source = "herdr-7501"
+holdStates = ["blocked", "error"]
+allowUnreported = false
+
+[engine.input.prompt]
+glyphs = [">"]
+prefix = '^\s*│\s*'
+
+[engine.input.body]
+end = "box-close"
+endPattern = '^\s*╰─+╯\s*$'
+continuation = '^\s*│\s+\S'
+footerPatterns = []
+stripLeft = '^\s*│\s{1,3}'
+stripRight = '\s*│\s*$'
+maxRows = 200
+
+[engine.input.menu]
+rowPattern = '^PREFIX(?:GLYPH)\s*\d+[.)](?:\s|$)'
+
+[engine.input.placeholder]
+patterns = ["^type your message$"]
+dropIfUnclearable = true
+
+[engine.input.clear]
+moveToEnd = []
+keys = [
+  "ctrl+a",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+k",
+  "delete",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+  "ctrl+u",
+  "backspace",
+]
+maxRounds = 3
+
+[engine.input.paste]
+mode = "bracketed-no-enter"
+
+[engine.input.paste.collapsed]
+pattern = '^\[paste #\d+ \+(?<lines>\d+) lines\]$'
+
+[engine.input.submit]
+keys = ["enter"]
+timeoutMs = 5000
+pollMs = 200
+
+[engine.input.read]
+source = "herdr-read"
+
+[engine.sessionArg]
+kind = "flag"
+flag = "--session"
+aliases = ["-S"]
+
+[engine.launchCmd]
+standard = "{binary}"
+fullAccess = "{binary} {fullAccessFlags}"
+
+[engine.resumeCmd]
+standard = "{binary} --session {id}"
+fullAccess = "{binary} {fullAccessFlags} --session {id}"
+
+[engine.subcli]
+canSpawn = false
+canBeSubcli = false
+
+[runtime.default_model]
+support = "full"
+scope = "global"
+write_file = "~/.kimi/config.toml"
+write_key = "default_model"
+write_format = "toml"
+precedence = "087 面板声明（未核查）；账号目录写 {account_home}/.kimi/config.toml，仅当 .kimi 不存在而 .kimi-code 存在时用后者"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.default_thinking]
+support = "full"
+scope = "global"
+levels_source = "fixed"
+levels = ["low", "high", "max"]
+write_file = "~/.kimi/config.toml"
+write_key = "thinking.effort"
+write_format = "toml"
+precedence = "Kimi Code CLI v2 读顶层 [thinking] enabled/effort；写入时置 enabled = true"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.per_model_thinking]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.subagent_model]
+support = "full"
+scope = "subagent_only"
+write_file = "~/.kimi/config.toml"
+write_key = "secondary_model.default_model"
+write_format = "toml"
+precedence = "写入时自动清掉 [secondary_model] 内冲突的 models / model / force；清空时整表移除"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.subagent_thinking]
+support = "full"
+scope = "subagent_only"
+levels_source = "fixed"
+levels = ["low", "high", "max"]
+write_file = "~/.kimi/config.toml"
+write_key = "secondary_model.default_effort"
+write_format = "toml"
+precedence = "与主模型共用同一档位白名单"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.compact_toggle]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.compact_trigger]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.compact_keep_recent]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[runtime.compact_per_model]
+support = "no"
+evidence = "未核查：沿用 087 面板声明"
+
+[models]
+live_source = "cli_cache"
+live_parser = "kimi-config-toml"
+fallback_note = "读卡绑定目录 config.toml 的 [models]，回落宿主 ~/.kimi/config.toml；087 无兜底表"
+
+[models.auth.api_key]
+live_source = "api"
+live_parser = "openai-models-api"
+
+# 阶段 092 S5：会话内 /new 后从屏显广告新原生会话 id。
+[engine.rotate]
+supportsInPlaceNew = true
+newSessionCommand = "/new"
+postNewCommandTemplate = ""
+newIdSource = "screen_regex"
+newIdScreenRegex = 'Started a new session \(([^)\s]+)\)'
+allowedEfforts = ["low", "medium", "high"]
+# 阶段 093 S2：/new 后无法从屏幕或会话记录稳定读出档位，仅读数且不匹配时回退。
+effortObservable = false

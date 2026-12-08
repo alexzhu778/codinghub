@@ -437,6 +437,58 @@ impl GrokProvider {
     ) -> Result<bool> {
         Self::apply_runtime_settings_to_config_path(&dir.join("config.toml"), settings)
     }
+
+    /// D-021：仅在 `grok_dir` 内写 `auth.json` + `config.toml`，宿主默认通道
+    /// （`apply_to_default`）与单一共享 API 副本目录通道（S2 接线
+    /// `accounts/grok/api-shared`）共用本核心逻辑，绝不触碰宿主目录。
+    pub(crate) fn apply_to_dir(
+        &self,
+        grok_dir: &Path,
+        payload: &SecretPayload,
+    ) -> Result<Vec<PathBuf>> {
+        let mut touched = Vec::new();
+        fs::create_dir_all(grok_dir)
+            .with_context(|| format!("failed to create {}", grok_dir.display()))?;
+
+        let auth_path = grok_dir.join("auth.json");
+        if let Some(auth_raw) = payload.files.get(AUTH_FILE_KEY) {
+            write_snapshot_file(&auth_path, auth_raw, true)?;
+            touched.push(auth_path);
+        } else if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            let auth_json = serde_json::to_vec_pretty(&json!({
+                "api_key": api_key.trim(),
+                "xai_api_key": api_key.trim(),
+            }))?;
+            atomic_write_file(&auth_path, &auth_json, true)?;
+            touched.push(auth_path);
+        }
+
+        let config_path = grok_dir.join("config.toml");
+        if payload.files.contains_key(CONFIG_FILE_KEY)
+            || payload
+                .model
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || payload
+                .base_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || payload.provider_options.keys().any(|k| {
+                k == "grokSubagentModel" || k == "subagentModel" || k == "subagentModelClear"
+            })
+        {
+            let existing_toml = if config_path.exists() {
+                Some(fs::read_to_string(&config_path)?)
+            } else {
+                None
+            };
+            let merged = Self::merge_config_toml(existing_toml.as_deref(), payload)?;
+            atomic_write_file(&config_path, merged.as_bytes(), false)?;
+            touched.push(config_path);
+        }
+
+        Ok(touched)
+    }
 }
 
 impl AgentProvider for GrokProvider {
@@ -500,49 +552,7 @@ impl AgentProvider for GrokProvider {
     }
 
     fn apply_to_default(&self, user_home: &Path, payload: &SecretPayload) -> Result<Vec<PathBuf>> {
-        let mut touched = Vec::new();
-        let grok_dir = user_home.join(".grok");
-        fs::create_dir_all(&grok_dir)
-            .with_context(|| format!("failed to create {}", grok_dir.display()))?;
-
-        let auth_path = grok_dir.join("auth.json");
-        if let Some(auth_raw) = payload.files.get(AUTH_FILE_KEY) {
-            write_snapshot_file(&auth_path, auth_raw, true)?;
-            touched.push(auth_path);
-        } else if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-            let auth_json = serde_json::to_vec_pretty(&json!({
-                "api_key": api_key.trim(),
-                "xai_api_key": api_key.trim(),
-            }))?;
-            atomic_write_file(&auth_path, &auth_json, true)?;
-            touched.push(auth_path);
-        }
-
-        let config_path = grok_dir.join("config.toml");
-        if payload.files.contains_key(CONFIG_FILE_KEY)
-            || payload
-                .model
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || payload
-                .base_url
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || payload.provider_options.keys().any(|k| {
-                k == "grokSubagentModel" || k == "subagentModel" || k == "subagentModelClear"
-            })
-        {
-            let existing_toml = if config_path.exists() {
-                Some(fs::read_to_string(&config_path)?)
-            } else {
-                None
-            };
-            let merged = Self::merge_config_toml(existing_toml.as_deref(), payload)?;
-            atomic_write_file(&config_path, merged.as_bytes(), false)?;
-            touched.push(config_path);
-        }
-
-        Ok(touched)
+        self.apply_to_dir(&user_home.join(".grok"), payload)
     }
 
     fn prepare_isolated_dir(
@@ -832,6 +842,12 @@ impl AgentProvider for GrokProvider {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn file_stamp(path: &Path) -> (Vec<u8>, Option<std::time::SystemTime>) {
+        let bytes = fs::read(path).unwrap_or_default();
+        let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        (bytes, mtime)
+    }
 
     #[test]
     fn grok_apply_preserves_toml_and_isolates() {
@@ -1202,6 +1218,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         let touched = GrokProvider
             .apply_runtime_settings_only(&home, &settings, &ctx)
@@ -1244,6 +1261,7 @@ mod tests {
             is_third_party_api: false,
             provider_id: None,
             model_windows: HashMap::new(),
+            ..Default::default()
         };
         GrokProvider
             .apply_runtime_settings_to_isolated_dir(
@@ -1399,5 +1417,46 @@ mod tests {
         let val = fs::read_to_string(dir.join("config.toml")).unwrap();
         assert!(val.contains("explore = \"grok-code-fast-1\""));
         assert_eq!(fs::read(dir.join("auth.json")).unwrap(), auth_bytes);
+    }
+
+    /// D-021：`apply_to_dir` 只在目标目录内写 `auth.json` + `config.toml`，
+    /// 绝不触碰宿主 `~/.grok/`；共享 API 副本目录（S2 接线）与宿主默认通道
+    /// 共用本核心。
+    #[test]
+    fn grok_apply_to_dir_targets_dir_and_never_touches_host() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let host_grok = home.join(".grok");
+        fs::create_dir_all(&host_grok).unwrap();
+        fs::write(
+            host_grok.join("auth.json"),
+            r#"{"access_token":"oauth-stub","refresh_token":"rt-stub"}"#,
+        )
+        .unwrap();
+        fs::write(host_grok.join("config.toml"), "model = \"grok-4\"\n").unwrap();
+        let auth_before = file_stamp(&host_grok.join("auth.json"));
+        let config_before = file_stamp(&host_grok.join("config.toml"));
+
+        let api_shared = tmp.path().join("data/accounts/grok/api-shared");
+        let payload = SecretPayload {
+            api_key: Some("test-key-073".into()),
+            base_url: Some("https://relay.example.com/v1".into()),
+            model: Some("grok-4-fast".into()),
+            ..Default::default()
+        };
+        let touched = GrokProvider.apply_to_dir(&api_shared, &payload).unwrap();
+
+        assert!(touched.contains(&api_shared.join("auth.json")));
+        assert!(touched.contains(&api_shared.join("config.toml")));
+        let auth: Value =
+            serde_json::from_str(&fs::read_to_string(api_shared.join("auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(auth["api_key"], "test-key-073");
+        assert_eq!(auth["xai_api_key"], "test-key-073");
+        let toml_after = fs::read_to_string(api_shared.join("config.toml")).unwrap();
+        assert!(toml_after.contains("https://relay.example.com/v1"));
+        // 宿主 `~/.grok/` 字节 + mtime 100% 零改动。
+        assert_eq!(file_stamp(&host_grok.join("auth.json")), auth_before);
+        assert_eq!(file_stamp(&host_grok.join("config.toml")), config_before);
     }
 }

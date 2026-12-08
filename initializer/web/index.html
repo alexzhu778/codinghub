@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>项目配置面板 · CodingHub v3.9</title>
+<title>项目配置面板 · CodingHub</title>
 <style>
   :root { --bg:#0f1115; --panel:#171a21; --card:#12151c; --line:#2a2f3a; --fg:#d7dce4; --dim:#8b93a1; --acc:#5b9dff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
   * { box-sizing:border-box; }
@@ -23,11 +23,15 @@
   .row { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px; align-items:center; } .row > * { flex:1; min-width:100px; }
   .row > button.fit { flex:0 0 auto; min-width:auto; }
   .topbar { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px; }
-  .modes { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-  @media (max-width:560px){ .modes{grid-template-columns:1fr} .gate{grid-template-columns:1fr !important} }
-  .mode { border:1px solid var(--line); border-radius:8px; padding:10px 12px; cursor:pointer; }
-  .mode.on { border-color:var(--acc); background:#14203a; }
-  .mode b { display:block; } .mode span { color:var(--dim); font-size:12px; }
+  @media (max-width:560px){ .gate{grid-template-columns:1fr !important} }
+  .lineup-group { margin-bottom:12px; }
+  .lineup-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin:0 0 8px; }
+  .lineup-title { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; color:var(--fg); }
+  .lineup-count { color:var(--dim); font-size:11px; font-weight:600; }
+  .lineup-empty { border:1px dashed var(--line); border-radius:8px; padding:12px 14px; background:var(--card); color:var(--dim); font-size:12px; line-height:1.6; }
+  .lineup-limit-note { color:var(--dim); font-size:11px; margin:-4px 0 8px; }
+  .legacy-banner { margin:8px 0 12px; padding:10px 12px; border-radius:8px; border:1px solid #6b4f1b; background:#2b2111; color:#f2cc60; font-size:12px; line-height:1.6; }
+  .slot-tag-right { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .slot { border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:10px; background:var(--card); }
   .slot .tag { color:var(--warn); font-size:12px; display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:6px; }
   .slot .cur { color:var(--dim); }
@@ -59,8 +63,21 @@
   .wd-actions { display:flex; gap:6px; flex-shrink:0; }
   .wd-sess-list { border-top:1px solid #222733; padding-top:7px; margin-top:6px; display:flex; flex-direction:column; gap:6px; }
   .wd-sess-row {
-    display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px;
+    display:flex; flex-direction:column; align-items:stretch; gap:6px; font-size:12px;
     background:#151922; border:1px solid #232836; border-radius:6px; padding:5px 8px;
+  }
+  .wd-sess-top {
+    display:flex; align-items:flex-start; justify-content:space-between; gap:8px; width:100%; min-width:0;
+  }
+  .wd-sess-fields {
+    display:flex; align-items:center; gap:6px 8px; flex-wrap:wrap; flex:1 1 auto; min-width:0;
+  }
+  .wd-sess-status {
+    flex-shrink:0; white-space:nowrap; align-self:flex-start; margin-left:auto;
+    display:inline-flex; align-items:center; min-height:22px; line-height:1.4;
+  }
+  .wd-sess-actions {
+    display:flex; align-items:center; justify-content:flex-start; gap:4px; flex-wrap:wrap; width:100%;
   }
   .wd-role { color:var(--warn); font-weight:700; min-width:78px; }
   .id-chip {
@@ -117,12 +134,22 @@
   .cselect-opt.sep { border-top:1px solid var(--line); margin-top:4px; padding-top:8px; color:var(--acc); }
   .cselect-left { display:inline-flex; align-items:center; gap:8px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .cselect-sub { color:var(--dim); font-size:11px; flex-shrink:0; }
+
+  /* 席位 subcli 配置区（阶段 083 · S6） */
+  .subcli-box { margin-top:8px; padding-top:8px; border-top:1px dashed var(--line); }
+  .subcli-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .subcli-grid { display:grid; grid-template-columns:1fr 2fr 1fr; gap:8px; margin-top:6px; }
+  @media (max-width:560px){ .subcli-grid{grid-template-columns:1fr} }
+  .subcli-field { display:flex; flex-direction:column; gap:3px; font-size:11px; color:var(--dim); }
+  .subcli-field select, .subcli-field input[type=text] { padding:6px 8px; font-size:12px; }
+  .subcli-warn { margin-top:6px; padding:6px 8px; border-radius:6px; border:1px solid #6b4f1b; background:#2b2111; color:#f2cc60; font-size:12px; }
+  .subcli-disabled-note { color:var(--dim); font-size:12px; margin-top:4px; }
 </style>
 </head>
 <body>
 <header>
   <h1 data-i18n="项目配置面板">项目配置面板</h1>
-  <span class="v" data-i18n="v3.9 · S/M 统一总台看门狗 · 独立白名单鉴权 · 全套 Agent 图标">v3.9 · S/M 统一总台看门狗 · 独立白名单鉴权 · 全套 Agent 图标</span>
+  <span class="v" data-i18n="统一工作台 · 动态席位编排 · 总台看门狗 · 独立白名单鉴权">统一工作台 · 动态席位编排 · 总台看门狗 · 独立白名单鉴权</span>
   <span class="v" id="hinfo"></span>
 </header>
 <main>
@@ -142,15 +169,15 @@
 <section id="gate">
   <h2 data-i18n="选择动作">选择动作</h2>
   <div class="gate">
-    <div onclick="showWizard()"><b data-i18n="✚ 初始化新项目">✚ 初始化新项目</b><span data-i18n="铺设 ledger / work / repo 骨架并锁定会话（S/M 均自动入总台看门狗表）">铺设 ledger / work / repo 骨架并锁定会话（S/M 均自动入总台看门狗表）</span></div>
-    <div onclick="showOpen()"><b data-i18n="📂 打开已有项目">📂 打开已有项目</b><span data-i18n="从进行中项目列表快速选择或手填目录，改角色绑定、切模式、保存">从进行中项目列表快速选择或手填目录，改角色绑定、切模式、保存</span></div>
+    <div onclick="showWizard()"><b data-i18n="✚ 初始化新项目">✚ 初始化新项目</b><span data-i18n="铺设统一 ledger / work / repo 骨架并编排席位（自动入总台看门狗表）">铺设统一 ledger / work / repo 骨架并编排席位（自动入总台看门狗表）</span></div>
+    <div onclick="showOpen()"><b data-i18n="📂 打开已有项目">📂 打开已有项目</b><span data-i18n="从进行中项目列表快速选择或手填目录，动态增减席位、改绑定并保存">从进行中项目列表快速选择或手填目录，动态增减席位、改绑定并保存</span></div>
   </div>
 </section>
 
 <!-- 总台看门狗进行中项目与会话清单 -->
 <section id="wdRegistrySection">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
-    <h2 style="margin:0" data-i18n="🐕 进行中的项目与会话列表（S / M 统一看门狗总台）">🐕 进行中的项目与会话列表（S / M 统一看门狗总台）</h2>
+    <h2 style="margin:0" data-i18n="🐕 进行中的项目与会话列表（看门狗总台）">🐕 进行中的项目与会话列表（看门狗总台）</h2>
     <div style="display:flex;gap:6px">
       <button class="ghost sm" onclick="toggleRotateSettings()"><span data-i18n="⚙ 全局会话新生阈值设置">⚙ 全局会话新生阈值设置</span> <span id="rotSetCaret">▾</span></button>
       <button data-i18n="↻ 刷新总表" class="ghost sm" onclick="loadWatchdogRegistry()">↻ 刷新总表</button>
@@ -192,19 +219,19 @@
     <div id="obrowse" style="display:none"></div>
   </section>
   <section id="projView" style="display:none">
-    <h2 data-i18n="项目现状">项目现状 <span class="badge" id="pmode">?</span></h2>
+    <h2 data-i18n="项目现状">项目现状 <span class="badge m" id="pmode">?</span></h2>
     <div class="sess-note" id="pfiles"></div>
-    <h2 style="margin-top:14px" data-i18n="成员角色绑定（hc 终端 → 后端自动补齐原生 id / space）">成员角色绑定（hc 终端 → 后端自动补齐原生 id / space）</h2>
+    <div id="pLegacyUpgradeBanner" class="legacy-banner" style="display:none"></div>
+    <h2 style="margin-top:14px" data-i18n="席位编排与成员绑定（hc 终端 → 后端自动补齐原生 id / space）">席位编排与成员绑定（hc 终端 → 后端自动补齐原生 id / space）</h2>
     <div class="sess-note" id="osessInfo">加载中…</div>
     <div id="pmembers"></div>
     <label class="chk"><input type="checkbox" id="pFullAccess" onchange="state.projFullAccess=this.checked"> <span data-i18n="watchdog 复活时授予全权限（">watchdog 复活时授予全权限（</span><code>full_access</code><span data-i18n="：--dangerously-*，默认开启）">：--dangerously-*，默认开启）</span></label>
     <div class="row" style="margin-top:8px">
       <button data-i18n="刷新会话列表" class="ghost" onclick="loadSessions()">刷新会话列表</button>
       <button data-i18n="同步模板/脚本/skills" class="ghost" onclick="syncProject()">同步模板/脚本/skills</button>
-      <select id="pswitch" onchange="switchMode(this.value)"><option value="" data-i18n="— 切换模式 —">— 切换模式 —</option><option value="S" data-i18n="→ S（单 agent）">→ S（单 agent）</option><option value="M" data-i18n="→ M（多 agent）">→ M（多 agent）</option></select>
       <button data-i18n="保存修改" onclick="saveProject()">保存修改</button>
     </div>
-    <div class="sess-note" data-i18n="模式切换自下一个立项的阶段生效（work/stages 与 repo/ 零搬迁）。保存自动备份 roster 至 ~/.cache/codinghub/backups/。">模式切换自下一个立项的阶段生效（work/stages 与 repo/ 零搬迁）。保存自动备份 roster 至 ~/.cache/codinghub/backups/。</div>
+    <div class="sess-note" data-i18n="增减 supervisor / verifier 自下一个立项的阶段生效（work/stages 与 repo/ 零搬迁）。保存自动备份 roster 至 ~/.cache/codinghub/backups/。">增减 supervisor / verifier 自下一个立项的阶段生效（work/stages 与 repo/ 零搬迁）。保存自动备份 roster 至 ~/.cache/codinghub/backups/。</div>
     <pre id="presult" style="display:none"></pre>
   </section>
 </div>
@@ -222,26 +249,22 @@
     <div class="sess-note"><span data-i18n="白名单内才可铺设；自动建好纯净业务仓目录 ">白名单内才可铺设；自动建好纯净业务仓目录 </span><code>repo/</code><span data-i18n="；目标已有 ledger/ 会转入「打开」模式。">；目标已有 ledger/ 会转入「打开」模式。</span></div>
   </section>
   <section>
-    <h2 data-i18n="② 模式">② 模式</h2>
-    <div class="modes">
-      <div class="mode on" id="mS" onclick="setMode('S')"><b data-i18n="S · 单 agent">S · 单 agent</b><span data-i18n="AGENTS.md + ledger + work + repo + 纪律 skill（自动接入总台轻看门狗）">AGENTS.md + ledger + work + repo + 纪律 skill（自动接入总台轻看门狗）</span></div>
-      <div class="mode" id="mM" onclick="setMode('M')"><b data-i18n="M · 多 agent">M · 多 agent</b><span data-i18n="另加根 scripts · 三角色 skills · 共享面与完整多角色看门狗">另加根 scripts · 三角色 skills · 共享面与完整多角色看门狗</span></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <h2 style="margin:0" data-i18n="② 席位编排（hc 终端 → roster 映射）">② 席位编排（hc 终端 → roster 映射）</h2>
+      <span class="badge m" id="wLineupBadge"></span>
     </div>
-    <label class="chk" style="margin-top:10px"><input type="checkbox" id="wFullAccess" checked onchange="state.fullAccess=this.checked"> <span data-i18n="watchdog 复活时授予全权限（">watchdog 复活时授予全权限（</span><code>full_access</code><span data-i18n="：--dangerously-*，默认开启）">：--dangerously-*，默认开启）</span></label>
-  </section>
-  <section>
-    <h2 data-i18n="③ 会话锁定（hc 终端 → roster 映射）">③ 会话锁定（hc 终端 → roster 映射）</h2>
     <div class="sess-note" id="sessInfo">加载中…</div>
     <div id="slots"></div>
-    <button data-i18n="刷新会话列表" class="ghost" onclick="loadSessions()">刷新会话列表</button>
+    <label class="chk" style="margin-top:8px"><input type="checkbox" id="wFullAccess" checked onchange="state.fullAccess=this.checked"> <span data-i18n="watchdog 复活时授予全权限（">watchdog 复活时授予全权限（</span><code>full_access</code><span data-i18n="：--dangerously-*，默认开启）">：--dangerously-*，默认开启）</span></label>
+    <div class="row" style="margin-top:8px"><button data-i18n="刷新会话列表" class="ghost fit" onclick="loadSessions()">刷新会话列表</button></div>
   </section>
   <section>
-    <h2 data-i18n="④ 预览">④ 预览</h2>
+    <h2 data-i18n="③ 预览">③ 预览</h2>
     <div class="row"><button onclick="doPreview()" data-i18n="生成铺设计划（干跑）">生成铺设计划（干跑）</button></div>
     <pre id="plan" style="display:none"></pre>
   </section>
   <section>
-    <h2 data-i18n="⑤ 执行">⑤ 执行</h2>
+    <h2 data-i18n="④ 执行">④ 执行</h2>
     <div class="row"><button id="applyBtn" onclick="doApply()" disabled data-i18n="执行铺设">执行铺设</button></div>
     <pre id="result" style="display:none"></pre>
   </section>
@@ -271,21 +294,28 @@ const iconHtml = (engine, size = 16) => (typeof window.agentIconSvg === 'functio
 
 const state = {
   homeDir: '',
-  mode: 'S',
   fullAccess: true,
   sessions: [],
   hcErr: '',
+  wSupervisors: [], // 向导动态 supervisor 席位（0–3 位，取自 SUPERVISOR_SLOT_NAMES）
   verifier: false,
   wBindings: {},
   verified: false,
   proj: null,
-  projMode: null,
+  projLegacyModeS: false, // 打开存量旧 mode: S 项目时为 true（提示无损升级）
+  projLegacyAgentTerm: '', // 旧 mode: S 原 agent 终端名（供升级提示展示）
   projFullAccess: true,
   members: [],
   wdProjects: [],
   openManualMode: false,
   rotateBusy: new Set(), // 触发中的 `<dir>::<role>`（防双击重复触发；请求返回后销账）
   rotSettingsOpen: false, // 全局阈值设置卡展开态
+  subcliCapabilities: {}, // 引擎 subcli 能力表（由 /api/project 与 /api/sessions 动态下发）
+  subcliClis: [], // 可作为 subcli 的 CLI 列表（由后端动态下发）
+  seatEngines: [], // 席位引擎清单（engines.json `[engine] seat = true`，由 /api/project 与 /api/sessions 动态下发）
+  rotateAgents: [], // GET api/rotate/capabilities 返回的 agents 列表
+  ompSubcliModels: [], // GET api/subcli/omp-models 返回的 omp 可选模型（阶段 094 S8a · I-214）
+  subcliDrafts: {}, // 席位 subcli 草稿：{ [seatName]: { enabled, name, cli, model, effort, status, note } }
 };
 
 /* ---------- 会话新生（阶段 021 · D-014）---------- */
@@ -448,6 +478,12 @@ async function openRotatePicker(dir, role, opts = {}) {
     const j = await r.json();
     if (r.status === 200 && j.ok && Array.isArray(j.agents)) {
       ROT_PICKER.agents = j.agents.filter((a) => a && a.agent && a.installed !== false);
+      // I-215（AT6b）：换 Agent 重生目标引擎遵循后端下发的席位清单（engines.json seat=true），
+      // 保留 agent-panel 的「已安装且已启用默认档案」双过滤门禁，只剔除非席位引擎，不凭空伪造未安装条目。
+      const seats = Array.isArray(state.seatEngines) ? state.seatEngines : [];
+      if (seats.length > 0) {
+        ROT_PICKER.agents = ROT_PICKER.agents.filter((a) => seats.includes(a.engine || a.agent));
+      }
     } else {
       setRotPickNote($('#rotPickMsg'), j.error || t('读取失败（HTTP {code}）', { code: r.status }), true);
     }
@@ -542,6 +578,18 @@ function renderRotatePickerForm() {
   grid.appendChild(rotPickField(t('② 模型'), modelSel));
   grid.appendChild(rotPickField(t('③ 思考等级'), effortCtl));
   form.appendChild(grid);
+  // I-215：如实展示后端下发的席位引擎能力（engines.json `[engine] seat = true`），零前端写死名单。
+  const seatNote = document.createElement('div');
+  seatNote.className = 'sess-note';
+  seatNote.textContent = t('席位引擎（配置文件）：{engines}', { engines: (state.seatEngines || []).join(' / ') || t('待后端下发') });
+  form.appendChild(seatNote);
+  // I-216：如实告知换 Agent 重生实际使用的鉴权来源（面板「设为默认」的当前生效档案），
+  // 避免用户误以为可在弹窗里另选账号；空档案名显式标注「未命名档案」。
+  const authNote = document.createElement('div');
+  authNote.className = 'sess-note';
+  authNote.style.color = 'var(--fg)';
+  authNote.textContent = t('将使用当前默认鉴权：{profile}', { profile: agent.profileName || t('未命名档案') });
+  form.appendChild(authNote);
   // I-079 强制重生：醒目红色提示 + 「跳过写作等待立即硬切」勾选框（默认开启）；提交带 mode:'force' 与 skipWait
   if (ROT_PICKER.force) {
     const warn = document.createElement('div');
@@ -690,12 +738,66 @@ async function resetRotateSettingsUi() {
   }
 }
 
+const SUPERVISOR_SLOT_NAMES = ['supervisor', 'supervisor2', 'supervisor3'];
+
 const ROLE_DEFS = {
-  agent: 'agent · S 模式唯一执行者',
   leader: 'leader · 台账单写 / contract设计 / 终验',
   supervisor: 'supervisor · 依表调度 / 亲测 / submission',
+  supervisor2: '第二位 supervisor · 分轨道并行施工（supervisor2）',
+  supervisor3: '第三位 supervisor · 分轨道并行施工（supervisor3）',
   verifier: 'verifier · 可选（human 启用才上岗）',
 };
+
+function positionForSeat(seatName) {
+  return SUPERVISOR_SLOT_NAMES.includes(seatName) ? 'supervisor' : seatName;
+}
+
+function nextSupervisorSlot(existingNames) {
+  const set = new Set(existingNames || []);
+  return SUPERVISOR_SLOT_NAMES.find((n) => !set.has(n)) || null;
+}
+
+function sortSupervisorSlots(names) {
+  return [...new Set(names || [])]
+    .filter((n) => SUPERVISOR_SLOT_NAMES.includes(n))
+    .sort((a, b) => SUPERVISOR_SLOT_NAMES.indexOf(a) - SUPERVISOR_SLOT_NAMES.indexOf(b));
+}
+
+function computeLineupFromMembers(members) {
+  let leaders = 0;
+  let supervisors = 0;
+  let verifiers = 0;
+  for (const m of Array.isArray(members) ? members : []) {
+    const name = m?.name || m?.role || '';
+    const pos = m?.position || positionForSeat(name);
+    if (pos === 'leader') leaders += 1;
+    else if (pos === 'supervisor' || SUPERVISOR_SLOT_NAMES.includes(name)) supervisors += 1;
+    else if (pos === 'verifier') verifiers += 1;
+  }
+  return { leaders, supervisors, verifiers };
+}
+
+function formatCompactLineup(p) {
+  if (p?.legacyModeS === true || p?.mode === 'S') {
+    return { cls: 'warn', text: t('旧版 S') };
+  }
+  const lu = (p?.lineup && typeof p.lineup.leaders === 'number')
+    ? p.lineup
+    : computeLineupFromMembers(p?.members || []);
+  const parts = [`${Math.max(0, Number(lu.leaders) || 0)}L`];
+  if (Number(lu.supervisors) > 0) parts.push(`${Number(lu.supervisors)}S`);
+  if (Number(lu.verifiers) > 0) parts.push(`${Number(lu.verifiers)}V`);
+  return { cls: 'm', text: parts.join('·') };
+}
+
+function formatDetailLineup(supervisors, hasVerifier) {
+  const supCount = Array.isArray(supervisors) ? supervisors.length : 0;
+  if (supCount === 0 && !hasVerifier) return t('阵容：1 leader（独奏）');
+  const parts = ['1 leader'];
+  if (supCount > 0) parts.push(`${supCount} supervisor`);
+  if (hasVerifier) parts.push('1 verifier');
+  return t('阵容：{parts}', { parts: parts.join(' · ') });
+}
 
 const expandHome = (p) => {
   const s = String(p || '').trim();
@@ -800,7 +902,8 @@ function renderOpenProjectDropdown() {
   if (state.openManualMode) {
     val.appendChild(curDir ? mkSpan('', '', t('✏️ 手动填写：{dir}', { dir: curDir })) : mkSpan('', 'var(--acc)', t('✏️ 手动填写项目目录（空白项）')));
   } else if (matchedProj) {
-    val.appendChild(mkSpan(`badge ${matchedProj.mode === 'M' ? 'm' : 's'}`, '', matchedProj.mode || '?'));
+    const lb = formatCompactLineup(matchedProj);
+    val.appendChild(mkSpan(`badge ${lb.cls}`, '', lb.text));
     val.appendChild(mkSpan('', '', matchedProj.dir));
   } else if (curDir) {
     val.appendChild(mkSpan('', '', `📁 ${curDir}`));
@@ -823,7 +926,8 @@ function renderOpenProjectDropdown() {
     opt.addEventListener('click', () => selectOpenProject(p.dir));
     const left = document.createElement('span');
     left.className = 'cselect-left';
-    left.appendChild(mkSpan(`badge ${p.mode === 'M' ? 'm' : 's'}`, '', p.mode || '?'));
+    const lb = formatCompactLineup(p);
+    left.appendChild(mkSpan(`badge ${lb.cls}`, '', lb.text));
     const dirSpan = mkSpan('', '', p.dir);
     dirSpan.title = p.dir;
     left.appendChild(dirSpan);
@@ -936,9 +1040,12 @@ function renderSessBanner(infoEl, sess) {
   }
 }
 
-function renderRoleSlots(cfg) {
-  const roles = cfg.mode === 'S' ? ['agent'] : ['leader', 'supervisor', ...(cfg.hasVerifier ? ['verifier'] : [])];
-  const html = roles.map((k) => {
+function renderUnifiedLineup(cfg) {
+  const supervisors = sortSupervisorSlots(cfg.supervisors || []);
+  const supCount = supervisors.length;
+  const hasVerifier = Boolean(cfg.hasVerifier);
+
+  const renderSlotCardHtml = (k, { removable = false } = {}) => {
     const cur = cfg.getBinding(k);
     const matchedSess = cfg.sess.find((s) => s.hcTerm === cur.hcTerm);
     const matched = Boolean(matchedSess);
@@ -967,6 +1074,10 @@ function renderRoleSlots(cfg) {
       ? (matched ? t('已选：{term}', { term: esc(cur.hcTerm) }) : t('当前：{term}（未在本目录活列表）', { term: esc(cur.hcTerm) }))
       : t('未绑定');
 
+    const removeBtn = removable
+      ? `<button type="button" class="danger sm" data-action="remove-supervisor" data-seat="${esc(k)}" onclick="${cfg.onRemoveSupervisor}('${escJs(k)}')">${esc(t('✕ 移除'))}</button>`
+      : '';
+
     let metaLine = '';
     if (cfg.showMeta && cur.hcTerm) {
       if (cur.savedTerm && cur.savedTerm === cur.hcTerm) {
@@ -985,7 +1096,7 @@ function renderRoleSlots(cfg) {
       }
     }
 
-    return `<div class="slot"><div class="tag"><span>${esc(t(ROLE_DEFS[k] || k))}</span><span class="cur">${badge}</span></div>` +
+    return `<div class="slot" data-seat-card="${esc(k)}"><div class="tag"><span>${esc(t(ROLE_DEFS[k] || k))}</span><span class="slot-tag-right"><span class="cur">${badge}</span>${removeBtn}</span></div>` +
       `<div class="cselect" id="${ddId}">` +
         `<button type="button" class="cselect-btn" onclick="toggleDropdown('${ddId}', event)">` +
           `<span class="cselect-val">${btnContent}</span>` +
@@ -1001,14 +1112,54 @@ function renderRoleSlots(cfg) {
         `<input type="text" value="${esc(cur.hcTerm)}" placeholder="${t('hc 终端名（engine / space 等由后端自动识别）')}" oninput="${cfg.onManual}('${escJs(k)}',this.value)">` +
       `</div>` +
       `${metaLine}` +
+      `${cfg.showSubcli ? renderSeatSubcliHtml(k, cur, matchedSess) : ''}` +
     `</div>`;
-  }).join('');
+  };
 
-  const verToggle = cfg.mode === 'M'
-    ? `<label class="chk"><input type="checkbox" ${cfg.hasVerifier ? 'checked' : ''} onchange="${cfg.onToggleVerifier}(this.checked)"> ${t('启用 verifier（可选角色）')}</label>`
+  // 分区 1：Leader（必选）
+  const leaderHtml =
+    `<div class="lineup-group" data-lineup-section="leader">` +
+      `<div class="lineup-head"><span class="lineup-title">${esc(t('Leader（必选）'))}</span></div>` +
+      renderSlotCardHtml('leader', { removable: false }) +
+    `</div>`;
+
+  // 分区 2：Supervisor 执行监督（动态 0–3 位）
+  const supEmptyHtml = `<div class="lineup-empty" data-supervisor-empty="1">${esc(t('当前为 0 位 supervisor（独奏阵容）：由 leader 直接派发 subcli / 子代理并维护 execution.md，无需 submission.md 与 work/coordination/；需要多轨并行时点击「+ 添加 Supervisor」'))}</div>`;
+  const supCardsHtml = supCount === 0
+    ? supEmptyHtml
+    : supervisors.map((s) => renderSlotCardHtml(s, { removable: true })).join('');
+  const supLimitHtml = supCount >= 3
+    ? `<div class="lineup-limit-note" data-supervisor-limit="1">${esc(t('已达上限 3 位（超过 3 位建议引入独立架构师角色，留待后续版本支持）'))}</div>`
     : '';
+  const supHtml =
+    `<div class="lineup-group" data-lineup-section="supervisor">` +
+      `<div class="lineup-head">` +
+        `<span class="lineup-title">${esc(t('Supervisor 执行监督（动态 0–3 位）'))} <span class="lineup-count" data-supervisor-count="1">${supCount} / 3</span></span>` +
+        `<button type="button" class="ghost sm" data-action="add-supervisor" ${supCount >= 3 ? 'disabled' : ''} onclick="${cfg.onAddSupervisor}()">${esc(t('+ 添加 Supervisor'))}</button>` +
+      `</div>` +
+      supCardsHtml +
+      supLimitHtml +
+    `</div>`;
+
+  // 分区 3：可选独立验收
+  const verHtml =
+    `<div class="lineup-group" data-lineup-section="verifier">` +
+      `<div class="lineup-head"><span class="lineup-title">${esc(t('可选独立验收'))}</span></div>` +
+      `<label class="chk" style="margin:0 0 8px"><input type="checkbox" data-action="toggle-verifier" ${hasVerifier ? 'checked' : ''} onchange="${cfg.onToggleVerifier}(this.checked)"> ${esc(t('启用 Verifier（独立只读对抗验收，最多两轮）'))}</label>` +
+      (hasVerifier ? renderSlotCardHtml('verifier', { removable: false }) : '') +
+    `</div>`;
+
+  if (cfg.badgeSelector) {
+    const badgeEl = $(cfg.badgeSelector);
+    if (badgeEl) {
+      const detail = formatDetailLineup(supervisors, hasVerifier);
+      badgeEl.className = `badge ${cfg.legacyUpgrade ? 'warn' : 'm'}`;
+      badgeEl.textContent = cfg.legacyUpgrade ? `${detail} · ${t('待从旧版 S 升级')}` : detail;
+    }
+  }
+
   $(cfg.container).textContent = '';
-  $(cfg.container).appendChild(document.createRange().createContextualFragment(html + verToggle));
+  $(cfg.container).appendChild(document.createRange().createContextualFragment(leaderHtml + supHtml + verHtml));
   if (CHI) CHI.swapTextIn($(cfg.container));
 }
 
@@ -1021,30 +1172,46 @@ function wSelect(k, v) {
   renderSlots();
 }
 function wManual(k, v) { wGet(k).hcTerm = v.trim(); }
-function wToggleVerifier(on) { state.verifier = on; renderSlots(); }
+function wAddSupervisor() {
+  const next = nextSupervisorSlot(state.wSupervisors);
+  if (!next) return;
+  state.wSupervisors = sortSupervisorSlots([...state.wSupervisors, next]);
+  renderSlots();
+}
+function wRemoveSupervisor(seatName) {
+  state.wSupervisors = state.wSupervisors.filter((n) => n !== seatName);
+  renderSlots();
+}
+function wToggleVerifier(on) { state.verifier = Boolean(on); renderSlots(); }
 
 const body = () => {
-  const b = { dir: $('#dir').value.trim(), mode: state.mode, fullAccess: state.fullAccess };
-  const slots = state.mode === 'S' ? ['agent'] : ['leader', 'supervisor', ...(state.verifier ? ['verifier'] : [])];
-  for (const k of slots) {
+  const dir = $('#dir').value.trim();
+  const activeSlots = ['leader', ...sortSupervisorSlots(state.wSupervisors), ...(state.verifier ? ['verifier'] : [])];
+  const members = [];
+  for (const k of activeSlots) {
     const term = (wGet(k).hcTerm || '').trim();
     if (!term) throw new Error(t('槽位 {role}：未选择 hc 终端', { role: k }));
-    b[k] = term;
+    members.push({ name: k, role: k, position: positionForSeat(k), hcTerm: term });
   }
-  return b;
+  return { dir, fullAccess: state.fullAccess, members };
 };
-function setMode(m) { state.mode = m; $('#mS').classList.toggle('on', m === 'S'); $('#mM').classList.toggle('on', m === 'M'); renderSlots(); log(t('模式 → {mode}', { mode: m })); }
 function refreshWizardSess() { renderSessBanner($('#sessInfo'), filteredSessions()); renderSlots(); }
 function renderSlots() {
-  renderRoleSlots({
+  renderUnifiedLineup({
     prefix: 'w',
     container: '#slots',
-    mode: state.mode,
+    badgeSelector: '#wLineupBadge',
     sess: filteredSessions(),
+    supervisors: state.wSupervisors,
     hasVerifier: state.verifier,
+    showMeta: false,
+    showSubcli: false,
+    legacyUpgrade: false,
     getBinding: (k) => wGet(k),
     onSelect: 'wSelect',
     onManual: 'wManual',
+    onAddSupervisor: 'wAddSupervisor',
+    onRemoveSupervisor: 'wRemoveSupervisor',
     onToggleVerifier: 'wToggleVerifier',
   });
 }
@@ -1055,6 +1222,9 @@ async function loadSessions() {
   const r = await fetch('api/sessions').then((x) => x.json());
   state.sessions = r.terminals || [];
   state.hcErr = (r.errors || [])[0] || '';
+  if (r.subcliCapabilities && typeof r.subcliCapabilities === 'object') state.subcliCapabilities = r.subcliCapabilities;
+  if (Array.isArray(r.subcliClis)) state.subcliClis = r.subcliClis;
+  if (Array.isArray(r.seatEngines)) state.seatEngines = r.seatEngines;
   refreshWizardSess();
   refreshOpenView();
   log(t('hc 终端发现：向导目录 {n} / 全机 {total}', { n: filteredSessions().length, total: state.sessions.length }));
@@ -1082,7 +1252,7 @@ async function doPreview() {
       state.verified = false;
     }
     else if (r.status !== 200) { setErrSpan(pre, `✗ ${j.error}`); state.verified = false; }
-    else { pre.textContent = `mode ${j.mode} · ${t('{n} 项', { n: j.files.length })}（${j.members.map((m) => `${m.role}:${m.engine}`).join(', ')}）\n\n` + j.files.map((f) => `  ${f.path}${f.note ? '   # ' + f.note : ''}`).join('\n'); state.verified = true; log(t('预览 OK：{n} 项', { n: j.files.length })); }
+    else { pre.textContent = `${formatDetailLineup(state.wSupervisors, state.verifier)} · ${t('{n} 项', { n: j.files.length })}（${j.members.map((m) => `${m.name || m.role}:${m.engine}`).join(', ')}）\n\n` + j.files.map((f) => `  ${f.path}${f.note ? '   # ' + f.note : ''}`).join('\n'); state.verified = true; log(t('预览 OK：{n} 项', { n: j.files.length })); }
     $('#applyBtn').disabled = !state.verified;
   } catch (e) { log(t('预览失败：{msg}', { msg: e.message }), 1); }
 }
@@ -1094,7 +1264,7 @@ async function doApply() {
     const r = await fetch('api/scaffold', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) });
     const j = await r.json(); const pre = $('#result'); pre.style.display = 'block';
     if (r.status === 200 && j.validate.ok) {
-      const wdMsg = j.watchdogRegistered ? `\n${t('已写入总台看门狗表（mode={mode}）并启动首检：{dir}', { mode: j.watchdogRegistered.mode || b.mode, dir: j.watchdogRegistered.dir })}` : '';
+      const wdMsg = j.watchdogRegistered ? `\n${t('已写入总台看门狗表并启动首检：{dir}', { dir: j.watchdogRegistered.dir })}` : '';
       // 阶段 069 · S1：改用 DOM API（零 innerHTML）
       pre.textContent = '';
       const okSpan = document.createElement('span');
@@ -1128,38 +1298,410 @@ const gotoOpen = (d) => {
   showOpen();
   $('#odir').value = d;
   renderOpenProjectDropdown();
-  loadProject();
+  return loadProject();
 };
 
+/* ---------- 席位 subcli 配置（阶段 083 · S6） ---------- */
+const SUBCLI_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const SUBCLI_RESERVED_NAMES = new Set(['human', 'watchdog', 'rotate', 'courier', 'system', 'unknown', 'subcli']);
+
+function availableSubcliClis() {
+  if (Array.isArray(state.subcliClis) && state.subcliClis.length > 0) return state.subcliClis;
+  return Object.keys(state.subcliCapabilities || {}).filter((id) => state.subcliCapabilities[id]?.canBeSubcli === true);
+}
+
+function findRotateAgentForCli(cli) {
+  if (!cli || !Array.isArray(state.rotateAgents)) return null;
+  return state.rotateAgents.find((a) => a && (a.engine === cli || a.agent === cli) && a.installed !== false) || null;
+}
+
+function resolveSeatEngine(cur, matchedSess) {
+  if (matchedSess?.engine) return matchedSess.engine;
+  const anySess = cur?.hcTerm ? state.sessions.find((s) => s.hcTerm === cur.hcTerm) : null;
+  if (anySess?.engine) return anySess.engine;
+  if (cur?.hcTerm && cur.savedTerm && cur.savedTerm !== cur.hcTerm) return '';
+  return cur?.engine || '';
+}
+
+function isSeatSubcliDisabled(cur, matchedSess) {
+  const eng = resolveSeatEngine(cur, matchedSess);
+  if (!eng) return false;
+  return state.subcliCapabilities?.[eng]?.canSpawn === false;
+}
+
+function isKimiRiskModel(modelId) {
+  const m = String(modelId || '').trim().toLowerCase();
+  if (!m) return false;
+  return m.startsWith('kimi-') || m.includes('kimi-coding');
+}
+
+function resolveSubcliEfforts(cli, model) {
+  // 094 S8a · I-214：omp 选中的模型若在 `omp models --json` 清单里声明了非空 thinking 档位，
+  // 优先采用该模型的档位；否则保持沿用 state.subcliCapabilities?.omp?.efforts（含 auto）。
+  if (cli === 'omp' && model && Array.isArray(state.ompSubcliModels)) {
+    const ompHit = state.ompSubcliModels.find(
+      (m) => m && m.id === model && Array.isArray(m.efforts) && m.efforts.length > 0
+    );
+    if (ompHit) return ompHit.efforts;
+  }
+  const agentCap = findRotateAgentForCli(cli);
+  if (agentCap && Array.isArray(agentCap.models) && model) {
+    const modEntry = agentCap.models.find((m) => m && m.id === model);
+    if (modEntry && Array.isArray(modEntry.efforts)) return modEntry.efforts;
+  }
+  const capEff = state.subcliCapabilities?.[cli]?.efforts;
+  return Array.isArray(capEff) ? capEff : [];
+}
+
+function defaultSubcliDraft() {
+  const clis = availableSubcliClis();
+  const cli = clis[0] || '';
+  const agentCap = findRotateAgentForCli(cli);
+  const models = Array.isArray(agentCap?.models) ? agentCap.models : [];
+  const model = models.length > 0 ? (agentCap.defaultModel || models[0].id || '') : '';
+  return { enabled: false, name: '', cli, model, effort: '', status: '🟢', note: '' };
+}
+
+function ensureSubcliDraft(seatKey) {
+  if (!state.subcliDrafts[seatKey]) state.subcliDrafts[seatKey] = defaultSubcliDraft();
+  return state.subcliDrafts[seatKey];
+}
+
+function initSubcliDraftsFromProject(proj, legacyUpgrade = false) {
+  const next = {};
+  const rows = Array.isArray(proj?.subclis) ? proj.subclis : [];
+  const members = Array.isArray(proj?.members) ? proj.members : [];
+  for (const m of members) {
+    const rawKey = m.name || m.role;
+    if (!rawKey) continue;
+    const key = (legacyUpgrade && rawKey === 'agent') ? 'leader' : rawKey;
+    const hit = rows.find((s) => s && (s.parentName === key || (legacyUpgrade && key === 'leader' && s.parentName === 'agent')));
+    if (hit) {
+      next[key] = {
+        enabled: true,
+        name: hit.name || '',
+        cli: hit.cli || availableSubcliClis()[0] || '',
+        model: hit.model || '',
+        effort: hit.effort || '',
+        status: hit.status || '🟢',
+        note: hit.note || '',
+      };
+    } else {
+      next[key] = defaultSubcliDraft();
+    }
+  }
+  state.subcliDrafts = next;
+}
+
+async function loadRotateCapabilities() {
+  try {
+    const r = await fetch('api/rotate/capabilities');
+    if (!r.ok) return;
+    const j = await r.json();
+    if (j && j.ok && Array.isArray(j.agents)) {
+      state.rotateAgents = j.agents;
+    }
+  } catch { /* ignore */ }
+}
+
+/* 阶段 094 S8a · I-214：与 loadRotateCapabilities 并行加载 omp 可选模型（相对路径自动适配 /_init/）。 */
+async function loadOmpSubcliModels() {
+  try {
+    const r = await fetch('api/subcli/omp-models');
+    if (!r.ok) return;
+    const j = await r.json();
+    if (j && Array.isArray(j.models)) {
+      state.ompSubcliModels = j.models;
+      // 项目视图已展开时刷新成员区域（若尚未展开则下次 renderMembers 自然消费）。
+      const pv = $('#projView');
+      if (state.proj && pv && pv.style.display !== 'none') renderMembers();
+    }
+  } catch { /* omp 缺失/端点异常一律忽略，保留手填任意 provider/model */ }
+}
+
+function oToggleSubcli(k, checked) {
+  const d = ensureSubcliDraft(k);
+  d.enabled = Boolean(checked);
+  if (d.enabled) {
+    const clis = availableSubcliClis();
+    if (!d.cli && clis.length > 0) d.cli = clis[0];
+    const agentCap = findRotateAgentForCli(d.cli);
+    const models = Array.isArray(agentCap?.models) ? agentCap.models : [];
+    if (!d.model && models.length > 0) d.model = agentCap.defaultModel || models[0].id || '';
+  }
+  renderMembers();
+}
+
+function oSubcliCli(k, cli) {
+  const d = ensureSubcliDraft(k);
+  d.cli = cli;
+  const agentCap = findRotateAgentForCli(cli);
+  const models = Array.isArray(agentCap?.models) ? agentCap.models : [];
+  d.model = models.length > 0 ? (agentCap.defaultModel || models[0].id || '') : '';
+  d.effort = '';
+  renderMembers();
+}
+
+function oSubcliModel(k, model) {
+  const d = ensureSubcliDraft(k);
+  d.model = model;
+  const allowed = resolveSubcliEfforts(d.cli, d.model);
+  if (d.effort && Array.isArray(allowed) && !allowed.includes(d.effort)) d.effort = '';
+  renderMembers();
+}
+
+function oSubcliModelInput(k, model) {
+  const d = ensureSubcliDraft(k);
+  d.model = model;
+  const warnEl = document.querySelector(`[data-subcli-kimi-warn="${CSS.escape(k)}"]`);
+  if (warnEl) warnEl.style.display = isKimiRiskModel(model) ? 'block' : 'none';
+}
+
+/* 原位刷新某席位的思考档位 select（不整页重绘，保住连续键入时输入框焦点）。 */
+function syncSeatEffortOptions(k) {
+  const d = ensureSubcliDraft(k);
+  const efforts = resolveSubcliEfforts(d.cli, d.model);
+  if (d.effort && !efforts.includes(d.effort)) d.effort = '';
+  const sel = document.querySelector(`.subcli-effort-select[data-seat="${CSS.escape(k)}"]`);
+  if (!sel) return;
+  sel.textContent = '';
+  const follow = document.createElement('option');
+  follow.value = '';
+  follow.textContent = t('跟随默认（不指定）');
+  if (!d.effort) follow.selected = true;
+  sel.appendChild(follow);
+  for (const ef of efforts) {
+    const opt = document.createElement('option');
+    opt.value = ef;
+    opt.textContent = ef;
+    if (ef === d.effort) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  sel.value = d.effort || '';
+}
+
+/* 仅 change 事件（选中 datalist 项 / 输入框失焦确认）同步 effort；oninput 绝不重绘。 */
+function oSubcliModelChange(k, model) {
+  const d = ensureSubcliDraft(k);
+  d.model = model;
+  const warnEl = document.querySelector(`[data-subcli-kimi-warn="${CSS.escape(k)}"]`);
+  if (warnEl) warnEl.style.display = isKimiRiskModel(model) ? 'block' : 'none';
+  if (d.cli === 'omp') syncSeatEffortOptions(k);
+}
+
+function oSubcliEffort(k, effort) {
+  ensureSubcliDraft(k).effort = effort;
+}
+
+function renderSeatSubcliHtml(seatKey, cur, matchedSess) {
+  const spawnBlocked = isSeatSubcliDisabled(cur, matchedSess);
+  const d = ensureSubcliDraft(seatKey);
+  const clis = availableSubcliClis();
+  if (!d.cli && clis.length > 0) d.cli = clis[0];
+  const checked = !spawnBlocked && Boolean(d.enabled);
+
+  const headHtml =
+    `<div class="subcli-head">` +
+      `<label class="chk" style="margin:0">` +
+        `<input type="checkbox" class="subcli-enable-cb" data-seat="${esc(seatKey)}" ${checked ? 'checked' : ''} ${spawnBlocked ? 'disabled' : ''} onchange="oToggleSubcli('${escJs(seatKey)}',this.checked)">` +
+        `<span>${esc(t('启用 subcli'))}</span>` +
+      `</label>` +
+    `</div>`;
+
+  if (spawnBlocked) {
+    return `<div class="subcli-box" data-subcli-box="${esc(seatKey)}">${headHtml}` +
+      `<div class="subcli-disabled-note" data-subcli-disabled-note="${esc(seatKey)}">${esc(t('该引擎使用自带子代理'))} · ${esc(t('写任务用 subcli worktree 副本'))}</div>` +
+    `</div>`;
+  }
+
+  if (!checked) {
+    return `<div class="subcli-box" data-subcli-box="${esc(seatKey)}">${headHtml}</div>`;
+  }
+
+  const cliOpts = clis.includes(d.cli) || !d.cli ? clis : [d.cli, ...clis];
+  const cliHtml = `<select class="subcli-cli-select" data-seat="${esc(seatKey)}" onchange="oSubcliCli('${escJs(seatKey)}',this.value)">` +
+    cliOpts.map((c) => `<option value="${esc(c)}" ${c === d.cli ? 'selected' : ''}>${esc(c)}</option>`).join('') +
+  `</select>`;
+
+  const agentCap = findRotateAgentForCli(d.cli);
+  const capModels = Array.isArray(agentCap?.models) ? agentCap.models : [];
+  let modelHtml = '';
+  if (capModels.length > 0) {
+    if (!d.model) d.model = agentCap.defaultModel || capModels[0].id || '';
+    const hasCur = capModels.some((m) => m && m.id === d.model);
+    const modelOpts = [
+      ...(!hasCur && d.model ? [{ id: d.model, label: t('{model}（自定义）', { model: d.model }) }] : []),
+      ...capModels.map((m) => ({ id: m.id, label: m.label || m.id })),
+    ];
+    modelHtml = `<select class="subcli-model-select" data-seat="${esc(seatKey)}" onchange="oSubcliModel('${escJs(seatKey)}',this.value)">` +
+      modelOpts.map((m) => `<option value="${esc(m.id)}" ${m.id === d.model ? 'selected' : ''}>${esc(m.label)}</option>`).join('') +
+    `</select>`;
+  } else {
+    // 094 S8a · I-214：omp 无 panel 模型清单时仍渲染文本框（可手填任意 provider/model）；
+    // 若本机 `omp models --json` 有结果，则挂 datalist 供下拉选择，绝不改变 .subcli-model-input 选择器。
+    const ompModels = d.cli === 'omp' && Array.isArray(state.ompSubcliModels) ? state.ompSubcliModels : [];
+    const useOmpDatalist = ompModels.length > 0;
+    const datalistId = `subcli-omp-models-${seatKey}`;
+    modelHtml = `<input type="text" class="subcli-model-input" data-seat="${esc(seatKey)}"${useOmpDatalist ? ` list="${esc(datalistId)}"` : ''} value="${esc(d.model)}" placeholder="${esc(t('输入模型 ID（如 provider/model）'))}" oninput="oSubcliModelInput('${escJs(seatKey)}',this.value)" onchange="oSubcliModelChange('${escJs(seatKey)}',this.value)">` +
+      (useOmpDatalist
+        ? `<datalist id="${esc(datalistId)}">` +
+          ompModels.map((m) => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join('') +
+          `</datalist>`
+        : '');
+  }
+
+  const efforts = resolveSubcliEfforts(d.cli, d.model);
+  const effOpts = (!d.effort || efforts.includes(d.effort)) ? efforts : [d.effort, ...efforts];
+  const effortHtml = `<select class="subcli-effort-select" data-seat="${esc(seatKey)}" onchange="oSubcliEffort('${escJs(seatKey)}',this.value)">` +
+    `<option value="" ${!d.effort ? 'selected' : ''}>${esc(t('跟随默认（不指定）'))}</option>` +
+    effOpts.map((ef) => `<option value="${esc(ef)}" ${ef === d.effort ? 'selected' : ''}>${esc(ef)}</option>`).join('') +
+  `</select>`;
+
+  const warnDisplay = isKimiRiskModel(d.model) ? 'block' : 'none';
+  return `<div class="subcli-box" data-subcli-box="${esc(seatKey)}">` +
+    `${headHtml}` +
+    `<div class="subcli-grid">` +
+      `<label class="subcli-field"><span>${esc(t('CLI'))}</span>${cliHtml}</label>` +
+      `<label class="subcli-field"><span>${esc(t('模型'))}</span>${modelHtml}</label>` +
+      `<label class="subcli-field"><span>${esc(t('思考档位'))}</span>${effortHtml}</label>` +
+    `</div>` +
+    `<div class="subcli-warn" data-subcli-kimi-warn="${esc(seatKey)}" style="display:${warnDisplay}">${esc(t('⚠ 合规提示：使用 Kimi 套餐 key 跑无人值守 subcli 属黄档风险，建议改用按量或开源模型（不阻止保存）。'))}</div>` +
+  `</div>`;
+}
+
+function collectSubclisPayload(activeRoles) {
+  const sessList = filteredO();
+  const usedNames = new Set([...activeRoles, ...SUBCLI_RESERVED_NAMES]);
+  const chosen = [];
+  for (const role of activeRoles) {
+    const m = oGet(role);
+    const matchedSess = sessList.find((s) => s.hcTerm === m.hcTerm);
+    if (isSeatSubcliDisabled(m, matchedSess)) continue;
+    const d = state.subcliDrafts[role];
+    if (!d || !d.enabled) continue;
+    let candidate = typeof d.name === 'string' ? d.name.trim() : '';
+    if (candidate && SUBCLI_NAME_RE.test(candidate) && !usedNames.has(candidate)) {
+      usedNames.add(candidate);
+    } else {
+      candidate = '';
+    }
+    chosen.push({ role, draft: d, candidate });
+  }
+  let autoIdx = 1;
+  return chosen.map(({ role, draft, candidate }) => {
+    let name = candidate;
+    if (!name) {
+      while (usedNames.has(`subcli${autoIdx}`)) autoIdx += 1;
+      name = `subcli${autoIdx}`;
+      usedNames.add(name);
+      autoIdx += 1;
+    }
+    return {
+      name,
+      parentName: role,
+      cli: String(draft.cli || '').trim(),
+      model: String(draft.model || '').trim(),
+      effort: String(draft.effort || '').trim(),
+      status: String(draft.status || '🟢').trim() || '🟢',
+      note: String(draft.note || '').trim(),
+    };
+  });
+}
+
 /* ---------- 打开已有项目 ---------- */
+function renderLegacyUpgradeBanner() {
+  const banner = $('#pLegacyUpgradeBanner');
+  if (!banner) return;
+  if (!state.projLegacyModeS) {
+    banner.style.display = 'none';
+    banner.textContent = '';
+    return;
+  }
+  banner.style.display = 'block';
+  banner.textContent = t('⚠ 检测到旧版 S 模式项目：已自动将原 agent 终端（{term}）映射为 leader（0 位 supervisor 独奏阵容）。点击下方「保存修改」即可无损升级为统一架构并补齐根 scripts/、角色 skills 与标准模板。', {
+    term: state.projLegacyAgentTerm || t('未绑定'),
+  });
+}
+
+function activeOpenSupervisors() {
+  return sortSupervisorSlots(
+    state.members
+      .map((m) => m.name || m.role)
+      .filter((n) => SUPERVISOR_SLOT_NAMES.includes(n))
+  );
+}
+
 async function loadProject() {
   const dir = $('#odir').value.trim(); if (!dir) { log(t('请先从下拉菜单选择项目或手动填写目录'), 1); return; }
   const r = await fetch('api/project?dir=' + encodeURIComponent(dir)).then((x) => x.json());
-  if (r.error) { log(`打开失败：${r.error}`, 1); $('#projView').style.display = 'none'; return; }
-  if (!r.initialized) { $('#projView').style.display = 'none'; log('未初始化项目（无 ledger/roster.md）——请走「初始化新项目」', 1); return; }
+  if (r.error) { log(t('打开失败：{err}', { err: r.error }), 1); $('#projView').style.display = 'none'; return; }
+  if (!r.initialized) { $('#projView').style.display = 'none'; log(t('未初始化项目（无 ledger/roster.md）——请走「初始化新项目」'), 1); return; }
   if (r.dir) $('#odir').value = r.dir;
   renderOpenProjectDropdown();
+  const isLegacyS = Boolean(r.legacyModeS || r.mode === 'S');
   state.proj = r;
-  state.projMode = r.mode;
+  state.projLegacyModeS = isLegacyS;
   state.projFullAccess = r.fullAccess !== false;
   $('#pFullAccess').checked = state.projFullAccess;
-  state.members = r.members.map((m) => ({ ...m, savedTerm: m.hcTerm, manual: false }));
+  if (isLegacyS) {
+    const agentRow = (r.members || []).find((m) => (m.name || m.role) === 'agent')
+      || (r.members || []).find((m) => (m.name || m.role) === 'leader')
+      || (r.members || [])[0]
+      || { hcTerm: '' };
+    state.projLegacyAgentTerm = agentRow.hcTerm || '';
+    state.members = [{
+      ...agentRow,
+      role: 'leader',
+      name: 'leader',
+      position: 'leader',
+      savedTerm: agentRow.hcTerm || '',
+      manual: false,
+    }];
+  } else {
+    state.projLegacyAgentTerm = '';
+    state.members = (r.members || []).map((m) => {
+      const seatName = m.name || m.role;
+      return {
+        ...m,
+        name: seatName,
+        role: seatName,
+        position: m.position || positionForSeat(seatName),
+        savedTerm: m.hcTerm,
+        manual: false,
+      };
+    });
+  }
+  if (r.subcliCapabilities && typeof r.subcliCapabilities === 'object') state.subcliCapabilities = r.subcliCapabilities;
+  if (Array.isArray(r.subcliClis)) state.subcliClis = r.subcliClis;
+  if (Array.isArray(r.seatEngines)) state.seatEngines = r.seatEngines;
+  initSubcliDraftsFromProject(r, isLegacyS);
   $('#projView').style.display = 'block';
-  $('#pmode').textContent = `mode: ${r.mode}`;
+  renderLegacyUpgradeBanner();
   $('#pfiles').textContent = `AGENTS.md ${r.files.agentsMd ? '✓' : '✗'} · CLAUDE.md ${r.files.claudeMd ? '✓' : '✗'} · ${t('阶段模板')} ${r.files.stagesTemplate ? '✓' : '✗'} · ${t('角色定义（roster 内）')}${(r.roleDefs && r.roleDefs.length) ? t('✓ {n} 角色', { n: r.roleDefs.length }) : '—'}`;
   $('#presult').style.display = 'none';
-  await loadSessions();
-  log(t('已打开：{dir}（mode {mode}，{n} 成员）', { dir: r.dir || dir, mode: r.mode, n: r.members.length }));
+  await Promise.all([loadSessions(), loadRotateCapabilities(), loadOmpSubcliModels()]);
+  refreshOpenView();
+  log(t('已打开：{dir}（{lineup}，{n} 成员）', {
+    dir: r.dir || dir,
+    lineup: formatDetailLineup(activeOpenSupervisors(), state.members.some((m) => (m.name || m.role) === 'verifier')),
+    n: state.members.length,
+  }));
 }
 
 function refreshOpenView() {
   if (!$('#osessInfo')) return;
   renderSessBanner($('#osessInfo'), filteredO());
-  if (state.projMode) renderMembers();
+  if (state.proj) {
+    renderLegacyUpgradeBanner();
+    renderMembers();
+  }
 }
 function oGet(k) {
-  let m = state.members.find((x) => x.role === k);
-  if (!m) { m = { role: k, hcTerm: '', manual: false }; state.members.push(m); }
+  let m = state.members.find((x) => (x.name || x.role) === k);
+  if (!m) {
+    m = { name: k, role: k, position: positionForSeat(k), hcTerm: '', manual: false };
+    state.members.push(m);
+  }
   return m;
 }
 function oSelect(k, v) {
@@ -1169,59 +1711,95 @@ function oSelect(k, v) {
   renderMembers();
 }
 function oManual(k, v) { oGet(k).hcTerm = v.trim(); }
+function oAddSupervisor() {
+  const next = nextSupervisorSlot(activeOpenSupervisors());
+  if (!next) return;
+  if (!state.members.find((m) => (m.name || m.role) === next)) {
+    state.members.push({ role: next, name: next, position: 'supervisor', hcTerm: '', manual: false });
+  }
+  if (!state.subcliDrafts[next]) {
+    const hit = (state.proj?.subclis || []).find((s) => s && s.parentName === next);
+    state.subcliDrafts[next] = hit
+      ? { enabled: true, name: hit.name || '', cli: hit.cli || availableSubcliClis()[0] || '', model: hit.model || '', effort: hit.effort || '', status: hit.status || '🟢', note: hit.note || '' }
+      : defaultSubcliDraft();
+  }
+  renderMembers();
+}
+function oRemoveSupervisor(seatName) {
+  state.members = state.members.filter((m) => (m.name || m.role) !== seatName);
+  renderMembers();
+}
 function oToggleVerifier(on) {
-  if (on) { if (!state.members.find((m) => m.role === 'verifier')) state.members.push({ role: 'verifier', hcTerm: '', manual: false }); }
-  else { state.members = state.members.filter((m) => m.role !== 'verifier'); }
+  if (on) {
+    if (!state.members.find((m) => (m.name || m.role) === 'verifier')) {
+      state.members.push({ name: 'verifier', role: 'verifier', position: 'verifier', hcTerm: '', manual: false });
+    }
+    if (!state.subcliDrafts.verifier) {
+      const hit = (state.proj?.subclis || []).find((s) => s && s.parentName === 'verifier');
+      state.subcliDrafts.verifier = hit
+        ? { enabled: true, name: hit.name || '', cli: hit.cli || availableSubcliClis()[0] || '', model: hit.model || '', effort: hit.effort || '', status: hit.status || '🟢', note: hit.note || '' }
+        : defaultSubcliDraft();
+    }
+  } else {
+    state.members = state.members.filter((m) => (m.name || m.role) !== 'verifier');
+  }
   renderMembers();
 }
 function renderMembers() {
-  const hasVer = Boolean(state.members.find((m) => m.role === 'verifier'));
-  renderRoleSlots({
+  const supervisors = activeOpenSupervisors();
+  const hasVer = Boolean(state.members.find((m) => (m.name || m.role) === 'verifier'));
+  renderUnifiedLineup({
     prefix: 'o',
     container: '#pmembers',
-    mode: state.projMode,
+    badgeSelector: '#pmode',
     sess: filteredO(),
+    supervisors,
     hasVerifier: hasVer,
     showMeta: true,
+    showSubcli: true,
+    legacyUpgrade: state.projLegacyModeS,
     getBinding: (k) => oGet(k),
     onSelect: 'oSelect',
     onManual: 'oManual',
+    onAddSupervisor: 'oAddSupervisor',
+    onRemoveSupervisor: 'oRemoveSupervisor',
     onToggleVerifier: 'oToggleVerifier',
   });
 }
 
-function switchMode(to) {
-  if (!to || to === state.projMode) { $('#pswitch').value = ''; return; }
-  state.projMode = to;
-  if (to === 'S') {
-    const keep = state.members.find((m) => m.role === 'agent') || state.members.find((m) => m.role === 'leader') || state.members[0] || { hcTerm: '' };
-    state.members = [{ ...keep, role: 'agent', manual: false }];
-  } else {
-    const lead = state.members.find((m) => m.role === 'leader') || state.members.find((m) => m.role === 'agent') || { hcTerm: '' };
-    const sup = state.members.find((m) => m.role === 'supervisor') || { hcTerm: '' };
-    const ver = state.members.find((m) => m.role === 'verifier');
-    state.members = [{ ...lead, role: 'leader', manual: false }, { ...sup, role: 'supervisor', manual: false }, ...(ver ? [{ ...ver, manual: false }] : [])];
-  }
-  $('#pmode').textContent = t('mode: {mode}（未保存）', { mode: to });
-  $('#pswitch').value = '';
-  renderMembers();
-  log(t('模式切换 → {mode}（保存后生效于下一阶段）', { mode: to }));
-}
-
 async function saveProject() {
   const dir = $('#odir').value.trim();
-  const activeRoles = state.projMode === 'S' ? ['agent'] : ['leader', 'supervisor', ...(state.members.some((m) => m.role === 'verifier') ? ['verifier'] : [])];
-  const payload = activeRoles.map((role) => ({ role, hcTerm: (oGet(role).hcTerm || '').trim() }));
+  const supervisors = activeOpenSupervisors();
+  const hasVer = state.members.some((m) => (m.name || m.role) === 'verifier');
+  const activeRoles = ['leader', ...supervisors, ...(hasVer ? ['verifier'] : [])];
+  const payload = activeRoles.map((seatName) => {
+    const m = oGet(seatName);
+    return {
+      name: seatName,
+      role: seatName,
+      position: positionForSeat(seatName),
+      hcTerm: (m.hcTerm || '').trim(),
+    };
+  });
+  const subclisPayload = collectSubclisPayload(activeRoles);
   const r = await fetch('api/save', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ dir, mode: state.projMode, fullAccess: state.projFullAccess, members: payload }),
+    body: JSON.stringify({ dir, fullAccess: state.projFullAccess, members: payload, subclis: subclisPayload }),
   });
   const j = await r.json(); const pre = $('#presult'); pre.style.display = 'block';
   if (r.status === 200) {
-    const extra = j.watchdogStopped ? `\n${esc(j.watchdogStopped)}` : (j.watchdogRegistered ? `\n${t('总台看门狗表在册（mode={mode}）：{dir}', { mode: esc(j.watchdogRegistered.mode || state.projMode), dir: esc(j.watchdogRegistered.dir) })}` : '');
+    const upgradeNote = j.upgradedFromLegacyS
+      ? `\n${t('✓ 已从旧版 S 模式无损升级为统一架构，并补齐根 scripts/、角色 skills 与标准模板')}`
+      : '';
+    const extra = j.watchdogStopped
+      ? `\n${esc(j.watchdogStopped)}`
+      : (j.watchdogRegistered ? `\n${t('总台看门狗表在册：{dir}', { dir: esc(j.watchdogRegistered.dir) })}` : '');
     const bakNote = j.backedUpTo ? t('已备份至 {path}', { path: esc(j.backedUpTo) }) : t('roster 已写入缓存备份');
-    const msg = `<span class="ok">${t('✓ 已保存（{note}；原生会话 id 与 space 已自动同步）', { note: bakNote })}${extra}</span>`;
+    // I-194 保存侧（088 S18 / D6）：被停用的 subcli 行逐条提示（每行前缀 ⚠）。
+    const warnHtml = (Array.isArray(j.subcliWarnings) ? j.subcliWarnings : [])
+      .map((w) => `<div class="err">⚠ ${esc(w)}</div>`).join('');
+    const msg = `<span class="ok">${t('✓ 已保存（{note}；原生会话 id 与 space 已自动同步）', { note: bakNote })}${esc(upgradeNote)}${extra}</span>${warnHtml}`;
     appendHtml(pre, msg);
     log(t('保存成功：{dir}', { dir }));
     loadWatchdogRegistry();
@@ -1229,7 +1807,8 @@ async function saveProject() {
     $('#presult').style.display = 'block';
     appendHtml($('#presult'), msg);
   } else {
-    setErrSpan(pre, `✗ ${j.error || JSON.stringify(j)}`);
+    const errText = Array.isArray(j.errors) && j.errors.length > 0 ? j.errors.join('\n') : (j.error || JSON.stringify(j));
+    setErrSpan(pre, `✗ ${errText}`);
     log(t('保存失败：{err}', { err: j.error || '' }), 1);
   }
 }
@@ -1240,7 +1819,7 @@ async function syncProject() {
   const r = await fetch('api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir }) });
   const j = await r.json(); const pre = $('#presult'); pre.style.display = 'block';
   if (r.status === 200) {
-    appendHtml(pre, `<span class="ok">${t('✓ 已同步（mode {mode}）：{list}（ledger/ 与已开展阶段未动）', { mode: esc(j.mode), list: esc((j.updated || []).join(', ')) })}</span>`);
+    appendHtml(pre, `<span class="ok">${t('✓ 已同步：{list}（ledger/ 与已开展阶段未动）', { list: esc((j.updated || []).join(', ')) })}</span>`);
     log(t('同步 AGENTS.md、模板、.gitignore 与脚本/skills 成功：{dir}', { dir }));
   } else {
     setErrSpan(pre, `✗ ${j.error || JSON.stringify(j)}`);
@@ -1272,7 +1851,7 @@ function renderWdProjects() {
   }
 
   appendHtml(el, list.map((p) => {
-    const modeCls = p.mode === 'M' ? 'm' : 's';
+    const lb = formatCompactLineup(p);
     const healthBadge = p.health === 'missing'
       ? `<span class="badge err">${t('目录缺失')}</span>`
       : (p.health === 'paused' ? `<span class="badge warn">${t('已暂停')}</span>` : `<span class="badge s">${t('监控中')}</span>`);
@@ -1292,16 +1871,21 @@ function renderWdProjects() {
           const inboxChip = Number(m.inboxCount) > 0
             ? `<span class="badge warn" title="${esc(t('work/handoffs/{role}/.inbox 待发信件（新生完成后按 FIFO 自动投递）', { role: esc(m.role) }))}">📨 ${t('📨 待发 {n}', { n: Number(m.inboxCount) })}</span>`
             : '';
+          const actionsHtml = rotateActionButtonsHtml(p.dir, m);
           return `<div class="wd-sess-row">` +
-            `${iconHtml(m.engine, 16)}` +
-            `<span class="wd-role">${esc(m.role)}</span>` +
-            `<span class="id-chip"><span class="k">herdr:</span> <b>${esc(m.hcTerm || '—')}</b></span>` +
-            `<span class="id-chip"><span class="k">${t('原生:')}</span> <code>${esc(nid)}</code>${copyNidBtn}</span>` +
-            storageChip +
-            inboxChip +
-            lifecycleLightHtml(m.lifecycle) +
-            `<span class="${liveCls}" style="margin-left:auto">${liveTxt}</span>` +
-            `<span style="display:inline-flex;gap:4px;flex-shrink:0">${rotateActionButtonsHtml(p.dir, m)}</span>` +
+            `<div class="wd-sess-top">` +
+              `<div class="wd-sess-fields">` +
+                `${iconHtml(m.engine, 16)}` +
+                `<span class="wd-role">${esc(m.role)}</span>` +
+                `<span class="id-chip"><span class="k">herdr:</span> <b>${esc(m.hcTerm || '—')}</b></span>` +
+                `<span class="id-chip"><span class="k">${t('原生:')}</span> <code>${esc(nid)}</code>${copyNidBtn}</span>` +
+                storageChip +
+                inboxChip +
+                lifecycleLightHtml(m.lifecycle) +
+              `</div>` +
+              `<span class="wd-sess-status ${liveCls}">${liveTxt}</span>` +
+            `</div>` +
+            (actionsHtml ? `<div class="wd-sess-actions">${actionsHtml}</div>` : '') +
           `</div>`;
         }).join('') + `</div>`
       : `<div class="sess-note" style="margin:4px 0 0">${t('暂无已绑定成员会话')}</div>`;
@@ -1310,7 +1894,7 @@ function renderWdProjects() {
       `<div class="wd-head">` +
         `<div>` +
           `<div class="wd-path">${esc(p.dir)}</div>` +
-          `<div class="wd-meta"><span class="badge ${modeCls}">mode: ${esc(p.mode || '?')}</span>${healthBadge}<span>${t('入表 {time}', { time: esc(p.time || '—') })}</span>${p.warning ? `<span class="err">${esc(p.warning)}</span>` : ''}</div>` +
+          `<div class="wd-meta"><span class="badge ${lb.cls}">${esc(lb.text)}</span>${healthBadge}<span>${t('入表 {time}', { time: esc(p.time || '—') })}</span>${p.warning ? `<span class="err">${esc(p.warning)}</span>` : ''}</div>` +
         `</div>` +
         `<div class="wd-actions">` +
           `<button class="ghost sm" onclick="gotoOpen('${escJs(p.dir)}')">${t('打开配置')}</button>` +
@@ -1373,7 +1957,7 @@ function applyPanelLanguage(lang) {
   const next = lang === 'en' ? 'en' : 'zh';
   CHI.setLang(next);
   document.documentElement.lang = next === 'en' ? 'en' : 'zh-CN';
-  document.title = t('项目配置面板 · CodingHub v3.9');
+  document.title = t('项目配置面板 · CodingHub');
   CHI.applyDomI18n(document, next);
   renderOpenProjectDropdown();
   refreshWizardSess();

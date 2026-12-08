@@ -1,114 +1,135 @@
-// 渲染与解析：roster.md —— 项目唯一配置文件
-// 成员表双地址列：「hc终端」（投递寻址）+「原生会话id」（watchdog resume 映射）。
-import { hasEngine } from '../../scripts/engines.mjs';
+// 渲染与解析：roster.md —— 项目唯一配置文件（v3.5）
+// 成员表双地址列：「hc终端」（投递寻址）+「原生会话id」（watchdog resume 映射）；
+// 首列为「名字」，次列为「职位」；文末含 `## subcli` 章节（参数行 + subcli 表格）。
+import {
+  defaultSubcliConfig,
+  parseRosterContent,
+  renderSeatEnvSection,
+  SUBCLI_TABLE_HEADER,
+  SUBCLI_TABLE_SEP,
+} from '../../scripts/roster.mjs';
 
 const DEFAULT_WRITE = {
   leader: ['ledger/', 'work/stages/*/contract.md', 'work/status/leader.md', 'work/coordination/*-{reply,query}.md', 'work/handoffs/leader/'],
-  supervisor: ['work/stages/*/execution.md', 'work/stages/*/submission.md', 'work/status/supervisor.md', 'work/coordination/*-{request,response,notify}.md', 'work/handoffs/supervisor/'],
+  supervisor: ['work/stages/*/execution*.md', 'work/stages/*/submission*.md', 'work/status/<名字>.md', 'work/coordination/*-{request,response,notify}.md', 'work/handoffs/<名字>/'],
   verifier: ['work/status/verifier.md', 'work/verification/', 'work/coordination/*-{request,response,notify}.md', 'work/handoffs/verifier/'],
 };
 
+function formatWorktreeSeed(seedList) {
+  if (!Array.isArray(seedList) || seedList.length === 0) return 'worktree_seed:';
+  const items = seedList
+    .filter((s) => s && (s.mode === 'link' || s.mode === 'copy') && s.path)
+    .map((s) => `${s.mode} ${String(s.path).trim()}`);
+  return items.length > 0 ? `worktree_seed: ${items.join(' · ')}` : 'worktree_seed:';
+}
+
 export function rosterMd(mode, members, roleDefs = [], opts = {}) {
+  const effMode = mode ? String(mode).toUpperCase() : 'M';
+  const legacyS = effMode === 'S';
   const fullAccess = opts.fullAccess !== false;
   const rows = [
-    '| 职位 | 引擎 | hc终端 | 原生会话id | 主目录 | space | 状态 | 备注 |',
-    '|---|---|---|---|---|---|---|---|',
-    '| human | — | — | — | — | — | — | 决策者 |',
+    '| 名字 | 职位 | 引擎 | hc终端 | 原生会话id | 主目录 | space | 状态 | 备注 |',
+    '|---|---|---|---|---|---|---|---|---|',
+    '| human | human | — | — | — | — | — | — | 决策者 |',
   ];
   for (const m of members) {
-    const note = mode === 'S' ? 'S 模式唯一执行者' : m.note || '';
+    const name = m.name || m.role;
+    const position = m.position || m.role;
+    const note = legacyS ? 'S 模式唯一执行者' : m.note || '';
     const st = m.status && String(m.status).trim() ? String(m.status).trim() : '🟢';
-    rows.push(`| ${m.role} | ${m.engine} | ${m.hcTerm || '—'} | ${m.nativeId || '—'} | ${m.home || '—'} | ${m.space || '—'} | ${st} | ${note} |`);
+    rows.push(`| ${name} | ${position} | ${m.engine} | ${m.hcTerm || '—'} | ${m.nativeId || '—'} | ${m.home || '—'} | ${m.space || '—'} | ${st} | ${note} |`);
   }
   let defs = '';
-  if (mode === 'M') {
+  if (!legacyS) {
     const blocks = members
       .map((m) => {
-        const d = roleDefs.find((x) => x.role === m.role) ?? {};
-        const write = (d.write ?? DEFAULT_WRITE[m.role] ?? []).join(' · ');
-        return `### ${m.role}\n- model: ${d.model ?? ''}\n- write: ${write}\n`;
+        const mName = m.name || m.role;
+        const mPos = m.position || m.role;
+        // 088 S18（D6 / C159）：同名职位可能有多人（supervisor + supervisor2）。非同名席位不得继承
+        // 「同名职位」那条已展开的写权限（里面写的是 work/status/supervisor.md、work/handoffs/supervisor/），
+        // 只认按名字定义的条目；无则回落到按职位的模板默认值（DEFAULT_WRITE 带 <名字> 占位，展开成本人）。
+        const canonicalSeat = mName === mPos;
+        const d = roleDefs.find((x) => x.role === mName)
+          ?? (canonicalSeat ? roleDefs.find((x) => x.role === mPos) : null)
+          ?? {};
+        const write = (d.write ?? DEFAULT_WRITE[mPos] ?? DEFAULT_WRITE[mName] ?? [])
+          .map((p) => p.replaceAll('<名字>', mName))
+          .join(' · ');
+        return `### ${mName}\n- model: ${d.model ?? ''}\n- write: ${write}\n`;
       })
       .join('\n');
     defs = `\n## 角色定义（写权限 / 模型档位；地址只在上方成员表，此处不放地址）\n\n${blocks}`;
   }
+
+  const defCfg = defaultSubcliConfig();
+  const cfg = opts.subcliConfig && typeof opts.subcliConfig === 'object' ? opts.subcliConfig : {};
+  const maxRunning = Number.isInteger(Number(cfg.maxRunning)) && Number(cfg.maxRunning) > 0 ? Number(cfg.maxRunning) : defCfg.maxRunning;
+  const timeoutMinutes = Number.isInteger(Number(cfg.timeoutMinutes)) && Number(cfg.timeoutMinutes) > 0 ? Number(cfg.timeoutMinutes) : defCfg.timeoutMinutes;
+  const stallMinutes = Number.isInteger(Number(cfg.stallMinutes)) && Number(cfg.stallMinutes) > 0 ? Number(cfg.stallMinutes) : defCfg.stallMinutes;
+  const maxAttempts = Number.isInteger(Number(cfg.maxAttempts)) && Number(cfg.maxAttempts) > 0 ? Number(cfg.maxAttempts) : defCfg.maxAttempts;
+  const maxWrite = Number.isInteger(Number(cfg.maxWrite)) && Number(cfg.maxWrite) > 0 ? Number(cfg.maxWrite) : defCfg.maxWrite;
+  const gcDays = Number.isInteger(Number(cfg.gcDays)) && Number(cfg.gcDays) > 0 ? Number(cfg.gcDays) : defCfg.gcDays;
+  const seedLine = formatWorktreeSeed(cfg.worktreeSeed);
+
+  const subcliRows = [SUBCLI_TABLE_HEADER, SUBCLI_TABLE_SEP];
+  for (const s of opts.subclis ?? []) {
+    if (!s || !s.name) continue;
+    const st = s.status && String(s.status).trim() ? String(s.status).trim() : '🟢';
+    subcliRows.push(
+      `| ${s.name} | ${s.parentName || ''} | ${s.parentTerm || '—'} | ${s.cli || ''} | ${s.model || ''} | ${s.effort || ''} | ${st} | ${s.note || ''} |`
+    );
+  }
+  const subcliSec =
+    `\n## subcli\n\n` +
+    `max_running: ${maxRunning}\n` +
+    `timeout_minutes: ${timeoutMinutes}\n` +
+    `stall_minutes: ${stallMinutes}\n` +
+    `max_attempts: ${maxAttempts}\n` +
+    `max_write: ${maxWrite}\n` +
+    `gc_days: ${gcDays}\n` +
+    `${seedLine}\n\n` +
+    `${subcliRows.join('\n')}\n`;
+
+  // 阶段 098（T449）：可选 `## 席位环境` 透传。仅在显式传入 opts.seatEnvs 且过滤后非空时追加，
+  // 空/未传保持逐字节向后兼容；只保留仍在 members 中的非 human 在职席位（离职成员自动清行）。
+  const seatEnvSec = (() => {
+    if (!Array.isArray(opts.seatEnvs) || opts.seatEnvs.length === 0) return '';
+    const active = new Set();
+    for (const m of members) {
+      const n = String(m?.name || m?.role || '').trim();
+      if (n && n !== 'human') active.add(n);
+    }
+    const kept = opts.seatEnvs.filter((s) => s && typeof s === 'object' && active.has(String(s.name ?? '').trim()));
+    return renderSeatEnvSection(kept, opts.homeDir ? { homeDir: opts.homeDir } : {});
+  })();
+
+  const header = legacyS
+    ? `# roster（唯一配置文件 · 花名册 · 模式开关 · hc 终端地址簿 · 角色定义）\n\n` +
+      `> initializer 初始化时写入（选定 S/M 并锁定各成员 hc 终端名；原生会话 id 由 initializer 反查回填，` +
+      `专职 T020 watchdog 的 resume 映射）。\n` +
+      `> 模式切换自**下一个立项的阶段**生效；\`work/stages/\` 零搬迁，仅 submission/coordination/status 启停。\n` +
+      `> 传话桥路由依据（v3：投递走 hc 终端名）；事实校验用 \`env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" hc ls\`（M 模式亦可用 \`node scripts/hc.mjs ls\`）。\n\n`
+    : `# roster（唯一配置文件 · 花名册 · hc 终端地址簿 · 角色定义）\n\n` +
+      `> initializer 初始化时写入（统一席位架构并锁定各成员 hc 终端名；原生会话 id 由 initializer 反查回填，` +
+      `专职 T020 watchdog 的 resume 映射）。\n` +
+      `> 统一席位编排：增减 supervisor/verifier 自下一个立项的阶段生效；\`work/stages/\` 零搬迁，仅 submission/coordination/status 启停。\n` +
+      `> 传话桥路由依据（v3：投递走 hc 终端名）；事实校验用 \`env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" hc ls\`（统一架构亦可用 \`node scripts/hc.mjs ls\`）。\n\n`;
   return (
-    `# roster（唯一配置文件 · 花名册 · 模式开关 · hc 终端地址簿 · 角色定义）\n\n` +
-    `> initializer 初始化时写入（选定 S/M 并锁定各成员 hc 终端名；原生会话 id 由 initializer 反查回填，` +
-    `专职 T020 watchdog 的 resume 映射）。\n` +
-    `> 模式切换自**下一个立项的阶段**生效；\`work/stages/\` 零搬迁，仅 submission/coordination/status 启停。\n` +
-    `> 传话桥路由依据（v3：投递走 hc 终端名）；事实校验用 \`env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" hc ls\`（M 模式亦可用 \`node scripts/hc.mjs ls\`）。\n\n` +
-    `## 模式\n\nmode: ${mode}\nfull_access: ${fullAccess}\n\n## 成员\n\n${rows.join('\n')}\n${defs}`
+    `${header}` +
+    `## 模式\n\nmode: ${effMode}\nfull_access: ${fullAccess}\n\n## 成员\n\n${rows.join('\n')}\n${defs}${subcliSec}` +
+    (seatEnvSec ? `\n${seatEnvSec}` : '')
   );
 }
 
-/** 解析既有 roster.md → { mode, fullAccess, members:[…], roleDefs:[{role,model,write[]}] }（注释块跳过）
- * 兼容 v2 单地址列（三列引擎后直取 id）与 v3.2 双地址列。 */
+/** 解析既有 roster.md → { mode, fullAccess, members:[…], roleDefs:[{role,model,write[]}], subcliConfig, subclis, seatEnvs }
+ * （注释块跳过；`seatEnvs` 由共享内核 `parseRosterContent` 解析 `## 席位环境` 透出，路径统一展开为绝对路径。）
+ * 兼容 v2 / v3.2 / v3.3 / v3.4 与 v3.5。 */
 export function parseRosterText(text) {
-  const mode = /^mode:\s*([SM])\s*$/m.exec(text)?.[1] ?? null;
-  const faRaw = /^full_access:\s*(true|false)\s*$/m.exec(text)?.[1];
-  const fullAccess = faRaw ? faRaw === 'true' : true;
-  const members = [];
-  const roleDefs = [];
-  let inComment = false;
-  let inDefs = false;
-  let curDef = null;
-  for (const line of text.split('\n')) {
-    if (line.includes('<!--')) inComment = true;
-    const effective = inComment ? '' : line;
-    if (line.includes('-->')) inComment = false;
-    if (/^##\s/.test(effective)) {
-      inDefs = /角色定义/.test(effective);
-      if (inDefs) continue;
-    }
-    if (inDefs) {
-      const h = /^###\s+(.+?)\s*$/.exec(effective);
-      if (h) {
-        if (curDef) roleDefs.push(curDef);
-        curDef = { role: h[1].trim(), model: '', write: [] };
-        continue;
-      }
-      const mm = /^-\s+model:\s*(.*)$/.exec(effective);
-      if (mm && curDef) curDef.model = mm[1].trim();
-      const ww = /^-\s+write:\s*(.*)$/.exec(effective);
-      if (ww && curDef) curDef.write = ww[1].split('·').map((s) => s.trim()).filter(Boolean);
-      continue;
-    }
-    const cells = effective.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
-    if (cells.length < 5) continue;
-    const [role, engine, c3, c4, c5, c6, c7, ...rest] = cells;
-    if (role === '职位' || /^-+$/.test(role) || !role || role === 'human') continue;
-    if (!hasEngine(engine)) continue;
-    let hcTerm, nativeId, home, space, status, note;
-    if (cells.length >= 8) {
-      // v3.4（8列）：| 职位 | 引擎 | hc终端 | 原生会话id | 主目录 | space | 状态 | 备注 |
-      [hcTerm, nativeId, home, space, status] = [c3, c4, c5, c6, c7];
-      note = rest.join(' | ');
-    } else if (cells.length >= 7) {
-      // v3.3（7列）：| 职位 | 引擎 | hc终端 | 原生会话id | 主目录 | 状态 | 备注 |
-      [hcTerm, nativeId, home, status] = [c3, c4, c5, c6];
-      note = rest.join(' | ') || c7 || '';
-      space = null;
-    } else if (cells.length >= 6) {
-      // v3.2（6列）：| 职位 | 引擎 | hc终端 | 原生会话id | 状态 | 备注 |
-      [hcTerm, nativeId, status] = [c3, c4, c5];
-      note = rest.join(' | ') || c6 || '';
-      home = null;
-      space = null;
-    } else {
-      // v2（5列）：| 职位 | 引擎 | 会话地址 | 状态 | 备注 |
-      [nativeId, status] = [c3, c4];
-      note = rest.join(' | ') || c5 || '';
-      hcTerm = '—'; home = null; space = null;
-    }
-    members.push({
-      role, engine,
-      hcTerm: String(hcTerm).replace(/（.*）/, '').trim() || '—',
-      nativeId: String(nativeId).replace(/（.*）/, '').trim() || '—',
-      home: String(home || '').replace(/（.*）/, '').trim() || null,
-      space: String(space || '').replace(/（.*）/, '').trim() || null,
-      status, note,
-    });
-  }
-  if (curDef) roleDefs.push(curDef);
-  return { mode, fullAccess, members, roleDefs };
+  return parseRosterContent(text, {
+    includeHuman: false,
+    requireEngine: true,
+    defaultMode: null,
+    stripParens: true,
+    includeRoleDefs: true,
+  });
 }
