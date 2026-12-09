@@ -8569,6 +8569,391 @@ mod tests {
         );
     }
 
+    /// I-237 端到端：已挂载生效的 Pi 共存卡仅改模型（PUT 不传/不改
+    /// apiKey）→ 共存通道实时把新模型落盘 `models.json`，免移除重挂，
+    /// 且 `settings.json` 字节+mtime 零变化（硬红线）。
+    #[tokio::test]
+    async fn i237_live_pi_coexist_card_model_only_update_syncs_models_json_without_touching_settings()
+    {
+        let tmp = tempdir().unwrap();
+        let (addr, _state) = s2_test_app(&tmp).await;
+        let home = tmp.path().join("home");
+        let agent_dir = home.join(".pi").join("agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        let settings_path = agent_dir.join("settings.json");
+        fs::write(
+            &settings_path,
+            r#"{"defaultProvider":"opencode-go","defaultModel":"glm-5","theme":"dark"}"#,
+        )
+        .unwrap();
+        let stamp = |p: &std::path::Path| {
+            let bytes = fs::read(p).unwrap();
+            let mtime = fs::metadata(p).and_then(|m| m.modified()).ok();
+            (bytes, mtime)
+        };
+        let settings_before = stamp(&settings_path);
+
+        let create_body = json!({
+            "agent": "pi",
+            "name": "OCG I-237",
+            "apiKey": "sk-ocg-i237",
+            "baseUrl": "https://opencode.ai/zen/go/v1",
+            "model": "glm-5",
+            "providerOptions": {
+                "piProviderId": "opencode-go",
+                "piModelConfigs": "[{\"id\":\"glm-5\"}]"
+            }
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            Some("top-secret"),
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(code, 201, "create failed: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["piLiveEnabled"], true, "创建即挂载生效: {created}");
+        let pid = created["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            stamp(&settings_path),
+            settings_before,
+            "创建绝不触碰 settings.json"
+        );
+
+        // 仅新增自定义模型到 piModelConfigs（请求体不传/不改 apiKey）。
+        let put_body = json!({
+            "providerOptions": {
+                "piProviderId": "opencode-go",
+                "piModelConfigs": "[{\"id\":\"glm-5\"},{\"id\":\"muse-ember-1.1-free\"}]"
+            }
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            &format!("/api/v1/profiles/{pid}"),
+            Some("top-secret"),
+            Some(&put_body),
+        )
+        .await;
+        assert_eq!(code, 200, "model-only put failed: {body}");
+
+        let models: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(agent_dir.join("models.json")).unwrap())
+                .unwrap();
+        let ids: Vec<&str> = models["providers"]["opencode-go"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            ids.contains(&"muse-ember-1.1-free"),
+            "改模型必须实时落盘 models.json: {models}"
+        );
+        assert!(ids.contains(&"glm-5"), "原模型保留: {models}");
+        assert_eq!(
+            stamp(&settings_path),
+            settings_before,
+            "settings.json 字节+mtime 零变化"
+        );
+        let auth: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(agent_dir.join("auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(auth["opencode-go"]["key"], "sk-ocg-i237", "Key 未被改动");
+    }
+
+    /// I-238 端到端：全局运行配置严格遵循生效卡片的限定模型——store 有
+    /// 29 个模型、卡只配 2 个时 GET/refresh 只回这 2 个，卡内缺失的
+    /// name/contextWindow 从 `models-store.json` 补全；随后给生效卡再
+    /// 加第 3 个模型（不改 Key），GET 立刻返回全部 3 个限定模型。
+    #[tokio::test]
+    async fn i238_global_runtime_settings_restrict_to_live_card_models_with_metadata_and_dynamic_sync()
+    {
+        let tmp = tempdir().unwrap();
+        let (addr, _state) = s2_test_app(&tmp).await;
+        let home = tmp.path().join("home");
+        let agent_dir = home.join(".pi").join("agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        let mut store_models = vec![json!({
+            "id": "deepseek-v4.1-flash",
+            "name": "DeepSeek V4.1 Flash",
+            "contextWindow": 131072
+        })];
+        for i in 0..28 {
+            store_models.push(json!({
+                "id": format!("store-model-{i:02}"),
+                "name": format!("Store Model {i:02}"),
+                "contextWindow": 1000 + i
+            }));
+        }
+        fs::write(
+            agent_dir.join("models-store.json"),
+            json!({"opencode-go": {"checkedAt": 1, "etag": "e", "lastModified": 1, "models": store_models}})
+                .to_string(),
+        )
+        .unwrap();
+
+        // 卡片只配 2 个模型：与 store 同名的内置模型（卡内不写
+        // name/contextWindow）+ 1 个自定义模型。
+        let create_body = json!({
+            "agent": "pi",
+            "name": "OCG I-238",
+            "apiKey": "sk-ocg-i238",
+            "baseUrl": "https://opencode.ai/zen/go/v1",
+            "model": "deepseek-v4.1-flash",
+            "providerOptions": {
+                "piProviderId": "opencode-go",
+                "piModelConfigs": "[{\"id\":\"deepseek-v4.1-flash\"},{\"id\":\"muse-ember-1.1-free\"}]"
+            }
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            Some("top-secret"),
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(code, 201, "create failed: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["piLiveEnabled"], true, "创建即挂载生效: {created}");
+        let pid = created["id"].as_str().unwrap().to_string();
+
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/agents/pi/global-runtime-settings",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let ids: Vec<&str> = got["availableModels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "opencode-go/deepseek-v4.1-flash",
+                "opencode-go/muse-ember-1.1-free"
+            ],
+            "严格只回卡片限定模型，绝不混入 store 其余 28 个: {got}"
+        );
+        let deepseek = got["availableModels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "opencode-go/deepseek-v4.1-flash")
+            .unwrap();
+        assert_eq!(deepseek["name"], "DeepSeek V4.1 Flash", "name 从 store 补全");
+        assert_eq!(
+            deepseek["contextWindow"], 131072,
+            "contextWindow 从 store 补全"
+        );
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/agents/pi/global-runtime-settings/refresh-models",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let refreshed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let refreshed_ids: Vec<&str> = refreshed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            refreshed_ids,
+            vec![
+                "opencode-go/deepseek-v4.1-flash",
+                "opencode-go/muse-ember-1.1-free"
+            ],
+            "refresh 同样严格限定: {refreshed}"
+        );
+        let refreshed_deepseek = refreshed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "opencode-go/deepseek-v4.1-flash")
+            .unwrap();
+        assert_eq!(refreshed_deepseek["name"], "DeepSeek V4.1 Flash");
+        assert_eq!(refreshed_deepseek["contextWindow"], 131072);
+
+        // 给生效卡再新增第 3 个模型（不改 Key）→ GET 立刻同步 3 个。
+        let put_body = json!({
+            "providerOptions": {
+                "piProviderId": "opencode-go",
+                "piModelConfigs": "[{\"id\":\"deepseek-v4.1-flash\"},{\"id\":\"muse-ember-1.1-free\"},{\"id\":\"glm-5\"}]"
+            }
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "PUT",
+            &format!("/api/v1/profiles/{pid}"),
+            Some("top-secret"),
+            Some(&put_body),
+        )
+        .await;
+        assert_eq!(code, 200, "add-third-model put failed: {body}");
+
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/agents/pi/global-runtime-settings",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let ids: Vec<&str> = got["availableModels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "opencode-go/deepseek-v4.1-flash",
+                "opencode-go/muse-ember-1.1-free",
+                "opencode-go/glm-5"
+            ],
+            "新增模型后 GET 立刻返回全部 3 个限定模型: {got}"
+        );
+    }
+
+    /// I-238 兼容兜底端到端：0 模型生效卡与未托管（仅 auth.json +
+    /// models-store.json、无面板卡片）厂商均按原兜底逻辑返回
+    /// `models-store.json` 全量模型。
+    #[tokio::test]
+    async fn i238_global_runtime_settings_fallback_for_unmanaged_and_zero_model_live_cards() {
+        let tmp = tempdir().unwrap();
+        let (addr, _state) = s2_test_app(&tmp).await;
+        let home = tmp.path().join("home");
+        let agent_dir = home.join(".pi").join("agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        // 厂商 A 未托管：仅 auth.json 与 models-store.json 有痕迹。
+        fs::write(
+            agent_dir.join("auth.json"),
+            r#"{"vendor-a":{"type":"api_key","key":"sk-vendor-a-live"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            agent_dir.join("models-store.json"),
+            r#"{
+              "vendor-a": {"models": [
+                {"id":"va-1","name":"VA One","contextWindow":111},
+                {"id":"va-2"},
+                {"id":"va-3"}
+              ]},
+              "deepseek": {"models": [
+                {"id":"ds-1","name":"DS One","contextWindow":222},
+                {"id":"ds-2"}
+              ]}
+            }"#,
+        )
+        .unwrap();
+
+        // 厂商 B：面板有生效卡，但 piModelConfigs 与 model 均为空（0 模型）。
+        let create_body = json!({
+            "agent": "pi",
+            "name": "DeepSeek Zero",
+            "apiKey": "sk-ds-zero",
+            "baseUrl": "https://api.deepseek.com",
+            "providerOptions": {
+                "piProviderId": "deepseek",
+                "piNativeBuiltin": "true"
+            }
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            Some("top-secret"),
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(code, 201, "create failed: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["piLiveEnabled"], true, "0 模型卡仍挂载生效: {created}");
+
+        let (code, body) = http_req(
+            addr,
+            "GET",
+            "/api/v1/agents/pi/global-runtime-settings",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(got["activeProviders"], json!(["deepseek", "vendor-a"]));
+        let ids: Vec<&str> = got["availableModels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        let vendor_a: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| id.starts_with("vendor-a/"))
+            .collect();
+        assert_eq!(
+            vendor_a,
+            vec!["vendor-a/va-1", "vendor-a/va-2", "vendor-a/va-3"],
+            "未托管厂商走原兜底全量: {got}"
+        );
+        let deepseek: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| id.starts_with("deepseek/"))
+            .collect();
+        assert_eq!(
+            deepseek,
+            vec!["deepseek/ds-1", "deepseek/ds-2"],
+            "0 模型生效卡走原兜底全量: {got}"
+        );
+
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/agents/pi/global-runtime-settings/refresh-models",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let refreshed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let refreshed_ids: Vec<&str> = refreshed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            refreshed_ids.contains(&"vendor-a/va-1") && refreshed_ids.contains(&"deepseek/ds-2"),
+            "refresh 同样走兜底全量: {refreshed}"
+        );
+    }
+
     /// D4（088 S2）：omp 配置入口全部拒止（创建即 400 且零写 `.omp`），
     /// Pi 的「提交即接入 + 换 Key 同步」保持不变且绝不串写 omp 目录。
     #[tokio::test]

@@ -20,7 +20,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isPidAlive, canSpawnSubcli } from './engines.mjs';
+import { getSubcliSpec, isPidAlive, canSpawnSubcli } from './engines.mjs';
 import { assertNotInSubcli, resolveCallerRole, resolveSubcliTmuxSocket } from './identity.mjs';
 import { findProjectRoot, parseRoster, validateSubcliRows } from './roster.mjs';
 import { assertWritableRoot } from './test-guard.mjs';
@@ -48,9 +48,10 @@ import {
   writeJobMeta,
   writeWaitLock,
 } from './subcli/jobs.mjs';
+import { resolveSubcliPolicy } from './subcli/policy.mjs';
 import { killProcessGroup, reapSubcliJobs, runJobPane } from './subcli/runner.mjs';
 import { loadTaskFile } from './subcli/taskfile.mjs';
-import { cargoTargetDirFor, commitWorktree, createWorktree, discardJob, gcWorktrees, mergeJob, worktreeHasPendingChanges } from './subcli/worktree.mjs';
+import { allocateFreePort, cargoTargetDirFor, commitWorktree, createWorktree, discardJob, gcWorktrees, mergeJob, rollbackJob, worktreeHasPendingChanges } from './subcli/worktree.mjs';
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_WAIT_SECONDS = 600;
@@ -168,6 +169,7 @@ function parseCliArgs(rawArgs) {
     ['--all', 'all'],
     ['--json', 'json'],
     ['--force', 'force'],
+    ['--dry-run', 'dryRun'],
     ['--help', 'help'],
     ['-h', 'help'],
   ]);
@@ -626,6 +628,26 @@ async function handleSpawnOrRun(subcmd, opts) {
   // 088 S12（D5）：闸门统一入口，spawn / run / worktree 共用（闸门实现只在 checkKickoffGate 一处）。
   requireKickoffGate(projectRoot, roster, detected, task.role);
 
+  // codinghub subcli 单源能力策略前置闸门：在创建任务目录 / worktree 之前校验，越权联网零残留拒绝。
+  const parentPosition = String(parentMember?.position || '').trim() || 'default';
+  const scForPolicy = getSubcliSpec(row.cli);
+  const adapterForPolicy = scForPolicy?.adapter || row.cli;
+  let resolvedPolicy;
+  try {
+    resolvedPolicy = resolveSubcliPolicy({
+      parentPosition,
+      role: task.role,
+      adapter: adapterForPolicy,
+      taskNetwork: task.network ?? null,
+      projectRoot,
+    });
+  } catch (err) {
+    fail(2, err?.message || String(err));
+  }
+  if (!resolvedPolicy.ok) {
+    fail(2, resolvedPolicy.error);
+  }
+
   const rustInfo = detectRustTask(task);
 
   const maxRunning = Number(roster.subcliConfig?.maxRunning) || 4;
@@ -642,6 +664,7 @@ async function handleSpawnOrRun(subcmd, opts) {
       m.role === 'write'
       && m.status !== 'merged'
       && m.status !== 'discarded'
+      && m.status !== 'rolled_back'
       && Boolean(m.worktree)
       && existsSync(m.worktree)
     ));
@@ -667,16 +690,24 @@ async function handleSpawnOrRun(subcmd, opts) {
 
   const jobId = generateJobId(projectRoot, row.name);
   let wtRes = null;
+  let worktreePort = null;
   if (task.role === 'write') {
     const repoDir = resolve(projectRoot, task.repo);
     const configuredSeeds = roster.subcliConfig?.worktreeSeed;
     const seeds = Array.isArray(configuredSeeds) && configuredSeeds.length > 0 ? configuredSeeds : 'auto';
+    try {
+      worktreePort = await allocateFreePort();
+    } catch (err) {
+      fail(4, `分配 codinghub worktree 端口失败: ${err?.message || err}`);
+    }
     wtRes = createWorktree({
       projectRoot,
       repoDir,
       jobId,
       allowDirtyBase: Boolean(opts.allowDirtyBase),
       seeds,
+      port: worktreePort,
+      setupHook: roster.subcliConfig?.worktreeSetup || '',
     });
     if (!wtRes.ok) {
       fail(wtRes.exitCode || 4, wtRes.detail || '创建 worktree 失败');
@@ -693,6 +724,9 @@ async function handleSpawnOrRun(subcmd, opts) {
     parentName: row.parentName,
     parentTerm: (parentMember?.hcTerm && parentMember.hcTerm !== '—') ? parentMember.hcTerm : (row.parentTerm || '—'),
     parentNativeId: (parentMember?.nativeId && parentMember.nativeId !== '—') ? parentMember.nativeId : '—',
+    parentPosition,
+    network: task.network ?? null,
+    effectiveNetwork: resolvedPolicy.network,
     cli: row.cli,
     model: row.model,
     effort: row.effort || '',
@@ -708,6 +742,11 @@ async function handleSpawnOrRun(subcmd, opts) {
     baseBranch: wtRes ? wtRes.baseBranch : null,
     seededPaths: wtRes ? wtRes.seededPaths : [],
     dirtyBase: wtRes ? Boolean(wtRes.dirtyBase) : false,
+    worktreePort: task.role === 'write'
+      ? (Number.isInteger(wtRes?.worktreePort) && wtRes.worktreePort > 0 ? wtRes.worktreePort : worktreePort)
+      : null,
+    worktreeSetup: task.role === 'write' ? (roster.subcliConfig?.worktreeSetup || null) : null,
+    worktreeTeardown: task.role === 'write' ? (roster.subcliConfig?.worktreeTeardown || null) : null,
     status: 'pending',
     reason: null,
     attempts: 0,
@@ -790,6 +829,9 @@ async function handleSpawnOrRun(subcmd, opts) {
           repoDir: resolve(projectRoot, task.repo),
           worktreeDir: wtRes.worktreeDir,
           branch: wtRes.branch,
+          jobId,
+          worktreePort: Number.isInteger(wtRes.worktreePort) && wtRes.worktreePort > 0 ? wtRes.worktreePort : worktreePort,
+          teardownHook: roster.subcliConfig?.worktreeTeardown || '',
         });
       } catch {
         // ignore rollback failure
@@ -906,7 +948,7 @@ async function handleResume(opts, positional) {
   }
   assertCanManageJob(detected, roster, meta);
 
-  if (meta.status === 'merged' || meta.status === 'discarded') {
+  if (meta.status === 'merged' || meta.status === 'discarded' || meta.status === 'rolled_back') {
     fail(4, `任务 ${jobId} 状态为 ${meta.status}，无法续接`);
   }
 
@@ -958,6 +1000,9 @@ async function handleResume(opts, positional) {
     }
     const next = {
       ...cur,
+      // codinghub subcli 策略字段从已有 meta.json 原样保留，不被 resume 覆盖丢失。
+      parentPosition: cur.parentPosition || 'default',
+      network: cur.network ?? null,
       status: 'pending',
       reason: null,
       endedAt: null,
@@ -1234,6 +1279,8 @@ async function handleMerge(opts, positional) {
     message: opts.message,
     force: Boolean(opts.force),
     status: meta.status,
+    worktreePort: meta.worktreePort ?? null,
+    teardownHook: meta.worktreeTeardown || '',
   });
   if (!res.ok) {
     fail(res.exitCode || 4, res.detail || '合并失败');
@@ -1269,6 +1316,7 @@ async function handleMerge(opts, positional) {
       mergedSha: res.mergedSha,
       mergedAt: new Date().toISOString(),
       diffStat: res.diffStat || cur.diffStat,
+      checkpoint: res.checkpoint ?? null,
       ...(copyCommit?.committed
         ? { changedFiles: copyCommit.changedFiles, commitSha: copyCommit.commitSha }
         : {}),
@@ -1280,6 +1328,85 @@ async function handleMerge(opts, positional) {
     res.noChanges
       ? `merged ${jobId} (no changes)\n`
       : `merged ${jobId} -> ${res.mergedSha} (${res.diffStat || 'ok'})\n`,
+  );
+}
+
+async function handleRollback(opts, positional) {
+  const jobId = positional[1];
+  if (!jobId || !isValidJobId(jobId)) {
+    fail(2, '用法：subcli.mjs rollback <job> [--dry-run] [--message <m>] [--json]');
+  }
+  const projectRoot = resolveProjectRootOrFail(opts.projectRoot);
+  const roster = loadRosterOrFail(projectRoot);
+  const detected = await resolveCallerOrFail(roster);
+
+  const paths = jobPaths(projectRoot, jobId);
+  const meta = readJobMeta(paths.dir);
+  if (!meta) {
+    fail(4, `未找到任务 ${jobId}`);
+  }
+  assertCanManageJob(detected, roster, meta);
+
+  if (meta.role !== 'write') {
+    fail(4, `任务 ${jobId} 为 read 角色，无可回滚提交`);
+  }
+  if (meta.status === 'rolled_back') {
+    fail(4, `任务 ${jobId} 已回滚（rollbackSha=${meta.rollbackSha || '未知'}），请勿重复回滚`);
+  }
+  if (meta.status !== 'merged') {
+    fail(4, `任务 ${jobId} 状态为 ${meta.status}（非 merged），无法回滚`);
+  }
+  if (!meta.mergedSha) {
+    fail(4, `任务 ${jobId} 无 mergedSha（空合并或记录缺失），无法回滚`);
+  }
+
+  const res = rollbackJob({
+    repoDir: resolve(projectRoot, meta.repo || 'repo'),
+    jobId: meta.job,
+    mergedSha: meta.mergedSha,
+    baseBranch: meta.checkpoint?.branch || meta.baseBranch || null,
+    dryRun: Boolean(opts.dryRun),
+    message: opts.message || null,
+  });
+  if (!res.ok) {
+    fail(res.exitCode || 4, res.detail || '回滚失败');
+  }
+
+  let rolledBackAt = null;
+  let rolledBackBy = null;
+  if (!opts.dryRun) {
+    rolledBackAt = new Date().toISOString();
+    rolledBackBy = detected.name || detected.role;
+    withJobLock(paths.dir, () => {
+      const cur = readJobMeta(paths.dir);
+      writeJobMeta(paths.dir, {
+        ...cur,
+        status: 'rolled_back',
+        rollbackSha: res.rollbackSha,
+        rolledBackAt,
+        rolledBackBy,
+        rollbackDiffStat: res.diffStat || '',
+      });
+    });
+  }
+
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({
+      ok: true,
+      job: jobId,
+      ...res,
+      ...(opts.dryRun ? {} : { status: 'rolled_back', rolledBackAt, rolledBackBy }),
+    }, null, 2)}\n`);
+    return;
+  }
+  if (opts.dryRun) {
+    process.stdout.write(
+      `dry-run rollback ${jobId} (${res.mergedSha}): cleanRevert=${res.cleanRevert} files=${res.files.length} (${res.diffStat || 'ok'})\n`,
+    );
+    return;
+  }
+  process.stdout.write(
+    `rolled back ${jobId}: ${res.mergedSha} -> ${res.rollbackSha} (${res.diffStat || 'ok'})\n`,
   );
 }
 
@@ -1308,6 +1435,9 @@ async function handleDiscard(opts, positional) {
       repoDir: resolve(projectRoot, meta.repo || 'repo'),
       worktreeDir: meta.worktree,
       branch: meta.branch,
+      jobId: meta.job,
+      worktreePort: meta.worktreePort ?? null,
+      teardownHook: meta.worktreeTeardown || '',
     });
     if (!res.ok) {
       fail(res.exitCode || 4, res.detail || '丢弃 worktree 失败');
@@ -1529,6 +1659,7 @@ async function handleWorktree(opts) {
     m.role === 'write'
     && m.status !== 'merged'
     && m.status !== 'discarded'
+    && m.status !== 'rolled_back'
     && Boolean(m.worktree)
     && existsSync(m.worktree)
   ));
@@ -1548,12 +1679,20 @@ async function handleWorktree(opts) {
   const jobId = generateJobId(projectRoot, callerName);
   const configuredSeeds = roster.subcliConfig?.worktreeSeed;
   const seeds = Array.isArray(configuredSeeds) && configuredSeeds.length > 0 ? configuredSeeds : 'auto';
+  let worktreePort = null;
+  try {
+    worktreePort = await allocateFreePort();
+  } catch (err) {
+    fail(4, `分配 codinghub worktree 端口失败: ${err?.message || err}`);
+  }
   const wtRes = createWorktree({
     projectRoot,
     repoDir,
     jobId,
     allowDirtyBase: Boolean(opts.allowDirtyBase),
     seeds,
+    port: worktreePort,
+    setupHook: roster.subcliConfig?.worktreeSetup || '',
   });
   if (!wtRes.ok) {
     fail(wtRes.exitCode || 4, wtRes.detail || '创建 worktree 失败');
@@ -1580,6 +1719,9 @@ async function handleWorktree(opts) {
     baseBranch: wtRes.baseBranch,
     seededPaths: wtRes.seededPaths,
     dirtyBase: Boolean(wtRes.dirtyBase),
+    worktreePort: Number.isInteger(wtRes.worktreePort) && wtRes.worktreePort > 0 ? wtRes.worktreePort : worktreePort,
+    worktreeSetup: roster.subcliConfig?.worktreeSetup || null,
+    worktreeTeardown: roster.subcliConfig?.worktreeTeardown || null,
     status: 'worktree',
     reason: 'copy',
     attempts: 0,
@@ -1633,7 +1775,14 @@ async function handleWorktree(opts) {
     initJobDirectory(projectRoot, meta, taskBody);
   } catch (err) {
     try {
-      discardJob({ repoDir, worktreeDir: wtRes.worktreeDir, branch: wtRes.branch });
+      discardJob({
+        repoDir,
+        worktreeDir: wtRes.worktreeDir,
+        branch: wtRes.branch,
+        jobId,
+        worktreePort: Number.isInteger(wtRes.worktreePort) && wtRes.worktreePort > 0 ? wtRes.worktreePort : worktreePort,
+        teardownHook: roster.subcliConfig?.worktreeTeardown || '',
+      });
     } catch {
       // ignore rollback failure
     }
@@ -1647,6 +1796,7 @@ async function handleWorktree(opts) {
       branch: wtRes.branch,
       baseSha: wtRes.baseSha,
       baseBranch: wtRes.baseBranch,
+      worktreePort: wtRes.worktreePort,
     }, null, 2)}\n`);
     return;
   }
@@ -1686,7 +1836,7 @@ async function handleAdopt(opts, positional) {
   if (!meta) {
     fail(3, `未找到任务 ${jobId}`);
   }
-  if (meta.status === 'merged' || meta.status === 'discarded') {
+  if (meta.status === 'merged' || meta.status === 'discarded' || meta.status === 'rolled_back') {
     fail(4, `任务 ${jobId} 已终态（${meta.status}），无法转交`);
   }
   const waitLock = readWaitLock(jobDir);
@@ -1711,6 +1861,8 @@ async function handleAdopt(opts, positional) {
     return {
       ...fixed,
       parentName: to,
+      parentPosition: String(target.position || '').trim() || 'default',
+      network: fixed.network ?? null,
       parentTerm,
       parentNativeId,
       adoptions: [
@@ -1745,6 +1897,7 @@ function printHelp() {
     '  status  [<job>] [--all] [--json]',
     '  cancel  <job>',
     '  merge   <job> [--message <m>] [--force]',
+    '  rollback <job> [--dry-run] [--message <m>] [--json]',
     '  discard <job>',
     '  gc      [--days 7] [--force]',
     '  attach  <job>',
@@ -1781,6 +1934,9 @@ async function main() {
       break;
     case 'merge':
       await handleMerge(opts, positional);
+      break;
+    case 'rollback':
+      await handleRollback(opts, positional);
       break;
     case 'discard':
       await handleDiscard(opts, positional);

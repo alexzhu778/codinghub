@@ -597,9 +597,9 @@ export function buildRearmInstruction(engine, watchDir, params = {}) {
     lines.push(`命令：${command}`);
     lines.push(`参数：notify="${p.notifyPattern}"，timeout: 0（后台运行，不要等待结束）。`);
   } else if (name.includes('agy')) {
-    lines.push('[读信即续挂] 立刻用后台运行工具（run_command，异步不等待）挂起一次性守望（幂等：已在运行会自动退出）：');
+    lines.push('[读信即续挂] 立刻用后台运行工具（run_command，必须设 IsDaemon=true、WaitMsBeforeAsync=500，异步不等待）挂起一次性守望（幂等：已在运行会自动退出）：');
     lines.push(`命令：${command}`);
-    lines.push('守望输出首行以 NEWMAIL 开头即唤醒；收到唤醒后立刻读信，并按本次提示再次续挂。');
+    lines.push('守望输出首行以 NEWMAIL 开头即唤醒；务必传 IsDaemon=true（否则 agy 不会发 OSC 7501 done，导致 herdr/Ovis 长期误判 working）；收到唤醒后立刻读信，并按本次提示再次续挂。');
   } else {
     lines.push('[读信即续挂] 若等信守望未在运行，请立刻后台挂起一次性守望（幂等：已在运行会自动退出）：');
     lines.push(`命令：${command}`);

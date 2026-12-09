@@ -19,11 +19,271 @@ import {
   statSync,
   symlinkSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { createServer } from 'node:net';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 const UNMERGED_PREFIXES = new Set(['UU', 'AA', 'DD', 'AU', 'UA', 'DU', 'UD']);
+
+export const DEFAULT_WORKTREEINCLUDE_MAX_FILES = 5000;
+export const DEFAULT_WORKTREEINCLUDE_MAX_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_HOOK_TIMEOUT_MS = 120_000;
+
+/**
+ * 分配一个本地空闲 TCP 端口（127.0.0.1 listen(0) 后立即关闭并返回端口号）。
+ */
+export function allocateFreePort(opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const host = typeof o.host === 'string' && o.host.trim() ? o.host : '127.0.0.1';
+  return new Promise((resolvePromise, rejectPromise) => {
+    const server = createServer();
+    server.once('error', rejectPromise);
+    server.listen(0, host, () => {
+      try {
+        const addr = server.address();
+        const port = addr && typeof addr === 'object' ? addr.port : null;
+        server.close(() => {
+          if (Number.isInteger(port) && port > 0) resolvePromise(port);
+          else rejectPromise(new Error('allocateFreePort: 未取得有效端口'));
+        });
+      } catch (err) {
+        try { server.close(() => rejectPromise(err)); } catch { rejectPromise(err); }
+      }
+    });
+  });
+}
+
+function resolveBudgetValue(raw, fallback) {
+  const n = Number(raw);
+  if (Number.isFinite(n) && n >= 0) return n;
+  return fallback;
+}
+
+/**
+ * 发现并校验业务仓根 `.worktreeinclude` 清单，递归统计真实文件数/字节数并执行硬预算门禁。
+ * 仅拷贝被 `.gitignore` 忽略的存在路径；非法路径或超预算返回结构化错误，绝不抛异常。
+ */
+export function discoverWorktreeIncludeSeeds(repoDir, opts = {}) {
+  try {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const maxFiles = resolveBudgetValue(
+      o.maxFiles ?? o.max_files ?? o.maxFileCount ?? o.includeMaxFiles ?? o.worktreeIncludeMaxFiles,
+      DEFAULT_WORKTREEINCLUDE_MAX_FILES,
+    );
+    const maxBytes = resolveBudgetValue(
+      o.maxBytes ?? o.max_bytes ?? o.maxByteCount ?? o.includeMaxBytes ?? o.worktreeIncludeMaxBytes,
+      DEFAULT_WORKTREEINCLUDE_MAX_BYTES,
+    );
+    if (typeof repoDir !== 'string' || !repoDir || !existsSync(repoDir)) {
+      return { ok: true, seeds: [], skipped: [], totalFiles: 0, totalBytes: 0 };
+    }
+    let repoReal;
+    try {
+      const st = statSync(repoDir);
+      if (!st.isDirectory()) {
+        return { ok: true, seeds: [], skipped: [], totalFiles: 0, totalBytes: 0 };
+      }
+      repoReal = realpathSync(repoDir);
+    } catch {
+      return { ok: true, seeds: [], skipped: [], totalFiles: 0, totalBytes: 0 };
+    }
+
+    const includePath = resolve(repoReal, '.worktreeinclude');
+    if (!existsSync(includePath)) {
+      return { ok: true, seeds: [], skipped: [], totalFiles: 0, totalBytes: 0 };
+    }
+    let content;
+    try {
+      content = readFileSync(includePath, 'utf8');
+    } catch {
+      return { ok: true, seeds: [], skipped: [], totalFiles: 0, totalBytes: 0 };
+    }
+
+    const seeds = [];
+    const skipped = [];
+    const seen = new Set();
+    let totalFiles = 0;
+    let totalBytes = 0;
+
+    const countPath = (target) => {
+      let lst;
+      try {
+        lst = lstatSync(target);
+      } catch {
+        return false;
+      }
+      if (lst.isSymbolicLink()) return false;
+      if (lst.isFile()) {
+        totalFiles += 1;
+        totalBytes += lst.size;
+        return totalFiles > maxFiles || totalBytes > maxBytes;
+      }
+      if (lst.isDirectory()) {
+        let entries;
+        try {
+          entries = readdirSync(target, { withFileTypes: true });
+        } catch {
+          return false;
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const ent of entries) {
+          if (countPath(join(target, ent.name))) return true;
+        }
+        return false;
+      }
+      return false;
+    };
+
+    for (const rawLine of String(content).split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('#')) continue;
+      const norm = normalizeRelSeedPath(trimmed);
+      if (!norm.ok) {
+        return {
+          ok: false,
+          exitCode: 4,
+          reason: 'invalid_worktreeinclude_path',
+          detail: norm.detail,
+        };
+      }
+      const relPath = norm.relPath;
+      if (seen.has(relPath)) continue;
+      seen.add(relPath);
+
+      const src = resolve(repoReal, relPath);
+      const relCheck = relative(repoReal, src);
+      if (!relCheck || relCheck === '..' || relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) {
+        return {
+          ok: false,
+          exitCode: 4,
+          reason: 'invalid_worktreeinclude_path',
+          detail: `seed 源路径越界: ${relPath}`,
+        };
+      }
+      if (!existsSync(src)) {
+        skipped.push({ path: relPath, reason: 'not_found' });
+        continue;
+      }
+      const ignoreRes = runGit(['-C', repoDir, 'check-ignore', '-q', '--', relPath]);
+      if (!ignoreRes.ok) {
+        skipped.push({ path: relPath, reason: 'not_gitignored' });
+        continue;
+      }
+      const exceeded = countPath(src);
+      if (exceeded || totalFiles > maxFiles || totalBytes > maxBytes) {
+        return {
+          ok: false,
+          exitCode: 4,
+          reason: 'worktreeinclude_budget_exceeded',
+          detail: `.worktreeinclude 超出预算: totalFiles=${totalFiles}/${maxFiles}, totalBytes=${totalBytes}/${maxBytes}`,
+          totalFiles,
+          totalBytes,
+          maxFiles,
+          maxBytes,
+        };
+      }
+      seeds.push({ mode: 'copy', path: relPath });
+    }
+
+    return { ok: true, seeds, skipped, totalFiles, totalBytes };
+  } catch (err) {
+    return fail(4, 'worktreeinclude_failed', err?.message || String(err));
+  }
+}
+
+/**
+ * 执行可选 worktree 生命周期钩子（`sh -c`）。空命令或 worktree 不存在时跳过；
+ * 超时/非 0 退出返回结构化失败，绝不抛异常。
+ */
+export function runWorktreeHook(opts = {}) {
+  try {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const kind = (o.kind ?? o.hookKind) === 'teardown' ? 'teardown' : 'setup';
+    const command = typeof o.command === 'string' ? o.command : (typeof o.cmd === 'string' ? o.cmd : '');
+    const worktreeDir = typeof o.worktreeDir === 'string' ? o.worktreeDir : '';
+    const repoDir = typeof o.repoDir === 'string' ? o.repoDir : '';
+    const jobId = o.jobId ?? o.job ?? '';
+    const port = o.port ?? o.worktreePort ?? null;
+    const timeoutRaw = Number(o.timeoutMs);
+    const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0
+      ? timeoutRaw
+      : DEFAULT_HOOK_TIMEOUT_MS;
+    const env = o.env && typeof o.env === 'object' ? o.env : process.env;
+
+    if (!command.trim()) {
+      return { ok: true, skipped: true };
+    }
+    let worktreeExists = false;
+    try {
+      worktreeExists = Boolean(worktreeDir && existsSync(worktreeDir) && statSync(worktreeDir).isDirectory());
+    } catch {
+      worktreeExists = false;
+    }
+    if (!worktreeExists) {
+      return { ok: true, skipped: true, reason: 'worktree_missing' };
+    }
+
+    const hookEnv = {
+      ...env,
+      CODINGHUB_WORKTREE_PATH: worktreeDir,
+      CODINGHUB_REPO_ROOT: repoDir,
+      CODINGHUB_SUBCLI_JOB: String(jobId || ''),
+    };
+    if (Number.isInteger(port) && port > 0) {
+      hookEnv.CODINGHUB_WORKTREE_PORT = String(port);
+    }
+
+    const res = spawnSync('sh', ['-c', command], {
+      cwd: worktreeDir,
+      env: hookEnv,
+      timeout: timeoutMs,
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const stdout = typeof res.stdout === 'string' ? res.stdout : (res.stdout ? String(res.stdout) : '');
+    const stderr = typeof res.stderr === 'string' ? res.stderr : (res.stderr ? String(res.stderr) : '');
+    const timedOut = res.error?.code === 'ETIMEDOUT' || Boolean(res.signal);
+    if (!res.error && res.status === 0 && !timedOut) {
+      return { ok: true, skipped: false, stdout, stderr };
+    }
+    const lastErr = lastNonEmptyLine(stderr);
+    let detail;
+    if (res.error?.code === 'ETIMEDOUT') {
+      detail = `worktree ${kind} hook timed out after ${timeoutMs}ms`;
+    } else if (res.signal) {
+      detail = `worktree ${kind} hook terminated by signal ${res.signal} (status=${res.status ?? 'null'})`;
+    } else if (res.error) {
+      detail = `worktree ${kind} hook failed: ${res.error.message || String(res.error)}`;
+    } else {
+      detail = `worktree ${kind} hook exited with status ${res.status}`;
+    }
+    if (lastErr) detail = `${detail}: ${lastErr}`;
+    return {
+      ok: false,
+      exitCode: 4,
+      reason: kind === 'teardown' ? 'worktree_teardown_failed' : 'worktree_setup_failed',
+      detail,
+      stdout,
+      stderr,
+      status: typeof res.status === 'number' ? res.status : null,
+      signal: res.signal || null,
+    };
+  } catch (err) {
+    const kind = opts && typeof opts === 'object' && opts.kind === 'teardown' ? 'teardown' : 'setup';
+    return {
+      ok: false,
+      exitCode: 4,
+      reason: kind === 'teardown' ? 'worktree_teardown_failed' : 'worktree_setup_failed',
+      detail: err?.message || String(err),
+      stdout: '',
+      stderr: err?.message || String(err),
+      status: null,
+      signal: null,
+    };
+  }
+}
 
 function fail(exitCode, reason, detail, extra = {}) {
   return {
@@ -322,7 +582,20 @@ export function createWorktree(opts = {}) {
       jobId,
       allowDirtyBase = false,
       seeds = [],
+      port = null,
+      setupHook = '',
+      setupTimeoutMs = DEFAULT_HOOK_TIMEOUT_MS,
+      includeBudget = null,
     } = opts && typeof opts === 'object' ? opts : {};
+    const effectivePortInput = port ?? (opts && typeof opts === 'object' ? (opts.worktreePort ?? null) : null);
+    const effectiveSetupHookInput = (typeof setupHook === 'string' && setupHook)
+      ? setupHook
+      : (opts && typeof opts === 'object' ? (opts.worktreeSetup ?? opts.setupCommand ?? '') : '');
+    const effectiveSetupTimeoutMs = (opts && typeof opts === 'object' && opts.setupTimeoutMs === undefined && opts.hookTimeoutMs !== undefined)
+      ? opts.hookTimeoutMs
+      : setupTimeoutMs;
+    const effectiveIncludeBudget = includeBudget
+      || (opts && typeof opts === 'object' ? (opts.worktreeIncludeBudget ?? null) : null);
     if (typeof projectRoot !== 'string' || !projectRoot) {
       return fail(4, 'invalid_args', '缺少 projectRoot');
     }
@@ -366,11 +639,38 @@ export function createWorktree(opts = {}) {
       );
     }
 
+    const incRes = discoverWorktreeIncludeSeeds(repoDir, effectiveIncludeBudget || {});
+    if (!incRes.ok) {
+      removeWorktreeDir(repoDir, worktreeDir);
+      if (branchExists(repoDir, branch)) {
+        runGit(['-C', repoDir, 'branch', '-D', branch]);
+      }
+      return incRes;
+    }
+    const includeSeeds = Array.isArray(incRes.seeds) ? incRes.seeds : [];
+    const includePathSet = new Set(includeSeeds.map((s) => s.path));
+
     const resolvedSeeds = seeds === 'auto' ? discoverDefaultSeeds(repoDir) : seeds;
+    const explicitPathSet = new Set();
+    if (Array.isArray(resolvedSeeds)) {
+      for (const item of resolvedSeeds) {
+        if (item && typeof item.path === 'string') {
+          const norm = normalizeRelSeedPath(item.path);
+          if (norm.ok) explicitPathSet.add(norm.relPath);
+        }
+      }
+    }
+    const mergedSeeds = [
+      ...(Array.isArray(resolvedSeeds) ? resolvedSeeds : []),
+      ...includeSeeds.filter((s) => !explicitPathSet.has(s.path)),
+    ];
+    // 非数组 resolvedSeeds 的旧行为：不播种、保持兼容（仅当无 .worktreeinclude 种子时）。
+    const seedsToApply = Array.isArray(resolvedSeeds) ? mergedSeeds : includeSeeds;
+
     let seededPaths = [];
     let skippedSeeds = [];
-    if (Array.isArray(resolvedSeeds) && resolvedSeeds.length > 0) {
-      const seedRes = seedWorktree({ repoDir, worktreeDir, seeds: resolvedSeeds });
+    if (Array.isArray(seedsToApply) && seedsToApply.length > 0) {
+      const seedRes = seedWorktree({ repoDir, worktreeDir, seeds: seedsToApply });
       if (!seedRes.ok) {
         // Roll back created worktree & branch on invalid seed configuration
         removeWorktreeDir(repoDir, worktreeDir);
@@ -383,6 +683,29 @@ export function createWorktree(opts = {}) {
       skippedSeeds = seedRes.skippedSeeds;
     }
 
+    const worktreeIncludePaths = seededPaths.filter((p) => includePathSet.has(p) && !explicitPathSet.has(p));
+    const effectiveSetupHook = typeof effectiveSetupHookInput === 'string' ? effectiveSetupHookInput : '';
+    let setupHookRan = false;
+    if (effectiveSetupHook.trim()) {
+      const hookRes = runWorktreeHook({
+        kind: 'setup',
+        command: effectiveSetupHook,
+        worktreeDir,
+        repoDir,
+        jobId,
+        port: effectivePortInput,
+        timeoutMs: effectiveSetupTimeoutMs,
+      });
+      setupHookRan = Boolean(effectiveSetupHook && effectiveSetupHook.trim());
+      if (!hookRes.ok) {
+        removeWorktreeDir(repoDir, worktreeDir);
+        if (branchExists(repoDir, branch)) {
+          runGit(['-C', repoDir, 'branch', '-D', branch]);
+        }
+        return fail(4, 'worktree_setup_failed', hookRes.detail || 'worktree setup hook 失败');
+      }
+    }
+
     return {
       ok: true,
       worktreeDir,
@@ -393,6 +716,9 @@ export function createWorktree(opts = {}) {
       dirtyBase: statusCheck.dirty,
       seededPaths,
       skippedSeeds,
+      worktreePort: (Number.isInteger(effectivePortInput) && effectivePortInput > 0) ? effectivePortInput : null,
+      worktreeIncludePaths,
+      setupHookRan,
     };
   } catch (err) {
     return fail(4, 'create_worktree_failed', err?.message || String(err));
@@ -640,6 +966,11 @@ export function mergeJob(opts = {}) {
       message,
       force = false,
       status,
+      worktreePort = null,
+      port = null,
+      teardownHook = '',
+      worktreeTeardown = '',
+      teardownTimeoutMs,
     } = opts && typeof opts === 'object' ? opts : {};
     if (!isValidJobId(jobId)) {
       return fail(4, 'invalid_job_id', `非法 jobId: ${jobId}`);
@@ -687,6 +1018,10 @@ export function mergeJob(opts = {}) {
       return fail(4, 'branch_not_found', `任务分支不存在: ${targetBranch}`);
     }
 
+    const baseHeadRes = runGit(['-C', repoDir, 'rev-parse', 'HEAD']);
+    const baseHead = baseHeadRes.ok ? baseHeadRes.stdout.trim() || null : null;
+    const currentBranch = getCurrentBranch(repoDir).branch || null;
+
     const mergeRes = runGit(['-C', repoDir, 'merge', '--squash', targetBranch]);
     if (!mergeRes.ok) {
       const conflictFiles = extractConflictFiles(repoDir, mergeRes.stdout, mergeRes.stderr);
@@ -712,6 +1047,7 @@ export function mergeJob(opts = {}) {
     // Check if squash actually staged any diff
     const cachedCheck = runGit(['-C', repoDir, 'diff', '--cached', '--quiet']);
     let mergedSha = null;
+    let mergedSubject = null;
     let stat = '';
     let noChanges = false;
 
@@ -728,7 +1064,7 @@ export function mergeJob(opts = {}) {
         }
       }
     } else {
-      const commitSubject =
+      mergedSubject =
         (typeof message === 'string' && message.trim()) ||
         (typeof title === 'string' && title.trim()) ||
         `subcli ${jobId}`;
@@ -737,7 +1073,7 @@ export function mergeJob(opts = {}) {
         repoDir,
         'commit',
         '-m',
-        commitSubject,
+        mergedSubject,
         '-m',
         `Subcli-Job: ${jobId}`,
       ]);
@@ -757,19 +1093,270 @@ export function mergeJob(opts = {}) {
       }
     }
 
+    let teardownWarning;
+    const effectiveTeardownHook = typeof teardownHook === 'string' && teardownHook.trim()
+      ? teardownHook
+      : (typeof worktreeTeardown === 'string' && worktreeTeardown.trim()
+        ? worktreeTeardown
+        : (opts && typeof opts === 'object' && typeof opts.teardownCommand === 'string' ? opts.teardownCommand : ''));
+    const effectivePort = Number.isInteger(worktreePort) && worktreePort > 0 ? worktreePort : port;
+    if (effectiveTeardownHook && typeof effectiveTeardownHook === 'string' && effectiveTeardownHook.trim()
+      && worktreeDir && existsSync(worktreeDir)) {
+      const tdRes = runWorktreeHook({
+        kind: 'teardown',
+        command: effectiveTeardownHook,
+        worktreeDir,
+        repoDir,
+        jobId,
+        port: effectivePort,
+        timeoutMs: teardownTimeoutMs,
+      });
+      if (!tdRes.ok) {
+        teardownWarning = tdRes.detail || tdRes.reason || 'worktree teardown hook 失败';
+      }
+    }
+
     removeWorktreeDir(repoDir, worktreeDir);
     if (branchExists(repoDir, targetBranch)) {
       runGit(['-C', repoDir, 'branch', '-D', targetBranch]);
     }
+
+    const checkpoint = !noChanges && mergedSha
+      ? {
+        baseHead,
+        mergedSha,
+        branch: currentBranch,
+        subject: mergedSubject,
+        createdAt: new Date().toISOString(),
+      }
+      : null;
 
     return {
       ok: true,
       mergedSha,
       diffStat: stat,
       noChanges,
+      baseHead,
+      branch: currentBranch,
+      subject: mergedSubject,
+      checkpoint,
+      ...(teardownWarning ? { teardownWarning } : {}),
     };
   } catch (err) {
     return fail(4, 'merge_failed', err?.message || String(err));
+  }
+}
+
+/**
+ * Revert a previously merged subcli job commit on the main repo.
+ * Supports a side-effect-free dry run and leaves the main tree clean on conflicts.
+ */
+export function rollbackJob(opts = {}) {
+  const rollbackFail = (exitCode, code, detail, extra = {}) => fail(exitCode, code, detail, { code, ...extra });
+  try {
+    const {
+      repoDir,
+      jobId,
+      mergedSha,
+      baseBranch = null,
+      dryRun = false,
+      message = null,
+    } = opts && typeof opts === 'object' ? opts : {};
+
+    if (!isValidJobId(jobId)) {
+      return rollbackFail(4, 'invalid_job_id', `非法 jobId: ${jobId}`);
+    }
+
+    const repoCheck = verifyGitRepo(repoDir);
+    if (!repoCheck.ok) {
+      return rollbackFail(4, repoCheck.reason || 'not_git_repo', repoCheck.detail);
+    }
+
+    const dirtyCheck = getRepoStatusDirty(repoDir);
+    if (!dirtyCheck.ok) {
+      return rollbackFail(4, 'git_status_failed', dirtyCheck.detail);
+    }
+    if (dirtyCheck.dirty) {
+      return rollbackFail(4, 'dirty_main', '主树有未提交改动，请先清理后再回滚');
+    }
+
+    if (typeof baseBranch === 'string' && baseBranch.length > 0 && baseBranch !== 'HEAD') {
+      const { branch: currentBranch } = getCurrentBranch(repoDir);
+      if (currentBranch !== baseBranch) {
+        return rollbackFail(
+          4,
+          'branch_mismatch',
+          `主树当前分支为 ${currentBranch || '(detached HEAD)'}，期望为 ${baseBranch}`,
+          { currentBranch, baseBranch },
+        );
+      }
+    }
+
+    if (typeof mergedSha !== 'string' || !mergedSha || mergedSha.startsWith('-')) {
+      return rollbackFail(4, 'commit_not_found', `非法回滚目标提交: ${mergedSha}`);
+    }
+    const verifyRes = runGit(['-C', repoDir, 'rev-parse', '--verify', `${mergedSha}^{commit}`]);
+    const targetSha = verifyRes.ok ? verifyRes.stdout.trim() : '';
+    if (!/^[0-9a-f]{40}$/i.test(targetSha)) {
+      return rollbackFail(4, 'commit_not_found', `找不到回滚目标提交: ${mergedSha}`);
+    }
+
+    const ancestorRes = runGit(['-C', repoDir, 'merge-base', '--is-ancestor', targetSha, 'HEAD']);
+    if (ancestorRes.status !== 0) {
+      return rollbackFail(4, 'commit_not_in_head', `提交 ${targetSha} 不在当前 HEAD 的祖先链上`);
+    }
+
+    const parentsRes = runGit(['-C', repoDir, 'rev-list', '--parents', '-n', '1', targetSha]);
+    if (!parentsRes.ok) {
+      return rollbackFail(4, 'not_single_parent', parentsRes.stderr || parentsRes.stdout || '读取提交父链失败');
+    }
+    const parentParts = parentsRes.stdout.trim().split(/\s+/).filter(Boolean);
+    if (parentParts.length !== 2) {
+      return rollbackFail(
+        4,
+        'not_single_parent',
+        `提交 ${targetSha} 不是单父提交（父提交数 ${Math.max(0, parentParts.length - 1)}），无法安全回滚`,
+      );
+    }
+    const parentSha = parentParts[1];
+
+    const subjectRes = runGit(['-C', repoDir, 'show', '-s', '--format=%s', targetSha]);
+    const subject = subjectRes.ok ? subjectRes.stdout.trim() : '';
+    const filesRes = runGit([
+      '-C',
+      repoDir,
+      'diff-tree',
+      '--no-commit-id',
+      '--name-only',
+      '-r',
+      targetSha,
+    ]);
+    const files = splitNonEmptyLines(filesRes.stdout);
+    const diffStatRes = runGit(['-C', repoDir, 'show', '--stat', '--format=', targetSha]);
+    const diffStat = diffStatRes.ok ? lastNonEmptyLine(diffStatRes.stdout) : '';
+
+    if (dryRun === true) {
+      let cleanRevert = false;
+      let conflictFiles = [];
+      const treeRes = runGit([
+        '-C',
+        repoDir,
+        'merge-tree',
+        '--write-tree',
+        '--name-only',
+        `--merge-base=${targetSha}`,
+        'HEAD',
+        parentSha,
+      ]);
+      if (treeRes.status === 0) {
+        cleanRevert = true;
+      } else if (treeRes.status === 1) {
+        const lines = String(treeRes.stdout || '').split(/\r?\n/);
+        const collected = [];
+        for (let i = 1; i < lines.length; i += 1) {
+          const line = lines[i].trim();
+          if (!line || line.startsWith('CONFLICT (')) break;
+          collected.push(line);
+        }
+        if (collected.length > 0) {
+          conflictFiles = collected;
+        } else {
+          const combined = `${treeRes.stdout || ''}\n${treeRes.stderr || ''}`;
+          for (const line of combined.split(/\r?\n/)) {
+            const m = line.match(/CONFLICT\s*\([^)]+\):.*?\bin\s+(.+)$/);
+            if (m && m[1]) conflictFiles.push(m[1].trim());
+          }
+        }
+      }
+      return {
+        ok: true,
+        dryRun: true,
+        mergedSha: targetSha,
+        subject,
+        files,
+        diffStat,
+        cleanRevert,
+        conflictFiles,
+      };
+    }
+
+    const revertRes = runGit(['-C', repoDir, 'revert', '--no-commit', targetSha]);
+    const cleanupRevertState = () => {
+      runGit(['-C', repoDir, 'revert', '--abort']);
+      runGit(['-C', repoDir, 'reset', '--merge']);
+      for (const name of ['REVERT_HEAD', 'MERGE_MSG']) {
+        const statePath = join(repoDir, '.git', name);
+        if (existsSync(statePath)) {
+          try {
+            rmSync(statePath, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+    if (!revertRes.ok) {
+      const conflictFiles = extractConflictFiles(repoDir, revertRes.stdout, revertRes.stderr);
+      cleanupRevertState();
+      return rollbackFail(
+        4,
+        'revert_conflict',
+        conflictFiles.length > 0
+          ? `回滚冲突文件: ${conflictFiles.join(', ')}`
+          : revertRes.stderr || revertRes.stdout || 'git revert 冲突',
+        { conflictFiles },
+      );
+    }
+
+    const cachedCheck = runGit(['-C', repoDir, 'diff', '--cached', '--quiet']);
+    if (cachedCheck.status === 0) {
+      runGit(['-C', repoDir, 'reset', '--quiet']);
+      runGit(['-C', repoDir, 'revert', '--abort']);
+      return rollbackFail(
+        4,
+        'already_reverted',
+        `提交 ${targetSha} 的改动已被撤销，无剩余可回滚内容`,
+      );
+    }
+
+    const revertSubject = (typeof message === 'string' && message.trim()) || `Revert "${subject || jobId}"`;
+    const trailer = `Rollback-Subcli-Job: ${jobId}\nReverts: ${targetSha}`;
+    const commitRes = runGit([
+      '-C',
+      repoDir,
+      'commit',
+      '-m',
+      revertSubject,
+      '-m',
+      trailer,
+    ]);
+    if (!commitRes.ok) {
+      runGit(['-C', repoDir, 'revert', '--abort']);
+      runGit(['-C', repoDir, 'reset', '--merge']);
+      return rollbackFail(
+        4,
+        'commit_failed',
+        commitRes.stderr || commitRes.stdout || '提交回滚结果失败',
+      );
+    }
+
+    const rollbackShaRes = runGit(['-C', repoDir, 'rev-parse', 'HEAD']);
+    const rollbackSha = rollbackShaRes.ok ? rollbackShaRes.stdout.trim() || null : null;
+    const revertDiffStat = rollbackSha
+      ? lastNonEmptyLine(runGit(['-C', repoDir, 'show', '--stat', '--format=', rollbackSha]).stdout)
+      : '';
+
+    return {
+      ok: true,
+      dryRun: false,
+      mergedSha: targetSha,
+      rollbackSha,
+      subject: revertSubject,
+      files,
+      diffStat: revertDiffStat,
+    };
+  } catch (err) {
+    return rollbackFail(4, 'rollback_failed', err?.message || String(err));
   }
 }
 
@@ -778,12 +1365,44 @@ export function mergeJob(opts = {}) {
  */
 export function discardJob(opts = {}) {
   try {
-    const { repoDir, worktreeDir, branch } = opts && typeof opts === 'object' ? opts : {};
+    const {
+      repoDir,
+      worktreeDir,
+      branch,
+      jobId = '',
+      worktreePort = null,
+      port = null,
+      teardownHook = '',
+      worktreeTeardown = '',
+      teardownTimeoutMs,
+    } = opts && typeof opts === 'object' ? opts : {};
     let removedWorktree = false;
     let removedBranch = false;
+    let teardownWarning;
 
     if (worktreeDir && existsSync(worktreeDir)) {
       removedWorktree = true;
+    }
+    const effectiveTeardownHook = typeof teardownHook === 'string' && teardownHook.trim()
+      ? teardownHook
+      : (typeof worktreeTeardown === 'string' && worktreeTeardown.trim()
+        ? worktreeTeardown
+        : (opts && typeof opts === 'object' && typeof opts.teardownCommand === 'string' ? opts.teardownCommand : ''));
+    const effectivePort = Number.isInteger(worktreePort) && worktreePort > 0 ? worktreePort : port;
+    if (effectiveTeardownHook && typeof effectiveTeardownHook === 'string' && effectiveTeardownHook.trim()
+      && worktreeDir && existsSync(worktreeDir)) {
+      const tdRes = runWorktreeHook({
+        kind: 'teardown',
+        command: effectiveTeardownHook,
+        worktreeDir,
+        repoDir: repoDir || '',
+        jobId: jobId || (opts && typeof opts === 'object' ? (opts.job ?? '') : ''),
+        port: effectivePort,
+        timeoutMs: teardownTimeoutMs,
+      });
+      if (!tdRes.ok) {
+        teardownWarning = tdRes.detail || tdRes.reason || 'worktree teardown hook 失败';
+      }
     }
     removeWorktreeDir(repoDir, worktreeDir);
 
@@ -794,7 +1413,12 @@ export function discardJob(opts = {}) {
       }
     }
 
-    return { ok: true, removedWorktree, removedBranch };
+    return {
+      ok: true,
+      removedWorktree,
+      removedBranch,
+      ...(teardownWarning ? { teardownWarning } : {}),
+    };
   } catch (err) {
     return fail(4, 'discard_failed', err?.message || String(err));
   }
@@ -897,6 +1521,7 @@ export function gcWorktrees(opts = {}) {
     const skippedFreshJobs = [];
     const prunedWorktrees = [];
     const errors = [];
+    const teardownWarnings = [];
     const knownWorktreeNames = new Set();
     // 多 repo 分组时，别组任务的 worktree 也视为已知，防止被本组当孤儿误删。
     if (Array.isArray(extraKnownWorktrees)) {
@@ -925,7 +1550,7 @@ export function gcWorktrees(opts = {}) {
         knownWorktreeNames.add(resolve(wtDir));
       }
 
-      const isMergedOrDiscarded = status === 'merged' || status === 'discarded';
+      const isMergedOrDiscarded = status === 'merged' || status === 'discarded' || status === 'rolled_back';
       const isReadTerminal = role === 'read' && isDeletableTerminalReadStatus(status);
       const isWriteUnmerged = role === 'write' && !isMergedOrDiscarded;
 
@@ -961,6 +1586,28 @@ export function gcWorktrees(opts = {}) {
       let removedWorktree = false;
       let removedBranch = false;
       let removedJobDir = false;
+      let teardownWarning;
+
+      const gcTeardownHook = typeof job.worktreeTeardown === 'string' && job.worktreeTeardown.trim()
+        ? job.worktreeTeardown
+        : (typeof job.teardownHook === 'string' ? job.teardownHook : (typeof job.teardownCommand === 'string' ? job.teardownCommand : ''));
+      if (gcTeardownHook.trim() && wtDir && existsSync(wtDir)) {
+        const remainingMs = deadline !== null ? Math.max(1000, deadline - Date.now()) : 15_000;
+        const tdTimeout = Math.min(15_000, remainingMs);
+        const tdRes = runWorktreeHook({
+          kind: 'teardown',
+          command: gcTeardownHook,
+          worktreeDir: wtDir,
+          repoDir: effectiveRepoDir || '',
+          jobId,
+          port: Number.isInteger(job.worktreePort) && job.worktreePort > 0 ? job.worktreePort : (job.port ?? null),
+          timeoutMs: tdTimeout,
+        });
+        if (!tdRes.ok) {
+          teardownWarning = tdRes.detail || tdRes.reason || 'worktree teardown hook 失败';
+          teardownWarnings.push({ job: jobId, teardownWarning });
+        }
+      }
 
       if (wtDir && existsSync(wtDir)) {
         removeWorktreeDir(hasGitRepo ? effectiveRepoDir : null, wtDir, gitOpts);
@@ -986,6 +1633,7 @@ export function gcWorktrees(opts = {}) {
         removedWorktree,
         removedBranch,
         removedJobDir,
+        ...(teardownWarning ? { teardownWarning } : {}),
       });
     }
 
@@ -1030,6 +1678,7 @@ export function gcWorktrees(opts = {}) {
       prunedWorktrees,
       errors,
       timedOut,
+      ...(teardownWarnings.length > 0 ? { teardownWarnings } : {}),
     };
   } catch (err) {
     return fail(4, 'gc_failed', err?.message || String(err));
@@ -1142,6 +1791,9 @@ export function gcProject(projectRoot, {
       merged.skippedFreshJobs.push(...(Array.isArray(res.skippedFreshJobs) ? res.skippedFreshJobs : []));
       merged.prunedWorktrees.push(...(Array.isArray(res.prunedWorktrees) ? res.prunedWorktrees : []));
       merged.errors.push(...(Array.isArray(res.errors) ? res.errors : []));
+      if (Array.isArray(res.teardownWarnings) && res.teardownWarnings.length > 0) {
+        merged.teardownWarnings = [...(merged.teardownWarnings || []), ...res.teardownWarnings];
+      }
       if (res.timedOut) merged.timedOut = true;
       if (merged.timedOut) break;
     }

@@ -4,7 +4,7 @@
 
 **Linux 原生多 AI Agent 工程指挥台 · 为你的每一个编码账号提供零拷贝控制面。**
 
-![Release](https://img.shields.io/badge/Release-v4.8.0-blue)
+![Release](https://img.shields.io/badge/Release-v4.9.1-blue)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20Native-2ea44f)
 ![Docker](https://img.shields.io/badge/Docker-Planned-orange)
 ![Stack](https://img.shields.io/badge/Stack-Node%2022%2B%20%26%20Rust-informational)
@@ -58,10 +58,11 @@
 |---|---|
 | *铺设向导——先干跑出计划，再 --apply 落盘。* | *打开已有项目——先漂移检查，再 --sync 修复。* |
 
-- **统一骨架 + 动态席位脚手架 + 干跑铺设。** `codinghub-scaffold` 铺设受治理工作区（`ledger/`、`work/stages/`、`.agents/skills/`）：1 位必选 `leader`（`--leader <term>`）+ 0–3 位 `supervisor`（`--supervisor <term>`）+ 0–1 位可选 `verifier`（`--verifier <term>`）；默认干跑只出全量计划，`--apply` 才落盘；目标已有 `ledger/` 一律拒绝覆盖。
+- **统一骨架 + 动态席位脚手架 + 零 `scripts/` 副本干跑铺设。** `codinghub-scaffold` 铺设纯净受治理工作区（`ledger/`、`work/stages/`、`.agents/skills/`、`repo/`）：1 位必选 `leader`（`--leader <term>`）+ 0–3 位 `supervisor`（`--supervisor <term>`）+ 0–1 位可选 `verifier`（`--verifier <term>`）；默认干跑只出全量计划，`--apply` 才落盘；目标已有 `ledger/` 一律拒绝覆盖。全部协作命令由全局 **`codinghub`** CLI + `codinghub.service` 常驻统一内核提供（新项目零 `scripts/` 副本污染；存量老项目支持 `codinghub-scaffold --sync --prune-scripts --apply` 安全清退）。
 - **打开已有项目与角色漂移修复。** 收编既有仓库，面板自动检测配置/角色漂移，`--sync` 一键修复——并自带保护：严禁对 CodingHub 工具箱自身仓库执行 `--sync`。
 - **统一看门狗总台与 `subcli` 隔离工作树。** 一份看门狗账本统一承接崩溃自愈、防假闲置检测与完结销账清理（逐角色 hold 标记可单独暂停某成员自动复活）；委托任务经 `subcli` 跑在隔离 Git 工作树与私有 `tmux -L codinghub` 窗格内，并由 `config/agents/` 下 10 份声明式 TOML 驱动引擎能力表。
 - **三入口会话新生。** 原地按原 Agent 重生（`/new`）；经三级联动（引擎/模型/思考强度）换 Agent 重生；会话卡死时 `--force` 强制重生——历史交接包随时可按需从归档检索。
+- **计划任务调度与原生 MCP 接入。** 通过项目配置面板「计划任务」卡片或 `codinghub schedule` 管理一次性与周期性定时发信（`once_at` / `once_delay` / `daily` / `weekly` / `monthly`），并通过 `codinghub mcp` 向支持 MCP 的引擎按席位提供极简三工具原生协议服务。
 
 ### ③ Agent 面板（/_panel/）——账号、实例与配额
 
@@ -132,8 +133,13 @@ flowchart TB
 
 - **① 主从分工与成本分层。** 主会话（`leader` / `supervisor`）专注架构、`git diff` 审查与实证；高强度编码、检索与机械修改按文件边界分波派发给 `pi`、`opencode`、`codex`、`claude` 等可配置的异构子 CLI。`ledger/roster.md` 的 `## subcli` 表为每个工人行绑定 CLI、模型与思考强度。
 - **② 隔离 Git 工作树与依赖播种。** 每个写任务自动签出到 `work/subcli/worktrees/<job>`（分支 `subcli/<job>`）并跑在私有 `tmux -L codinghub` 窗格；前端依赖按 `worktree_seed` 链接或复制，Rust 任务共享 `work/subcli/cargo-target/` 编译缓存，多波写任务因此绝不污染主树。
-- **③ 严格审 diff 合入与容错转交。** 主会话逐项审 `git diff` 并通过 `subcli.mjs merge` 逐任务独立合入；不达标用 `resume` 打回返工或 `discard` 丢弃。遇 `needs_context` 可补充上下文续接；遇父席额度耗尽或失联，由 `leader` 用 `subcli.mjs adopt` 无缝转交。
+- **③ 严格审 diff 合入与容错转交。** 主会话逐项审 `git diff` 并通过 `subcli.mjs merge` 逐任务独立合入；不达标用 `resume` 打回返工或 `discard` 丢弃。遇 `needs_context` 可补充上下文续接；遇父席额度耗尽或失联，由 `leader` 用 `subcli.mjs adopt` 无缝转交。每次合入自动在 `meta.json` 记录检查点，支持经 `codinghub subcli rollback <job> [--dry-run]` 一键无损回滚而不改写历史。
 - **④ 内建安全边界。** 写类子任务默认注入 `CODINGHUB_TEST=1` 写保护，误碰生产项目注册表或账本会被拒绝；子任务亦禁止反向调用宿主协作脚本（`send.mjs`、`mail.mjs`、`rotate.mjs`、`watchdog.mjs`）。逐任务工作树、私有窗格与隔离分支共同保证并发波次互不撞车。
+- **⑤ 分级能力策略与可选 Pi 联网调研扩展。**
+  平台单源策略 `config/subcli-policy.toml` 自动按父级职位 × 角色分级授权：`leader` 只读调研默认联网，`supervisor` 只读默认离线并可按需在任务单中声明 `network: true` 临时开启，全部写任务强制禁网。
+  只读目录权限仅对 5 个非治理目录（`repo/`、`ref/`、`download/`、`tmp/`、`release/`）放行，天然隔离 `ledger/`、`work/`、`.agents/` 与 `.ovis/`。
+  `opencode` / `omp` 原生具备只读联网能力；若使用 `pi` 作为只读联网调研 `subcli`，可按需执行 `pi install npm:pi-web-access` 安装该 MIT 扩展。
+  联网只读模式下 CodingHub 会自动加载 `pi-web-access` 并强制开启 `PI_WEB_ACCESS_RETRIEVAL_ONLY=1`；未安装时则优雅降级为纯本地只读，零报错。
 
 <a name="compliance"></a>
 ## 🛡️ 合规与防风控设计
@@ -195,12 +201,19 @@ flowchart TB
 
 **运行前提。** Linux x86_64 / arm64；`PATH` 上的 Node.js（硬门槛 `>= 18`，无警示 `node:sqlite` 需 `>= 22.13`）、`curl`、`ss`（`iproute2`）、`tar`；单独安装的 `herdr-core` / `hc`（会话发现与多 Agent 协作桥接依赖它）；Ovis（`ovis-server`）可选——在场时门户经 `127.0.0.1:7317` 反代；`tmux` 用于 `subcli` 隔离任务窗格（`tmux -L codinghub`）；若使用 Antigravity 官方 `agy usage --json` 查额需 `agy >= 1.5.22`；推荐 `systemd --user`（容器与测试可用 `CODINGHUB_SKIP_SYSTEMD=1` 跳过）。
 
-1. **获取离线包**：在 [Releases](https://github.com/alexzhu778/codinghub/releases) 下载对应架构的包，例如 `codinghub-v4.8.0-linux-x86_64.tar.gz`。
+**Linux 多 Agent `inotify` 上限调优。** Debian/Ubuntu 默认将 `fs.inotify.max_user_instances` 设为 `128`，在多席工作区（`leader` + `supervisor` + `verifier` + `subcli`）下易触发 `EMFILE`。可先执行 `sudo sysctl -w fs.inotify.max_user_instances=512` 立即生效，或写入 `/etc/sysctl.d/99-codinghub-inotify.conf` 持久化配置：
+
+```bash
+echo 'fs.inotify.max_user_instances=512' | sudo tee /etc/sysctl.d/99-codinghub-inotify.conf
+sudo sysctl --system
+```
+
+1. **获取离线包**：在 [Releases](https://github.com/alexzhu778/codinghub/releases) 下载对应架构的包，例如 `codinghub-v4.9.1-linux-x86_64.tar.gz`。
 2. **解压并安装**（一条命令，无需 sudo）：
 
    ```bash
-   tar -xzf codinghub-v4.8.0-linux-x86_64.tar.gz
-   cd codinghub-v4.8.0-linux-x86_64
+   tar -xzf codinghub-v4.9.1-linux-x86_64.tar.gz
+   cd codinghub-v4.9.1-linux-x86_64
    ./install.sh --no-apt --start
    ```
 
@@ -213,8 +226,11 @@ flowchart TB
 <summary><b>常用 CLI 命令</b></summary>
 
 ```bash
+codinghub              # 全局统一协作 CLI（status / who / read / send / mail / subcli / schedule / mcp / rotate / revive / watchdog / hc）
+codinghub schedule     # 管理计划任务定时发信（list / add / enable / disable / run / delete）
+codinghub mcp          # 极简三席原生 MCP JSON-RPC 2.0 服务与配置片段生成
 codinghub-start        # 启动 / 查看统一 :7320 服务
-codinghub-scaffold     # 脚手架铺设受治理的多 Agent 项目工作区
+codinghub-scaffold     # 脚手架铺设纯净工作区（老项目可用 --sync --prune-scripts 安全清退根 scripts/ 副本）
 codinghub-auth token   # 经 SSH 签发 10 分钟一次性配对 Token
 codinghub-uninstall    # 干净卸载用户级部署
 ```
@@ -277,7 +293,9 @@ CodingHub 站在开源巨人的肩膀上——集成什么、受谁启发，一�
 
 CodingHub 只专注 **Linux 原生版 + 规划中的 Docker 版**——路线图上没有 macOS / Windows 构建。
 
-- ✅ **v4.8.0（当前）**——防撞车邮局与 6 家官方硬通道、`subcli` 隔离 Git 工作树与多 CLI 异步工人池、S/M 大一统单骨架动态席位编排（1 leader + 0–3 supervisor + 0–1 verifier）、首机首次登录强制改密、在职席位账户环境持久化与整机重启无感自愈、10 份声明式 TOML 引擎配置与平台净度门禁。
+- ✅ **v4.9.1（当前版本）**——`subcli` 单源能力策略（`config/subcli-policy.toml` 五目录只读白名单与按职位×角色分级联网）与工作台 `tmp/` 隔离、`pi` 可选只读联网扩展 `pi-web-access` 优雅降级、Worktree 独立动态端口（`CODINGHUB_WORKTREE_PORT`）/`.worktreeinclude` 安全拷贝/`worktree_setup`·`worktree_teardown` 钩子与 `:7320` 面板巡检及一键安全 GC、离线 `codinghub -v/--version`，以及计划任务/邮局离线收件人防孤儿治理。
+- ✅ **v4.9.0**——L1/L2/L3 统一内核与全局 `codinghub` CLI（新项目零 `scripts/` 副本并支持 `--prune-scripts` 清退）、事件驱动邮局秒推与零 `hc` 子进程快照直读、极简三席 `codinghub mcp` 原生协议服务、`codinghub subcli rollback` 合并检查点一键无损回滚、`codinghub schedule` 计划任务定时发信与配置面板双语 UI、Linux 多 Agent `inotify` 预警与调优指引，以及协议版本握手与单源引擎能力直读。
+- ✅ **v4.8.0**——防撞车邮局与 6 家官方硬通道、`subcli` 隔离 Git 工作树与多 CLI 异步工人池、S/M 大一统单骨架动态席位编排（1 leader + 0–3 supervisor + 0–1 verifier）、首机首次登录强制改密、在职席位账户环境持久化与整机重启无感自愈、10 份声明式 TOML 引擎配置与平台净度门禁。
 - ✅ **v4.7.0**——统一防撞车邮局与 6 家官方硬通道（原路线图 Mail Switcher 已落地）、`/new` 跨引擎会话新生、`subcli` 隔离 Git 工作树、10 份声明式 TOML 引擎配置、五平台零拷贝账号目录、全三面板中英实时语言联动、双语可视化主页与手机紧凑顶栏。
 - 🚧 **无头 Linux 与代理出网实机验证**——针对纯 SSH 无头 Linux（无桌面钥匙串）与 HTTP/SOCKS 代理出网环境的虚拟机实机验证，验证后回填平台矩阵结果。
 - 🚧 **Docker 版**——双卷极简容器架构：CodingHub 本体进镜像 `/opt/codinghub`，`$HOME` 命名卷承载你自装的 CLI 与状态，`/workspace` 映射业务项目，`tmpfs /tmp`。

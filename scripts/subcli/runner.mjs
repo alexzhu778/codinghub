@@ -27,6 +27,7 @@ import {
   withJobLock,
   writeJobMeta,
 } from './jobs.mjs';
+import { resolveSubcliPolicy } from './policy.mjs';
 import { buildInitialPrompt, findOutOfScopeFiles, parseTaskMarkdown } from './taskfile.mjs';
 import { cargoTargetDirFor, changedFiles, commitWorktree, diffStat } from './worktree.mjs';
 
@@ -583,6 +584,41 @@ export async function runJobPane(projectRoot, jobId, {
       defaultTimeoutMinutes: roster?.subcliConfig?.timeoutMinutes ?? 60,
     });
 
+    // codinghub subcli 单源能力策略（runJobPane 二次校验：越权配置绝无法绕过 spawn 直接从 _pane 拉起）。
+    let parentPosition = String(meta.parentPosition || '').trim();
+    if (!parentPosition && meta.parentName && Array.isArray(roster?.members)) {
+      const parentMemberForPolicy = roster.members.find((m) => (m.name || m.role) === meta.parentName);
+      parentPosition = String(parentMemberForPolicy?.position || '').trim();
+    }
+    if (!parentPosition) parentPosition = 'default';
+    let taskNetworkForPolicy;
+    if (typeof meta.network === 'boolean') {
+      taskNetworkForPolicy = meta.network;
+    } else if (meta.network === null) {
+      taskNetworkForPolicy = null;
+    } else {
+      taskNetworkForPolicy = parsedTask.network ?? null;
+    }
+    const scForPolicy = getSubcliSpec(meta.cli);
+    const adapterForPolicy = scForPolicy?.adapter || meta.cli;
+    let resolvedPolicy;
+    try {
+      resolvedPolicy = resolveSubcliPolicy({
+        parentPosition,
+        role: meta.role,
+        adapter: adapterForPolicy,
+        taskNetwork: taskNetworkForPolicy,
+        projectRoot: rootAbs,
+        worktreeDir: meta.worktree || '',
+      });
+    } catch (err) {
+      resolvedPolicy = {
+        ok: false,
+        code: 'INVALID_POLICY',
+        error: err?.message || String(err),
+      };
+    }
+
     const maxAttempts = Number(meta.maxAttempts) || Number(roster?.subcliConfig?.maxAttempts) || 3;
     const stallMinutes = Number(meta.stallMinutes) || Number(roster?.subcliConfig?.stallMinutes) || 10;
     const timeoutMs = resolveTimeoutMs(meta.timeoutMinutes || parsedTask.timeoutMinutes);
@@ -655,6 +691,10 @@ export async function runJobPane(projectRoot, jobId, {
       ? meta.resumeMessage.trim()
       : null;
 
+    const worktreeExtraEnv = (meta.role === 'write' && Number.isInteger(meta.worktreePort) && meta.worktreePort > 0)
+      ? { CODINGHUB_WORKTREE_PORT: String(meta.worktreePort) }
+      : undefined;
+
     for (let attempt = 1; attempt <= maxAttempts + rateLimitExtraRun; attempt += 1) {
       const checkCancel = readJobMeta(paths.dir);
       if (signalCancelled || checkCancel?.status === 'cancelled') {
@@ -697,6 +737,15 @@ export async function runJobPane(projectRoot, jobId, {
         }
       }
 
+      if (!resolvedPolicy.ok) {
+        // 策略拒绝：不启动子进程，按 config_error 收尾（复用下方统一终态落盘链）。
+        finalStatus = 'failed';
+        finalReason = 'config_error';
+        errorMessage = resolvedPolicy.error || 'codinghub subcli 策略拒绝派发';
+        appendPaneLog(paths.paneLog, `attempt ${attempt} classified: config_error (policy ${resolvedPolicy.code || 'rejected'}: ${errorMessage})`);
+        break;
+      }
+
       const built = buildSubcliArgv(meta.cli, {
         role: meta.role,
         mode,
@@ -710,6 +759,8 @@ export async function runJobPane(projectRoot, jobId, {
         projectRoot: rootAbs,
         cargoTargetDir: meta.role === 'write' ? cargoTargetDirFor(rootAbs) : undefined,
         baseEnv: process.env,
+        policy: resolvedPolicy,
+        extraEnv: worktreeExtraEnv,
       });
 
       const bin = resolveBinOverride(meta.cli, built.bin);
@@ -860,6 +911,7 @@ export async function runJobPane(projectRoot, jobId, {
             projectRoot: rootAbs,
             cargoTargetDir: meta.role === 'write' ? cargoTargetDirFor(rootAbs) : undefined,
             baseEnv: process.env,
+            extraEnv: worktreeExtraEnv,
           });
           const vRes = await runVerifySuite(parsedTask.verify, {
             attempt,

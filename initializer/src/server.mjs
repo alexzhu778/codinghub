@@ -39,7 +39,7 @@ import {
   ensureMemberRuntimeDirs,
   SUPERVISOR_SLOT_NAMES,
 } from './scaffold.mjs';
-import { hcLsAsync, hcRunAsync } from './sessions.mjs';
+import { hcLsAsync, hcRunAsync, registerHerdrSnapshotProvider, getSessionsHcMetrics } from './sessions.mjs';
 import { engineFromHcAgent, matchCustomShellEngine, extractIdFromArgv, measureSessionStorage, loadEngines, listSubcliClis, canSpawnSubcli, getSubcliSpec } from '../../scripts/engines.mjs';
 import { isRoleRotating, buildRotateWriteInstruction } from '../../scripts/rotate.mjs';
 import {
@@ -52,8 +52,8 @@ import {
 import { PTY_SEND_TIMEOUT_MS } from '../../scripts/pty-lock.mjs';
 import { parseRoster, isContractClosed, isContractAssignedToSupervisor, validateSubcliRows, SUBCLI_NAME_RE, SUBCLI_RESERVED_NAMES } from '../../scripts/roster.mjs';
 // I-235：对账消警与看门狗共用同一份契约结案/多 supervisor 归属判定（真身已下沉 roster.mjs，100% 同源，禁止另写口径）。
-import { buildCourierCtx, deliverSystemNow, runCourierTick, recoverInFlight, manualSend, markCopied, EMPTY_GATE, MAIL_STUCK_LEDGER, SERVER_MAIL_HC_TIMEOUT_MS } from '../../scripts/courier.mjs';
-import { readMail, listQueue, MAIL_ID_RE, normalizeNativeId } from '../../scripts/mail.mjs';
+import { buildCourierCtx, deliverSystemNow, runCourierTick, recoverInFlight, manualSend, markCopied, EMPTY_GATE, MAIL_STUCK_LEDGER, SERVER_MAIL_HC_TIMEOUT_MS, hcAsyncDefault } from '../../scripts/courier.mjs';
+import { readMail, listQueue, MAIL_ID_RE, normalizeNativeId, kickMail, enqueueMail } from '../../scripts/mail.mjs';
 import { recallMail } from '../../scripts/mail-admin.mjs';
 import { createWsGate } from './ws-gate.mjs';
 import { forBrowse, forTarget, forSaveFile, allowedRoots } from './allowlist.mjs';
@@ -88,6 +88,20 @@ import {
   verifyPasswordStepToken,
 } from './auth.mjs';
 import { runLogGuard } from './log-guard.mjs';
+import { inspectSubcliWorktrees } from './subcli-status.mjs';
+import { runGlobalScriptOp } from '../../core/l2/ops-runner.mjs';
+import { createHerdrClient, resolveHerdrSocketPath } from '../../core/l1/herdr-client.mjs';
+import { createEventDrivenCourierBridge, createSnapshotHcAsync } from '../../core/l2/herdr-bridge.mjs';
+import { createCoreRpcServer, resolveCoreSocketPath } from '../../core/l3/rpc-server.mjs';
+import {
+  deleteSchedule,
+  listSchedules,
+  runScheduleNow,
+  schedulesFilePath,
+  tickProjectSchedules,
+  toggleSchedule,
+  upsertSchedule,
+} from '../../core/l2/schedules.mjs';
 
 const PORT = Number(process.env.INITIALIZER_PORT || process.env.PORTAL_PORT || 7320);
 // 监听地址（079 S6）：缺省 0.0.0.0 供本机与局域网；测试实例用 INITIALIZER_HOST=127.0.0.1
@@ -866,6 +880,7 @@ export function createMailCourierLoop({
   recoverFn = recoverInFlight,
   intervalMs = null,
   log = (m) => console.log(`[courier] ${m}`),
+  hcAsyncProvider = null,
 } = {}) {
   const tickEvery = Math.max(250, Number(intervalMs) || mailCourierTickMs());
   const timers = [];
@@ -875,7 +890,26 @@ export function createMailCourierLoop({
   let stopped = false; // stop() 后 start() 不再生效（防异步 recoverNow 迟到重启泄漏定时器）
 
   const isProjectRoot = (dir) => Boolean(dir) && existsSync(join(dir, 'ledger', 'roster.md'));
-  const courierCtx = (dir) => buildCourierCtx({ root: dir, gate, hcTimeoutMs: serverMailHcTimeoutMs() });
+  // 阶段 108 S3（T482）：命中 L1 快照桥时直接注入 hcAsync（零 hc 子进程读）；
+  // 显式 HC_BIN / 桥未就绪时保持不传，runHcAsync 回落 hcAsyncDefault + HC_BIN 原行为。
+  const resolveCourierHcAsync = () => {
+    if (typeof hcAsyncProvider === 'function') {
+      try {
+        const provided = hcAsyncProvider();
+        return typeof provided === 'function' ? provided : null;
+      } catch {
+        return null;
+      }
+    }
+    if (String(process.env.HC_BIN ?? '').trim() !== '') return null;
+    const snapshotHcAsync = courierSnapshotBridge?.hcAsync;
+    return typeof snapshotHcAsync === 'function' ? snapshotHcAsync : null;
+  };
+  const courierCtx = (dir) => {
+    const base = { root: dir, gate, hcTimeoutMs: serverMailHcTimeoutMs() };
+    const hcAsync = resolveCourierHcAsync();
+    return buildCourierCtx(hcAsync ? { ...base, hcAsync } : base);
+  };
 
   // I-125：常驻邮局循环内低开销同步 rotating 门禁（仅挂 .rotate.lock 的角色才单次 hc get；
   // 默认 10s 节流，故障静默，不匹配真实 hc 的注入式测试因 gate 缺省为 null 而零开销）。
@@ -964,7 +998,7 @@ export function createMailCourierLoop({
    * 触发一轮 tick：经串行链排队；已排队/运行中时合并丢弃（tick 自身写邮局目录的连锁事件、同一次
    * 写入的多重 inotify 事件都只算一次）；运行中到来的新触发由周期 tick（≤3s）兕底，绝不叠加风暴。
    */
-  function scheduleTick() {
+  function scheduleTick(_reason = 'poll') {
     if (stopped || tickQueued) return; // stop() 后已挂监听/迟到事件一律不得再跑 tick
     tickQueued = true;
     void runMailExclusive(async () => {
@@ -2759,6 +2793,131 @@ async function handleInitializer(subUrl, req, res, json) {
     return json(200, { ...p, ...buildSubcliCapabilitiesPayload(), mode: p.mode || 'M', legacyModeS: p.mode === 'S' });
   }
 
+  if (req.method === 'GET' && subPath === '/api/schedules') {
+    const resolvedGuard = resolveScheduleProjectGuard(parsedUrl.searchParams.get('dir') || '');
+    if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
+    const recipients = projectScheduleRecipients(resolvedGuard.resolved);
+    const { tasks } = listSchedules(resolvedGuard.resolved);
+    return json(200, { ok: true, projectRoot: resolvedGuard.resolved, recipients, tasks });
+  }
+
+  if (req.method === 'POST' && subPath === '/api/schedules') {
+    let body;
+    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
+    if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
+    try {
+      const recipients = projectScheduleRecipients(resolvedGuard.resolved);
+      const { task, tasks } = upsertSchedule(resolvedGuard.resolved, body?.task, { allowedRecipients: recipients });
+      return json(200, { ok: true, task, tasks });
+    } catch (e) {
+      const mapped = scheduleHttpError(e);
+      return json(mapped.status, { error: mapped.error, code: mapped.code });
+    }
+  }
+
+  if (req.method === 'POST' && subPath === '/api/schedules/toggle') {
+    let body;
+    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
+    if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
+    try {
+      const { task, tasks } = toggleSchedule(resolvedGuard.resolved, body?.id, body?.enabled, { allowedRecipients: projectScheduleRecipients(resolvedGuard.resolved) });
+      return json(200, { ok: true, task, tasks });
+    } catch (e) {
+      const mapped = scheduleHttpError(e);
+      return json(mapped.status, { error: mapped.error, code: mapped.code });
+    }
+  }
+
+  if (req.method === 'POST' && subPath === '/api/schedules/delete') {
+    let body;
+    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
+    if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
+    try {
+      const { deleted, id, tasks } = deleteSchedule(resolvedGuard.resolved, body?.id);
+      return json(200, { ok: true, deleted, id, tasks });
+    } catch (e) {
+      const mapped = scheduleHttpError(e);
+      return json(mapped.status, { error: mapped.error, code: mapped.code });
+    }
+  }
+
+  if (req.method === 'POST' && subPath === '/api/schedules/run-now') {
+    let body;
+    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
+    if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
+    try {
+      const res = await runScheduleNow(resolvedGuard.resolved, body?.id, {
+        deliverFn: async ({ projectRoot, task, signed }) => deliverScheduleMail(projectRoot, task, signed),
+      });
+      return json(200, { ok: res.ok, task: res.task, mailId: res.mailId, error: res.error });
+    } catch (e) {
+      const mapped = scheduleHttpError(e);
+      return json(mapped.status, { error: mapped.error, code: mapped.code });
+    }
+  }
+
+  // 阶段 117（D-056 · #4）：Subcli 任务与 Worktree 状态巡检及一键安全 GC
+  if (req.method === 'GET' && subPath === '/api/subcli/worktrees') {
+    const resolvedGuard = resolveScheduleProjectGuard(parsedUrl.searchParams.get('dir') || '');
+    if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
+    const snapshot = await inspectSubcliWorktrees(resolvedGuard.resolved);
+    return json(200, snapshot);
+  }
+
+  if (req.method === 'POST' && subPath === '/api/subcli/gc') {
+    if (auth?.role === 'watch') {
+      return json(403, { ok: false, code: 'forbidden', error: '只读观察模式不允许执行 GC 清理' });
+    }
+    let body;
+    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
+    if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
+    let days;
+    if (body?.days === undefined || body?.days === null || body?.days === '') {
+      let projGcDays = 7;
+      try {
+        const proj = readProject(resolvedGuard.resolved);
+        const cfgDays = Number(proj?.subcliConfig?.gcDays);
+        if (Number.isInteger(cfgDays) && cfgDays >= 0) projGcDays = cfgDays;
+      } catch { /* fallback 7 */ }
+      days = projGcDays;
+    } else {
+      const rawDays = body.days;
+      const parsedDays = typeof rawDays === 'number'
+        ? rawDays
+        : (typeof rawDays === 'string' && /^\d+$/.test(rawDays.trim()) ? Number(rawDays.trim()) : NaN);
+      if (!Number.isInteger(parsedDays) || parsedDays < 0) {
+        return json(400, { ok: false, error: 'days 必须为非负整数' });
+      }
+      days = parsedDays;
+    }
+    try {
+      // 硬锁不传 --force：面板一键安全 GC 绝不删除未合并写任务
+      const opRes = await runGlobalScriptOp({
+        op: 'subcli',
+        args: ['gc', '--days', String(days)],
+        projectRoot: resolvedGuard.resolved,
+        env: process.env,
+        timeoutMs: 60_000,
+      });
+      const snapshot = await inspectSubcliWorktrees(resolvedGuard.resolved);
+      return json(200, {
+        ok: opRes.exitCode === 0,
+        exitCode: opRes.exitCode,
+        stdout: opRes.stdout,
+        stderr: opRes.stderr,
+        days,
+        snapshot,
+      });
+    } catch (e) {
+      return json(500, { ok: false, error: e?.message ?? String(e ?? '安全 GC 执行失败') });
+    }
+  }
+
   if (req.method === 'POST' && (subPath === '/api/preview' || subPath === '/api/scaffold')) {
     let body;
     try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
@@ -2927,7 +3086,8 @@ async function handleInitializer(subUrl, req, res, json) {
         }
         watchdogStopped = '已从旧版 S 升级为统一架构（旧 work/runtime/watchdog.md 已标记 stopped）';
       }
-      if (proj.mode !== 'M' || !existsSync(join(realTarget, 'scripts', 'send.mjs'))) {
+      const hasUnifiedMarker = existsSync(join(realTarget, '.agents', 'skills', 'codinghub-leader', 'SKILL.md')) || existsSync(join(realTarget, 'scripts', 'send.mjs'));
+      if (proj.mode !== 'M' || !hasUnifiedMarker) {
         const sp = buildSyncPlan(realTarget);
         if (!sp.missing) {
           modeSynced = applySyncPlan(sp, realTarget);
@@ -2957,10 +3117,10 @@ async function handleInitializer(subUrl, req, res, json) {
     if (!body.dir) return json(400, { error: '缺少 dir' });
     const guard = forBrowse(expandHome(body.dir));
     if (!guard.ok) return json(403, { error: guard.reason });
-    const sp = buildSyncPlan(guard.resolved);
+    const sp = buildSyncPlan(guard.resolved, { pruneScripts: Boolean(body.pruneScripts) });
     if (sp.missing) return json(409, { error: sp.reason });
     const updated = applySyncPlan(sp, guard.resolved);
-    return json(200, { synced: true, mode: sp.mode, updated });
+    return json(200, { synced: true, mode: sp.mode, updated, ...(sp.pruned ? { pruned: sp.pruned } : {}) });
   }
 
   return json(404, { error: 'not found' });
@@ -3039,6 +3199,168 @@ export function createEventLoopStallMonitor({
 
 /** 079 S6：进程内常驻邮局投递员句柄（listen 成功后 startMailCourier() 赋值；shutdown 时 stop）。 */
 let mailCourierLoop = null;
+/** 阶段 103 S3：核心 UDS RPC 服务端与 herdr 长连接句柄（listen 成功后挂载；shutdown 时优雅停止）。 */
+let coreRpcServer = null;
+let coreHerdrClient = null;
+/** 阶段 108 S3（T482）：邮局快照桥 / 事件秒推桥句柄（herdr 客户端就绪后创建；shutdown 时解绑）。 */
+let courierSnapshotBridge = null;
+let courierEventBridge = null;
+
+function toMetricCount(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : 0;
+}
+
+function toMetricNullable(value) {
+  return value === undefined || value === null ? null : value;
+}
+
+/**
+ * 阶段 108 S3（T482）：core.health.bridgeMetrics 读取器。
+ * 8 字段形状恒定：事件秒推 4 项 + 邮局快照桥 2 项 + sessions 快照 2 项；
+ * 桥未创建（如隔离测试无 HC_SOCKET）时全 0/null，绝不抛错。
+ */
+function getBridgeMetrics() {
+  let eventMetrics = {};
+  let courierMetrics = {};
+  let sessionsMetrics = {};
+  try { eventMetrics = courierEventBridge?.getMetrics?.() ?? {}; } catch { eventMetrics = {}; }
+  try { courierMetrics = courierSnapshotBridge?.getMetrics?.() ?? {}; } catch { courierMetrics = {}; }
+  try { sessionsMetrics = getSessionsHcMetrics() ?? {}; } catch { sessionsMetrics = {}; }
+  return {
+    eventTriggeredTicks: toMetricCount(eventMetrics.eventTriggeredTicks),
+    debouncedEvents: toMetricCount(eventMetrics.debouncedEvents),
+    lastEventAt: toMetricNullable(eventMetrics.lastEventAt),
+    lastEventKind: toMetricNullable(eventMetrics.lastEventKind),
+    courierSnapshotHits: toMetricCount(courierMetrics.snapshotHits),
+    courierFallbackCalls: toMetricCount(courierMetrics.fallbackCalls),
+    sessionsSnapshotHits: toMetricCount(sessionsMetrics.snapshotHits),
+    sessionsFallbackCalls: toMetricCount(sessionsMetrics.fallbackCalls),
+  };
+}
+
+/** 阶段 108 S3（T482）：停止事件秒推桥、丢弃快照桥并解除 sessions 快照提供者（幂等）。 */
+function teardownHerdrBridges() {
+  try { courierEventBridge?.stop?.(); } catch { /* ignore */ }
+  courierEventBridge = null;
+  courierSnapshotBridge = null;
+  try { registerHerdrSnapshotProvider(null); } catch { /* ignore */ }
+}
+
+/** 测试态 herdr socket：未显式 HC_SOCKET 时只允许隔离 XDG_RUNTIME_DIR 下的假 socket。 */
+function resolveCoreHerdrSocketForServer(env = process.env) {
+  const explicit = String(env?.HC_SOCKET ?? '').trim();
+  if (explicit) return explicit;
+  if (isTestMode(env)) {
+    const runtimeDir = String(env?.XDG_RUNTIME_DIR ?? '').trim();
+    if (!runtimeDir || runtimeDir === '/run/user' || runtimeDir.startsWith('/run/user/')) return null;
+    return join(runtimeDir, 'herdr-core', 'default.sock');
+  }
+  return resolveHerdrSocketPath(env);
+}
+
+/** 限时等待（超时后继续后台连接，不阻塞 HTTP 监听回调）。 */
+function waitWithTimeout(promise, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    }, Math.max(0, Number(timeoutMs) || 0));
+    timer.unref?.();
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    Promise.resolve(promise).then(finish, finish);
+  });
+}
+
+/**
+ * 阶段 103 S3：在端口绑定成功后挂载 L3 核心 UDS RPC（与邮局投递员同级）。
+ * CODINGHUB_CORE_RPC=0 关闭；测试态未显式给 CODINGHUB_CORE_SOCK 时温和跳过（C329）。
+ * 任何失败只记日志，绝不冒泡影响主 HTTP 服务。
+ */
+async function startCoreRpcService() {
+  if (String(process.env.CODINGHUB_CORE_RPC ?? '').trim() === '0') return;
+  if (isTestMode(process.env) && !String(process.env.CODINGHUB_CORE_SOCK ?? '').trim()) return;
+
+  let coreSockPath;
+  try {
+    coreSockPath = resolveCoreSocketPath(process.env);
+  } catch (error) {
+    console.error(`[core-rpc] 核心 socket 路径解析失败，跳过挂载：${error?.message ?? error}`);
+    return;
+  }
+
+  const herdrSockPath = resolveCoreHerdrSocketForServer(process.env);
+  if (herdrSockPath) {
+    try {
+      const client = createHerdrClient({ socketPath: herdrSockPath });
+      coreHerdrClient = client;
+      const started = client.start().catch((error) => {
+        console.error(`[core-rpc] herdr 客户端启动失败（后台重试）：${error?.message ?? error}`);
+      });
+      await waitWithTimeout(started, 2000);
+    } catch (error) {
+      console.error(`[core-rpc] herdr 客户端构造失败：${error?.message ?? error}`);
+      coreHerdrClient = null;
+    }
+  }
+
+  // 阶段 108 S3（T482）：sessions 零 hc 子进程直读 + 邮局快照桥 + herdr 事件秒推桥；
+  // herdr 未连接（如隔离测试未设 HC_SOCKET）时不注册 provider、不建桥，但指标读取器始终透传。
+  if (coreHerdrClient) {
+    try {
+      registerHerdrSnapshotProvider(coreHerdrClient);
+    } catch (error) {
+      console.error(`[core-rpc] sessions 快照提供者注册失败：${error?.message ?? error}`);
+    }
+    try {
+      courierSnapshotBridge = createSnapshotHcAsync({
+        herdrClient: coreHerdrClient,
+        fallbackHcAsync: hcAsyncDefault,
+      });
+    } catch (error) {
+      console.error(`[core-rpc] 邮局快照桥创建失败：${error?.message ?? error}`);
+      courierSnapshotBridge = null;
+    }
+    try {
+      courierEventBridge = createEventDrivenCourierBridge({
+        herdrClient: coreHerdrClient,
+        // 惰性读取 mailCourierLoop：无论投递员与 RPC 谁先启动，触发都指向当前循环。
+        scheduleTick: () => mailCourierLoop?.scheduleTick?.('herdr_event'),
+      });
+    } catch (error) {
+      console.error(`[core-rpc] 邮局事件秒推桥创建失败：${error?.message ?? error}`);
+      courierEventBridge = null;
+    }
+  }
+
+  try {
+    coreRpcServer = createCoreRpcServer({
+      socketPath: coreSockPath,
+      herdrClient: coreHerdrClient,
+      kickMail,
+      env: process.env,
+      getBridgeMetrics,
+    });
+    await coreRpcServer.start();
+    console.log(`[core-rpc] 核心 RPC 已挂载：${coreRpcServer.getSocketPath()}`);
+  } catch (error) {
+    console.error(`[core-rpc] 启动失败（不影响主 HTTP 服务）：${error?.message ?? error}`);
+    try { await coreRpcServer?.stop(); } catch { /* ignore */ }
+    coreRpcServer = null;
+    teardownHerdrBridges();
+    const client = coreHerdrClient;
+    coreHerdrClient = null;
+    try { await client?.stop(); } catch { /* ignore */ }
+  }
+}
+
 function courierTickRunning() {
   try { return Boolean(mailCourierLoop?.isTickRunning?.()); } catch { return false; }
 }
@@ -3121,6 +3443,14 @@ const server = http.createServer(async (req, res) => {
     // 094 S8a · I-214 双路径别名：/api/subcli/omp-models 与 /_init/api/subcli/omp-models 同一处理函数与同一鉴权链
     if (req.method === 'GET' && pathname === '/api/subcli/omp-models') {
       return await handleInitializer('/api/subcli/omp-models', req, res, json);
+    }
+
+    // 阶段 117（D-056 · #4）双路径别名：/api/subcli/worktrees 与 /api/subcli/gc
+    if (req.method === 'GET' && pathname === '/api/subcli/worktrees') {
+      return await handleInitializer('/api/subcli/worktrees' + url.search, req, res, json);
+    }
+    if (req.method === 'POST' && pathname === '/api/subcli/gc') {
+      return await handleInitializer('/api/subcli/gc', req, res, json);
     }
 
     // 顶层访问 `/`（非 iframe 且非 Ovis 原生手机 App）或 `/portal` → 单端口三板块壳页
@@ -3249,6 +3579,146 @@ function setupWatchdogScheduler() {
   timer.unref?.();
 }
 
+// ---------- 计划任务调度：投递辅助 / 收件人 / 项目守卫 / 自动 Ticker ----------
+
+let scheduleTickerTimer = null;
+let scheduleTickerRunning = false;
+
+/** 将一条到期计划任务作为系统信入邮局并唤醒投递员，返回信件 id。 */
+export function deliverScheduleMail(projectRoot, task, signed) {
+  const recipients = projectScheduleRecipients(projectRoot);
+  if (!recipients.includes(task.to)) {
+    const err = new Error(`收件人已不在席位表（roster.md）中：${task.to}`);
+    err.code = 'RECIPIENT_NOT_IN_ROSTER';
+    err.disableSchedule = true;
+    throw err;
+  }
+  const res = enqueueMail(projectRoot, {
+    from: 'scheduler',
+    to: task.to,
+    type: 'schedule_trigger',
+    system: true,
+    signed,
+  });
+  kickMail(projectRoot, task.to);
+  return { mailId: res.id };
+}
+
+/** 项目非 human 成员名字（去重保序），供计划任务收件人校验与前端下拉消费。 */
+export function projectScheduleRecipients(projectRoot) {
+  let members = [];
+  try {
+    members = parseRoster(projectRoot)?.members ?? [];
+  } catch {
+    members = [];
+  }
+  if (!Array.isArray(members) || members.length === 0) {
+    try {
+      members = readProject(projectRoot)?.members ?? [];
+    } catch {
+      members = [];
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const member of Array.isArray(members) ? members : []) {
+    if (!member) continue;
+    if (member.role === 'human' || member.name === 'human' || member.position === 'human') continue;
+    const name = String(member.name ?? member.role ?? '').trim();
+    if (!name || name === 'human' || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+/** 计划任务接口的项目守卫：缺失/不存在 400、越界 403、未初始化 409。 */
+function resolveScheduleProjectGuard(dirRaw) {
+  const rawDir = typeof dirRaw === 'string' ? dirRaw.trim() : (dirRaw === undefined || dirRaw === null ? '' : String(dirRaw).trim());
+  if (!rawDir) return { ok: false, status: 400, error: '缺少 dir' };
+  const guard = forBrowse(expandHome(rawDir));
+  if (!guard.ok) return { ok: false, status: 403, error: guard.reason };
+  if (!existsSync(guard.resolved)) return { ok: false, status: 400, error: `目录不存在: ${guard.resolved}` };
+  let proj;
+  try {
+    proj = readProject(guard.resolved);
+  } catch {
+    return { ok: false, status: 400, error: '目标项目 roster.md 解析失败' };
+  }
+  if (!proj.initialized) return { ok: false, status: 409, error: '目标未初始化（无 ledger/roster.md）' };
+  return { ok: true, resolved: guard.resolved };
+}
+
+function scheduleHttpError(err) {
+  if (err?.code === 'INVALID_PARAMS') return { status: 400, error: err.message, code: err.code };
+  if (err?.code === 'NOT_FOUND') return { status: 404, error: err.message, code: err.code };
+  return { status: 500, error: err?.message ?? String(err ?? '计划任务操作失败'), code: err?.code ?? 'INTERNAL_ERROR' };
+}
+
+async function runScheduleTickerTick() {
+  if (scheduleTickerRunning) return;
+  scheduleTickerRunning = true;
+  try {
+    let rows = [];
+    try {
+      rows = readWatchdogRegistry();
+    } catch {
+      rows = [];
+    }
+    for (const entry of Array.isArray(rows) ? rows : []) {
+      const dir = entry?.dir;
+      if (!dir) continue;
+      try {
+        if (!existsSync(schedulesFilePath(dir))) continue;
+        await tickProjectSchedules(dir, {
+          deliverFn: async ({ projectRoot, task, signed }) => deliverScheduleMail(projectRoot, task, signed),
+        });
+      } catch (e) {
+        console.error(`[schedule-ticker] 项目 tick 失败（${dir}）：${e?.message ?? e}`);
+      }
+    }
+  } finally {
+    scheduleTickerRunning = false;
+  }
+}
+
+/**
+ * 计划任务自动 Ticker：仅在 `server.listen` 回调内挂载，周期由
+ * `CODINGHUB_SCHEDULE_TICK_MS` 控制；`0` 关闭，测试态缺省跳过，定时器 `.unref?.()`。
+ */
+export function setupScheduleTicker(options = {}) {
+  const env = options?.env
+    ?? (options && typeof options === 'object'
+      && ('CODINGHUB_SCHEDULE_TICK_MS' in options || 'CODINGHUB_TEST' in options || 'CODINGHUB_NO_LISTEN' in options || 'MULTI_CLI_NO_LISTEN' in options)
+      ? options
+      : process.env);
+  if (noListenRequested(env)) return null;
+  const raw = env?.CODINGHUB_SCHEDULE_TICK_MS;
+  if (String(raw ?? '').trim() === '0') return null;
+  if (isTestMode(env) && (raw === undefined || String(raw).trim() === '')) return null;
+  const intervalMs = raw !== undefined && String(raw).trim() !== ''
+    ? Math.max(1000, Number(raw) || 15_000)
+    : 15_000;
+  if (scheduleTickerTimer && scheduleTickerTimer._destroyed !== true) return scheduleTickerTimer;
+  scheduleTickerTimer = null;
+  scheduleTickerTimer = setInterval(() => {
+    void runScheduleTickerTick().catch((e) => {
+      console.error(`[schedule-ticker] tick 失败：${e?.message ?? e}`);
+    });
+  }, intervalMs);
+  scheduleTickerTimer.unref?.();
+  return scheduleTickerTimer;
+}
+
+/** shutdown 清理计划任务 Ticker（幂等）。 */
+export function stopScheduleTicker() {
+  if (scheduleTickerTimer) {
+    clearInterval(scheduleTickerTimer);
+    scheduleTickerTimer = null;
+  }
+  scheduleTickerRunning = false;
+}
+
 // 仅当以 `node src/server.mjs` 直接运行时才启动监听；被 `import()` 作为模块加载时零副作用
 // （验收/测试常只 import 导出面，绝不能因 7320 被现网实例占用而 EADDRINUSE 崩溃）。
 const IS_SERVER_MAIN = (() => {
@@ -3261,9 +3731,13 @@ if ((process.env.CODINGHUB_NO_LISTEN ?? process.env.MULTI_CLI_NO_LISTEN) !== '1'
   ensureAuthState();
 
   const shutdown = () => {
+    stopScheduleTicker();
     stopSeatEnvSchedulers();
     agentPanel.stopManaged();
     try { mailCourierLoop?.stop(); } catch { /* ignore */ }
+    teardownHerdrBridges();
+    try { coreRpcServer?.stop()?.catch?.(() => {}); } catch { /* ignore */ }
+    try { coreHerdrClient?.stop()?.catch?.(() => {}); } catch { /* ignore */ }
     try { server.close(); } catch { /* ignore */ }
     process.exit(0);
   };
@@ -3280,9 +3754,15 @@ if ((process.env.CODINGHUB_NO_LISTEN ?? process.env.MULTI_CLI_NO_LISTEN) !== '1'
     // 阶段 098（T449）：独立 10 分钟席位环境巡查——与看门狗调度器同级，端口绑定成功后才挂载
     // （NO_LISTEN=1 / EADDRINUSE 重复实例物理不可能启动）；shutdown 时统一清理。
     setupSeatEnvAuditScheduler();
+    setupScheduleTicker();
     // 079 S6（AT8）：进程内常驻投递员（启动 recover + 无主 mail: 锁清理；每 3s/.kick 触发 tick；
     // CODINGHUB_MAIL_COURIER=0 关闭）——必须在端口绑定成功后启动，重复实例零触碰真实邮局。
     mailCourierLoop = startMailCourier();
+    // 阶段 103 S3：核心 UDS RPC 挂载（CODINGHUB_CORE_RPC=0 关闭；测试态未显式给 socket 时
+    // 在 startCoreRpcService 内温和跳过，绝不触碰宿主机真实 socket，也不崩既有服务端测试）。
+    startCoreRpcService().catch((error) => {
+      console.error(`[core-rpc] 挂载异常（不影响主 HTTP 服务）：${error?.message ?? error}`);
+    });
     // 084 S2（D2）：主线程卡顿自检（只记录不告警；NO_LISTEN=1 时本回调不执行 ⇒ 零启动）
     eventLoopStallMonitor.start();
     console.log(

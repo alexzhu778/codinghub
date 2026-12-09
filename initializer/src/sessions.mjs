@@ -1,4 +1,4 @@
-// 会话发现 —— hc（herdr-core）为主 + 原生 id 反查（v3.9：异步并行 hc get，移除 v2 死代码）
+// 会话发现 —— hc（herdr-core）为主 + 原生 id 反查（v3.9：异步并行 hc get，移除 v2 死代码；阶段 108：L1 快照直读通道）
 //
 // 084 S2（I-158 / D2）：本模块被 server.mjs 进程内导入，严禁任何同步外部命令；
 // 全部 hc 调用一律经 hcRunAsync（带超时）异步执行，同步实现已彻底删除（单一 async 实现防漂移）。
@@ -15,6 +15,119 @@ const CLEAN_ENV = {
   PATH: '/usr/local/bin:/usr/bin:/bin',
   XDG_RUNTIME_DIR: `/run/user/${process.getuid()}`,
 };
+
+let snapshotProvider = null;
+const hcMetrics = { snapshotHits: 0, fallbackCalls: 0 };
+
+/** 注册或解除 L1 herdr-core 内存快照提供者（传 null/undefined 解除）。 */
+export function registerHerdrSnapshotProvider(provider) {
+  snapshotProvider = provider && typeof provider === 'object' ? provider : null;
+}
+
+/** 返回 sessions 模块快照命中与回退次数（只读副本）。 */
+export function getSessionsHcMetrics() {
+  return {
+    snapshotHits: hcMetrics.snapshotHits,
+    fallbackCalls: hcMetrics.fallbackCalls,
+  };
+}
+
+/** 复位 sessions 模块快照/回退指标（测试隔离用）。 */
+export function resetSessionsHcMetrics() {
+  hcMetrics.snapshotHits = 0;
+  hcMetrics.fallbackCalls = 0;
+}
+
+function isProviderConnected(provider) {
+  if (!provider || typeof provider !== 'object') return false;
+  try {
+    if (typeof provider.getHealth === 'function') return Boolean(provider.getHealth()?.connected);
+    if (typeof provider.getStats === 'function') return Boolean(provider.getStats()?.connected);
+    if (typeof provider.isConnected === 'function') return Boolean(provider.isConnected());
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function canUseSnapshot() {
+  if (String(process.env.HC_BIN ?? '').trim() !== '') return false;
+  return isProviderConnected(snapshotProvider);
+}
+
+function extractRawTerminal(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  if ('terminal' in entry) {
+    const t = entry.terminal;
+    if (!t || typeof t !== 'object') return null;
+    return t.raw && typeof t.raw === 'object' ? t.raw : t;
+  }
+  if (entry.raw && typeof entry.raw === 'object') return entry.raw;
+  return entry;
+}
+
+function normalizeArgvString(raw) {
+  const fgArgv = raw?.foreground?.argv ?? raw?.fgArgv;
+  return Array.isArray(fgArgv) ? fgArgv.join(' ') : String(fgArgv ?? '');
+}
+
+function mapRawTerminal(raw) {
+  const hcTerm = raw?.name ?? raw?.address;
+  let engine = engineFromHcAgent(raw?.agent);
+  if (!engine && raw?.state === 'live' && hcTerm) {
+    const argv = normalizeArgvString(raw);
+    const fgName = raw?.foreground?.name || '';
+    engine = matchCustomShellEngine(argv, fgName);
+  }
+  return {
+    hcTerm,
+    address: raw?.address ?? hcTerm,
+    name: raw?.name ?? null,
+    engine,
+    cwd: raw?.cwd ?? '',
+    state: raw?.state ?? '?',
+  };
+}
+
+async function readRawTerminalFromSnapshot(term) {
+  if (!canUseSnapshot() || !term) return null;
+  const provider = snapshotProvider;
+  try {
+    if (typeof provider.getRawTerminal === 'function') {
+      const cached = provider.getRawTerminal(term);
+      if (cached && typeof cached === 'object') return cached;
+    }
+    if (typeof provider.getTerminal === 'function') {
+      const res = await provider.getTerminal(term, { fresh: true });
+      const raw = extractRawTerminal(res);
+      if (raw && typeof raw === 'object') return raw;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function readRawListFromSnapshot() {
+  if (!canUseSnapshot()) return null;
+  const provider = snapshotProvider;
+  try {
+    let list = null;
+    if (typeof provider.listRawTerminals === 'function') {
+      const cached = provider.listRawTerminals();
+      if (Array.isArray(cached) && cached.length > 0) return cached;
+      if (Array.isArray(cached)) list = cached;
+    }
+    if (typeof provider.listTerminals === 'function') {
+      const res = await provider.listTerminals({ all: true, fresh: true });
+      const arr = Array.isArray(res) ? res : (Array.isArray(res?.terminals) ? res.terminals : null);
+      if (arr) return arr.map((item) => extractRawTerminal(item)).filter(Boolean);
+    }
+    return list;
+  } catch {
+    return null;
+  }
+}
 
 function hcBin() {
   if (process.env.HC_BIN) return process.env.HC_BIN;
@@ -43,6 +156,12 @@ export function hcRunAsync(args, timeoutMs = 15_000) {
 
 /** hc get 单终端（含 labels）；timeoutMs 仅测试注入用，生产沿用 15s。 */
 export async function hcGetAsync(term, timeoutMs = 15_000) {
+  const raw = await readRawTerminalFromSnapshot(term);
+  if (raw) {
+    hcMetrics.snapshotHits += 1;
+    return { labels: raw.labels ?? {} };
+  }
+  hcMetrics.fallbackCalls += 1;
   const r = await hcRunAsync(['get', term], timeoutMs);
   if (r.error) return { error: r.error };
   try { return { labels: JSON.parse(r.out).labels ?? {} }; } catch { return { labels: {} }; }
@@ -66,6 +185,13 @@ async function mapWithConcurrency(items, limit, worker) {
  * 超时参数仅供测试注入，生产默认沿用原值（ls 15s / 逐终端 get 5s）。
  */
 export async function hcLsAsync({ timeoutMs = 15_000, getTimeoutMs = 5_000 } = {}) {
+  const rawList = await readRawListFromSnapshot();
+  if (rawList !== null) {
+    hcMetrics.snapshotHits += 1;
+    const mapped = rawList.map((raw) => mapRawTerminal(raw));
+    return { terminals: mapped.filter((t) => t.hcTerm && t.engine), error: null };
+  }
+  hcMetrics.fallbackCalls += 1;
   const r = await hcRunAsync(['ls'], timeoutMs);
   if (r.error) return { terminals: [], error: r.error };
   let list;
@@ -105,14 +231,23 @@ export async function resolveNativeIdAsync(engine, hcTerm, cwd, timeoutMs = 15_0
   let termPid = null;
   let fgArgv = '';
   if (hcTerm) {
-    const g = await hcRunAsync(['get', hcTerm], timeoutMs);
-    if (!g.error && g.out) {
-      try {
-        const j = JSON.parse(g.out);
-        pid = j?.foreground?.pid ?? null;
-        termPid = j?.pid ?? null;
-        fgArgv = Array.isArray(j?.foreground?.argv) ? j.foreground.argv.join(' ') : String(j?.foreground?.argv ?? '');
-      } catch { /* 忽略 */ }
+    const raw = await readRawTerminalFromSnapshot(hcTerm);
+    if (raw) {
+      hcMetrics.snapshotHits += 1;
+      pid = raw?.foreground?.pid ?? raw?.fgPid ?? null;
+      termPid = raw?.pid ?? null;
+      fgArgv = normalizeArgvString(raw);
+    } else {
+      hcMetrics.fallbackCalls += 1;
+      const g = await hcRunAsync(['get', hcTerm], timeoutMs);
+      if (!g.error && g.out) {
+        try {
+          const j = JSON.parse(g.out);
+          pid = j?.foreground?.pid ?? null;
+          termPid = j?.pid ?? null;
+          fgArgv = Array.isArray(j?.foreground?.argv) ? j.foreground.argv.join(' ') : String(j?.foreground?.argv ?? '');
+        } catch { /* 忽略 */ }
+      }
     }
   }
   return lookupNativeIdByEngine(engine, { hcTerm, cwd, pid, termPid, fgArgv });

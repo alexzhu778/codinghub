@@ -1118,6 +1118,7 @@ fn build_restart_shell_command_for_preserved_home(
 /// 恢复参数后，拼出原壳复用与终端重建两条分支共用的宿主默认壳命令。注入不可用或
 /// 失败时按既有契约静默降级，绝不阻断重启。由调用方统一解析一次并同时消费
 /// `restartArgv`，避免重启路径重复调用 node 脚本导致两次结果不一致。
+#[cfg(test)]
 fn build_restart_shell_command(
     config: &crate::config::AppConfig,
     mail_inject: Option<&PanelMailInject>,
@@ -1738,7 +1739,7 @@ pub async fn list_instances(
 }
 
 /// C188：launch 请求的本地反序列化结构。仅 `profileId` 改为可省略/null-tolerant；
-/// 其余字段与既有 `models::LaunchInstanceRequest` 完全一致。
+/// 其余字段沿用实例启动请求的既有字段约定。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchInstanceInput {

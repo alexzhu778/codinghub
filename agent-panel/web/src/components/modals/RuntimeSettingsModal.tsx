@@ -1342,6 +1342,14 @@ export function RuntimeSettingsModal({
                         </span>
                       </div>
                     ) : null}
+                    {isGlobalMode && activeProviders.length > 0 ? (
+                      <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-sky-200/80 bg-sky-50/70 px-3 py-2 text-[11px] leading-relaxed text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200">
+                        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-500 dark:text-sky-400" />
+                        <span>
+                          {t('厂商网页端（如 OpenCode Go）开关模型不会自动同步至 Pi；请在对应 API 卡片维护启用的模型清单，保存即同步生效，全局配置将严格按生效卡片限定的模型展示。')}
+                        </span>
+                      </div>
+                    ) : null}
                     {activeModels.length > 0 ? (
                       <div className="mt-2.5 space-y-1.5">
                         {activeModels.map((m) => {

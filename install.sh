@@ -251,11 +251,30 @@ if [[ "$RESOLVED_AUTOSTART" == "systemd" && "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SK
   fi
 fi
 
+INOTIFY_LIMIT_FILE="${CODINGHUB_INOTIFY_LIMIT_FILE:-/proc/sys/fs/inotify/max_user_instances}"
+if [[ -r "$INOTIFY_LIMIT_FILE" ]]; then
+  inotify_raw="$(tr -d '[:space:]' < "$INOTIFY_LIMIT_FILE" 2>/dev/null || true)"
+  if [[ "$inotify_raw" =~ ^[0-9]+$ && "$inotify_raw" -gt 0 ]]; then
+    inotify_max="$inotify_raw"
+    if [[ "$inotify_max" -le 128 ]]; then
+      echo "  [WARN] fs.inotify.max_user_instances=${inotify_max} (<= 128): multi-agent setups (leader + supervisor + verifier + subcli) may hit EMFILE; recommend: sudo sysctl -w fs.inotify.max_user_instances=512"
+    else
+      echo "  [OK] fs.inotify.max_user_instances=${inotify_max}"
+    fi
+  fi
+fi
+
 echo "[3/4] Deploying runtime files & CLI wrappers..."
 mkdir -p "$BIN_DIR"
 if [[ "$IN_PLACE" -eq 1 ]]; then
   DEPLOY_ROOT="$SCRIPT_DIR"
   mkdir -p "$DEPLOY_ROOT/initializer/logs"
+  if [[ -f "$DEPLOY_ROOT/cli/chub.mjs" ]]; then
+    chmod 0755 "$DEPLOY_ROOT/cli/chub.mjs"
+  fi
+  if [[ -f "$DEPLOY_ROOT/cli/mcp-server.mjs" ]]; then
+    chmod 0755 "$DEPLOY_ROOT/cli/mcp-server.mjs"
+  fi
 else
   DEPLOY_ROOT="$SHARE_DIR"
   # 088 S17（D1.1）：agent 定义 `config/agents/*.toml`（`_sample.toml` + 9 家）是面板能力表与
@@ -272,7 +291,7 @@ else
     echo "error: expected 10 agent TOMLs (_sample + 9) in $SCRIPT_DIR/config/agents, found $config_toml_count" >&2
     exit 1
   fi
-  rm -rf "$DEPLOY_ROOT/initializer" "$DEPLOY_ROOT/scripts" "$DEPLOY_ROOT/.agents" "$DEPLOY_ROOT/config"
+  rm -rf "$DEPLOY_ROOT/initializer" "$DEPLOY_ROOT/scripts" "$DEPLOY_ROOT/.agents" "$DEPLOY_ROOT/config" "$DEPLOY_ROOT/core" "$DEPLOY_ROOT/cli"
   mkdir -p "$DEPLOY_ROOT/initializer/logs" "$DEPLOY_ROOT/.agents"
   cp -a "$SCRIPT_DIR/initializer/." "$DEPLOY_ROOT/initializer/"
   rm -rf "$DEPLOY_ROOT/initializer/logs" "$DEPLOY_ROOT/initializer/node_modules"
@@ -282,6 +301,18 @@ else
   cp -a "$SCRIPT_DIR/config" "$DEPLOY_ROOT/config"
   echo "  [OK] Deployed agent definitions -> $DEPLOY_ROOT/config/agents ($config_toml_count TOMLs)"
   cp -a "$SCRIPT_DIR/.agents/." "$DEPLOY_ROOT/.agents/"
+  if [[ -d "$SCRIPT_DIR/core" ]]; then
+    cp -a "$SCRIPT_DIR/core" "$DEPLOY_ROOT/core"
+  fi
+  if [[ -d "$SCRIPT_DIR/cli" ]]; then
+    cp -a "$SCRIPT_DIR/cli" "$DEPLOY_ROOT/cli"
+    if [[ -f "$DEPLOY_ROOT/cli/chub.mjs" ]]; then
+      chmod 0755 "$DEPLOY_ROOT/cli/chub.mjs"
+    fi
+    if [[ -f "$DEPLOY_ROOT/cli/mcp-server.mjs" ]]; then
+      chmod 0755 "$DEPLOY_ROOT/cli/mcp-server.mjs"
+    fi
+  fi
   if [[ -f "$SCRIPT_DIR/CHANGELOG.md" ]]; then
     install -m 0644 "$SCRIPT_DIR/CHANGELOG.md" "$DEPLOY_ROOT/CHANGELOG.md"
   fi
@@ -461,6 +492,38 @@ exec "\$NODE_EXEC" "$DEPLOY_ROOT/scripts/auth-cli.mjs" "\$@"
 EOF
 chmod 0755 "$BIN_DIR/codinghub-auth"
 
+if [[ -f "$DEPLOY_ROOT/cli/chub.mjs" ]]; then
+  # Write primary CLI wrapper atomically so upgrading from a prior codinghub -> chub
+  # symlink never follows the link and overwrites $BIN_DIR/chub.
+  cat > "$BIN_DIR/codinghub.new" <<EOF
+#!/usr/bin/env bash
+# codinghub-managed
+set -euo pipefail
+NODE_EXEC="\$(command -v node 2>/dev/null || echo "$NODE_BIN")"
+exec "\$NODE_EXEC" "$DEPLOY_ROOT/cli/chub.mjs" "\$@"
+EOF
+  chmod 0755 "$BIN_DIR/codinghub.new"
+  mv -f "$BIN_DIR/codinghub.new" "$BIN_DIR/codinghub"
+
+  CHUB_ALIAS_OWNED=0
+  if [[ ! -e "$BIN_DIR/chub" && ! -L "$BIN_DIR/chub" ]]; then
+    CHUB_ALIAS_OWNED=1
+  elif [[ -L "$BIN_DIR/chub" ]]; then
+    CHUB_LINK_TARGET="$(readlink "$BIN_DIR/chub" 2>/dev/null || true)"
+    if [[ "$CHUB_LINK_TARGET" == "codinghub" || "$CHUB_LINK_TARGET" == "$BIN_DIR/codinghub" ]]; then
+      CHUB_ALIAS_OWNED=1
+    fi
+  elif [[ -f "$BIN_DIR/chub" ]] && grep -qE 'cli/chub\.mjs|# codinghub-managed' "$BIN_DIR/chub" 2>/dev/null; then
+    CHUB_ALIAS_OWNED=1
+  fi
+
+  if [[ "$CHUB_ALIAS_OWNED" -eq 1 ]]; then
+    ln -sfn codinghub "$BIN_DIR/chub"
+  else
+    echo "  [WARN] Existing non-CodingHub '$BIN_DIR/chub' detected; keeping it untouched and skipping short alias (use 'codinghub' directly)."
+  fi
+fi
+
 if [[ -f "$DEPLOY_ROOT/uninstall.sh" ]]; then
   cat > "$BIN_DIR/codinghub-uninstall" <<EOF
 #!/usr/bin/env bash
@@ -614,6 +677,14 @@ echo "  Agent config: $DEPLOY_ROOT/config/agents ($config_deployed_count TOMLs)"
 echo "  Commands    : $BIN_DIR/codinghub-start"
 echo "                $BIN_DIR/codinghub-scaffold"
 echo "                $BIN_DIR/codinghub-auth"
+if [[ -x "$BIN_DIR/codinghub" ]]; then
+  CHUB_SUMMARY_TARGET="$(readlink "$BIN_DIR/chub" 2>/dev/null || true)"
+  if [[ -L "$BIN_DIR/chub" && ( "$CHUB_SUMMARY_TARGET" == "codinghub" || "$CHUB_SUMMARY_TARGET" == "$BIN_DIR/codinghub" ) ]]; then
+    echo "                $BIN_DIR/codinghub (alias: $BIN_DIR/chub)"
+  else
+    echo "                $BIN_DIR/codinghub"
+  fi
+fi
 echo "                $BIN_DIR/codinghub-uninstall"
 echo "  Web UI URL  : http://127.0.0.1:$PORT/_init/"
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then

@@ -10,26 +10,28 @@ This file provides guidance to AI coding agents (Claude Code, Codex, Cursor, Gem
 
 ## 项目根白名单（写死，不自创位置）
 
-- **CodingHub 工具箱自身（十类）**：`AGENTS.md`（本契约）· `CLAUDE.md`（Claude Code 入口指针）·
+- **CodingHub 工具箱自身（十一类）**：`AGENTS.md`（本契约）· `CLAUDE.md`（Claude Code 入口指针）·
   **`ledger/`**（账本，见下）· **`work/`**（工地，见下）·
-  **`repo/`**（工具箱交付仓本体：`initializer/`、`scripts/`、`install.sh`、`uninstall.sh`、`CHANGELOG.md`、`.agents/skills/`）·
+  **`repo/`**（工具箱交付仓本体：`initializer/`、`core/`、`cli/`、`scripts/`、`install.sh`、`uninstall.sh`、`CHANGELOG.md`、`.agents/skills/`）·
   **`.agents/skills/`**（工作台工作纪律 skill 与角色 skill）·
   **`ref/`**（参考用外部软件/源码，**只读参考，永不进产物、永不被修改**）·
   **`download/`**（交付用户的下载文件暂存）·
+  **`tmp/`**（按需，非敏感临时中转/样本，禁存凭据）·
   **`release/`**（发布产物唯一落点；保留策略由用户定，**任何清理先问用户、永远至少留一版能回退**）·
   **`.ovis/`**（按需，Ovis 剪贴板/上传暂存）。
   关键路径见 `ledger/params.md`。
 - **目标项目（initializer 铺设产物 · 统一三层工作台布局）**：项目根为**工作台壳**（**严禁在项目根 `git init`**；Agent 会话 `cwd` 固定在此），白名单分三层：
-  1. **治理层**：`AGENTS.md` · `CLAUDE.md` · `.agents/skills/`（全量铺设纪律 skill 与 `leader`/`supervisor`/`verifier` 角色 skills）· `ledger/`（唯一配置 `ledger/roster.md`，不存在 `config/` 或第二份配置）· `work/`（见下）· 根 `scripts/`（协作脚本 `send/protocol/revive/read/who/watchdog/subcli/seat-env`）。所有项目启动即写入总台注册表 `~/.config/codinghub/projects.json`，由常驻总台看门狗巡检自愈，完结时统一销账。
+  1. **治理层**：`AGENTS.md` · `CLAUDE.md` · `.agents/skills/`（全量铺设纪律 skill 与 `leader`/`supervisor`/`verifier` 角色 skills）· `ledger/`（唯一配置 `ledger/roster.md`，不存在 `config/` 或第二份配置）· `work/`（见下）。全部协作命令由全局 **`codinghub`** CLI + `codinghub.service` 统一内核提供（`codinghub send/read/who/mail/subcli/rotate/revive/watchdog/seat-env/hc/status/resolve`），新项目不再铺设根 `scripts/` 副本；存量老项目留有根 `scripts/` 时保持兼容且可通过 `codinghub-scaffold --sync --prune-scripts --apply` 安全清退。所有项目启动即写入总台注册表 `~/.config/codinghub/projects.json`，由常驻总台看门狗巡检自愈，完结时统一销账。
   2. **辅助隔离层（按需使用、统一命名、永不进业务 Git 或发布包）**：
      - **`ref/`**：只读外部参考源码/文档（**严禁自造 `references/`**，永不修改、永不进包）；
      - **`download/`**：外部下载包或待交付下载文件暂存；
+     - **`tmp/`**：非敏感临时中转/实验样本（随时可清空，**严禁存凭据/令牌**，凭据归项目外系统 `/tmp/`）；
      - **`release/`**：**纯发布产物唯一落点**（仅放 `.tar.gz`/`.tar.xz`/`.deb`/版本号产物目录 + `SHA256SUMS`；**严禁在 `release/` 内存放构建脚本、安装脚本源码或补丁源码**；保留策略由用户定，任何清理先问用户、永远至少留一版能回退）；
      - **`.ovis/`**：Ovis 剪贴板/上传临时收件箱（大文件/参考包须及时迁入 `ref/` 或 `download/`，不长期当作资料库）。
   3. **业务本体层（`repo/`，初始化即建好空目录）**：**对外发布所需的全部内容整体收口在 `repo/` 内**——单仓即 `repo/.git`，多仓则 `repo/<name>/.git`（**严禁将嵌套业务仓命名为 `src/`**），天然与治理层物理隔离、零 `.gitignore` 污染。`repo/` 内部约定：
      - 交付与说明：`README.md`（双语项目默认英文 + `README.zh-CN.md` 统一后缀，不混用 `README.en.md`；纯中文单 `README.md`）· `CHANGELOG.md` · `LICENSE` / `NOTICE` · `install.sh` / `uninstall.sh`（按需）；
      - `docs/`：**仅放随仓入 Git 的正式对外文档**（用户手册/架构图/API）；**严禁放提示词、内部改造草稿或交接书**（那些归 `work/stages/`）；
-     - `scripts/`：业务构建/打包/开发运维脚本（统一替代 `tools/`、`packaging/`，与根级协作 `scripts/` 零冲突）；
+     - `scripts/`：业务构建/打包/开发运维脚本（统一替代 `tools/`、`packaging/`，与治理层零冲突）；
      - `deploy/`：systemd `.service` / Docker / 部署配置模板；`tests/`：独立集成/E2E 测试；`vendor/`：实际参与编译构建的随仓第三方源码（区别于只读 `ref/`）；其余源码目录（`src/`、`crates/`、`web/`、`bin/`、`assets/` 等）按语言惯例组织。
   - *存量老项目兼容*：若旧项目在引入本契约前已将 `.git` 建在根目录，`scaffold.mjs --sync` 自动检测并维护根 `.gitignore` 隔离块（不强制搬迁）；新项目一律采用 `repo/` 纯净布局。
 
@@ -55,7 +57,7 @@ This file provides guidance to AI coding agents (Claude Code, Codex, Cursor, Gem
 - 写入：initializer 初始化时写入首版（锁定各成员 hc 终端名）；
   运行期由 `leader` 更新（`initializer /api/save` 与 `watchdog/revive` 自愈换壳为被授权的自动地址列更新者；状态列标 `⏸` 或建 `work/status/<名字>.hold` 可临时暂停该成员看门狗自愈）。
 - 席位调整：增减 `supervisor`（0–3 位）或启停 `verifier` **自下一个立项的阶段生效**（进行中的阶段按原阵容收尾），`work/stages/` 与 `repo/` 零搬迁；0 位 `supervisor`（独奏阵容）时由 `leader` 按 `codinghub-leader` 独奏自适应规则直接派发 `subcli`/子代理并维护 `execution.md`。
-- 用途：传话桥（v3 hc 统一通道）的路由依据；事实校验用 `env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" hc ls`（亦可用 `node scripts/hc.mjs ls`，防空 PATH 报 127）。
+- 用途：传话桥（v3 hc 统一通道）的路由依据；事实校验用 `env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" hc ls`（亦可用 `codinghub hc ls`，防空 PATH 报 127）。
 
 ## work/（工地：记每个阶段怎么干的，禁止在 `work/` 根放散落文件）
 
@@ -78,7 +80,7 @@ work/mail/<收件人>/                # 邮局（D-022）：agent / watchdog / �
 ├── .stash/                        # 投递时暂存的 human 未发草稿（0600；贴回确认或删除信号触发即删，兜底 24 小时）
 └── mail.log                       # 只追加流水：时间 / 发件人 / 收件人 / 信件 ID / 状态，不记正文
 work/mail/fallback.log             # 投递异常专用日志：便捷通道回退成功/全部通道失败终态，一信最多一行；正常投递不记
-work/subcli/                       # subcli（D-030）：只由 scripts/subcli.mjs 读写，agent 与 human 不手工改动
+work/subcli/                       # subcli（D-030）：只由 codinghub subcli（底层 subcli.mjs）读写，agent 与 human 不手工改动
 ├── jobs/<任务号>/                 # 一任务一目录：task.md · meta.json · events-<n>.jsonl · result.md · card.md · pane.log · session/
 ├── worktrees/<任务号>/            # 写类任务的 repo 隔离副本（分支 subcli/<任务号>），合并或丢弃后删除
 └── cargo-target/                  # 写类任务共享的 Rust 编译缓存（与主树 target 分开）
@@ -90,9 +92,9 @@ work/handoffs/<名字>/              # 会话新生交接区（leader/supervisor
 ```
 
 - **禁放散落文件**：`work/` 根与项目根严禁自建 `BRIEFING.md`、`HANDOFF*.md` 或临时草稿文件（交接靠 `ledger/tasks.md` + `ledger/log.md`；跨会话新生交接统一走 `work/handoffs/<名字>/`）。
-- **会话新生（Rotate）纪律**：收到 `rotate_warn` 警示 ⇒ 本轮任务告一段落后择机调 `rotate.mjs <名字> --prepare` → 对话窗大字喊话 → 写 `.pending-handoff.md` → 调 `--exec`；新会话开局只读 `LATEST.md`（`archive/` 永不整篇加载），输出完成喊话后调 `--complete`。新生期间其他会话严禁打断；完整流程见 `.agents/skills/codinghub-discipline/`。
+- **会话新生（Rotate）纪律**：收到 `rotate_warn` 警示 ⇒ 本轮任务告一段落后择机调 `codinghub rotate <名字> --prepare` → 对话窗大字喊话 → 写 `.pending-handoff.md` → 调 `--exec`；新会话开局只读 `LATEST.md`（`archive/` 永不整篇加载），输出完成喊话后调 `--complete`。新生期间其他会话严禁打断；完整流程见 `.agents/skills/codinghub-discipline/`。
 - **任务分解与过程记录永不进 ledger**；细分长成大活 ⇒ 另立新 `T###`，原清单行改指针 `[→ T###]`。
-- **开工先建骨架**：项目启动即建齐 `ledger/` 全部文件、`work/stages/_template/`、根 `scripts/` 与空 `repo/`（不许"用到才建"）。
+- **开工先建骨架**：项目启动即建齐 `ledger/` 全部文件、`work/stages/_template/` 与空 `repo/`（协作命令统一走全局 `codinghub` CLI，不许"用到才建"）。
 
 ## 账本法则
 

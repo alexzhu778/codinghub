@@ -22,7 +22,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSy
 import { join, dirname, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findProjectRoot, parseRoster, isContractClosed, isContractAssignedToSupervisor } from './roster.mjs';
 import { hc, hcCoreReachable, hcGet, stripAnsi } from './hc.mjs';
 import { isMemberPaused, needsHeal, healMember, waitForEngineReady } from './revive.mjs';
@@ -291,6 +291,114 @@ function mailRoutingArgs(type, code, toRole, rosterArg = roster) {
  * rotate_blocked 等其余告警仍仅写账本，供门户通知 human。 */
 export const S_MODE_MAIL_ALERT_CODES = new Set(['rotate_warn', 'rotate_retry', 'reconcile']);
 
+// —— 阶段 105 S2：watchdog 真忙闲接入 ——
+// 按相对路径懒加载 L1 herdr-client；安装态回退到 ~/.local/share/codinghub 下的分层内核。
+// 加载结果（含失败）缓存于模块级变量，任何异常都安全降级为 hcState，绝不影响 watchdog 主流程。
+let herdrClientForWatchdogPromise = null;
+let capabilitiesForWatchdogPromise = null;
+
+async function loadHerdrClientForWatchdog() {
+  if (!herdrClientForWatchdogPromise) {
+    herdrClientForWatchdogPromise = (async () => {
+      const candidates = [];
+      try {
+        candidates.push(fileURLToPath(new URL('../core/l1/herdr-client.mjs', import.meta.url)));
+      } catch { /* import.meta.url 异常时继续走安装态回退 */ }
+      try {
+        candidates.push(join(homedir(), '.local/share/codinghub/core/l1/herdr-client.mjs'));
+      } catch { /* homedir 异常时仅保留相对路径候选 */ }
+      for (const file of candidates) {
+        try {
+          if (!existsSync(file)) continue;
+          return await import(pathToFileURL(file).href);
+        } catch { /* 单个候选加载失败，继续尝试下一个 */ }
+      }
+      return null;
+    })();
+  }
+  return herdrClientForWatchdogPromise;
+}
+
+async function loadCapabilitiesForWatchdog() {
+  if (!capabilitiesForWatchdogPromise) {
+    capabilitiesForWatchdogPromise = (async () => {
+      const candidates = [];
+      try {
+        candidates.push(fileURLToPath(new URL('../core/l2/capabilities.mjs', import.meta.url)));
+      } catch { /* import.meta.url 异常时继续走安装态回退 */ }
+      try {
+        candidates.push(join(homedir(), '.local/share/codinghub/core/l2/capabilities.mjs'));
+      } catch { /* homedir 异常时仅保留相对路径候选 */ }
+      for (const file of candidates) {
+        try {
+          if (!existsSync(file)) continue;
+          return await import(pathToFileURL(file).href);
+        } catch { /* 单个候选加载失败，继续尝试下一个 */ }
+      }
+      return null;
+    })();
+  }
+  return capabilitiesForWatchdogPromise;
+}
+
+/**
+ * 计算 watchdog 视角的有效忙闲态：herdr 原始状态 + 本机守望/子任务探针。
+ * 仅在调用方判定需要时才触发（当前仅在 herdr working 态调用），模块不可用时原样返回 hcState。
+ */
+export async function resolveEffectiveStateForWatchdog(root, member, hcState, terminalObj = null) {
+  try {
+    const mod = await loadHerdrClientForWatchdog();
+    if (!mod
+      || typeof mod.probeProjectWatchAndSubcli !== 'function'
+      || typeof mod.computeEffectiveState !== 'function') {
+      return hcState;
+    }
+
+    const memberName = typeof member === 'string'
+      ? member
+      : (member?.name || member?.role || '');
+    const probe = mod.probeProjectWatchAndSubcli(root, memberName);
+    const engine = member && typeof member === 'object' ? member.engine : '';
+
+    let terminal;
+    if (terminalObj && typeof terminalObj === 'object') {
+      terminal = {
+        ...terminalObj,
+        state: terminalObj.state || 'live',
+        status: terminalObj.status,
+      };
+    } else {
+      terminal = {
+        state: 'live',
+        status: hcState ? { state: hcState } : null,
+      };
+    }
+
+    if (typeof terminal.status === 'string' && terminal.status) {
+      terminal.status = { state: terminal.status };
+    }
+
+    const capsMod = await loadCapabilitiesForWatchdog();
+    if (capsMod && typeof capsMod.engineUsesWatchIdleCorrection === 'function') {
+      const statusApp = terminal.status && typeof terminal.status === 'object'
+        ? terminal.status.app
+        : '';
+      let watchIdleCorrection = false;
+      try {
+        watchIdleCorrection = Boolean(
+          (engine && capsMod.engineUsesWatchIdleCorrection(engine))
+          || (statusApp && capsMod.engineUsesWatchIdleCorrection(statusApp)),
+        );
+      } catch { /* 能力目录异常时保持默认不纠偏 */ }
+      return mod.computeEffectiveState(terminal, { ...probe, watchIdleCorrection });
+    }
+
+    return mod.computeEffectiveState(terminal, probe);
+  } catch {
+    return hcState;
+  }
+}
+
 /** S 模式专用（079 S7 / C077-A）：把 rotate_warn / rotate_retry / reconcile 同款提示正文入邮局 system 信
  * （watchdog 发件人、system:true、正文与 buildProtocolMessage.signed 逐字一致）并写 .kick 唤醒投递员；
  * 投递经 D3 状态机享有暂存保障。投递/入局失败仅记 stderr 不崩溃；账本事件仍由调用点 ev() 负责。
@@ -536,7 +644,7 @@ export function checkUnreadMailAlerts(root, roster, state, {
       const key = `${role}:${earliestNotifiedAt}`;
       if (st.unreadMailAlertKey === key) continue;
       const minutes = Math.max(1, Math.round((now - earliestNotifiedAt) / 60_000));
-      const detail = `未读信 ${role} 已送达未读超过 ${minutes}min（共 ${unread.length} 封，最早 ${new Date(earliestNotifiedAt).toISOString()}）——请尽快执行 node scripts/mail.mjs read`;
+      const detail = `未读信 ${role} 已送达未读超过 ${minutes}min（共 ${unread.length} 封，最早 ${new Date(earliestNotifiedAt).toISOString()}）——请尽快执行 codinghub mail read`;
       const sent = [];
       const alert = (to, metric) => {
         if (typeof sendFn !== 'function') return false;
@@ -1240,7 +1348,12 @@ for (const o of obs) {
 
   const hcWorkingMs = S.state === 'working' && S.statusMs ? NOW - S.statusMs : null;
   const effectiveWorkingMs = hcWorkingMs === null ? null : Math.max(0, NOW - Math.max(S.statusMs || 0, lastActivityMs));
-  const suspiciousWorking = effectiveWorkingMs !== null && effectiveWorkingMs > L.params.workingTimeoutMin * MIN && !inWaitWindow;
+  // 阶段 105 S2：仅 working 态才探真忙闲（其他状态零额外开销）；真 idle_watching 不触发 120min 质询。
+  const effState = S.state === 'working'
+    ? await resolveEffectiveStateForWatchdog(root, o, S.state, g)
+    : S.state;
+  const isIdleWatching = S.state === 'working' && effState === 'idle_watching';
+  const suspiciousWorking = effectiveWorkingMs !== null && effectiveWorkingMs > L.params.workingTimeoutMin * MIN && !inWaitWindow && !isIdleWatching;
 
   if (S.state === 'working') {
     if (st.falseIdleMtimeMs != null) st.falseIdleMtimeMs = null;
@@ -1259,10 +1372,12 @@ for (const o of obs) {
 
   if (st.st === 'inquiry') {
     const activityAdvanced = lastActivityMs > (st.inquiryActivityMs ?? st.inquiryAt ?? 0);
-    const responded = S.statusMs !== st.inquiryStatusMs || (S.state !== null && S.state !== 'working') || activityAdvanced;
+    const responded = S.statusMs !== st.inquiryStatusMs || (S.state !== null && S.state !== 'working') || activityAdvanced || isIdleWatching;
     if (responded) {
       st.st = 'normal'; st.inquiryAt = null;
-      ev(L, `${o.role} 问询后有活动`, activityAdvanced ? '心跳/交付文件已刷新' : '');
+      ev(L, `${o.role} 问询后有活动`, isIdleWatching
+        ? '有效状态 idle_watching：守望在岗且无在跑子任务——视为已恢复'
+        : (activityAdvanced ? '心跳/交付文件已刷新' : ''));
     } else {
       if (NOW - st.inquiryAt > L.params.inquiryWindowMin * MIN) {
         st.st = 'stuck';
@@ -1274,8 +1389,11 @@ for (const o of obs) {
   }
   if (st.st === 'stuck') {
     const activityAdvanced = lastActivityMs > (st.inquiryActivityMs ?? st.inquiryAt ?? 0);
-    if (S.statusMs !== st.inquiryStatusMs || (S.state !== null && S.state !== 'working') || activityAdvanced) {
-      st.st = 'normal'; st.inquiryAt = null; ev(L, `${o.role} 卡死后恢复活动`, '');
+    if (S.statusMs !== st.inquiryStatusMs || (S.state !== null && S.state !== 'working') || activityAdvanced || isIdleWatching) {
+      st.st = 'normal'; st.inquiryAt = null;
+      ev(L, `${o.role} 卡死后恢复活动`, isIdleWatching
+        ? '有效状态 idle_watching：守望在岗且无在跑子任务——视为已恢复'
+        : '');
     } else {
       continue;
     }

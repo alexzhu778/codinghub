@@ -10,6 +10,7 @@ import { homedir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripAnsi } from './hc.mjs';
+import { resolvePiNetworkExtension, resolveSubcliPolicy } from './subcli/policy.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REGISTRY_PATH = join(HERE, 'engines.json');
@@ -4069,7 +4070,7 @@ export function applyResumeRuntimeToTokens(engine, tokens, runtime) {
  * 阶段 094 S5（I-224）：agy 重启/复活时随 `-i`（--prompt-interactive）下发的自动布防提示。
  * 只引用邮局注入的环境变量，不携带任何隐私路径；要求 agy 立刻后台拉起一次性守望并结束本回合待命。
  */
-export const AGY_WATCH_RESTART_PROMPT = '立即使用后台运行工具 run_command（异步、不等待）执行一次：node "$CODINGHUB_WATCH_SCRIPT"。该守望幂等，已在运行会自动退出，绝不重复堆积；启动后立刻结束本回合待命，不执行其他操作。';
+export const AGY_WATCH_RESTART_PROMPT = '立即使用后台运行工具 run_command（必须设 IsDaemon=true、WaitMsBeforeAsync=500，异步、不等待）执行一次：node "$CODINGHUB_WATCH_SCRIPT"。该守望幂等，已在运行会自动退出，绝不重复堆积；启动后立刻结束本回合待命，不执行其他操作。';
 
 /**
  * 阶段 094 S5（I-224）：判断守望目录是否位于 CodingHub 项目内的 work/runtime/mail-watch/<seat>。
@@ -4769,7 +4770,7 @@ function readRolePromptText(rolePromptFile, role) {
     : 'CodingHub subcli-read read-only investigator. Never modify files or run shell commands.';
 }
 
-function buildOpencodeConfigContent({ role, rolePromptFile, agentName }) {
+function buildOpencodeConfigContent({ role, rolePromptFile, agentName, policy = null }) {
   const readPrompt = readRolePromptText(role === 'read' ? rolePromptFile : '', 'read');
   const writePrompt = readRolePromptText(role === 'write' ? rolePromptFile : '', 'write');
   const readPerm = {
@@ -4800,6 +4801,47 @@ function buildOpencodeConfigContent({ role, rolePromptFile, agentName }) {
     browser: 'deny',
     question: 'deny',
   };
+  // codinghub subcli 单源能力策略翻译（policy 为空时保持既有基础权限逐字节不变）：
+  // 联网工具仅 read + network=true 时 allow，write 恒 deny；denied 工具双角色恒 deny；
+  // external_directory 采用 permission_map 时只放行策略给定的允许目录（resolve 已剔除禁用目录）。
+  if (policy && typeof policy === 'object') {
+    const readNetValue = (policy.network === true && role === 'read') ? 'allow' : 'deny';
+    for (const tool of policy.networkTools || []) {
+      if (typeof tool !== 'string' || !tool) continue;
+      readPerm[tool] = readNetValue;
+      writePerm[tool] = 'deny';
+    }
+    for (const tool of policy.deniedTools || []) {
+      if (typeof tool !== 'string' || !tool) continue;
+      readPerm[tool] = 'deny';
+      writePerm[tool] = 'deny';
+    }
+    if (
+      policy.externalDirMode === 'permission_map'
+      && Array.isArray(policy.allowedReadAbsDirs)
+      && policy.allowedReadAbsDirs.length > 0
+    ) {
+      const forbiddenSet = new Set(
+        Array.isArray(policy.forbiddenDirs) ? policy.forbiddenDirs.map((d) => String(d)) : [],
+      );
+      const readExtDir = { '*': 'deny' };
+      for (const rawDir of policy.allowedReadAbsDirs) {
+        const dir = String(rawDir || '');
+        if (!dir || dir === '/') continue;
+        if (forbiddenSet.size > 0 && forbiddenSet.has(basename(dir))) continue;
+        readExtDir[dir] = 'allow';
+        readExtDir[`${dir}/**`] = 'allow';
+      }
+      readPerm.external_directory = readExtDir;
+      const writeExtDir = { ...readExtDir };
+      const worktreeDir = String(policy.worktreeAbsDir || '');
+      if (worktreeDir && worktreeDir !== '/' && !(forbiddenSet.size > 0 && forbiddenSet.has(basename(worktreeDir)))) {
+        writeExtDir[worktreeDir] = 'allow';
+        writeExtDir[`${worktreeDir}/**`] = 'allow';
+      }
+      writePerm.external_directory = writeExtDir;
+    }
+  }
   const agents = {
     'subcli-read': {
       description: 'CodingHub subcli read-only agent',
@@ -4853,6 +4895,39 @@ export function buildSubcliArgv(engine, opts = {}) {
     throw new Error(`Invalid effort '${effort}' for engine '${engine}'; allowed: ${sc.efforts.join(', ')}`);
   }
 
+  // codinghub subcli 单源能力策略解析：显式 policy 优先；否则仅当调用方显式传入
+  // parentPosition/network/projectRoot/worktreeDir 时才解析（既有不传这些字段的调用保持
+  // effectivePolicy=null，100% 向后兼容）。
+  let effectivePolicy = null;
+  if (opts.policy && typeof opts.policy === 'object') {
+    if (opts.policy.ok === false) {
+      const policyErr = new Error(opts.policy.error || 'codinghub subcli 策略拒绝派发');
+      policyErr.code = opts.policy.code || 'POLICY_REJECTED';
+      throw policyErr;
+    }
+    effectivePolicy = opts.policy;
+  } else if (
+    opts.parentPosition !== undefined
+    || opts.network !== undefined
+    || opts.projectRoot
+    || opts.worktreeDir
+  ) {
+    const resolvedForArgv = resolveSubcliPolicy({
+      parentPosition: opts.parentPosition ?? '',
+      role,
+      adapter: sc.adapter || engine,
+      taskNetwork: opts.network ?? null,
+      projectRoot: opts.projectRoot || '',
+      worktreeDir: opts.worktreeDir || '',
+    });
+    if (!resolvedForArgv.ok) {
+      const policyErr = new Error(resolvedForArgv.error || 'codinghub subcli 策略拒绝派发');
+      policyErr.code = resolvedForArgv.code || 'POLICY_REJECTED';
+      throw policyErr;
+    }
+    effectivePolicy = resolvedForArgv;
+  }
+
   const sessionDir = typeof opts.sessionDir === 'string' ? opts.sessionDir.trim() : '';
   const rolePromptFile = typeof opts.rolePromptFile === 'string' ? opts.rolePromptFile.trim() : '';
   const prompt = typeof opts.prompt === 'string' ? opts.prompt : '';
@@ -4862,8 +4937,81 @@ export function buildSubcliArgv(engine, opts = {}) {
   const template = Array.isArray(sc[mode]) ? sc[mode] : [];
   const argv = template.map((tok) => (tok === '{sessionId}' ? sessionId : String(tok)));
 
+  const env = buildSubcliEnv(engine, {
+    role,
+    baseEnv: opts.baseEnv,
+    extraEnv: opts.extraEnv,
+    home: opts.home,
+    jobId: opts.jobId,
+    projectRoot: opts.projectRoot,
+    cargoTargetDir: opts.cargoTargetDir,
+  });
+
+  // codinghub `pi` 只读联网扩展：仅只读且策略开启联网时探查隔离代理目录内的扩展落盘；
+  // 未安装时优雅降级为纯本地只读（不追加 -e、不追加联网工具、不设检索only环境变量）。
+  let piExtPath = null;
+  if (
+    sc.adapter === 'pi'
+    && role === 'read'
+    && effectivePolicy?.network === true
+    && Array.isArray(effectivePolicy.networkTools)
+    && effectivePolicy.networkTools.length > 0
+  ) {
+    piExtPath = resolvePiNetworkExtension({
+      home: env.HOME,
+      piAgentDir: env.PI_CODING_AGENT_DIR || '',
+      extensionPackage: effectivePolicy.networkExtensionPackage || 'pi-web-access',
+      extensionEntries: effectivePolicy.networkExtensionEntries?.length > 0
+        ? effectivePolicy.networkExtensionEntries
+        : ['dist/index.js', 'index.ts'],
+      overridePath: opts.piWebExtensionPath || opts.baseEnv?.CODINGHUB_PI_WEB_EXTENSION || '',
+    });
+    if (piExtPath) {
+      argv.push('-e', piExtPath);
+      if (effectivePolicy.networkRetrievalOnly !== false) {
+        env.PI_WEB_ACCESS_RETRIEVAL_ONLY = '1';
+      }
+    }
+  }
+
   if (sc.toolsFlag && sc.tools?.[role]) {
-    argv.push(sc.toolsFlag, sc.tools[role]);
+    let toolsValue = sc.tools[role];
+    if (
+      sc.adapter === 'omp'
+      && role === 'read'
+      && effectivePolicy?.network === true
+      && Array.isArray(effectivePolicy.networkTools)
+      && effectivePolicy.networkTools.length > 0
+    ) {
+      const mergedTools = [];
+      const seenTools = new Set();
+      for (const tool of [...String(toolsValue).split(','), ...effectivePolicy.networkTools]) {
+        const trimmed = String(tool).trim();
+        if (!trimmed || seenTools.has(trimmed)) continue;
+        seenTools.add(trimmed);
+        mergedTools.push(trimmed);
+      }
+      toolsValue = mergedTools.join(',');
+    }
+    if (
+      sc.adapter === 'pi'
+      && role === 'read'
+      && piExtPath
+      && Array.isArray(effectivePolicy?.networkTools)
+      && effectivePolicy.networkTools.length > 0
+    ) {
+      const mergedTools = [];
+      const seenTools = new Set();
+      for (const tool of [...String(toolsValue).split(','), ...effectivePolicy.networkTools]) {
+        const trimmed = String(tool).trim();
+        if (!trimmed || seenTools.has(trimmed)) continue;
+        if (trimmed === 'bash' || trimmed === 'edit' || trimmed === 'write' || trimmed === 'patch') continue;
+        seenTools.add(trimmed);
+        mergedTools.push(trimmed);
+      }
+      toolsValue = mergedTools.join(',');
+    }
+    argv.push(sc.toolsFlag, toolsValue);
   }
 
   const targetAgent = customAgent || sc.agents?.[role] || '';
@@ -4889,21 +5037,12 @@ export function buildSubcliArgv(engine, opts = {}) {
     argv.push(sc.rolePromptFlag, rolePromptFile);
   }
 
-  const env = buildSubcliEnv(engine, {
-    role,
-    baseEnv: opts.baseEnv,
-    extraEnv: opts.extraEnv,
-    home: opts.home,
-    jobId: opts.jobId,
-    projectRoot: opts.projectRoot,
-    cargoTargetDir: opts.cargoTargetDir,
-  });
-
   if (sc.adapter === 'opencode') {
     env.OPENCODE_CONFIG_CONTENT = buildOpencodeConfigContent({
       role,
       rolePromptFile,
       agentName: targetAgent,
+      policy: effectivePolicy,
     });
   }
 

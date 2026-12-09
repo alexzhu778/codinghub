@@ -6,7 +6,7 @@
  * - 产物统一落工作台 release/
  * - 打包前业务仓库必须已提交且干净（基于 git ls-files HEAD）
  * - ledger/issues.md 存在 🔴 阻塞项 ⇒ 中止打包
- * - ledger/、根 AGENTS.md / CLAUDE.md、ref/、work/、download/、release/、logs/、target/、node_modules/ 永不进产物
+ * - ledger/、根 AGENTS.md / CLAUDE.md、ref/、work/、download/、tmp/、release/、logs/、target/、node_modules/ 永不进产物
  * - 开发期测试与打包脚本（initializer/test-*、initializer/package-release.mjs）不进最终用户包（打包前回归照常执行）
  * - 安检：禁止明文私钥/token 与硬编码个人目录，打包全部 .mjs/.sh 须过语法检查
  * - cargo build --release 注入 RUSTFLAGS --remap-path-prefix（HOME→/build、CARGO_HOME→/cargo、REPO_ROOT→/src），
@@ -138,7 +138,7 @@ function walkFiles(dir) {
 // —— 拆包终审门禁（D-020 · T235）——
 // 禁入路径/文件名：治理与工地目录、开发期测试与打包脚本、本机账号/凭据/数据库/日志残留
 const AUDIT_FORBIDDEN_RE =
-  /^(?:ledger\/|work\/|ref\/|download\/|release\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs)$|(?:^|\/)git-credentials$|\.(?:db|sqlite|bak|log)$/;
+  /^(?:ledger\/|work\/|ref\/|download\/|tmp\/|release\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs)$|(?:^|\/)git-credentials$|\.(?:db|sqlite|bak|log)$/;
 // 明文密钥/token 形状（GitHub PAT / OpenAI / Google OAuth / 通用 API Key / 私钥头）
 const AUDIT_SECRET_RES = [
   /\bghp_[A-Za-z0-9]{16,}\b/,
@@ -270,13 +270,14 @@ export function auditReleaseTarball(tarPath, { hostHome = homedir(), repoRoot = 
 // —— 交付文件清单选择（导出纯函数，供 test-stage079-package.mjs 断言真实清单；import 零副作用）——
 // 072·T251（I-105）：docs/screenshots/ 纳入离线包（双语 README 的 8 处图片引用离线可用）
 // 088 S17（D1.1）：config/（agent 定义 TOML）随包交付，面板与脚本都以它为真身
-const RELEASE_INCLUDE_PREFIXES = ['initializer/', 'scripts/', 'config/', '.agents/skills/', 'docs/screenshots/'];
+// 103·T467（D-054 1A）：core/（分层内核库）与 cli/（全局薄 CLI chub）随包交付并纳入净度门禁扫描
+const RELEASE_INCLUDE_PREFIXES = ['initializer/', 'scripts/', 'config/', '.agents/skills/', 'docs/screenshots/', 'core/', 'cli/'];
 // T240：双语 GitHub 主页与 MIT LICENSE 一并纳入离线发行包
 const RELEASE_INCLUDE_EXACT = new Set(['CHANGELOG.md', 'README.md', 'README.zh-CN.md', 'LICENSE', 'install.sh', 'uninstall.sh']);
 // D-020：开发期测试与打包脚本自身（initializer/test-*、initializer/package-release.mjs）不进最终用户包，
 // 打包前 test-install-uninstall.sh 等回归照常在仓库执行（见 5b），只是不打入 .tar.gz
 const RELEASE_FORBIDDEN_RE =
-  /^(ledger\/|AGENTS\.md$|CLAUDE\.md$|ref\/|work\/|download\/|release\/|tests\/|initializer\/logs\/|\.ovis\/|agent-panel\/target\/|agent-panel\/web\/node_modules\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs|fullrun\.mjs)$/;
+  /^(ledger\/|AGENTS\.md$|CLAUDE\.md$|ref\/|work\/|download\/|tmp\/|release\/|tests\/|initializer\/logs\/|\.ovis\/|agent-panel\/target\/|agent-panel\/web\/node_modules\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs|fullrun\.mjs)$/;
 
 // 088 S17（D1.1 / AT14）：agent 定义必须齐全（`_sample.toml` 变量字典 + 9 家运行设置表）
 const REQUIRED_CONFIG_AGENT_FILES = [

@@ -872,6 +872,7 @@ fn resolve_auto_compact_override(settings: &ProfileRuntimeSettings) -> Option<St
 ///    `auto_compact_trigger_tokens` ≥ [`AGY_MIN_AUTO_COMPACT_TOKENS`] 时写
 ///    `AGY_CLI_AUTO_COMPACT_OVERRIDE=<value>\n`，两者皆无时删除该文件。
 /// 返回本次实际写/删的文件路径列表。
+#[cfg(test)]
 pub fn apply_runtime_settings_to_account_home(
     account_home: &Path,
     settings: &ProfileRuntimeSettings,
@@ -884,7 +885,7 @@ pub fn apply_runtime_settings_to_account_home(
 }
 
 /// Stage-088 (D3)：带非密上下文（实时 `agy_model_labels`）的落盘实现；两参
-/// 兼容入口 [`apply_runtime_settings_to_account_home`] 委托至此。
+/// 兼容入口 `apply_runtime_settings_to_account_home` 委托至此。
 pub fn apply_runtime_settings_to_account_home_with(
     account_home: &Path,
     settings: &ProfileRuntimeSettings,

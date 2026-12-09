@@ -161,6 +161,23 @@ export async function runCourierTick(ctx) {
   for (const role of listMailRoles(root)) {
     const allLetters = listQueue(root, role);
     if (allLetters.length === 0) continue;
+    const member = roster.members.find((m) => m.role === role) ?? null;
+    if (!member) {
+      const drainable = allLetters.filter((l) => l.state !== 'sending');
+      if (drainable.length > 0) {
+        for (const l of drainable) {
+          try {
+            if (settleQueuedDead(root, role, l.id, { state: 'dead', deadReason: 'no_route' })) {
+              appendMailLog(root, role, 'dead', { from: l.from ?? '', to: role, id: l.id, reason: 'no_route' });
+            }
+          } catch { /* ignore */ }
+        }
+        roles.push({ role, outcome: 'dead', reason: 'no_route', count: drainable.length });
+        continue;
+      }
+      roles.push({ role, outcome: 'held', hold: 'sending', count: allLetters.length });
+      continue;
+    }
     // F2：manual_clear 的信只等 human 点【投递信件】由 manualSend 投递，常规 tick 零发送。
     // F5：新鲜/任何 sending 都不进常规选批；新鲜留候，超时结算/重试由 recoverInFlight 处理。
     // S6：system_notify_manual 是「系统通知自身清不掉人稿」的安全停等态，只能等同类替换或人工。
@@ -190,19 +207,6 @@ export async function runCourierTick(ctx) {
         } catch { /* 单封失败不阻断其它信停等 */ }
       }
       roles.push({ role, outcome: 'held', hold: reason, count: allLetters.length, systemHeld: systemHeld.length, systemHeldJoined: joined });
-      continue;
-    }
-    const member = roster.members.find((m) => m.role === role) ?? null;
-    if (!member) {
-      for (const l of letters) {
-        try {
-          // 080 S6：途中已有通道失败时同样经 settleMail 结算（无尝试记录则零行）。
-          if (settleQueuedDead(root, role, l.id, { state: 'dead', deadReason: 'no_route' })) {
-            appendMailLog(root, role, 'dead', { from: l.from ?? '', to: role, id: l.id, reason: 'no_route' });
-          }
-        } catch { /* ignore */ }
-      }
-      roles.push({ role, outcome: 'dead', reason: 'no_route', count: letters.length });
       continue;
     }
     // C107：首投立即；被 hold 后按该信**实际目标引擎**的 `[engine.mail] retryWaitMs` 门控

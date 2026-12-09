@@ -42,7 +42,7 @@ description: CodingHub 工作纪律：第一部分（配合必需）单活跃阶
 ## 五、治理层与辅助隔离层严禁进业务 Git
 
 - **治理层与辅助隔离层严禁进入目标项目 Git 仓库或发行产物**：
-  `AGENTS.md`、`CLAUDE.md`、`ledger/`、`work/`、`.agents/`、根 `scripts/`、`ref/`、`download/`、`release/`、`.ovis/`
+  `AGENTS.md`、`CLAUDE.md`、`ledger/`、`work/`、`.agents/`、存量老项目根 `scripts/`、`ref/`、`download/`、`tmp/`、`release/`、`.ovis/`
   属于本地工作台与隔离区，新项目通过 `repo/` 与之物理隔离；存量根 `.git` 老项目须保持在根 `.gitignore` 隔离块内
   （`initializer` 幂等维护），默认禁止提交进任何业务分支（含 `dev` 与 `main`）。
 
@@ -54,7 +54,7 @@ description: CodingHub 工作纪律：第一部分（配合必需）单活跃阶
 - **① 项目私货不得流进平台产物**：具体路径、终端地址、会话 ID、内部编号、测试专用入口，**一律不得**写进模板、
   skill、交付脚本等平台产物；示例统一用占位符（`<名字>`、`<项目根>`、`<项目名>`）或文档示例名。
   新增 / 修改平台文案前先问一句：「这段是平台通用契约，还是项目现场数据？」现场数据只留 `ledger/` / `work/`。
-- **② 平台脚手架不得进入目标项目发布包**：`AGENTS.md`、`.agents/`、`ledger/`、`work/`、根 `scripts/` 等脚手架
+- **② 平台脚手架不得进入目标项目发布包**：`AGENTS.md`、`.agents/`、`ledger/`、`work/`、存量老项目根 `scripts/` 等脚手架
   **不得**进入目标项目发布包；发布只取 `repo/` 业务本体。打包脚本负责在选单与净度门禁两层拦截（开发期测试入口、
   测试环境引用、个人家目录、私有项目名 / 账号 / 终端标识、双副本分叉）。
 - **③ 工具箱自身特例**：工具箱的脚手架就是产品本身——真身在 `repo/`（随包发布），工作台根副本仅作开发副本；
@@ -63,34 +63,34 @@ description: CodingHub 工作纪律：第一部分（配合必需）单活跃阶
 ## 七、会话新生（Rotate）纪律
 
 > 交接区固定在 `work/handoffs/<职位>/`（`leader` / `supervisor` / `verifier`）；`LATEST.md` 是唯一活体入口，
-> `archive/` 只按需检索、**永不整篇加载**。全程由 `scripts/rotate.mjs` 驱动，不用 `/clear`、不换终端壳。
+> `archive/` 只按需检索、**永不整篇加载**。全程由 `codinghub rotate`（底层 `rotate.mjs`）驱动，不用 `/clear`、不换终端壳。
 
 - **收到 `rotate_warn` 警示**（看门狗仅提示不强杀）⇒ 本轮任务告一段落后**择机**自行新生，四步顺序：
-  1. 调 `node scripts/rotate.mjs <自己职位> --prepare`（挂 `rotating` 锁），并**第一时间**向对话窗输出大字喊话：
+  1. 调 `codinghub rotate <自己职位> --prepare`（挂 `rotating` 锁），并**第一时间**向对话窗输出大字喊话：
      `# 🔄 正在进行会话新生，请稍候约 1 分钟`；
   2. 写 `work/handoffs/<自己职位>/.pending-handoff.md`（唯一触碰文件；须含：目标与精确断点 / 本班未落账口头偏好 /
      已改文件与验证现状 / **走过的死胡同与被否方案** / 给新会话的硬护栏）；
-  3. 调 `node scripts/rotate.mjs <自己职位> --exec`（机械质检不过会非 0 打回 ⇒ 补写重交，**绝不停旧进程**）；
-  4. 新会话接棒后调 `node scripts/rotate.mjs <职位> --complete`（解除 `rotating` 标签）。
+  3. 调 `codinghub rotate <自己职位> --exec`（机械质检不过会非 0 打回 ⇒ 补写重交，**绝不停旧进程**）；
+  4. 新会话接棒后调 `codinghub rotate <职位> --complete`（解除 `rotating` 标签）。
 - **新会话接棒**：开局恒定只读 `work/handoffs/<职位>/LATEST.md`，核对 Git 漂移后输出
   `# ✅ 会话新生完成，已接棒就绪`，随即完成第 4 步（新生期间留局的信件由投递员投递，零丢信）。
 - **新生期间**：正常 `rotating` 状态下包括 `leader` 在内的任何其他 Agent **严禁打断**（仅新会话完工或 `human` 可解除）；
-  来信一律进邮局 `work/mail/<职位>/`（`send.mjs` 落盘即返回 0），新生期间留局，解标后由投递员投递，发送方无需等待或重发。
+  来信一律进邮局 `work/mail/<职位>/`（`codinghub send` 落盘即返回 0），新生期间留局，解标后由投递员投递，发送方无需等待或重发。
 
 ## 八、禁越级直问收敛边界
 
 - **决策上交收敛边界**：需要用户决策（偏好 / 风险取舍）、会打断用户（重启服务 / 动产物 / 不可逆）或确实做不了
   （缺证据 / 缺环境）的事项，**仅由 `leader` 向 `human` 发起**。
-  `supervisor` / `verifier` 只要 `leader` 尚在 / 可达，一律先写 `C###-request.md` 经 `send.mjs leader --type ask`
+  `supervisor` / `verifier` 只要 `leader` 尚在 / 可达，一律先写 `C###-request.md` 经 `codinghub send leader --type ask`
   报 `leader` 汇总转请，**严禁跳过 `leader` 直接向 `human` 提问或弹出交互确认框**，仅当 `leader` 死亡或确认失联时例外。
 - **独奏阵容同一出口**：0 位 `supervisor` 时由 `leader` 直接派发写任务并自审，需 `human` 拍板的事项仍由 `leader` 上交，不另设请示文件。
 
 ## 九、subcli 隔离与 `work/subcli/` 纪律
 
-- **启用 subcli 时的派活规范**：各席位在 `ledger/roster.md` `## subcli` 启用 subcli 后，侦察与施工优先通过 `node scripts/subcli.mjs spawn / run` 派发，不用原生子代理跑重活（无法经 CLI 参数硬关原生子代理的引擎如 `agy` 靠本纪律软控）。任务单头部须写明 `files` 与 `verify`，正文原样附需求/契约，不意译。
-- **并行写分波与验收铁律**：改动文件**互不重叠**的细分任务可同时派多个 `write` subcli，派单前按文件集**分波**；同一波至多 `max_write`（缺省 3）个未收口写任务、至多 1 个 Rust 任务（脚本硬拦），多个任务都要改的**热点文件**每波只许一个任务动；`read` 任务可并行（总在跑数不超过 `max_running`）。write 任务在独立 worktree 内只跑单项 `verify`；**逐个**审 `git diff` 并**逐个** `subcli.mjs merge`（每任务一个提交，不揉成一个），每合一个跑本项测试 + 合同点名的相关测试；**全阶段全量至多 3 次**——交付前（最后一波）1 次必跑、过程中 1～2 次（由 supervisor 在开工前审读写明放在哪），双轨合计，`leader` 终验复跑不计入；全量在主树复跑，挂了逐个 `git revert` 定位，问题任务在新 HEAD 上 `resume` 或重派。审 diff 不过用 `resume --message-file` 打回（写明违规点与合同条款），同一任务至多打回 2 次（脚本封顶，且 `resume` 会清零 `attempts` 重新给满自动尝试次数），仍不过则 `discard` 后拆小重派；只差几行的小修可合并后自补并在执行记录注明，`needs_context` 续接不计入打回次数。前后端并行拆分时接口字段以合同为准，前端任务不跑 `cargo`（凡跑 `cargo` 或改动 Rust 文件的任务按 Rust 任务计）。
+- **启用 subcli 时的派活规范**：各席位在 `ledger/roster.md` `## subcli` 启用 subcli 后，侦察与施工优先通过 `codinghub subcli spawn / run` 派发，不用原生子代理跑重活（无法经 CLI 参数硬关原生子代理的引擎如 `agy` 靠本纪律软控）。任务单头部须写明 `files` 与 `verify`，正文原样附需求/契约，不意译。
+- **并行写分波与验收铁律**：改动文件**互不重叠**的细分任务可同时派多个 `write` subcli，派单前按文件集**分波**；同一波至多 `max_write`（缺省 3）个未收口写任务、至多 1 个 Rust 任务（脚本硬拦），多个任务都要改的**热点文件**每波只许一个任务动；`read` 任务可并行（总在跑数不超过 `max_running`）。write 任务在独立 worktree 内只跑单项 `verify`；**逐个**审 `git diff` 并**逐个** `codinghub subcli merge`（每任务一个提交，不揉成一个），每合一个跑本项测试 + 合同点名的相关测试；**全阶段全量至多 3 次**——交付前（最后一波）1 次必跑、过程中 1～2 次（由 supervisor 在开工前审读写明放在哪），双轨合计，`leader` 终验复跑不计入；全量在主树复跑，挂了逐个 `git revert` 定位，问题任务在新 HEAD 上 `resume` 或重派。审 diff 不过用 `resume --message-file` 打回（写明违规点与合同条款），同一任务至多打回 2 次（脚本封顶，且 `resume` 会清零 `attempts` 重新给满自动尝试次数），仍不过则 `discard` 后拆小重派；只差几行的小修可合并后自补并在执行记录注明，`needs_context` 续接不计入打回次数。前后端并行拆分时接口字段以合同为准，前端任务不跑 `cargo`（凡跑 `cargo` 或改动 Rust 文件的任务按 Rust 任务计）。
 - **多 supervisor 并行**：同一阶段多名 `supervisor` 分轨道施工时，各自按合同归属施工并写各自的 `execution*.md` / `submission*.md` 与 `work/status/<名字>.md`，各自发送 `stage_done`；单 supervisor 时照旧。
-- **`work/subcli/` 读写独占与异常处理**：`work/subcli/` 只由 `scripts/subcli.mjs` 读写，agent 与 human 严禁手工修改其中文件或混入业务 Git；遇 `needs_context` 用 `subcli.mjs resume <job> --message "..."` 作答，同一任务自动失败 3 次（卡片 `failed`）改用原生子代理或拆小任务，遇 `quota_exhausted` 立即停派并上报上级/human；新生或复活后用 `subcli.mjs status` 核查在跑任务；子任务内严禁调用宿主协作脚本。
+- **`work/subcli/` 读写独占与异常处理**：`work/subcli/` 只由 `codinghub subcli`（底层 `subcli.mjs`）读写，agent 与 human 严禁手工修改其中文件或混入业务 Git；遇 `needs_context` 用 `codinghub subcli resume <job> --message "..."` 作答，同一任务自动失败 3 次（卡片 `failed`）改用原生子代理或拆小任务，遇 `quota_exhausted` 立即停派并上报上级/human；新生或复活后用 `codinghub subcli status` 核查在跑任务；子任务内严禁调用宿主协作命令（`codinghub send` / `codinghub read` / `codinghub mail` / `codinghub rotate` 等）。
 
 # 第二部分：推荐工程纪律与个人偏好（作者默认实践，可按团队 / 个人习惯自由增删或替换，不影响平台运行）
 

@@ -2012,6 +2012,9 @@ pub async fn update_profile(
 
     let mut payload = decrypt_row_payload(&state, &row)?;
     let old_api_key = payload.api_key.clone();
+    let old_base_url = payload.base_url.clone();
+    let old_model = payload.model.clone();
+    let old_provider_options = payload.provider_options.clone();
 
     // Stage-049 换 Key 同步基准：更新前先对旧 summary 做 annotate，得到
     // was_live（旧 Key 是否是宿主 auth.json 当前生效密钥）。必须在任何
@@ -2132,11 +2135,19 @@ pub async fn update_profile(
     // [provider_id]（硬红线：settings.json 绝不动）；同步失败不阻塞卡体更新
     // 已提交的事实。注意：若 provider_id 随 base_url 变化，按契约只写新
     // provider（不删旧 provider 键，旧键残留由用户显式 detach 清理）。
-    let key_changed = payload.api_key != old_api_key;
+    // I-237：已挂载生效（was_live）的 Pi/OMP 共存 API 卡只要 api_key /
+    // base_url / model / provider_options 任一变化，即在已持有的
+    // `agent_switch_lock` 下调用 `apply_pi_provider_coexist_in` 同步落盘
+    // `auth.json` 与 `models.json`（硬红线：settings.json 绝不动），免去
+    // 「改模型后必须移除重挂才生效」；仅改名/标签等非管辖字段不触发同步。
+    let coexist_changed = payload.api_key != old_api_key
+        || payload.base_url != old_base_url
+        || payload.model != old_model
+        || payload.provider_options != old_provider_options;
     if was_live
         && matches!(agent, AgentKind::Pi | AgentKind::Omp)
         && row.summary.auth_kind == AuthKind::ApiKey
-        && key_changed
+        && coexist_changed
         && (cfg!(test) || crate::config::is_agent_cli_installed(agent))
     {
         let sync_payload = payload.clone();
@@ -8067,16 +8078,147 @@ fn pi_family_active_providers(user_home: &FsPath, agent: AgentKind) -> Vec<Strin
     providers
 }
 
+/// I-238: fill the metadata a live card left blank (`name` /
+/// `context_window` / `reasoning_levels`) from the matching catalog row,
+/// always keeping the card's own id and any non-empty card-side value.
+fn merge_runtime_model_option(
+    card_opt: &RuntimeModelOption,
+    fallback: &RuntimeModelOption,
+) -> RuntimeModelOption {
+    RuntimeModelOption {
+        id: card_opt.id.clone(),
+        name: card_opt
+            .name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| fallback.name.clone()),
+        context_window: card_opt
+            .context_window
+            .filter(|w| *w > 0)
+            .or(fallback.context_window),
+        reasoning_levels: card_opt
+            .reasoning_levels
+            .clone()
+            .filter(|v| !v.is_empty())
+            .or_else(|| fallback.reasoning_levels.clone()),
+    }
+}
+
+/// I-238: per-provider model lists explicitly configured on the currently
+/// live Pi-family cards, judged with the exact same
+/// [`annotate_pi_live_status_with`] source of truth as the card list
+/// (`agent` + `ApiKey` + `pi_live_enabled == Some(true)`). Each card's
+/// configured models come from [`runtime_model_options_from_payload`]
+/// (`piModelConfigs` plus the card's own `model`) with the legacy
+/// `piExtraModels` option merged in as bare ids. Every id is normalized
+/// to `<provider_id>/<model_id>` (an already-qualified id is kept as-is)
+/// and deduped case-insensitively in card-config order. A provider whose
+/// live cards configure zero models is deliberately absent from the map
+/// so callers keep the full catalog fallback for it; unreadable cards
+/// are skipped, never fatal.
+fn pi_live_card_configured_models_by_provider(
+    db: &Db,
+    crypto: &CryptoService,
+    user_home: &FsPath,
+    agent: AgentKind,
+) -> HashMap<String, Vec<RuntimeModelOption>> {
+    let mut out: HashMap<String, Vec<RuntimeModelOption>> = HashMap::new();
+    let mut summaries = db.list_profiles(Some(agent)).unwrap_or_default();
+    annotate_pi_live_status_with(db, crypto, user_home, &mut summaries);
+    for summary in &summaries {
+        if summary.agent != agent
+            || summary.auth_kind != AuthKind::ApiKey
+            || summary.pi_live_enabled != Some(true)
+        {
+            continue;
+        }
+        let Some(row) = db.get_profile(&summary.id).ok().flatten() else {
+            continue;
+        };
+        let Ok(payload) = decrypt_row_payload_with(crypto, &row) else {
+            continue;
+        };
+        let (pid, _) = crate::providers::pi::resolve_provider_and_api(&payload);
+        let mut options = runtime_model_options_from_payload(agent, &payload);
+        if let Some(extra) = payload.provider_options.get("piExtraModels") {
+            for part in extra.split([',', ';', '\n', '\r']) {
+                let id = part.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let already_present = options.iter().any(|existing| {
+                    existing.id.eq_ignore_ascii_case(id)
+                        || existing
+                            .id
+                            .rsplit_once('/')
+                            .map_or(existing.id.as_str(), |(_, bare)| bare)
+                            .eq_ignore_ascii_case(id)
+                });
+                if !already_present {
+                    options.push(RuntimeModelOption {
+                        id: id.to_string(),
+                        name: None,
+                        context_window: None,
+                        reasoning_levels: None,
+                    });
+                }
+            }
+        }
+        let mut normalized: Vec<RuntimeModelOption> = Vec::new();
+        for mut option in options {
+            let id = option.id.trim().to_string();
+            if id.is_empty() {
+                continue;
+            }
+            if !id.contains('/') {
+                option.id = format!("{pid}/{id}");
+            } else {
+                option.id = id;
+            }
+            if normalized
+                .iter()
+                .any(|existing| existing.id.eq_ignore_ascii_case(&option.id))
+            {
+                continue;
+            }
+            normalized.push(option);
+        }
+        if normalized.is_empty() {
+            continue;
+        }
+        let entry = out.entry(pid).or_default();
+        for option in normalized {
+            if entry
+                .iter()
+                .any(|existing| existing.id.eq_ignore_ascii_case(&option.id))
+            {
+                continue;
+            }
+            entry.push(option);
+        }
+    }
+    out
+}
+
 /// Stage-049: merged candidate catalog for the Pi-family global editor —
 /// `models-store.json` + host `models.json` + the engine builtin catalog,
 /// strictly filtered to `active_providers` and every id qualified
 /// `<provider_id>/<model_id>` (zero un-active vendor models, zero bare ids).
 /// The GET path never probes the CLI (fast read path); refresh-models layers
 /// provider-tagged CLI rows on top separately.
+///
+/// I-238: when `card_restricted` carries a non-empty list for a provider,
+/// that list is the strict allowlist — only its models are returned (each
+/// completed from this provider's metadata pool of store/host/builtin/CLI
+/// rows), and no other catalog model is ever appended. Providers without
+/// a restriction (no live card, or a live card configuring zero models)
+/// keep the original full fallback catalog.
 fn pi_family_active_provider_models(
     user_home: &FsPath,
     agent: AgentKind,
     active_providers: &[String],
+    card_restricted: &HashMap<String, Vec<RuntimeModelOption>>,
+    cli_rows: &[(Option<String>, RuntimeModelOption)],
 ) -> Vec<RuntimeModelOption> {
     if active_providers.is_empty() {
         return Vec::new();
@@ -8086,6 +8228,10 @@ fn pi_family_active_provider_models(
     let host_rows = pi_host_models_rows_in(&dir);
     let mut out: Vec<RuntimeModelOption> = Vec::new();
     for pid in active_providers {
+        // This provider's metadata pool, normalized to `<pid>/<model_id>`
+        // and kept in store → host → builtin → CLI order so the first
+        // match wins during metadata completion.
+        let mut pool: Vec<RuntimeModelOption> = Vec::new();
         for (row_pid, option) in store_rows.iter().chain(host_rows.iter()) {
             if row_pid != pid {
                 continue;
@@ -8094,6 +8240,59 @@ fn pi_family_active_provider_models(
             if !qualified.id.contains('/') {
                 qualified.id = format!("{pid}/{}", qualified.id);
             }
+            pool.push(qualified);
+        }
+        for mut option in pi_builtin_catalog_models(user_home, Some(pid)) {
+            if !option.id.contains('/') {
+                option.id = format!("{pid}/{}", option.id);
+            }
+            pool.push(option);
+        }
+        for (provider, option) in cli_rows {
+            if provider.as_deref() != Some(pid.as_str()) {
+                continue;
+            }
+            let mut qualified = option.clone();
+            if !qualified.id.contains('/') {
+                qualified.id = format!("{pid}/{}", qualified.id);
+            }
+            pool.push(qualified);
+        }
+
+        if let Some(restricted) = card_restricted.get(pid).filter(|list| !list.is_empty()) {
+            // I-238 strict mode: iterate only the live card's configured
+            // models, completing blank metadata from the pool. Nothing
+            // outside the restriction is ever appended for this provider.
+            for card_opt in restricted {
+                let qualified_id = card_opt.id.clone();
+                let bare_id = qualified_id
+                    .rsplit_once('/')
+                    .map_or(qualified_id.as_str(), |(_, bare)| bare);
+                let mut merged = card_opt.clone();
+                for candidate in pool.iter().filter(|candidate| {
+                    candidate.id.eq_ignore_ascii_case(&qualified_id)
+                        || candidate
+                            .id
+                            .rsplit_once('/')
+                            .map_or(candidate.id.as_str(), |(_, bare)| bare)
+                            .eq_ignore_ascii_case(bare_id)
+                }) {
+                    merged = merge_runtime_model_option(&merged, candidate);
+                }
+                if out
+                    .iter()
+                    .any(|existing| existing.id.eq_ignore_ascii_case(&merged.id))
+                {
+                    continue;
+                }
+                out.push(merged);
+            }
+            continue;
+        }
+
+        // Fallback mode (no restriction): the original full catalog —
+        // store/host rows, then the builtin catalog, then CLI rows.
+        for qualified in pool {
             if out
                 .iter()
                 .any(|existing| existing.id.eq_ignore_ascii_case(&qualified.id))
@@ -8101,18 +8300,6 @@ fn pi_family_active_provider_models(
                 continue;
             }
             out.push(qualified);
-        }
-        for mut option in pi_builtin_catalog_models(user_home, Some(pid)) {
-            if !option.id.contains('/') {
-                option.id = format!("{pid}/{}", option.id);
-            }
-            if out
-                .iter()
-                .any(|existing| existing.id.eq_ignore_ascii_case(&option.id))
-            {
-                continue;
-            }
-            out.push(option);
         }
     }
     out
@@ -8136,7 +8323,15 @@ fn build_global_runtime_settings_response(
                 &dir.join("settings.json"),
             )
         });
-    let available_models = pi_family_active_provider_models(&user_home, agent, &active_providers);
+    let card_restricted =
+        pi_live_card_configured_models_by_provider(&state.db, &state.crypto, &user_home, agent);
+    let available_models = pi_family_active_provider_models(
+        &user_home,
+        agent,
+        &active_providers,
+        &card_restricted,
+        &[],
+    );
     let pi_subagents_installed = (agent == AgentKind::Pi)
         .then(|| crate::providers::pi::detect_pi_subagents_in_agent_dir(&dir).installed);
     GlobalRuntimeSettingsResponse {
@@ -8213,7 +8408,15 @@ pub async fn update_global_runtime_settings(
         &user_home,
     );
     let active_providers = pi_family_active_providers(&user_home, agent);
-    let available_models = pi_family_active_provider_models(&user_home, agent, &active_providers);
+    let card_restricted =
+        pi_live_card_configured_models_by_provider(&state.db, &state.crypto, &user_home, agent);
+    let available_models = pi_family_active_provider_models(
+        &user_home,
+        agent,
+        &active_providers,
+        &card_restricted,
+        &[],
+    );
 
     // P12 / C158: a non-empty global enabled list stays the authority, but the
     // configured default model must be present in it. Empty `[]` / absent
@@ -8379,32 +8582,24 @@ pub async fn refresh_global_runtime_models(
     let (cli_rows, cli_warning) = pi_family_cli_rows_for_refresh(agent, &user_home).await;
     let mut warning = cli_warning;
 
+    // I-238: CLI rows join the same per-provider metadata pool inside
+    // `pi_family_active_provider_models`; there is deliberately no
+    // unconditional append loop afterwards, or unconfigured CLI models
+    // would leak back into a card-restricted provider.
+    let card_restricted =
+        pi_live_card_configured_models_by_provider(&state.db, &state.crypto, &user_home, agent);
     let active = active_providers.clone();
-    let mut models = tokio::task::spawn_blocking(move || {
-        pi_family_active_provider_models(&user_home, agent, &active)
+    let models = tokio::task::spawn_blocking(move || {
+        pi_family_active_provider_models(
+            &user_home,
+            agent,
+            &active,
+            &card_restricted,
+            &cli_rows,
+        )
     })
     .await
     .map_err(|e| ApiError::internal(format!("global model scan task failed: {e}")))?;
-    for (provider, mut option) in cli_rows {
-        let matches_active = provider
-            .as_deref()
-            .is_some_and(|pid| active_providers.iter().any(|a| a == pid));
-        if !matches_active {
-            continue;
-        }
-        if let Some(pid) = provider.as_deref() {
-            if !option.id.contains('/') {
-                option.id = format!("{pid}/{}", option.id);
-            }
-        }
-        if models
-            .iter()
-            .any(|existing| existing.id.eq_ignore_ascii_case(&option.id))
-        {
-            continue;
-        }
-        models.push(option);
-    }
     if models.is_empty() && warning.is_none() {
         warning = Some("宿主机未发现任何可用模型".to_string());
     }

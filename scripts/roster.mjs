@@ -522,6 +522,18 @@ export function parseRosterContent(text, opts = {}) {
         subcliConfig.worktreeSeed = parseWorktreeSeedText(mSeed[1]);
         continue;
       }
+      const mSetup = /^worktree_setup:\s*(.*)$/i.exec(trimmed);
+      if (mSetup) {
+        const val = mSetup[1].trim();
+        if (val && val !== '—' && val !== '-') subcliConfig.worktreeSetup = val;
+        continue;
+      }
+      const mTeardown = /^worktree_teardown:\s*(.*)$/i.exec(trimmed);
+      if (mTeardown) {
+        const val = mTeardown[1].trim();
+        if (val && val !== '—' && val !== '-') subcliConfig.worktreeTeardown = val;
+        continue;
+      }
 
       if (!trimmed.startsWith('|')) continue;
       const cells = splitPipeCells(trimmed);

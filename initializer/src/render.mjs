@@ -70,6 +70,12 @@ export function rosterMd(mode, members, roleDefs = [], opts = {}) {
   const maxWrite = Number.isInteger(Number(cfg.maxWrite)) && Number(cfg.maxWrite) > 0 ? Number(cfg.maxWrite) : defCfg.maxWrite;
   const gcDays = Number.isInteger(Number(cfg.gcDays)) && Number(cfg.gcDays) > 0 ? Number(cfg.gcDays) : defCfg.gcDays;
   const seedLine = formatWorktreeSeed(cfg.worktreeSeed);
+  const setupLine = typeof cfg.worktreeSetup === 'string' && cfg.worktreeSetup.trim()
+    ? `worktree_setup: ${cfg.worktreeSetup.trim()}\n`
+    : '';
+  const teardownLine = typeof cfg.worktreeTeardown === 'string' && cfg.worktreeTeardown.trim()
+    ? `worktree_teardown: ${cfg.worktreeTeardown.trim()}\n`
+    : '';
 
   const subcliRows = [SUBCLI_TABLE_HEADER, SUBCLI_TABLE_SEP];
   for (const s of opts.subclis ?? []) {
@@ -87,7 +93,9 @@ export function rosterMd(mode, members, roleDefs = [], opts = {}) {
     `max_attempts: ${maxAttempts}\n` +
     `max_write: ${maxWrite}\n` +
     `gc_days: ${gcDays}\n` +
-    `${seedLine}\n\n` +
+    `${seedLine}\n` +
+    `${setupLine}` +
+    `${teardownLine}\n` +
     `${subcliRows.join('\n')}\n`;
 
   // 阶段 098（T449）：可选 `## 席位环境` 透传。仅在显式传入 opts.seatEnvs 且过滤后非空时追加，

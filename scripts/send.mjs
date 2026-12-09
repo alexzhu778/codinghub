@@ -224,7 +224,7 @@ if (opts.wait) {
       process.exit(0);
     }
     if (record?.state === 'dead') {
-      fail(4, `✗ 信件 ${mail.id} 已入死信盒（原因 ${record.deadReason || '?'}）；宿主机可用 node scripts/mail.mjs retry ${toRole} ${mail.id} 重投`);
+      fail(4, `✗ 信件 ${mail.id} 已入死信盒（原因 ${record.deadReason || '?'}）；宿主机可用 codinghub mail retry ${mail.id} 重投`);
     }
     const remain = deadline - Date.now();
     if (remain <= 0) break;

@@ -2,6 +2,26 @@
 
 All notable changes to `CodingHub` (formerly `multi_cli`) are documented in this file.
 
+## [4.9.1] - 2026-12-10
+
+### Added & Fixed
+
+- **🛡️ `subcli` 单源能力策略与工作台 `tmp/` 辅助隔离层**：新增单源策略文件 `config/subcli-policy.toml`（五目录只读白名单 `repo/`、`ref/`、`download/`、`tmp/`、`release/`，禁用治理/剪贴板目录，按父级职位 × 任务角色分级联网与越权 fail-closed 拦截）；工作台与打包净度门禁统一纳管 `tmp/` 非敏感临时隔离层。
+- **🌐 `pi` `subcli` 可选只读联网扩展与优雅降级**：集成 `pi-web-access` 扩展的 5 只读网络工具白名单与 `PI_WEB_ACCESS_RETRIEVAL_ONLY=1`，仅在 `pi + read + network=true` 且本机已安装扩展时注入，未安装时优雅降级零报错。
+- **🌿 `subcli` Worktree 动态端口、`.worktreeinclude`、生命周期钩子与面板巡检卡片**：为每个写任务 / worktree 副本自动分配独立本地端口（`CODINGHUB_WORKTREE_PORT`）；支持 `.worktreeinclude` 仅拷贝被 `.gitignore` 忽略的安全路径（带文件数与字节预算门禁及 `commitWorktree` 自动去污染）与可选 `worktree_setup` / `worktree_teardown` 钩子；`:7320` 项目配置面板新增零同步子进程的「🧰 Subcli 与 Worktree 巡检」双语卡片与一键安全 GC（保护未合并写任务）。
+- **📌 离线 `codinghub -v/--version` 与计划任务/邮局离线收件人防孤儿治理（`I-239` / `I-242`）**：新增离线版本号查询 `codinghub -v` / `--version` / `version`（支持 `--json`）；计划任务投递前校验收件人是否在当前 `ledger/roster.md` 席位清单内，已撤席位绝不创建孤儿信箱并自动停用标红（`席位已撤` / `Seat removed`），邮局对已撤席位的全态队列信件一次直落 `dead/no_route` 零滞留。
+
+## [4.9.0] - 2026-12-09
+
+### Added & Fixed
+
+- **🏛️ 统一分层内核与全局全称 `codinghub` CLI**：落地 L1（`herdr-core` 长连接门面）/ L2（项目席位解析、幂等回执、传话、只读台账、运维脚本桥）/ L3（统一 UDS RPC 服务）分层内核，全局 CLI 主名正式扶正为全称 `codinghub`（支持全部协作命令、幂等回执与看门狗真忙闲探针）；新项目不再铺设根 `scripts/` 副本，存量老项目支持 `codinghub-scaffold --sync --prune-scripts --apply` 安全清退。
+- **⚡ 事件驱动邮局秒推、L1 零 `hc` 快照与唤醒升级**：`herdr-core` 事件流经 40ms 防抖秒推邮局投递，会话发现与邮局状态优先直读 L1 快照（断连自动回退），`core.health` 暴露 8 字段 `bridgeMetrics`；`agy` 守望指令补齐 `IsDaemon=true` 恢复真闲置，邮局唤醒与未读/死信提示全面统一为全称 `codinghub mail read`。
+- **🔌 极简三席 `codinghub mcp` 原生协议服务**：零外部依赖的 stdin/stdout MCP JSON-RPC 2.0 服务，按席位最小权限收敛暴露 `codinghub_mail_read` / `codinghub_send` / `codinghub_subcli` 三工具（`verifier` 两工具、`subcli` 零工具），内置 `codinghub mcp config` 主流客户端配置片段生成。
+- **⏪ `codinghub subcli rollback` 合并检查点与无损回滚**：`subcli merge` 合并前自动记录 `baseHead` 检查点，新增 `codinghub subcli rollback <job> [--dry-run] [--message <m>] [--json]`，支持零副作用冲突预检与基于 `git revert --no-commit` 的无损回滚，不破坏后续无关提交并自动释放写配额。
+- **⏰ 群晖风格 `codinghub schedule` 计划任务调度器与面板 UI**：零外部依赖 L2 定时引擎支持 `once_at` / `once_delay` / `daily` / `weekly` / `monthly` 五种本地时区触发模式（含小月钳位、防并发重入与关机补跑防风暴），打通 L3 RPC、受鉴权 `/api/schedules*` HTTP API、后台自动巡检 Ticker、全局 `codinghub schedule` CLI 与项目配置面板双语 UI。
+- **🧭 单源引擎能力矩阵、`inotify` 预警与 Pi 体验优化**：新建单源引擎能力目录驱动运行时行为，L3 RPC 落地协议版本握手；`install.sh` 新增只读 `fs.inotify.max_user_instances` 检查与调优指引；修复 Pi 共存 API 卡改模型实时落盘与全局配置按卡严格过滤，并清零 `agent-panel` Rust 编译 `dead_code` 警告。
+
 ## [4.8.0] - 2026-12-08
 
 ### Added & Fixed
@@ -18,6 +38,90 @@ All notable changes to `CodingHub` (formerly `multi_cli`) are documented in this
 ## Unreleased（内部）
 
 ### Added & Fixed
+
+- **阶段 118 收口：计划任务离线收件人防孤儿与 `v4.9.1` 发版（阶段 `118`，`v4.9.1`，`T511`–`T513`，`I-242`）**：
+  - **S1（`T511`）**：调度核心与 L3 RPC、HTTP/Ticker 投递前校验收件人席位，已撤席位任务落盘 `lastStatus: error` 并自动停用且绝不新建孤儿信箱；`toggle` 拒启已撤席位；邮局撤席全态队列一次直落 `dead/no_route`；面板「席位已撤」徽章与 `Seat removed` 双语词条。
+  - **S2（`T512`）**：`initializer/package.json` 升级至 `4.9.1`，补齐 `## [4.9.1] - 2026-12-10` 发行节并同步双语 README 徽章与离线包名至 `v4.9.1`（`## [4.9.0]` 逐字节原样保留）。
+  - **S3（`T513`）**：新增聚合门禁 `initializer/test-stage118.mjs`（`100755`，覆盖 AT1–AT5，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'118'` 紧排 `'117'` 之前，`stage118: 25`），并落盘轻量部署脚本 `work/runtime/deploy-118.sh` / `rollback-118.sh`。
+
+- **阶段 117 收口：`subcli` worktree 动态端口、`.worktreeinclude` 与生命周期钩子、面板状态巡检与安全 GC（阶段 `117`，`v4.9.12-internal`，`T508`–`T510`，`D-056`）**：
+  - **S1（`T508`）**：`scripts/subcli/worktree.mjs` 新增 `allocateFreePort()` 动态端口分配与 `meta.json` 的 `worktreePort` 落盘，`scripts/subcli/runner.mjs` 向子 CLI 与 `verify` 统一直注 `CODINGHUB_WORKTREE_PORT`；业务仓根 `.worktreeinclude` 仅拷贝被 `.gitignore` 忽略的存在路径并执行文件数/字节数安全预算与非法路径回滚，`commitWorktree` 恒剔除播种路径绝不进提交；`worktree_setup` / `worktree_teardown` 生命周期钩子贯通创建、丢弃、合并（含冲突绝不触发）、安全 GC 删除前执行与 `scripts/roster.mjs` 解析，只读任务钩子恒为 null。
+  - **S2（`T509`）**：新建零同步子进程纯异步巡检器 `initializer/src/subcli-status.mjs`（软链跳过计体积、孤儿检测与 `protected` 标记），`initializer/src/server.mjs` 新增受鉴权 `GET /api/subcli/worktrees` 与面板一键安全 GC `POST /api/subcli/gc`（`watch` 角色 403、非法 `days` 400、绝不传 `--force` 保留未合并写任务）；`initializer/web/index.html` 新增 `subcliSection` 巡检卡片与 `initializer/web/i18n.js` 双语词条，`initializer/src/render.mjs` 往返渲染不丢钩子行。
+  - **S3（`T510`）**：新增聚合门禁 `initializer/test-stage117.mjs`（`100755`，覆盖 AT1–AT6 含真实隔离 Git 仓 `createWorktree` + 假 CLI `_pane` 端到端端口透传、随机端口真实 `server.mjs` HTTP 鉴权与安全 GC 闭环、前端 DOM 与双语词条门禁，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'117'` 紧排 `'116'` 之前，`stage117: 30`），并落盘轻量部署脚本 `work/runtime/deploy-117.sh` / `rollback-117.sh`。
+
+- **阶段 116 收口：`pi` `subcli` 只读联网扩展集成与优雅降级（阶段 `116`，`v4.9.11-internal`，`T505`–`T507`，`D-055` 第二批）**：
+  - **S1（`T505`）**：在 `config/subcli-policy.toml` 的 `[adapters.pi]` 声明 `pi-web-access` 扩展与 5 只读网络工具白名单（`web_search` / `fetch_content` / `get_search_content` / `source_check` / `web_enable`、`network_retrieval_only = true`）；`scripts/subcli/policy.mjs` 增补扩展字段校验透传与零同步子进程纯函数 `resolvePiNetworkExtension`；`scripts/engines.mjs` 的 `buildSubcliArgv` 仅在 `pi + read + network=true` 且定位到已安装扩展时追加 `-e`、5 只读网络工具与 `PI_WEB_ACCESS_RETRIEVAL_ONLY=1`，未安装时优雅降级零报错，`write`/离线/旧调用绝不注入；同步对齐 `initializer/test-stage115.mjs` 隔离家目录断言。
+  - **S2（`T506`）**：双语 `README.md` 与 `README.zh-CN.md` 同步补入 `config/subcli-policy.toml` 分级联网与 `pi install npm:pi-web-access` 可选只读联网指引。
+  - **S3（`T507`）**：新增聚合门禁 `initializer/test-stage116.mjs`（`100755`，覆盖 AT1–AT6 含隔离 `mkdtemp` 扩展发现矩阵、假 `pi` runner 端到端闭环与双语文档净度，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'116'` 紧排 `'115'` 之前，`stage116: 20`），并落盘轻量部署脚本 `work/runtime/deploy-116.sh` / `rollback-116.sh`（`--skip-panel`）。
+
+- **阶段 115 收口：`subcli` 单源能力策略、`tmp/` 辅助隔离层与离线 `codinghub -v/--version`（阶段 `115`，`v4.9.10-internal`，`T502`–`T504`，`D-055` / `I-239`）**：
+  - **S1（`T502`）**：新建单源策略真身 `config/subcli-policy.toml` 与解析引擎 `scripts/subcli/policy.mjs`（零同步子进程、五目录只读白名单 `repo/ref/download/tmp/release`、禁用治理/剪贴板目录、按父级职位 × 任务角色分级联网及越权 `NETWORK_OVERRIDE_FORBIDDEN` fail-closed 拦截）；打通 `scripts/subcli/taskfile.mjs`（`network` 字段）、`scripts/subcli.mjs`（前置闸门 + `meta.json` 与 `adopt`/`resume` 继承）、`scripts/subcli/runner.mjs`（二次防绕过校验）与 `scripts/engines.mjs`（`opencode` `external_directory` 有序白名单与联网工具翻译、`omp` 只读联网追加 `web_search`、`pi` 保持零联网）。
+  - **S2（`T503`）**：将 `tmp/` 辅助隔离层同步至 `initializer/templates/AGENTS.md.toolbox`、双副本 `codinghub-discipline/SKILL.md`、`initializer/src/scaffold.mjs`（`.gitignore` 含 `/tmp/`）、`initializer/package-release.mjs`（净度/打包拒收 `tmp/`）与 `initializer/test-install-uninstall.sh`；修复 `I-239`，在 `cli/chub.mjs` 新增完全离线可用的 `codinghub -v` / `--version` / `version`（支持 `--json`，顶层静态导入仍仅限 `node:*`）。
+  - **S3（`T504`）**：新增聚合门禁 `initializer/test-stage115.mjs`（`100755`，覆盖 AT1–AT7，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'115'` 紧排 `'114'` 之前，`stage115: 25`），并落盘轻量部署脚本 `work/runtime/deploy-115.sh` / `rollback-115.sh`（`--skip-panel`）。
+
+- **阶段 114 收口：`v4.9.0` 正式发版对齐、唤醒提示升级与全栈回归准备（阶段 `114`，`v4.9.0`，`T499`–`T501`）**：
+  - **S1（`T499`）**：邮局唤醒提示全面升级为全称 `codinghub mail read`（零短别名残留），并清除 `agent-panel` 剩余 4 条 Rust `dead_code` 编译警告实现全目标零告警。
+  - **S2（`T500`）**：`initializer/package.json` 版本号升级至 `4.9.0`；`CHANGELOG.md` 补齐 `v4.9.0` 正式发行节与阶段 114 内部记录；双语 `README.md` / `README.zh-CN.md` 同步更新至 `v4.9.0` 核心能力与命令体系；`initializer/test-stage083-s6-web.mjs` UI4 对齐阶段 106 去根 `scripts/` 副本契约。
+  - **S3（`T501`）**：收敛历史阶段专属封箱区间，新增聚合门禁 `initializer/test-stage114.mjs` 并登记 `initializer/fullrun.mjs`，完成全栈回归实测并落盘带老脚本清退的 `work/runtime/deploy-114.sh` / `rollback-114.sh` 部署准备。
+
+- **阶段 113 收口：计划任务调度器、内核 RPC / HTTP API、自动 Ticker、CLI 与配置面板双语 UI（阶段 `113`，`v4.9.9-internal`，`T496`–`T498`，`I-115`）**：
+  - **S1（`T496`）**：新建零外部依赖的 L2 调度引擎 `core/l2/schedules.mjs`（支持 `once_at` / `once_delay` / `daily` / `weekly` / `monthly` 五种本地时区触发模式，含 2 月平闰年小月 31→28/29 钳位与 12 月跨年、非法日期溢出拒止、`work/runtime/schedules.json` `0600` 原子落盘、防并发重入与关机补跑防风暴）；`core/l3/methods.mjs` 新增 `schedule.list` / `schedule.upsert` / `schedule.delete` / `schedule.toggle` / `schedule.runNow` 五条声明式 RPC（全量接入 `assertNotInSubcliRpc` 护栏）；`initializer/src/server.mjs` 新增 5 条受鉴权 `/api/schedules*` HTTP API 与 `setupScheduleTicker()` 自动巡检（`CODINGHUB_SCHEDULE_TICK_MS` 可配、`0` 关闭、测试态缺省跳过、`shutdown` 清理）。
+  - **S2（`T497`）**：`cli/chub.mjs` 新增全局全称 `codinghub schedule <list|add|enable|disable|run|delete>` 子命令与 5 种触发参数本地解析；`initializer/web/index.html` 与 `initializer/web/i18n.js` 新增项目配置面板独立「⏰ 计划任务（定时发信）」卡片、动态表单与完整中英双语词条，既有 `#pswitch` 与动态席位编排零回归。
+  - **S3（`T498`）**：新增聚合门禁 `initializer/test-stage113.mjs`（`0755`，覆盖 AT1–AT5 全链路含真实 `createCoreRpcServer`、`codinghub schedule` CLI、随机端口 `server.mjs` HTTP 与短周期自动 Ticker 实测，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'113'` 紧排 `'111'` 之前，`stage113: 25`），并落盘轻量部署脚本 `work/runtime/deploy-113.sh` / `rollback-113.sh`（`--skip-panel`）。
+
+- **阶段 112 收口：Pi 共存卡改模型实时落盘、全局配置严格按卡过滤与 `087-s11` 对齐（阶段 `112`，`v4.9.8-internal`，`T493`–`T495`，`I-236`–`I-238`）**：
+  - **S1（`T493`）**：修复 `I-237`（`agent-panel/src/api/profiles.rs::update_profile` 放宽已挂载 Pi/OMP 共存 API 卡同步触发条件至 `api_key`/`base_url`/`model`/`provider_options` 任一变化，保存即自动同步 `~/.pi/agent/{auth,models}.json` 且绝不动 `settings.json`）与 `I-238`（Pi 全局运行配置 `GET`/`PUT`/`POST /refresh-models` 严格遵循生效卡片限定模型并按 `store → host → builtin → CLI` 逐源补齐缺失元数据，0 模型卡与未托管厂商保持兜底），并在 `agent-panel/src/api/mod.rs` 新增 3 组端到端 HTTP 集成测试。
+  - **S2（`T494`）**：`RuntimeSettingsModal.tsx` 与 `modals.{zh-CN,en-US}.json` 在 Pi 全局配置模式增补双语提示条，引导在对应 API 卡片维护启用模型；修复 `I-236`（`initializer/test-stage087-s11.mjs` 断言对齐阶段 106 全称 `codinghub` 技能文案，恢复 `test-stage087.mjs` 9/9 全绿）。
+  - **S3（`T495`）**：按 `C326`/`C369` 裁决收敛 `initializer/test-stage{103,105,106,108,109,110,111}.mjs` 的阶段专属封箱区间（永久封箱仍锁死至 `HEAD`），完成全量前端构建、`cargo test --all-targets` 与 `cargo build --release --offline --locked`，并落盘 `work/runtime/deploy-112.sh` / `rollback-112.sh`（`--build-panel`）。
+
+- **阶段 111 收口：`subcli` 合并检查点与一键无损回滚（阶段 `111`，`v4.9.7-internal`，`T490`–`T492`，`D-030` / `D-054`）**：
+  - **S1（`T490`）**：`scripts/subcli/worktree.mjs` 与 `scripts/subcli.mjs` 升级：`mergeJob` 合并前记录 `baseHead` 与分支并在成功后原子落盘 `checkpoint`；新增 `rollbackJob` 与 `codinghub subcli rollback <job> [--dry-run] [--message <m>] [--json]`（`--dry-run` 基于 `git merge-tree --write-tree` 零副作用冲突预检，正式回滚采用 `git revert --no-commit` + 双尾注提交，不破坏后续无关提交，遇冲突自动还原洁净主树），并将 `rolled_back` 纳入终态清理与写配额释放。
+  - **S2（`T491`）**：`cli/chub.mjs`、`cli/mcp-server.mjs` 与双语 `README.md` / `README.zh-CN.md` 同步暴露 `rollback` 子命令与文档指引（MCP 三工具 schema 仍保持 `<= 3800` 字符）。
+  - **S3（`T492`）**：新增聚合门禁 `initializer/test-stage111.mjs`（`0755`，覆盖 AT1–AT5 与 CLI/MCP 双轨 E2E，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'111'` 紧排 `'110'` 之前，`stage111: 25`），并落盘轻量部署脚本 `work/runtime/deploy-111.sh` / `rollback-111.sh`。
+
+- **阶段 110 收口：新内核能力直读、协议版本握手与 `inotify` 预警收官（阶段 `110`，`v4.9.6-internal`，`T487`–`T489`，`D-054` / `G-034`）**：
+  - **S1（`T487`）**：新建只读 L2 引擎能力目录 `core/l2/capabilities.mjs`（单源直读 `scripts/engines.json` 派生 8 家引擎运行时能力位）；`core/l1/herdr-client.mjs`、`core/l3/methods.mjs` 与 `scripts/watchdog.mjs` 改由能力位驱动 `watchIdleCorrection` 并移除硬编码引擎特判；`core/l3/rpc-server.mjs` 落地协议版本握手（响应统一附带 `v: 1`，不兼容版本返回 `PROTOCOL_UNSUPPORTED` / `exitCode: 3`），`core.health`、`cli/chub.mjs` 与 `cli/mcp-server.mjs` 同步暴露协议版本与引擎能力摘要。
+  - **S2（`T488`）**：`install.sh` 新增只读 `fs.inotify.max_user_instances` 检查（`<= 128` 输出 `[WARN]` 与 `512` 调优建议，支持 `CODINGHUB_INOTIFY_LIMIT_FILE` 隔离测试），`README.md` 与 `README.zh-CN.md` 补齐 Linux 多 Agent `inotify` 调优指引；`scripts/protocol.mjs`、`scripts/send.mjs`、`scripts/mail.mjs` 及 `scripts/watchdog.mjs` 死信/未读告警提示收口为全称 `codinghub mail ...`，并同步更新 `initializer/test-install-uninstall.sh` 与 `initializer/test-stage079-mail.mjs`。
+  - **S3（`T489`）**：新增聚合门禁 `initializer/test-stage110.mjs`（`0755`，覆盖 AT1–AT5，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'110'` 紧排 `'109'` 之前，`stage110: 25`），并落盘轻量部署脚本 `work/runtime/deploy-110.sh` / `rollback-110.sh`。
+
+- **阶段 109 收口：极简三席 `codinghub mcp` 原生协议服务与配置生成（阶段 `109`，`v4.9.5-internal`，`T484`–`T486`，`D-054`）**：
+  - **S1（`T484`）**：新建 `cli/mcp-server.mjs`（`0755`，零外部依赖、零同步子进程），在 stdin/stdout 提供 MCP JSON-RPC 2.0 原生协议服务，按席位只暴露 `codinghub_mail_read` / `codinghub_send` / `codinghub_subcli` 三工具（verifier 两工具、subcli 任务零工具），并内置 `agy` / `claude` / `codex` / `opencode` / `generic` 只读配置片段生成。
+  - **S2（`T485`）**：`cli/chub.mjs` 新增 `mcp` / `mcp config` 入口（`--role` / `--engine` / `--command` / `--json`，help 零连接、非法参数退出 `2`），`install.sh` 与 `initializer/test-install-uninstall.sh` 对齐全局 `codinghub mcp` 安装与契约。
+  - **S3（`T486`）**：新增 `initializer/test-stage109.mjs`（`0755`，覆盖 AT1–AT5，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'109'` 紧排 `'108'` 之前，`stage109: 25`），并落盘轻量部署脚本 `work/runtime/deploy-109.sh` / `rollback-109.sh`。
+
+- **阶段 108 收口：事件驱动邮局秒推、L1 快照零 `hc` 子进程直读与 `core.health` `bridgeMetrics`（阶段 `108`，`v4.9.4-internal`，`T480`–`T483`）**：
+  - **S1（`T480`）**：`core/l1/herdr-client.mjs` 新增多监听 `subscribe`、`raw` 增量保真与 `getHealth()`；新建 `core/l2/herdr-bridge.mjs`，以 40ms 防抖把 `status` / `turn` / `created` / `labels` / `missed` 事件秒推为邮局 tick，并提供零 `hc` 子进程的只读快照桥。
+  - **S2（`T481`）**：`initializer/src/sessions.mjs` 新增 `registerHerdrSnapshotProvider`、`getSessionsHcMetrics` 与 `resetSessionsHcMetrics`，会话发现 / 标签读取 / 原生 id 反查优先直读 L1 快照，显式 `HC_BIN` 或断连时精准回退。
+  - **S3（`T482`）**：`initializer/src/server.mjs` 的 `startCoreRpcService` 完成 herdr 客户端、sessions 快照提供者、邮局快照桥与事件秒推桥全链路接线，`shutdown` 统一解绑；`core/l3/{methods,rpc-server}.mjs` 在 `core.health` 暴露 8 字段 `bridgeMetrics`。
+  - **S4（`T483`）**：新增 `initializer/test-stage108.mjs`（`0755`，覆盖 AT1–AT5，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'108'` 紧排 `'106'` 之前，`stage108: 25`），并落盘轻量部署脚本 `work/runtime/deploy-108.sh` / `rollback-108.sh`。
+
+- **阶段 107 收口：`agy` 守望 `IsDaemon=true` 真闲置根治（阶段 `107`，`v4.9.3-internal`，`T479`，`G-036`）**：
+  - **双入口提示补齐 `IsDaemon=true` 与 `WaitMsBeforeAsync=500`**：更新 `scripts/mail/channels/watch.mjs::buildRearmInstruction` 的 `agy` 分支与 `scripts/engines.mjs::AGY_WATCH_RESTART_PROMPT`，显式要求 `run_command` 传 `IsDaemon=true` 与 `WaitMsBeforeAsync=500`，使 `agy` 挂起一次性守望结束回合后原生发射 `OSC 7501 state=done`（`herdr-core` / Ovis 恢复真闲置，且 `NEWMAIL` 退出 `0` 仍毫秒级唤醒）。
+  - **门禁断言与部署准备**：`initializer/test-stage092-ch-watch.mjs` 与 `initializer/test-stage094-s5.mjs` 增补 `IsDaemon=true` 断言；落盘轻量部署脚本 `work/runtime/deploy-107.sh` / `rollback-107.sh`。
+
+- **阶段 106 收口：去项目 `scripts/` 副本、老项目安全清退与契约/Skill 全称 `codinghub` 化（阶段 `106`，`v4.9.2-internal`，`T475`–`T478`，`D-054` 1C 收官）**：
+  - **S1（`T475`）**：`initializer/src/scaffold.mjs` 新项目不再复制 `<project>/scripts/` 副本，`validateTree` 与 `ensureTargetGitignore` 对齐 1C 布局，新增导出 `pruneLegacyScripts` 与 `codinghub-scaffold --sync --prune-scripts` 安全清退；`initializer/src/server.mjs` 的 `/api/save` 统一架构判据，`POST /api/sync` 透传 `pruneScripts` 与 `pruned` 结果。
+  - **S2（`T476`）**：`AGENTS.md.toolbox`、4 份 Skill（`codinghub-discipline` 双副本一致，`leader` / `supervisor` / `verifier`）与双语 `README.md` / `README.zh-CN.md` 全面切换全局全称 `codinghub` 命令。
+  - **S3（`T477`）**：5 份既有脚手架与安装测试（`test-stage079-package.mjs`、`test-stage084-s2.mjs`、`test-stage084-s3.mjs`、`test-stage100.mjs`、`test-install-uninstall.sh`）对齐 1C 布局与老项目兼容，并完成 `test-stage083-s8.mjs` 的 `Unreleased` 切片勘误。
+  - **S4（`T478`）**：新增 `initializer/test-stage106.mjs`（`0755`）、登记 `initializer/fullrun.mjs`（`'106'` 紧排 `'105'` 之前，`stage106: 25`）、落盘轻量部署脚本 `work/runtime/deploy-106.sh` / `rollback-106.sh`。
+
+- **阶段 105 收口：全量协作命令内核化、Paseo 式幂等回执、`ops.exec` 全局脚本桥与 `watchdog` 真忙闲接入（阶段 `105`，`v4.9.1-internal`，`T470`–`T474`，`D-054` 1B）**：
+  - **S1 幂等回执、台账只读与传话内核（`T470`）**：新增 `core/l2/idempotency.mjs`（稳定递归载荷哈希、同键在途折叠、异载荷 `IDEMPOTENCY_CONFLICT`（exit 2）、TTL / 条目上限与原子落盘）、`core/l2/ledger-read.mjs`（九类台账、选择器与 `--latest` 语义对齐 `scripts/read.mjs`）与 `core/l2/send.mjs`（roster 寻址、权限与协议校验、邮局入队、在场提示与 `--wait` 异步轮询），全部只依赖 Node 内建模块与 L2 同层库。
+  - **全局非阻塞运维脚本桥与 watchdog 真忙闲（`T471`）**：新增 `core/l2/ops-runner.mjs`，把 `subcli` / `rotate` / `revive` / `watchdog` / `watchdog-start` / `watchdog-stop` / `seat-env` / `mail-admin` 八项白名单 op 以异步 `spawn` 映射到全局 `repo/scripts/`，精确注入 `projectRoot` 与核实后的 `HC_TERMINAL_ID`、超时 SIGTERM→SIGKILL 收割且绝不泄漏服务端自身席位标识；`scripts/watchdog.mjs` 新增 `resolveEffectiveStateForWatchdog`，`working` 态叠加守望 / 在跑子任务探针，真 `idle_watching` 不再误发 120min 超时质询，`inquiry` / `stuck` 态切入 `idle_watching` 自动恢复 `normal`。
+  - **L3 十个声明式 RPC 方法与 1B 元数据（`T472`）**：`core/l3/methods.mjs` 在既有六方法上扩容 `coord.nextId` / `mail.send` / `ledger.read` / `ops.exec`，统一参数校验、`subcli` 护栏与错误码映射；`core/l3/rpc-server.mjs` 透传 `spawnImpl` / `waitPollMs` / `sleepImpl`；`core.health` 新增 `scriptsDir` 与 `version: '1B'`。
+  - **薄 CLI 全量 1B 协作命令与 `subcli attach`（`T473`）**：`cli/chub.mjs` 新增 `send`（`--next-id` / 结构化协议 / `--wait` / `--idempotency-key`）、`read`（九类台账 / 选择器 / `--latest`）、`mail list|recall|retry|requeue`、`subcli` / `rotate` / `revive` / `watchdog` / `seat-env` 透传与 `subcli attach` 本地异步 TTY 透传，按命令动态协商超时并保持零同步子进程。
+  - **聚合门禁与轻量部署准备（`T474`）**：新增 `initializer/test-stage105.mjs`（`0755`，全程 `mkdtemp` 隔离 HOME / 项目注册表 / 假 `herdr-core` UDS / 临时 `codinghub-core.sock`，覆盖 AT1–AT6 全部契约点，逐项 `[timing]` 且零 skip）；`initializer/fullrun.mjs` 的 `STAGE_NUMBERS` 与 `STAGE_EST_SEC` 已登记阶段 `105`（紧排 `103` 之前，`stage105: 25`）；`work/runtime/deploy-105.sh` / `rollback-105.sh` 轻量部署准备落盘。
+
+- **阶段 104 收口：CLI 主名扶正 `codinghub` 与短别名 `chub` 冲突防覆盖/防误删护栏（阶段 `104`，`v4.9.0-internal`，`T469`，`D-054` 修订）**：
+  - **主命令实体扶正与帮助文案对齐**：`cli/chub.mjs` 保持路径与零业务依赖不变，`--help` 与错误提示主名改为 `codinghub`（标注短别名 `chub`）；`install.sh` 原子写入实体可执行包装 `$BIN_DIR/codinghub`（含 `# codinghub-managed` 标记），对 `$BIN_DIR/chub` 执行归属判别后再建 `chub -> codinghub` 软链（支持从阶段 103 无缝原地升级，遇第三方 `chub` 绝不覆盖并打印告警）。
+  - **卸载防误删与安装/卸载专项测试**：`uninstall.sh` 直接移除 `$BIN_DIR/codinghub`，对 `$BIN_DIR/chub` 核验归属后方移除（第三方 `chub` 原样保留）；`initializer/test-install-uninstall.sh` 更新实体 `codinghub` + 软链 `chub` 断言并新增第三方 `chub` 防覆盖/防误删隔离专项校验；落盘合并部署脚本 `work/runtime/deploy-104.sh` / `rollback-104.sh`。
+
+- **阶段 103 收口：分层内核（L1/L2/L3）、全局薄 CLI `chub` 与 UDS RPC 端到端打通（阶段 `103`，`v4.9.0-internal`，`T464`–`T468`，`D-054`）**：
+  - **L1 herdr-core 长连接门面（S1 / `T464`）**：新增 `core/l1/herdr-client.mjs`，以 RPC 与事件订阅双 UDS 长连接维护终端快照，提供并发 RPC、`events.subscribe` 快照 + `created` / `status` / `turn` / `missed` 增量同步、断线指数退避自动重连、终端规整、只读守望 / subcli 探测与 `computeEffectiveState` 合成（`offline` / `blocked` / `error` / `idle` / `idle_watching` / `waiting_subcli` / `working` / `unknown`）。
+  - **L2 自动项目 / 席位归属解析（S2 / `T465`）**：新增 `core/l2/resolver.mjs`，同步追溯 `/proc` 祖先链并以纯异步 `execFile` 探测 tmux `subcli` 上下文；按「显式项目根 > 终端 `hcTerm` / 祖先链精准反查 > `cwd` 最长目录前缀」解析项目与调用方席位，支持隔离注册表内多项目并行与重名消歧；`subcli` 环境内 `mail.read` 一律 `SUBCLI_FORBIDDEN`（exit 2）拒绝。
+  - **L3 统一 UDS RPC 服务端与 6 个声明式方法（S3 / `T466` / `C329` 勘误）**：新增 `core/l3/methods.mjs` 与 `core/l3/rpc-server.mjs`，单行 NDJSON 一请求一响应，落地 `core.health` / `hc.list` / `hc.get` / `project.resolve` / `who.list` / `mail.read` 六个方法（权限 + 参数校验 + 处理器声明式收口），临时 socket 原子创建并强制 `0600`，陈旧 socket 探测清理；`initializer/src/server.mjs` 在端口绑定成功后挂载核心 RPC（`CODINGHUB_CORE_RPC=0` 可关、测试态未显式 `CODINGHUB_CORE_SOCK` 时温和跳过），`shutdown` 优雅停止；按 `C329` 勘误对齐测试态 herdr socket 与核心 socket 的隔离解析。
+  - **全局薄 CLI `chub` 与打包 / 安装 / 卸载链路（S4 / `T467` / `C332`）**：新增 `cli/chub.mjs`（零业务逻辑、零同步子进程）提供 `status` / `resolve` / `who` / `hc ls` / `hc get` / `mail read` 与 `--help` / `--json` / `--project-root`；断线自动退避重试，`CODINGHUB_TEST=1` 且未设 `CODINGHUB_CORE_SOCK` 时立即 exit 3；`initializer/package-release.mjs` 将 `core/` 与 `cli/` 纳入交付清单与净度门禁，`install.sh` / `uninstall.sh` 部署并回收 `chub` 与 `codinghub` 软链，`initializer/test-install-uninstall.sh` 补齐安装 / 卸载断言；按 `C332` 对齐 `initializer/test-stage079-package.mjs` 的 Unreleased 切片口径。
+  - **聚合门禁与轻量部署脚本（S5 / `T468`）**：新增 `initializer/test-stage103.mjs`（`0755`，全程 `mkdtemp` 隔离 HOME / 项目注册表 / 假 `herdr-core` UDS / 临时 `codinghub-core.sock`，覆盖 AT1–AT5 全部契约点，逐项 `[timing]` 且零 skip）；`initializer/fullrun.mjs` 的 `STAGE_NUMBERS` 与 `STAGE_EST_SEC` 已登记阶段 `103`（紧排 `100` 之前，`stage103: 20`）；`work/runtime/deploy-103.sh` / `rollback-103.sh` 轻量部署准备落盘。
 
 - **阶段 100 收口：统一席位编排契约、0–3 supervisor 动态引擎、项目配置面板新 UI、测试对齐与轻量部署准备（阶段 `100`，`v4.8.0-internal`，`T454`–`T459`）**：
   - **契约、4 份 Skill、模板、`agents-md`、`watchdog` 与双语 README（S1 / `T454`）**：`AGENTS.md.toolbox` 与工作台根 `AGENTS.md` 统一为「1 位必选 `leader` + 0–3 位动态 `supervisor`（`supervisor` / `supervisor2` / `supervisor3`）+ 0–1 位可选 `verifier`」的单一席位编排，删除旧 S/M 双模式开关语义并保留 `mode: M` 兼容字段；`initializer/src/agents-md.mjs::deriveAgentsMd` 派生零 `D-###` 内部决策号；`codinghub-leader/SKILL.md` 新增 0-supervisor 独奏阵容 4 条自适应规则（明确禁加载 `codinghub-supervisor/SKILL.md`、直接派发写任务、自审自合亲测、自维护过程产物）；`codinghub-discipline` 模板与 `.agents` 真身逐字节一致；`watchdog.mjs` / `roster.mjs` 对新旧两版合同模板头注均零 `I-235` 误判；同步更新中英双语 README。

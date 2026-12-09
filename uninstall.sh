@@ -89,7 +89,23 @@ if [[ "$SKIP_SYSTEMD" != "1" ]] && command -v systemctl >/dev/null 2>&1 && syste
   systemctl --user daemon-reload >/dev/null 2>&1 || true
 fi
 
-rm -f "$BIN_DIR/codinghub-start" "$BIN_DIR/codinghub-scaffold" "$BIN_DIR/codinghub-auth" "$BIN_DIR/codinghub-uninstall"
+rm -f "$BIN_DIR/codinghub-start" "$BIN_DIR/codinghub-scaffold" "$BIN_DIR/codinghub-auth" "$BIN_DIR/codinghub-uninstall" "$BIN_DIR/codinghub"
+if [[ -L "$BIN_DIR/chub" ]]; then
+  CHUB_LINK_TARGET="$(readlink "$BIN_DIR/chub" 2>/dev/null || true)"
+  if [[ "$CHUB_LINK_TARGET" == "codinghub" || "$CHUB_LINK_TARGET" == "$BIN_DIR/codinghub" ]]; then
+    rm -f "$BIN_DIR/chub"
+    echo "  [OK] Removed managed chub alias symlink: $BIN_DIR/chub"
+  else
+    echo "  [INFO] Preserved non-CodingHub chub symlink: $BIN_DIR/chub -> $CHUB_LINK_TARGET"
+  fi
+elif [[ -f "$BIN_DIR/chub" ]]; then
+  if grep -qE 'cli/chub\.mjs|# codinghub-managed' "$BIN_DIR/chub" 2>/dev/null; then
+    rm -f "$BIN_DIR/chub"
+    echo "  [OK] Removed legacy CodingHub chub wrapper: $BIN_DIR/chub"
+  else
+    echo "  [INFO] Preserved non-CodingHub chub command: $BIN_DIR/chub"
+  fi
+fi
 if [[ -L "$BIN_DIR/agent-panel" ]]; then
   PANEL_LINK_TARGET="$(readlink "$BIN_DIR/agent-panel" 2>/dev/null || true)"
   case "$PANEL_LINK_TARGET" in
@@ -103,7 +119,7 @@ echo "  [OK] Removed wrappers & service unit files"
 
 if [[ -n "$SHARE_DIR" && "$SHARE_DIR" != "/" && -d "$SHARE_DIR" ]]; then
   rm -rf "$SHARE_DIR"
-  echo "  [OK] Removed deployed payload (initializer / scripts / .agents / config): $SHARE_DIR"
+  echo "  [OK] Removed deployed payload (initializer / scripts / core / cli / .agents / config): $SHARE_DIR"
 else
   echo "  [OK] No deployed payload found at $SHARE_DIR"
 fi

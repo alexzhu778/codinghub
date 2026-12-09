@@ -144,6 +144,78 @@
   .subcli-field select, .subcli-field input[type=text] { padding:6px 8px; font-size:12px; }
   .subcli-warn { margin-top:6px; padding:6px 8px; border-radius:6px; border:1px solid #6b4f1b; background:#2b2111; color:#f2cc60; font-size:12px; }
   .subcli-disabled-note { color:var(--dim); font-size:12px; margin-top:4px; }
+
+  /* 计划任务（定时发信）（阶段 113 · S2b） */
+  .sched-form-wrap { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin:10px 0 12px; }
+  .sched-form-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
+  .sched-form-head h3 { font-size:13px; margin:0; color:var(--fg); font-weight:700; }
+  .sched-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:8px; }
+  @media (max-width:560px){ .sched-grid{grid-template-columns:1fr} }
+  .sched-field { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--dim); margin-bottom:8px; }
+  .sched-field b { color:var(--fg); font-weight:600; }
+  .sched-form-wrap input[type=text],
+  .sched-form-wrap input[type=date],
+  .sched-form-wrap input[type=time],
+  .sched-form-wrap input[type=number],
+  .sched-form-wrap select,
+  .sched-form-wrap textarea {
+    background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px;
+    padding:8px 9px; font:inherit; width:100%; color-scheme:dark;
+  }
+  .sched-form-wrap textarea { min-height:74px; resize:vertical; line-height:1.5; }
+  .sched-trigger-panel { background:#0f131b; border:1px solid #232836; border-radius:6px; padding:10px 12px; margin-bottom:10px; }
+  .sched-weekdays { display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
+  .sched-weekday-pill {
+    display:inline-flex; align-items:center; gap:4px; padding:4px 9px; border-radius:6px;
+    border:1px solid var(--line); background:var(--bg); color:var(--fg); font-size:12px; cursor:pointer; user-select:none;
+  }
+  .sched-weekday-pill:has(input:checked) { border-color:var(--acc); background:#182745; color:#fff; }
+  .sched-weekday-pill input { margin:0; accent-color:var(--acc); }
+  .sched-hint { color:var(--dim); font-size:11px; margin-top:4px; }
+  .sched-card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:10px; }
+  .sched-card.disabled { opacity:.74; }
+  .sched-card-top { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; margin-bottom:6px; }
+  .sched-card-title { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+  .sched-name { color:var(--fg); font-weight:700; font-size:13px; word-break:break-word; }
+  .sched-summary { color:var(--acc); font-size:12px; margin-bottom:6px; }
+  .sched-msg-preview {
+    color:var(--dim); font-size:12px; background:#0e1117; border:1px solid #232836; border-radius:6px;
+    padding:6px 8px; margin:6px 0; white-space:pre-wrap; word-break:break-word; max-height:96px; overflow:auto;
+  }
+  .sched-meta { display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; font-size:11px; color:var(--dim); margin-bottom:8px; }
+  .sched-err-note { color:var(--err); font-size:11px; margin:-2px 0 8px; word-break:break-word; }
+  .sched-actions { display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:space-between; border-top:1px solid #222733; padding-top:8px; }
+  .sched-actions-btns { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .sched-toggle-lbl { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--fg); cursor:pointer; }
+  .sched-toggle-lbl input { accent-color:var(--ok); cursor:pointer; }
+  .sched-empty { border:1px dashed var(--line); border-radius:8px; padding:14px; text-align:center; color:var(--dim); font-size:12px; background:var(--card); }
+
+  /* Subcli 与 Worktree 巡检（阶段 117 · D-056 #4） */
+  .wt-summary {
+    display:grid; grid-template-columns:repeat(auto-fill, minmax(120px, 1fr)); gap:8px; margin:8px 0 12px;
+  }
+  .wt-stat {
+    background:#0f131b; border:1px solid #232836; border-radius:7px; padding:7px 10px;
+    display:flex; flex-direction:column; gap:2px;
+  }
+  .wt-stat-k { font-size:11px; color:var(--dim); }
+  .wt-stat-v { font-size:14px; font-weight:700; color:var(--fg); }
+  .wt-group-title { font-size:12px; font-weight:700; color:var(--dim); margin:10px 0 6px; }
+  .wt-card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:8px; }
+  .wt-card-top { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; margin-bottom:6px; }
+  .wt-card-title { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+  .wt-job-id { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; font-weight:700; color:var(--fg); word-break:break-all; }
+  .wt-title-text { font-size:12px; color:var(--dim); word-break:break-word; }
+  .wt-meta { display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; font-size:11px; color:var(--dim); margin-bottom:4px; }
+  .wt-details { margin-top:6px; border-top:1px solid #222733; padding-top:6px; }
+  .wt-details summary { cursor:pointer; font-size:12px; color:var(--acc); user-select:none; }
+  .wt-diff-pre {
+    margin:6px 0 0; padding:6px 8px; background:#0e1117; border:1px solid #232836; border-radius:6px;
+    font-size:11px; color:var(--fg); white-space:pre-wrap; word-break:break-word; max-height:180px; overflow:auto;
+  }
+  .wt-files-list { margin:6px 0 0; padding-left:18px; font-size:11px; color:var(--dim); }
+  .wt-files-list li { margin:2px 0; word-break:break-all; }
+  .wt-empty { border:1px dashed var(--line); border-radius:8px; padding:14px; text-align:center; color:var(--dim); font-size:12px; background:var(--card); }
 </style>
 </head>
 <body>
@@ -234,6 +306,117 @@
     <div class="sess-note" data-i18n="增减 supervisor / verifier 自下一个立项的阶段生效（work/stages 与 repo/ 零搬迁）。保存自动备份 roster 至 ~/.cache/codinghub/backups/。">增减 supervisor / verifier 自下一个立项的阶段生效（work/stages 与 repo/ 零搬迁）。保存自动备份 roster 至 ~/.cache/codinghub/backups/。</div>
     <pre id="presult" style="display:none"></pre>
   </section>
+  <section id="scheduleSection">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+      <h2 style="margin:0" data-i18n="⏰ 计划任务（定时发信）">⏰ 计划任务（定时发信）</h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button id="schedRefreshBtn" type="button" class="ghost sm" data-i18n="刷新" onclick="loadSchedules()" disabled>刷新</button>
+        <button id="schedNewBtn" type="button" class="sm" data-i18n="+ 新建计划任务" onclick="openScheduleForm(null)" disabled>+ 新建计划任务</button>
+      </div>
+    </div>
+    <div id="scheduleUnloadedHint" class="sess-note" data-i18n="请先在上方打开一个已初始化项目，即可管理该项目的计划任务。">请先在上方打开一个已初始化项目，即可管理该项目的计划任务。</div>
+    <div id="scheduleBody" style="display:none">
+      <div id="scheduleMsg" class="sess-note" style="display:none"></div>
+      <div id="scheduleFormWrap" class="sched-form-wrap" style="display:none">
+        <div class="sched-form-head">
+          <h3 id="schedFormTitle">新建计划任务</h3>
+          <button type="button" class="ghost sm" data-i18n="取消" onclick="closeScheduleForm()">取消</button>
+        </div>
+        <form id="scheduleForm" onsubmit="event.preventDefault();saveScheduleForm()">
+          <div class="sched-grid">
+            <label class="sched-field">
+              <b data-i18n="任务名称">任务名称</b>
+              <input type="text" id="schedName" placeholder="例如：每日站会提醒" data-i18n-placeholder="例如：每日站会提醒" maxlength="80">
+            </label>
+            <label class="sched-field">
+              <b data-i18n="发信目标（席位）">发信目标（席位）</b>
+              <select id="schedRecipient"></select>
+            </label>
+          </div>
+          <label class="sched-field">
+            <b data-i18n="发信内容">发信内容</b>
+            <textarea id="schedMessage" maxlength="4000" placeholder="输入到点后通过 codinghub send 投递给目标席位的消息内容…" data-i18n-placeholder="输入到点后通过 codinghub send 投递给目标席位的消息内容…"></textarea>
+          </label>
+          <label class="sched-field">
+            <b data-i18n="触发规则">触发规则</b>
+            <select id="schedTriggerKind" onchange="updateScheduleTriggerFields()">
+              <option value="once_at" data-i18n="单次 · 指定日期时间">单次 · 指定日期时间</option>
+              <option value="once_delay" data-i18n="单次 · 倒计时">单次 · 倒计时</option>
+              <option value="daily" data-i18n="循环 · 每天">循环 · 每天</option>
+              <option value="weekly" data-i18n="循环 · 每周">循环 · 每周</option>
+              <option value="monthly" data-i18n="循环 · 每月">循环 · 每月</option>
+            </select>
+          </label>
+          <div class="sched-trigger-panel">
+            <div id="schedWeekdaysWrap" class="sched-field" style="display:none">
+              <b data-i18n="每周执行日（可多选）">每周执行日（可多选）</b>
+              <div class="sched-weekdays">
+                <label class="sched-weekday-pill"><input type="checkbox" class="sched-weekday-cb" value="0"> <span data-i18n="周日">周日</span></label>
+                <label class="sched-weekday-pill"><input type="checkbox" class="sched-weekday-cb" value="1"> <span data-i18n="周一">周一</span></label>
+                <label class="sched-weekday-pill"><input type="checkbox" class="sched-weekday-cb" value="2"> <span data-i18n="周二">周二</span></label>
+                <label class="sched-weekday-pill"><input type="checkbox" class="sched-weekday-cb" value="3"> <span data-i18n="周三">周三</span></label>
+                <label class="sched-weekday-pill"><input type="checkbox" class="sched-weekday-cb" value="4"> <span data-i18n="周四">周四</span></label>
+                <label class="sched-weekday-pill"><input type="checkbox" class="sched-weekday-cb" value="5"> <span data-i18n="周五">周五</span></label>
+                <label class="sched-weekday-pill"><input type="checkbox" class="sched-weekday-cb" value="6"> <span data-i18n="周六">周六</span></label>
+              </div>
+            </div>
+            <div id="schedMonthlyWrap" class="sched-field" style="display:none">
+              <b data-i18n="每月几日（1–31）">每月几日（1–31）</b>
+              <input type="number" id="schedDayOfMonth" min="1" max="31" step="1" value="1">
+              <div class="sched-hint" data-i18n="小月自动按月末执行">小月自动按月末执行</div>
+            </div>
+            <div id="schedDateTimeGrid" class="sched-grid" style="margin-bottom:0">
+              <label id="schedDateWrap" class="sched-field" style="margin-bottom:0">
+                <b data-i18n="执行日期">执行日期</b>
+                <input type="date" id="schedDate">
+              </label>
+              <label id="schedTimeWrap" class="sched-field" style="margin-bottom:0">
+                <b data-i18n="执行时间">执行时间</b>
+                <input type="time" id="schedTime">
+              </label>
+            </div>
+            <div id="schedDelayWrap" style="display:none">
+              <div class="sched-grid" style="margin-bottom:0">
+                <label class="sched-field" style="margin-bottom:0">
+                  <b data-i18n="小时数（0–8760）">小时数（0–8760）</b>
+                  <input type="number" id="schedDelayHours" min="0" max="8760" step="1" value="0">
+                </label>
+                <label class="sched-field" style="margin-bottom:0">
+                  <b data-i18n="分钟数（0–59）">分钟数（0–59）</b>
+                  <input type="number" id="schedDelayMinutes" min="0" max="59" step="1" value="30">
+                </label>
+              </div>
+              <div class="sched-hint" data-i18n="倒计时合计须至少 1 分钟（最多 8760 小时 / 525600 分钟）。">倒计时合计须至少 1 分钟（最多 8760 小时 / 525600 分钟）。</div>
+            </div>
+          </div>
+          <label class="chk" style="margin:0 0 10px">
+            <input type="checkbox" id="schedEnabled" checked>
+            <span data-i18n="创建后立即启用该计划任务">创建后立即启用该计划任务</span>
+          </label>
+          <div class="row" style="margin-bottom:0">
+            <button id="schedSaveBtn" type="submit" class="fit" data-i18n="保存计划任务">保存计划任务</button>
+            <button id="schedCancelBtn" type="button" class="ghost fit" data-i18n="取消" onclick="closeScheduleForm()">取消</button>
+          </div>
+        </form>
+      </div>
+      <div id="scheduleList"></div>
+    </div>
+  </section>
+  <section id="subcliSection" class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+      <h2 style="margin:0" data-i18n="🧰 Subcli 与 Worktree 巡检">🧰 Subcli 与 Worktree 巡检</h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button id="subcliRefreshBtn" type="button" class="ghost sm" data-i18n="刷新" onclick="loadSubcliWorktrees()" disabled>刷新</button>
+        <button id="subcliGcBtn" type="button" class="ghost sm" data-i18n="一键安全清理 GC" onclick="runSubcliGc()" disabled>一键安全清理 GC</button>
+      </div>
+    </div>
+    <div id="subcliUnloadedHint" class="sess-note" data-i18n="请先在上方打开一个已初始化项目，即可查看该项目的 Subcli 任务、Worktree 占用与端口状态。">请先在上方打开一个已初始化项目，即可查看该项目的 Subcli 任务、Worktree 占用与端口状态。</div>
+    <div id="subcliBody" style="display:none">
+      <div id="subcliMsg" class="sess-note" style="display:none"></div>
+      <div id="subcliSummary" class="wt-summary"></div>
+      <div id="subcliWorktreeList"></div>
+    </div>
+  </section>
 </div>
 
 <!-- ===== 初始化向导 ===== -->
@@ -316,6 +499,16 @@ const state = {
   rotateAgents: [], // GET api/rotate/capabilities 返回的 agents 列表
   ompSubcliModels: [], // GET api/subcli/omp-models 返回的 omp 可选模型（阶段 094 S8a · I-214）
   subcliDrafts: {}, // 席位 subcli 草稿：{ [seatName]: { enabled, name, cli, model, effort, status, note } }
+  schedTasks: [], // 计划任务列表（GET api/schedules）
+  schedRecipients: [], // 项目非 human 席位列表（GET api/schedules）
+  schedLoading: false,
+  schedBusy: new Set(), // 进行中的单条计划任务操作（防双击重入）
+  schedFormOpen: false,
+  schedEditingId: null, // null=新建，string=编辑目标任务 ID
+  schedSaving: false,
+  subcliSnapshot: null, // Subcli / Worktree 巡检快照（GET api/subcli/worktrees）
+  subcliLoading: false,
+  subcliGcBusy: false,
 };
 
 /* ---------- 会话新生（阶段 021 · D-014）---------- */
@@ -873,6 +1066,8 @@ const showOpen = () => {
   $('#wizard').style.display = 'none';
   $('#openView').style.display = 'block';
   renderOpenProjectDropdown();
+  renderScheduleSection();
+  renderSubcliSection();
   loadSessions();
   loadWatchdogRegistry();
   log(t('进入：打开已有项目'));
@@ -993,6 +1188,10 @@ function selectOpenProject(dir) {
 function selectOpenManual() {
   state.openManualMode = true;
   $('#odir').value = '';
+  state.proj = null;
+  if ($('#projView')) $('#projView').style.display = 'none';
+  resetScheduleState();
+  resetSubcliState();
   closeAllDropdowns();
   renderOpenProjectDropdown();
   setTimeout(() => $('#odir')?.focus(), 20);
@@ -1634,8 +1833,8 @@ function activeOpenSupervisors() {
 async function loadProject() {
   const dir = $('#odir').value.trim(); if (!dir) { log(t('请先从下拉菜单选择项目或手动填写目录'), 1); return; }
   const r = await fetch('api/project?dir=' + encodeURIComponent(dir)).then((x) => x.json());
-  if (r.error) { log(t('打开失败：{err}', { err: r.error }), 1); $('#projView').style.display = 'none'; return; }
-  if (!r.initialized) { $('#projView').style.display = 'none'; log(t('未初始化项目（无 ledger/roster.md）——请走「初始化新项目」'), 1); return; }
+  if (r.error) { log(t('打开失败：{err}', { err: r.error }), 1); state.proj = null; $('#projView').style.display = 'none'; resetScheduleState(); resetSubcliState(); return; }
+  if (!r.initialized) { state.proj = null; $('#projView').style.display = 'none'; resetScheduleState(); resetSubcliState(); log(t('未初始化项目（无 ledger/roster.md）——请走「初始化新项目」'), 1); return; }
   if (r.dir) $('#odir').value = r.dir;
   renderOpenProjectDropdown();
   const isLegacyS = Boolean(r.legacyModeS || r.mode === 'S');
@@ -1679,7 +1878,14 @@ async function loadProject() {
   renderLegacyUpgradeBanner();
   $('#pfiles').textContent = `AGENTS.md ${r.files.agentsMd ? '✓' : '✗'} · CLAUDE.md ${r.files.claudeMd ? '✓' : '✗'} · ${t('阶段模板')} ${r.files.stagesTemplate ? '✓' : '✗'} · ${t('角色定义（roster 内）')}${(r.roleDefs && r.roleDefs.length) ? t('✓ {n} 角色', { n: r.roleDefs.length }) : '—'}`;
   $('#presult').style.display = 'none';
-  await Promise.all([loadSessions(), loadRotateCapabilities(), loadOmpSubcliModels()]);
+  state.schedFormOpen = false;
+  state.schedEditingId = null;
+  state.schedTasks = [];
+  state.schedRecipients = [];
+  clearScheduleMsg();
+  state.subcliSnapshot = null;
+  clearSubcliMsg();
+  await Promise.all([loadSessions(), loadRotateCapabilities(), loadOmpSubcliModels(), loadSchedules(), loadSubcliWorktrees()]);
   refreshOpenView();
   log(t('已打开：{dir}（{lineup}，{n} 成员）', {
     dir: r.dir || dir,
@@ -1827,6 +2033,1003 @@ async function syncProject() {
   }
 }
 
+/* ---------- 计划任务（定时发信）（阶段 113 · S2b） ---------- */
+function pad2(n) {
+  return String(Math.max(0, Math.floor(Number(n) || 0))).padStart(2, '0');
+}
+
+function formatLocalDate(d) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function formatLocalHM(d) {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function parseRunAtToLocalParts(runAt) {
+  if (!runAt) return null;
+  const raw = String(runAt).trim();
+  const naive = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})$/.exec(raw);
+  if (naive) return { date: naive[1], time: naive[2] };
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return null;
+  return { date: formatLocalDate(d), time: formatLocalHM(d) };
+}
+
+function formatLocalDateTime(val) {
+  if (!val) return '—';
+  const raw = String(val).trim();
+  const naive = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})$/.exec(raw);
+  if (naive) return `${naive[1]} ${naive[2]}`;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return `${formatLocalDate(d)} ${formatLocalHM(d)}`;
+}
+
+function activeScheduleDir() {
+  return String(state.proj?.dir || $('#odir')?.value || '').trim();
+}
+
+function clearScheduleMsg() {
+  const el = $('#scheduleMsg');
+  if (!el) return;
+  el.textContent = '';
+  el.style.display = 'none';
+}
+
+function setScheduleMsg(text, isErr) {
+  const el = $('#scheduleMsg');
+  if (!el) return;
+  el.textContent = '';
+  if (!text) {
+    el.style.display = 'none';
+    return;
+  }
+  const span = document.createElement('span');
+  span.className = isErr ? 'err' : 'ok';
+  span.textContent = text;
+  el.appendChild(span);
+  el.style.display = 'block';
+}
+
+function resetScheduleState() {
+  state.schedTasks = [];
+  state.schedRecipients = [];
+  state.schedLoading = false;
+  state.schedBusy.clear();
+  state.schedFormOpen = false;
+  state.schedEditingId = null;
+  state.schedSaving = false;
+  clearScheduleMsg();
+  renderScheduleSection();
+}
+
+function formatScheduleTrigger(trigger) {
+  if (!trigger || typeof trigger !== 'object') return '—';
+  const kind = trigger.kind;
+  if (kind === 'once_at') {
+    return t('单次 · {time}', { time: formatLocalDateTime(trigger.runAt) });
+  }
+  if (kind === 'once_delay') {
+    const total = Math.max(0, Math.round(Number(trigger.delayMinutes) || 0));
+    const h = Math.floor(total / 60);
+    const m = total % 60;
+    if (h > 0 && m > 0) return t('倒计时 · {h} 小时 {m} 分后', { h, m });
+    if (h > 0) return t('倒计时 · {h} 小时后', { h });
+    return t('倒计时 · {m} 分钟后', { m });
+  }
+  const hm = `${pad2(trigger.hour)}:${pad2(trigger.minute)}`;
+  if (kind === 'daily') {
+    return t('每天 {time}', { time: hm });
+  }
+  if (kind === 'weekly') {
+    const isEn = CHI && CHI.getLang() === 'en';
+    const wdNames = isEn
+      ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+      : ['日', '一', '二', '三', '四', '五', '六'];
+    const sep = isEn ? ', ' : '、';
+    const days = (Array.isArray(trigger.weekdays) ? trigger.weekdays : [])
+      .map((d) => wdNames[Number(d)])
+      .filter(Boolean)
+      .join(sep);
+    return t('每周{days} {time}', { days: days || '—', time: hm });
+  }
+  if (kind === 'monthly') {
+    return t('每月 {day} 日 {time}', { day: trigger.dayOfMonth ?? '?', time: hm });
+  }
+  return String(kind || '—');
+}
+
+function availableScheduleRecipients() {
+  if (Array.isArray(state.schedRecipients) && state.schedRecipients.length > 0) {
+    return state.schedRecipients.filter((x) => x && x !== 'human');
+  }
+  return (Array.isArray(state.members) ? state.members : [])
+    .map((m) => m.name || m.role)
+    .filter((n) => n && n !== 'human');
+}
+
+function renderScheduleRecipientsSelect(preferredVal = null) {
+  const sel = $('#schedRecipient');
+  if (!sel) return;
+  const keepVal = preferredVal !== null ? String(preferredVal || '') : String(sel.value || '');
+  const list = [...new Set(availableScheduleRecipients())];
+  if (keepVal && !list.includes(keepVal)) list.push(keepVal);
+  sel.textContent = '';
+  if (list.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = t('暂无可选目标席位');
+    sel.appendChild(opt);
+    return;
+  }
+  for (const name of list) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    if (name === keepVal) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  if (keepVal && list.includes(keepVal)) sel.value = keepVal;
+}
+
+function updateScheduleTriggerFields() {
+  const kind = $('#schedTriggerKind')?.value || 'once_at';
+  const showDate = kind === 'once_at';
+  const showTime = kind === 'once_at' || kind === 'daily' || kind === 'weekly' || kind === 'monthly';
+  const showDelay = kind === 'once_delay';
+  const showWeekdays = kind === 'weekly';
+  const showMonthly = kind === 'monthly';
+
+  const dateWrap = $('#schedDateWrap');
+  const timeWrap = $('#schedTimeWrap');
+  const dtGrid = $('#schedDateTimeGrid');
+  const delayWrap = $('#schedDelayWrap');
+  const wdWrap = $('#schedWeekdaysWrap');
+  const monWrap = $('#schedMonthlyWrap');
+  if (dateWrap) dateWrap.style.display = showDate ? 'flex' : 'none';
+  if (timeWrap) timeWrap.style.display = showTime ? 'flex' : 'none';
+  if (dtGrid) dtGrid.style.display = (showDate || showTime) ? 'grid' : 'none';
+  if (delayWrap) delayWrap.style.display = showDelay ? 'block' : 'none';
+  if (wdWrap) wdWrap.style.display = showWeekdays ? 'flex' : 'none';
+  if (monWrap) monWrap.style.display = showMonthly ? 'flex' : 'none';
+}
+
+function openScheduleForm(task) {
+  if (!state.proj) return;
+  clearScheduleMsg();
+  state.schedFormOpen = true;
+  state.schedEditingId = task && task.id ? String(task.id) : null;
+  const def = new Date(Date.now() + 10 * 60 * 1000);
+  const defDate = formatLocalDate(def);
+  const defTime = formatLocalHM(def);
+
+  $('#schedName').value = task?.name ? String(task.name) : '';
+  $('#schedMessage').value = task?.message ? String(task.message) : '';
+  $('#schedEnabled').checked = task ? task.enabled !== false : true;
+  renderScheduleRecipientsSelect(task?.to ? String(task.to) : '');
+
+  $('#schedDate').value = defDate;
+  $('#schedTime').value = defTime;
+  $('#schedDelayHours').value = '0';
+  $('#schedDelayMinutes').value = '30';
+  $('#schedDayOfMonth').value = String(def.getDate());
+  document.querySelectorAll('.sched-weekday-cb').forEach((cb) => { cb.checked = false; });
+
+  const tr = task?.trigger && typeof task.trigger === 'object' ? task.trigger : null;
+  const kind = tr?.kind || 'once_at';
+  $('#schedTriggerKind').value = kind;
+  if (tr) {
+    if (kind === 'once_at') {
+      const parts = parseRunAtToLocalParts(tr.runAt);
+      if (parts) {
+        $('#schedDate').value = parts.date;
+        $('#schedTime').value = parts.time;
+      }
+    } else if (kind === 'once_delay') {
+      const mins = Math.max(1, Math.round(Number(tr.delayMinutes) || 1));
+      $('#schedDelayHours').value = String(Math.floor(mins / 60));
+      $('#schedDelayMinutes').value = String(mins % 60);
+    } else if (kind === 'daily') {
+      $('#schedTime').value = `${pad2(tr.hour)}:${pad2(tr.minute)}`;
+    } else if (kind === 'weekly') {
+      $('#schedTime').value = `${pad2(tr.hour)}:${pad2(tr.minute)}`;
+      const set = new Set((Array.isArray(tr.weekdays) ? tr.weekdays : []).map(Number));
+      document.querySelectorAll('.sched-weekday-cb').forEach((cb) => {
+        cb.checked = set.has(Number(cb.value));
+      });
+    } else if (kind === 'monthly') {
+      $('#schedDayOfMonth').value = String(tr.dayOfMonth || 1);
+      $('#schedTime').value = `${pad2(tr.hour)}:${pad2(tr.minute)}`;
+    }
+  }
+
+  updateScheduleTriggerFields();
+  renderScheduleSection();
+  try { $('#scheduleFormWrap')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch { /* ignore */ }
+}
+
+function closeScheduleForm() {
+  state.schedFormOpen = false;
+  state.schedEditingId = null;
+  renderScheduleSection();
+}
+
+function collectScheduleFormTask() {
+  const name = ($('#schedName')?.value || '').trim();
+  if (!name) throw new Error(t('请填写任务名称'));
+  const to = ($('#schedRecipient')?.value || '').trim();
+  if (!to) throw new Error(t('请选择发信目标席位'));
+  const message = ($('#schedMessage')?.value || '').trim();
+  if (!message) throw new Error(t('请填写发信内容'));
+  const enabled = Boolean($('#schedEnabled')?.checked);
+  const kind = $('#schedTriggerKind')?.value || 'once_at';
+
+  const parseHM = () => {
+    const raw = ($('#schedTime')?.value || '').trim();
+    const m = /^(\d{1,2}):(\d{2})$/.exec(raw);
+    if (!m) throw new Error(t('请选择有效的执行时间（HH:MM）'));
+    const hour = Number(m[1]);
+    const minute = Number(m[2]);
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23 || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+      throw new Error(t('请选择有效的执行时间（HH:MM）'));
+    }
+    return { hour, minute, text: `${pad2(hour)}:${pad2(minute)}` };
+  };
+
+  let trigger;
+  if (kind === 'once_at') {
+    const dateStr = ($('#schedDate')?.value || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) throw new Error(t('请选择执行日期与时间'));
+    const hm = parseHM();
+    trigger = { kind: 'once_at', runAt: `${dateStr} ${hm.text}` };
+  } else if (kind === 'once_delay') {
+    const rawH = String($('#schedDelayHours')?.value ?? '').trim();
+    const rawM = String($('#schedDelayMinutes')?.value ?? '').trim();
+    const h = rawH === '' ? 0 : Number(rawH);
+    const m = rawM === '' ? 0 : Number(rawM);
+    if (!Number.isInteger(h) || h < 0 || h > 8760) throw new Error(t('倒计时小时数须为 0–8760 的整数'));
+    if (!Number.isInteger(m) || m < 0 || m > 59) throw new Error(t('倒计时分钟数须为 0–59 的整数'));
+    const total = h * 60 + m;
+    if (total < 1 || total > 525600) throw new Error(t('倒计时合计须至少 1 分钟且不超过 525600 分钟'));
+    trigger = { kind: 'once_delay', delayMinutes: total };
+  } else if (kind === 'daily') {
+    const hm = parseHM();
+    trigger = { kind: 'daily', hour: hm.hour, minute: hm.minute };
+  } else if (kind === 'weekly') {
+    const hm = parseHM();
+    const weekdays = [...new Set(
+      [...document.querySelectorAll('.sched-weekday-cb:checked')]
+        .map((cb) => Number(cb.value))
+        .filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
+    )].sort((a, b) => a - b);
+    if (weekdays.length === 0) throw new Error(t('请至少选择一个星期几'));
+    trigger = { kind: 'weekly', weekdays, hour: hm.hour, minute: hm.minute };
+  } else if (kind === 'monthly') {
+    const hm = parseHM();
+    const day = Number(String($('#schedDayOfMonth')?.value ?? '').trim());
+    if (!Number.isInteger(day) || day < 1 || day > 31) throw new Error(t('每月日期须为 1–31 的整数'));
+    trigger = { kind: 'monthly', dayOfMonth: day, hour: hm.hour, minute: hm.minute };
+  } else {
+    throw new Error(t('请选择有效的执行时间（HH:MM）'));
+  }
+
+  return {
+    ...(state.schedEditingId ? { id: state.schedEditingId } : {}),
+    name,
+    to,
+    message,
+    trigger,
+    enabled,
+  };
+}
+
+function makeSchedChip(keyText, valText, useCode = false) {
+  const chip = document.createElement('span');
+  chip.className = 'id-chip';
+  const k = document.createElement('span');
+  k.className = 'k';
+  k.textContent = keyText;
+  chip.appendChild(k);
+  chip.appendChild(document.createTextNode(' '));
+  if (useCode) {
+    const code = document.createElement('code');
+    code.textContent = valText;
+    chip.appendChild(code);
+  } else {
+    chip.appendChild(document.createTextNode(valText));
+  }
+  return chip;
+}
+
+function renderScheduleSection() {
+  const loaded = Boolean(state.proj);
+  const hint = $('#scheduleUnloadedHint');
+  const body = $('#scheduleBody');
+  const refreshBtn = $('#schedRefreshBtn');
+  const newBtn = $('#schedNewBtn');
+  if (hint) hint.style.display = loaded ? 'none' : 'block';
+  if (body) body.style.display = loaded ? 'block' : 'none';
+  if (refreshBtn) refreshBtn.disabled = !loaded || state.schedLoading;
+  if (newBtn) newBtn.disabled = !loaded;
+  if (!loaded) return;
+
+  const formWrap = $('#scheduleFormWrap');
+  if (formWrap) formWrap.style.display = state.schedFormOpen ? 'block' : 'none';
+  const formTitle = $('#schedFormTitle');
+  if (formTitle) formTitle.textContent = t(state.schedEditingId ? '编辑计划任务' : '新建计划任务');
+  const saveBtn = $('#schedSaveBtn');
+  if (saveBtn) {
+    saveBtn.disabled = state.schedSaving;
+    saveBtn.textContent = t(state.schedSaving ? '保存中…' : '保存计划任务');
+  }
+  if (state.schedFormOpen) {
+    renderScheduleRecipientsSelect(null);
+    updateScheduleTriggerFields();
+  }
+
+  const listEl = $('#scheduleList');
+  if (!listEl) return;
+  listEl.textContent = '';
+
+  if (state.schedLoading && state.schedTasks.length === 0) {
+    const loading = document.createElement('div');
+    loading.className = 'sess-note';
+    loading.textContent = t('加载中…');
+    listEl.appendChild(loading);
+    return;
+  }
+
+  const tasks = Array.isArray(state.schedTasks) ? state.schedTasks : [];
+  if (tasks.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'sched-empty';
+    empty.textContent = t('暂无计划任务。点击右上角「+ 新建计划任务」即可创建定时发信任务。');
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const task of tasks) {
+    const id = String(task.id || '');
+    const busy = state.schedBusy.has(id);
+    const enabled = task.enabled !== false;
+
+    const card = document.createElement('div');
+    card.className = `sched-card${enabled ? '' : ' disabled'}`;
+    card.setAttribute('data-sched-id', id);
+
+    // 顶部行：任务名 + 目标席位 + 状态徽章
+    const top = document.createElement('div');
+    top.className = 'sched-card-top';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'sched-card-title';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'sched-name';
+    nameEl.textContent = task.name || id;
+    titleWrap.appendChild(nameEl);
+
+    const toBadge = document.createElement('span');
+    toBadge.className = 'badge m';
+    toBadge.setAttribute('data-sched-to', task.to || '');
+    toBadge.textContent = t('发往 {to}', { to: task.to || '—' });
+    titleWrap.appendChild(toBadge);
+
+    const recipientMissing = Array.isArray(state.schedRecipients) && state.schedRecipients.length > 0 && Boolean(task.to) && !state.schedRecipients.includes(task.to);
+    if (recipientMissing) {
+      const missingBadge = document.createElement('span');
+      missingBadge.className = 'badge err';
+      missingBadge.setAttribute('data-sched-missing-recipient', '1');
+      missingBadge.textContent = t('席位已撤');
+      titleWrap.appendChild(missingBadge);
+    }
+
+    if (task.completedAt && !enabled) {
+      const doneBadge = document.createElement('span');
+      doneBadge.className = 'badge';
+      doneBadge.textContent = t('已完成');
+      titleWrap.appendChild(doneBadge);
+    } else if (!enabled) {
+      const offBadge = document.createElement('span');
+      offBadge.className = 'badge warn';
+      offBadge.textContent = t('已停用');
+      titleWrap.appendChild(offBadge);
+    }
+
+    const statusBadge = document.createElement('span');
+    if (task.lastStatus === 'ok') {
+      statusBadge.className = 'badge s';
+      statusBadge.setAttribute('data-sched-status', 'ok');
+      statusBadge.textContent = t('成功');
+    } else if (task.lastStatus === 'error') {
+      statusBadge.className = 'badge err';
+      statusBadge.setAttribute('data-sched-status', 'error');
+      statusBadge.textContent = t('失败');
+    } else {
+      statusBadge.className = 'badge';
+      statusBadge.style.borderColor = 'var(--line)';
+      statusBadge.style.color = 'var(--dim)';
+      statusBadge.setAttribute('data-sched-status', 'never');
+      statusBadge.textContent = t('未执行');
+    }
+
+    top.appendChild(titleWrap);
+    top.appendChild(statusBadge);
+    card.appendChild(top);
+
+    // 触发规则可读摘要
+    const summary = document.createElement('div');
+    summary.className = 'sched-summary';
+    summary.textContent = `⏰ ${formatScheduleTrigger(task.trigger)}`;
+    card.appendChild(summary);
+
+    // 发信内容预览
+    if (task.message) {
+      const preview = document.createElement('div');
+      preview.className = 'sched-msg-preview';
+      preview.textContent = task.message;
+      card.appendChild(preview);
+    }
+
+    // 执行时间与信件元信息
+    const meta = document.createElement('div');
+    meta.className = 'sched-meta';
+    meta.appendChild(makeSchedChip(
+      t('下次执行:'),
+      enabled && task.nextRunAt ? formatLocalDateTime(task.nextRunAt) : t('未计划')
+    ));
+    meta.appendChild(makeSchedChip(
+      t('上次执行:'),
+      task.lastRunAt ? formatLocalDateTime(task.lastRunAt) : t('未执行')
+    ));
+    if (Number(task.runCount) > 0) {
+      meta.appendChild(makeSchedChip(t('已执行:'), t('{n} 次', { n: Number(task.runCount) })));
+    }
+    if (task.lastMailId) {
+      meta.appendChild(makeSchedChip(t('最近信件:'), String(task.lastMailId), true));
+    }
+    card.appendChild(meta);
+
+    if (task.lastError) {
+      const errNote = document.createElement('div');
+      errNote.className = 'sched-err-note';
+      errNote.textContent = t('最近错误：{err}', { err: String(task.lastError) });
+      card.appendChild(errNote);
+    }
+
+    // 操作栏：启用/停用开关 + 立即执行 / 编辑 / 删除
+    const actions = document.createElement('div');
+    actions.className = 'sched-actions';
+
+    const toggleLbl = document.createElement('label');
+    toggleLbl.className = 'sched-toggle-lbl';
+    const toggleCb = document.createElement('input');
+    toggleCb.type = 'checkbox';
+    toggleCb.className = 'sched-toggle-cb';
+    toggleCb.checked = enabled;
+    toggleCb.disabled = busy;
+    toggleCb.addEventListener('change', () => toggleScheduleTask(id, toggleCb.checked));
+    const toggleTxt = document.createElement('span');
+    toggleTxt.textContent = enabled ? t('已启用') : t('已停用');
+    toggleLbl.appendChild(toggleCb);
+    toggleLbl.appendChild(toggleTxt);
+
+    const btns = document.createElement('div');
+    btns.className = 'sched-actions-btns';
+
+    const runBtn = document.createElement('button');
+    runBtn.type = 'button';
+    runBtn.className = 'ghost sm';
+    runBtn.setAttribute('data-sched-action', 'run-now');
+    runBtn.disabled = busy;
+    runBtn.textContent = t('立即执行');
+    runBtn.addEventListener('click', () => runScheduleTaskNow(id));
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'ghost sm';
+    editBtn.setAttribute('data-sched-action', 'edit');
+    editBtn.disabled = busy;
+    editBtn.textContent = t('编辑');
+    editBtn.addEventListener('click', () => openScheduleForm(task));
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'danger sm';
+    delBtn.setAttribute('data-sched-action', 'delete');
+    delBtn.disabled = busy;
+    delBtn.textContent = t('删除');
+    delBtn.addEventListener('click', () => deleteScheduleTask(id, task.name));
+
+    btns.appendChild(runBtn);
+    btns.appendChild(editBtn);
+    btns.appendChild(delBtn);
+
+    actions.appendChild(toggleLbl);
+    actions.appendChild(btns);
+    card.appendChild(actions);
+
+    listEl.appendChild(card);
+  }
+}
+
+async function loadSchedules() {
+  if (!state.proj) {
+    resetScheduleState();
+    return;
+  }
+  const dir = activeScheduleDir();
+  if (!dir) return;
+  state.schedLoading = true;
+  renderScheduleSection();
+  try {
+    const r = await fetch('api/schedules?dir=' + encodeURIComponent(dir));
+    let j = {};
+    try { j = await r.json(); } catch { j = {}; }
+    if (r.ok && j.ok) {
+      state.schedTasks = Array.isArray(j.tasks) ? j.tasks : [];
+      state.schedRecipients = Array.isArray(j.recipients) ? j.recipients : [];
+      clearScheduleMsg();
+    } else {
+      setScheduleMsg(t('加载计划任务失败：{err}', { err: j.error || r.status }), true);
+    }
+  } catch (e) {
+    setScheduleMsg(t('加载计划任务异常：{msg}', { msg: e.message }), true);
+  } finally {
+    state.schedLoading = false;
+    renderScheduleSection();
+  }
+}
+
+async function saveScheduleForm() {
+  if (!state.proj || state.schedSaving) return;
+  const dir = activeScheduleDir();
+  let task;
+  try {
+    task = collectScheduleFormTask();
+  } catch (e) {
+    setScheduleMsg(e.message, true);
+    return;
+  }
+  state.schedSaving = true;
+  renderScheduleSection();
+  try {
+    const r = await fetch('api/schedules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, task }),
+    });
+    let j = {};
+    try { j = await r.json(); } catch { j = {}; }
+    if (r.ok && j.ok) {
+      if (Array.isArray(j.tasks)) state.schedTasks = j.tasks;
+      state.schedFormOpen = false;
+      state.schedEditingId = null;
+      const msg = t('✓ 计划任务已保存：{name}', { name: j.task?.name || task.name });
+      setScheduleMsg(msg, false);
+      log(msg);
+      if (!Array.isArray(j.tasks)) await loadSchedules();
+    } else {
+      setScheduleMsg(t('保存计划任务失败：{err}', { err: j.error || r.status }), true);
+    }
+  } catch (e) {
+    setScheduleMsg(t('保存计划任务异常：{msg}', { msg: e.message }), true);
+  } finally {
+    state.schedSaving = false;
+    renderScheduleSection();
+  }
+}
+
+async function toggleScheduleTask(id, enabled) {
+  if (!state.proj || !id || state.schedBusy.has(id)) return;
+  const dir = activeScheduleDir();
+  state.schedBusy.add(id);
+  renderScheduleSection();
+  try {
+    const r = await fetch('api/schedules/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, id, enabled: Boolean(enabled) }),
+    });
+    let j = {};
+    try { j = await r.json(); } catch { j = {}; }
+    if (r.ok && j.ok) {
+      if (Array.isArray(j.tasks)) {
+        state.schedTasks = j.tasks;
+      } else if (j.task) {
+        state.schedTasks = state.schedTasks.map((x) => (x.id === id ? j.task : x));
+      }
+      setScheduleMsg(enabled ? t('✓ 已启用计划任务') : t('✓ 已停用计划任务'), false);
+    } else {
+      setScheduleMsg(t('切换状态失败：{err}', { err: j.error || r.status }), true);
+    }
+  } catch (e) {
+    setScheduleMsg(t('切换状态异常：{msg}', { msg: e.message }), true);
+  } finally {
+    state.schedBusy.delete(id);
+    renderScheduleSection();
+  }
+}
+
+async function runScheduleTaskNow(id) {
+  if (!state.proj || !id || state.schedBusy.has(id)) return;
+  const dir = activeScheduleDir();
+  state.schedBusy.add(id);
+  renderScheduleSection();
+  try {
+    const r = await fetch('api/schedules/run-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, id }),
+    });
+    let j = {};
+    try { j = await r.json(); } catch { j = {}; }
+    if (j.task) {
+      state.schedTasks = state.schedTasks.map((x) => (x.id === id ? j.task : x));
+    }
+    if (r.ok && j.ok) {
+      if (j.error) {
+        setScheduleMsg(t('立即执行失败：{err}', { err: j.error }), true);
+      } else {
+        const msg = j.mailId
+          ? t('✓ 已立即执行并投递（信件 {mailId}）', { mailId: j.mailId })
+          : t('✓ 已立即执行计划任务');
+        setScheduleMsg(msg, false);
+        log(msg);
+      }
+    } else {
+      setScheduleMsg(t('立即执行失败：{err}', { err: j.error || r.status }), true);
+    }
+  } catch (e) {
+    setScheduleMsg(t('立即执行异常：{msg}', { msg: e.message }), true);
+  } finally {
+    state.schedBusy.delete(id);
+    renderScheduleSection();
+  }
+}
+
+async function deleteScheduleTask(id, name) {
+  if (!state.proj || !id || state.schedBusy.has(id)) return;
+  if (!confirm(t('确认删除计划任务「{name}」？此操作不可撤销。', { name: name || id }))) return;
+  const dir = activeScheduleDir();
+  state.schedBusy.add(id);
+  renderScheduleSection();
+  try {
+    const r = await fetch('api/schedules/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, id }),
+    });
+    let j = {};
+    try { j = await r.json(); } catch { j = {}; }
+    if (r.ok && j.ok) {
+      if (Array.isArray(j.tasks)) {
+        state.schedTasks = j.tasks;
+      } else {
+        state.schedTasks = state.schedTasks.filter((x) => x.id !== id);
+      }
+      if (state.schedEditingId === id) {
+        state.schedFormOpen = false;
+        state.schedEditingId = null;
+      }
+      const msg = t('✓ 已删除计划任务：{name}', { name: name || id });
+      setScheduleMsg(msg, false);
+      log(msg);
+    } else {
+      setScheduleMsg(t('删除计划任务失败：{err}', { err: j.error || r.status }), true);
+    }
+  } catch (e) {
+    setScheduleMsg(t('删除计划任务异常：{msg}', { msg: e.message }), true);
+  } finally {
+    state.schedBusy.delete(id);
+    renderScheduleSection();
+  }
+}
+
+/* ---------- Subcli 与 Worktree 巡检（阶段 117 · D-056 #4 · 纯 DOM API） ---------- */
+function activeSubcliDir() {
+  return (state.proj && state.proj.dir) || ($('#odir')?.value || '').trim();
+}
+
+function formatBytesShort(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let val = n / 1024;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 100 ? val.toFixed(0) : val.toFixed(val >= 10 ? 1 : 2)} ${units[idx]}`;
+}
+
+function setSubcliMsg(text, isErr = false) {
+  const el = $('#subcliMsg');
+  if (!el) return;
+  el.textContent = text;
+  el.style.color = isErr ? 'var(--err)' : 'var(--ok)';
+  el.style.display = text ? 'block' : 'none';
+}
+
+function clearSubcliMsg() {
+  const el = $('#subcliMsg');
+  if (!el) return;
+  el.textContent = '';
+  el.style.display = 'none';
+}
+
+function resetSubcliState() {
+  state.subcliSnapshot = null;
+  state.subcliLoading = false;
+  state.subcliGcBusy = false;
+  clearSubcliMsg();
+  renderSubcliSection();
+}
+
+function renderSubcliSection() {
+  const loaded = Boolean(state.proj);
+  const hint = $('#subcliUnloadedHint');
+  const body = $('#subcliBody');
+  const refreshBtn = $('#subcliRefreshBtn');
+  const gcBtn = $('#subcliGcBtn');
+  if (hint) hint.style.display = loaded ? 'none' : 'block';
+  if (body) body.style.display = loaded ? 'block' : 'none';
+  if (refreshBtn) refreshBtn.disabled = !loaded || state.subcliLoading || state.subcliGcBusy;
+  if (gcBtn) {
+    gcBtn.disabled = !loaded || state.subcliLoading || state.subcliGcBusy;
+    gcBtn.textContent = t(state.subcliGcBusy ? '清理中…' : '一键安全清理 GC');
+  }
+  if (!loaded) return;
+
+  const summaryEl = $('#subcliSummary');
+  const listEl = $('#subcliWorktreeList');
+  if (!summaryEl || !listEl) return;
+  summaryEl.textContent = '';
+  listEl.textContent = '';
+
+  const snap = state.subcliSnapshot;
+  if (state.subcliLoading && !snap) {
+    const loading = document.createElement('div');
+    loading.className = 'sess-note';
+    loading.textContent = t('加载中…');
+    listEl.appendChild(loading);
+    return;
+  }
+
+  const sum = snap?.summary || { totalJobs: 0, runningCount: 0, activeWorktreeCount: 0, orphanWorktreeCount: 0, protectedCount: 0 };
+  const stor = snap?.storage || { worktreesBytes: 0, cargoTargetBytes: 0, totalBytes: 0 };
+  const metrics = [
+    [t('在跑'), String(sum.runningCount ?? 0)],
+    [t('活跃 Worktree'), String(sum.activeWorktreeCount ?? 0)],
+    [t('受保护'), String(sum.protectedCount ?? 0)],
+    [t('孤儿目录'), String(sum.orphanWorktreeCount ?? 0)],
+    [t('Worktrees 体积'), formatBytesShort(stor.worktreesBytes)],
+    [t('Cargo 缓存'), formatBytesShort(stor.cargoTargetBytes)],
+    [t('总占用'), formatBytesShort(stor.totalBytes)],
+  ];
+  for (const [k, v] of metrics) {
+    const box = document.createElement('div');
+    box.className = 'wt-stat';
+    const kEl = document.createElement('span');
+    kEl.className = 'wt-stat-k';
+    kEl.textContent = k;
+    const vEl = document.createElement('span');
+    vEl.className = 'wt-stat-v';
+    vEl.textContent = v;
+    box.appendChild(kEl);
+    box.appendChild(vEl);
+    summaryEl.appendChild(box);
+  }
+
+  const jobs = Array.isArray(snap?.jobs) ? snap.jobs : [];
+  const orphans = Array.isArray(snap?.orphanWorktrees) ? snap.orphanWorktrees : [];
+  if (jobs.length === 0 && orphans.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'wt-empty';
+    empty.textContent = t('暂无 Subcli 任务或 Worktree 目录。');
+    listEl.appendChild(empty);
+    return;
+  }
+
+  if (jobs.length > 0) {
+    const heading = document.createElement('div');
+    heading.className = 'wt-group-title';
+    heading.textContent = t('任务列表（{n}）', { n: jobs.length });
+    listEl.appendChild(heading);
+
+    for (const item of jobs) {
+      const card = document.createElement('div');
+      card.className = 'wt-card';
+      card.setAttribute('data-subcli-job', String(item.job || ''));
+
+      const top = document.createElement('div');
+      top.className = 'wt-card-top';
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'wt-card-title';
+
+      const idEl = document.createElement('span');
+      idEl.className = 'wt-job-id';
+      idEl.textContent = item.job || '—';
+      titleWrap.appendChild(idEl);
+
+      const stBadge = document.createElement('span');
+      stBadge.className = `badge ${item.status === 'running' ? 'm' : (item.status === 'failed' ? 's' : '')}`.trim();
+      stBadge.textContent = item.status || '—';
+      titleWrap.appendChild(stBadge);
+
+      if (item.role) {
+        const roleBadge = document.createElement('span');
+        roleBadge.className = 'badge';
+        roleBadge.textContent = item.role;
+        titleWrap.appendChild(roleBadge);
+      }
+      if (item.protected) {
+        const protBadge = document.createElement('span');
+        protBadge.className = 'badge m';
+        protBadge.textContent = t('受保护');
+        titleWrap.appendChild(protBadge);
+      }
+      if (item.title) {
+        const titleEl = document.createElement('span');
+        titleEl.className = 'wt-title-text';
+        titleEl.textContent = item.title;
+        titleWrap.appendChild(titleEl);
+      }
+      top.appendChild(titleWrap);
+      card.appendChild(top);
+
+      const meta = document.createElement('div');
+      meta.className = 'wt-meta';
+      const seatLabel = [item.subcli, item.parentName ? `(${item.parentName})` : ''].filter(Boolean).join('');
+      if (seatLabel) meta.appendChild(mkSchedMetaChip('subcli', seatLabel, false));
+      if (item.branch) meta.appendChild(mkSchedMetaChip(t('分支'), item.branch, true));
+      if (Number.isInteger(item.worktreePort) && item.worktreePort > 0) {
+        meta.appendChild(mkSchedMetaChip(t('端口'), `:${item.worktreePort}`, true));
+      }
+      meta.appendChild(mkSchedMetaChip(t('体积'), item.worktreeExists ? formatBytesShort(item.worktreeBytes) : t('已清理'), false));
+      const changedCount = Array.isArray(item.changedFiles) ? item.changedFiles.length : 0;
+      if (changedCount > 0) {
+        meta.appendChild(mkSchedMetaChip(t('改动文件'), t('{n} 个文件', { n: changedCount }), false));
+      }
+      card.appendChild(meta);
+
+      if (item.diffStat || changedCount > 0) {
+        const details = document.createElement('details');
+        details.className = 'wt-details';
+        const summary = document.createElement('summary');
+        summary.textContent = t('查看改动详情（diffStat / 文件列表）');
+        details.appendChild(summary);
+
+        const pre = document.createElement('pre');
+        pre.className = 'wt-diff-pre';
+        pre.textContent = item.diffStat || t('无 diffStat 摘要');
+        details.appendChild(pre);
+
+        if (changedCount > 0) {
+          const ul = document.createElement('ul');
+          ul.className = 'wt-files-list';
+          for (const f of item.changedFiles) {
+            const li = document.createElement('li');
+            const code = document.createElement('code');
+            code.textContent = String(f);
+            li.appendChild(code);
+            ul.appendChild(li);
+          }
+          details.appendChild(ul);
+        }
+        card.appendChild(details);
+      }
+
+      listEl.appendChild(card);
+    }
+  }
+
+  if (orphans.length > 0) {
+    const heading = document.createElement('div');
+    heading.className = 'wt-group-title';
+    heading.textContent = t('孤儿 Worktree 目录（{n}）', { n: orphans.length });
+    listEl.appendChild(heading);
+
+    for (const orph of orphans) {
+      const card = document.createElement('div');
+      card.className = 'wt-card';
+      card.setAttribute('data-orphan-worktree', String(orph.name || ''));
+
+      const top = document.createElement('div');
+      top.className = 'wt-card-top';
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'wt-card-title';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'wt-job-id';
+      nameEl.textContent = orph.name || '—';
+      titleWrap.appendChild(nameEl);
+
+      const badge = document.createElement('span');
+      badge.className = 'badge s';
+      badge.textContent = t('孤儿');
+      titleWrap.appendChild(badge);
+
+      top.appendChild(titleWrap);
+      card.appendChild(top);
+
+      const meta = document.createElement('div');
+      meta.className = 'wt-meta';
+      meta.appendChild(mkSchedMetaChip(t('体积'), formatBytesShort(orph.bytes), false));
+      if (orph.mtime) meta.appendChild(mkSchedMetaChip(t('修改时间'), formatSchedIso(orph.mtime), false));
+      card.appendChild(meta);
+
+      listEl.appendChild(card);
+    }
+  }
+}
+
+async function loadSubcliWorktrees() {
+  if (!state.proj) {
+    resetSubcliState();
+    return;
+  }
+  const dir = activeSubcliDir();
+  if (!dir) return;
+  state.subcliLoading = true;
+  renderSubcliSection();
+  try {
+    const r = await fetch('api/subcli/worktrees?dir=' + encodeURIComponent(dir));
+    let j = {};
+    try { j = await r.json(); } catch { j = {}; }
+    if (r.ok && j.ok) {
+      state.subcliSnapshot = j;
+      clearSubcliMsg();
+    } else {
+      setSubcliMsg(t('加载 Subcli / Worktree 状态失败：{err}', { err: j.error || r.status }), true);
+    }
+  } catch (e) {
+    setSubcliMsg(t('加载 Subcli / Worktree 状态异常：{msg}', { msg: e.message }), true);
+  } finally {
+    state.subcliLoading = false;
+    renderSubcliSection();
+  }
+}
+
+async function runSubcliGc() {
+  if (!state.proj || state.subcliGcBusy) return;
+  const dir = activeSubcliDir();
+  if (!dir) return;
+  if (!confirm(t('确认执行一键安全清理（GC）？\n仅清理已过期且非活跃的任务与孤儿目录，未合并写任务受保护不会删除。'))) return;
+  state.subcliGcBusy = true;
+  renderSubcliSection();
+  try {
+    const r = await fetch('api/subcli/gc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir }),
+    });
+    let j = {};
+    try { j = await r.json(); } catch { j = {}; }
+    if (j.snapshot && j.snapshot.ok) {
+      state.subcliSnapshot = j.snapshot;
+    }
+    if (r.ok && j.ok) {
+      const out = String(j.stdout || '').trim().replace(/\s+/g, ' ').slice(0, 180);
+      const msg = out
+        ? t('✓ 安全 GC 完成（保留阈值 {days} 天）：{out}', { days: j.days ?? 7, out })
+        : t('✓ 安全 GC 完成（保留阈值 {days} 天）', { days: j.days ?? 7 });
+      setSubcliMsg(msg, false);
+      log(msg);
+    } else {
+      const errDetail = j.error || String(j.stderr || '').trim() || `exit ${j.exitCode ?? r.status}`;
+      setSubcliMsg(t('安全 GC 失败：{err}', { err: errDetail }), true);
+    }
+  } catch (e) {
+    setSubcliMsg(t('安全 GC 异常：{msg}', { msg: e.message }), true);
+  } finally {
+    state.subcliGcBusy = false;
+    renderSubcliSection();
+  }
+}
+
 /* ---------- 看门狗进行中项目与会话明细列表 ---------- */
 async function loadWatchdogRegistry() {
   const el = $('#wdRegistryList');
@@ -1963,6 +3166,8 @@ function applyPanelLanguage(lang) {
   refreshWizardSess();
   refreshOpenView();
   renderWdProjects();
+  renderScheduleSection();
+  renderSubcliSection();
   if (state.rotSettingsOpen) loadRotateSettings();
 }
 

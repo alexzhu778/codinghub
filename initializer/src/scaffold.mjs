@@ -3,7 +3,7 @@
 // 干跑（默认）只出计划；--apply 才落盘。保护门：目标已有 ledger/ ⇒ 拒绝。
 // 退出码：0 成功/计划 ｜ 2 用法错误 ｜ 3 目标不安全（已初始化/不存在）｜ 4 绑定解析失败
 
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, copyFileSync, unlinkSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, statSync, writeFileSync, copyFileSync, unlinkSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -267,6 +267,7 @@ export const GITIGNORE_ENTRIES_BASE = [
   '/.ovis/',
   '/ref/',
   '/download/',
+  '/tmp/',
   '/release/',
 ];
 
@@ -375,6 +376,76 @@ export function hasForeignScripts(targetDir, knownRelFiles = []) {
   }
 }
 
+/** 工具箱已知脚本集合（相对 scripts/ 的正斜杠路径）：TOOLBOX_SCRIPT_FILES ∪ 工具箱 live scripts/ 递归清单。 */
+function collectKnownToolboxScripts(scriptsSrc = join(TOOLBOX, 'scripts')) {
+  const files = new Set();
+  for (const rel of [...TOOLBOX_SCRIPT_FILES, ...walkToolboxScriptFiles(scriptsSrc)]) {
+    const normalized = normalizeRelScriptPath(rel);
+    if (normalized) files.add(normalized);
+  }
+  const dirs = new Set();
+  for (const rel of files) {
+    const parts = rel.split('/');
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'));
+  }
+  return { files, dirs };
+}
+
+/** rel（相对 scripts/）是否命中已知工具箱脚本——含对应 .bak / .bak-* / .bak.* 备份。 */
+function isKnownToolboxScriptRel(rel, knownToolboxFiles) {
+  const target = normalizeRelScriptPath(rel);
+  if (!target) return false;
+  if (knownToolboxFiles.has(target)) return true;
+  const targetDir = dirname(target) === '.' ? '' : dirname(target);
+  const targetBase = basename(target);
+  for (const known of knownToolboxFiles) {
+    const knownDir = dirname(known) === '.' ? '' : dirname(known);
+    if (knownDir !== targetDir) continue;
+    if (isToolboxBackupForBase(targetBase, basename(known))) return true;
+  }
+  return false;
+}
+
+/** targetDir/scripts/ 内是否还存在任一已知工具箱脚本（空目录 / 纯业务目录均返回 false）。 */
+function hasKnownToolboxScripts(targetDir, scriptsSrc = join(TOOLBOX, 'scripts')) {
+  const sdir = join(targetDir, 'scripts');
+  if (!existsSync(sdir)) return false;
+  const { files: knownToolboxFiles } = collectKnownToolboxScripts(scriptsSrc);
+  const walk = (dir, prefix = '') => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (walk(full, rel)) return true;
+      } else if (isKnownToolboxScriptRel(rel, knownToolboxFiles)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  try {
+    return walk(sdir);
+  } catch {
+    return false;
+  }
+}
+
+/** 清退后需要从 .gitignore / .git/info/exclude 删除的旧工具箱规则（绝不包含业务脚本规则）。 */
+function buildToolboxScriptStaleRules(knownToolboxFiles, knownToolboxDirs) {
+  const rules = new Set(['/scripts/', 'scripts/', '/scripts', 'scripts']);
+  for (const rel of knownToolboxFiles) {
+    rules.add(`/scripts/${rel}`);
+    rules.add(`scripts/${rel}`);
+  }
+  for (const dir of knownToolboxDirs) {
+    rules.add(`/scripts/${dir}/`);
+    rules.add(`scripts/${dir}/`);
+    rules.add(`/scripts/${dir}`);
+    rules.add(`scripts/${dir}`);
+  }
+  return rules;
+}
+
 function syncIgnoreFile(filePath, entries, staleDirRules = new Set()) {
   const existingText = existsSync(filePath) ? readFileSync(filePath, 'utf8') : '';
   const removed = [];
@@ -433,39 +504,56 @@ export function detectProjectMode(targetDir) {
   }
 }
 
-/** 幂等向目标仓 .gitignore（及 .git/info/exclude）维护工作台与辅助隔离条目；S 模式不写 /scripts/，M 模式若已有业务 scripts/ 则清除旧整目录规则并写入逐文件精确规则。 */
+/**
+ * 幂等向目标仓 .gitignore（及 .git/info/exclude）维护工作台与辅助隔离条目。
+ * S 模式：只维护 GITIGNORE_ENTRIES_BASE。M 模式：仅当显式传入脚本条目或目标 scripts/ 实际存在已知工具箱脚本时才写
+ * /scripts/ 或逐文件 /scripts/<rel>；1C 新项目（无 scripts/）、纯业务脚本目录与显式清退（prunedScripts）只写 BASE，
+ * 并清理旧的 /scripts/ 与 /scripts/<knownToolbox> 规则，绝不动业务脚本规则。
+ */
 export function ensureTargetGitignore(targetDir, opts = {}) {
   const mode = opts.mode || detectProjectMode(targetDir);
+  const scriptsSrc = opts.scriptsSrc || join(TOOLBOX, 'scripts');
+  const { files: knownToolboxFiles, dirs: knownToolboxDirs } = collectKnownToolboxScripts(scriptsSrc);
   let entries;
   let staleDirRules = new Set();
   if (mode === 'M') {
-    const rawEntries = Array.isArray(opts.scriptIgnoreEntries)
-      ? opts.scriptIgnoreEntries
-      : [...TOOLBOX_SCRIPT_FILES.map((f) => `/scripts/${f}`), ...listToolboxScriptEntries()];
-    const perFileScriptEntries = [...new Set(
-      rawEntries
-        .map((e) => String(e || '').trim().replace(/\\/g, '/'))
-        .filter((e) => e && !e.endsWith('/'))
-        .map(normalizeRelScriptPath)
-        .filter(Boolean)
-        .map((rel) => `/scripts/${rel}`)
-    )].sort();
-    if (hasForeignScripts(targetDir, perFileScriptEntries)) {
-      entries = [...new Set([...GITIGNORE_ENTRIES_BASE, ...perFileScriptEntries])];
-      staleDirRules = new Set(['/scripts/', 'scripts/', '/scripts', 'scripts']);
-      for (const entry of perFileScriptEntries) {
-        const rel = normalizeRelScriptPath(entry);
-        const parts = rel.split('/');
-        for (let i = 1; i < parts.length; i++) {
-          const subDir = parts.slice(0, i).join('/');
-          staleDirRules.add(`/scripts/${subDir}/`);
-          staleDirRules.add(`scripts/${subDir}/`);
-          staleDirRules.add(`/scripts/${subDir}`);
-          staleDirRules.add(`scripts/${subDir}`);
+    const explicitEntries = Array.isArray(opts.scriptIgnoreEntries)
+      ? opts.scriptIgnoreEntries.map((e) => String(e || '').trim()).filter(Boolean)
+      : [];
+    const prunedScripts = opts.prunedScripts === true;
+    const hasToolboxScripts = !prunedScripts && hasKnownToolboxScripts(targetDir, scriptsSrc);
+    if (!prunedScripts && (explicitEntries.length > 0 || hasToolboxScripts)) {
+      const rawEntries = explicitEntries.length > 0
+        ? explicitEntries
+        : [...TOOLBOX_SCRIPT_FILES, ...listToolboxScriptEntries(scriptsSrc)];
+      const perFileScriptEntries = [...new Set(
+        rawEntries
+          .map((e) => String(e || '').trim().replace(/\\/g, '/'))
+          .filter((e) => e && !e.endsWith('/'))
+          .map(normalizeRelScriptPath)
+          .filter(Boolean)
+          .map((rel) => `/scripts/${rel}`)
+      )].sort();
+      if (hasForeignScripts(targetDir, perFileScriptEntries)) {
+        entries = [...new Set([...GITIGNORE_ENTRIES_BASE, ...perFileScriptEntries])];
+        staleDirRules = new Set(['/scripts/', 'scripts/', '/scripts', 'scripts']);
+        for (const entry of perFileScriptEntries) {
+          const rel = normalizeRelScriptPath(entry);
+          const parts = rel.split('/');
+          for (let i = 1; i < parts.length; i++) {
+            const subDir = parts.slice(0, i).join('/');
+            staleDirRules.add(`/scripts/${subDir}/`);
+            staleDirRules.add(`scripts/${subDir}/`);
+            staleDirRules.add(`/scripts/${subDir}`);
+            staleDirRules.add(`scripts/${subDir}`);
+          }
         }
+      } else {
+        entries = GITIGNORE_ENTRIES;
       }
     } else {
-      entries = GITIGNORE_ENTRIES;
+      entries = GITIGNORE_ENTRIES_BASE;
+      staleDirRules = buildToolboxScriptStaleRules(knownToolboxFiles, knownToolboxDirs);
     }
   } else {
     entries = GITIGNORE_ENTRIES_BASE;
@@ -484,6 +572,56 @@ export function ensureTargetGitignore(targetDir, opts = {}) {
     removed: res.removed,
     path: res.path,
   };
+}
+
+/**
+ * 阶段 106（D-054 1C）：安全清退目标项目 scripts/ 内的 CodingHub 工具箱脚本。
+ * 铁律：仅删除已知工具箱集合（TOOLBOX_SCRIPT_FILES ∪ walkToolboxScriptFiles(scriptsSrc)，含 .bak* 备份），
+ * 绝不删除任何第三方/业务自建脚本；仅当 scripts/ 彻底为空时才移除空目录及其已知工具箱子目录。
+ * 返回 { existed, removedFiles, keptForeignFiles, removedDir }（元素为相对 scripts/ 的路径、已排序）。
+ */
+export function pruneLegacyScripts(targetDir, { scriptsSrc = join(TOOLBOX, 'scripts') } = {}) {
+  assertWritableRoot(targetDir, 'scaffold');
+  const sdir = join(targetDir, 'scripts');
+  const removedFiles = [];
+  const keptForeignFiles = [];
+  if (!existsSync(sdir)) {
+    ensureTargetGitignore(targetDir, { mode: 'M', prunedScripts: true });
+    return { existed: false, removedFiles, keptForeignFiles, removedDir: false };
+  }
+  const { files: knownToolboxFiles, dirs: knownToolboxDirs } = collectKnownToolboxScripts(scriptsSrc);
+  const subDirs = [];
+  const walk = (dir, prefix = '') => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+        subDirs.push({ abs: full, rel });
+      } else if (isKnownToolboxScriptRel(rel, knownToolboxFiles)) {
+        unlinkSync(full);
+        removedFiles.push(rel);
+      } else {
+        keptForeignFiles.push(rel);
+      }
+    }
+  };
+  walk(sdir);
+  for (const { abs, rel } of subDirs) {
+    if (!knownToolboxDirs.has(rel)) continue;
+    try {
+      if (readdirSync(abs).length === 0) rmdirSync(abs);
+    } catch { /* 已删 / 不可读：保留 */ }
+  }
+  let removedDir = false;
+  if (readdirSync(sdir).length === 0) {
+    rmdirSync(sdir);
+    removedDir = true;
+  }
+  ensureTargetGitignore(targetDir, { mode: 'M', prunedScripts: true });
+  removedFiles.sort();
+  keptForeignFiles.sort();
+  return { existed: true, removedFiles, keptForeignFiles, removedDir };
 }
 
 function backupPreExistingDocIfNeeded(targetDir, relPath) {
@@ -544,7 +682,7 @@ export async function buildPlan(opts) {
   }
 
   if (!isLegacyS) {
-    cp(join(TOOLBOX, 'scripts'), 'scripts', '协作脚本副本（send/protocol/revive/read/who + watchdog 三件——源头=工具箱 live scripts/）');
+    // 阶段 106（D-054 1C）：新项目不再复制 <project>/scripts/，协作命令一律走全局 codinghub CLI。
     for (const r of ['leader', 'supervisor', 'verifier'])
       cp(join(TPL, 'm', 'skills', `codinghub-${r}`), `.agents/skills/codinghub-${r}`, `协作角色 skill：${r}（D-009 强Leader契约版）`);
     cp(join(TPL, 'm', 'work', 'coordination-README.md'), 'work/coordination/README.md', '协作共享面说明');
@@ -597,8 +735,12 @@ function copyScriptsClean(src, dst) {
   return { entries, relFiles };
 }
 
-/** 同步工具箱最新 AGENTS.md、阶段模板、.gitignore 防线、scripts/（仅 M）与 .agents/skills/ 到既有项目，不碰 ledger/ 与已立阶段/运行目录。 */
-export function buildSyncPlan(targetDir) {
+/**
+ * 同步工具箱最新 AGENTS.md、阶段模板、.gitignore 防线、.agents/skills/ 到既有项目，不碰 ledger/ 与已立阶段/运行目录。
+ * scripts/ 仅在老项目已存在 scripts/send.mjs 时默认平滑刷新；显式传入 { pruneScripts: true } 时改为安全清退工具箱脚本。
+ */
+export function buildSyncPlan(targetDir, opts = {}) {
+  const pruneScripts = opts.pruneScripts === true;
   if (
     existsSync(join(targetDir, 'initializer', 'src', 'scaffold.mjs')) ||
     existsSync(join(targetDir, 'repo', 'initializer', 'src', 'scaffold.mjs'))
@@ -621,13 +763,20 @@ export function buildSyncPlan(targetDir) {
   ];
   if (mode === 'M') {
     items.push({ path: 'work/stages/_template/submission.md', source: join(TPL, 'work', 'stages', '_template', 'submission.md'), kind: 'file' });
-    items.push({ path: 'scripts', source: join(TOOLBOX, 'scripts'), kind: 'scripts' });
+    // 默认平滑兼容未迁移老项目（已存在 scripts/send.mjs）；1C 新项目不建 scripts/。
+    if (!pruneScripts && existsSync(join(targetDir, 'scripts', 'send.mjs'))) {
+      items.push({ path: 'scripts', source: join(TOOLBOX, 'scripts'), kind: 'scripts' });
+    }
     for (const r of ['leader', 'supervisor', 'verifier']) {
       items.push({ path: `.agents/skills/codinghub-${r}`, source: join(TPL, 'm', 'skills', `codinghub-${r}`), kind: 'dir' });
     }
     items.push({ path: 'work/coordination/README.md', source: join(TPL, 'm', 'work', 'coordination-README.md'), kind: 'file_if_missing' });
     items.push({ path: 'work/status/README.md', source: join(TPL, 'm', 'work', 'status-README.md'), kind: 'file_if_missing' });
     items.push({ path: 'work/verification/README.md', source: join(TPL, 'm', 'work', 'verification-README.md'), kind: 'file_if_missing' });
+  }
+  // 显式一键清退：仅当目标仍有 scripts/ 时加入，由 applySyncPlan 调用 pruneLegacyScripts。
+  if (pruneScripts && existsSync(join(targetDir, 'scripts'))) {
+    items.push({ path: 'scripts', source: join(TOOLBOX, 'scripts'), kind: 'prune-scripts' });
   }
   items.push({ path: '.gitignore', kind: 'gitignore' });
   return { missing: false, mode, items };
@@ -637,6 +786,7 @@ export function applySyncPlan(plan, targetDir) {
   assertWritableRoot(targetDir, 'scaffold');
   const updated = [];
   let copiedScriptEntries = null;
+  let prunedScripts = false;
   for (const it of plan.items) {
     const dst = join(targetDir, it.path);
     mkdirSync(dirname(dst), { recursive: true });
@@ -645,17 +795,24 @@ export function applySyncPlan(plan, targetDir) {
       writeFileSync(dst, deriveAgentsMd());
       updated.push(it.path);
     } else if (it.kind === 'gitignore') {
-      const scriptEntries =
-        copiedScriptEntries ??
-        (() => {
-          const scriptsItem = plan.items.find((x) => x.kind === 'scripts');
-          return scriptsItem?.source ? listToolboxScriptEntries(scriptsItem.source) : undefined;
-        })();
+      const scriptEntries = prunedScripts
+        ? undefined
+        : copiedScriptEntries ??
+          (() => {
+            const scriptsItem = plan.items.find((x) => x.kind === 'scripts');
+            return scriptsItem?.source ? listToolboxScriptEntries(scriptsItem.source) : undefined;
+          })();
       const res = ensureTargetGitignore(targetDir, {
         mode: plan.mode,
         ...(scriptEntries ? { scriptIgnoreEntries: scriptEntries } : {}),
+        ...(prunedScripts ? { prunedScripts: true } : {}),
       });
       updated.push(res.updated ? `.gitignore(+${res.added.length}${res.removed?.length ? `,-${res.removed.length}` : ''})` : '.gitignore(已齐)');
+    } else if (it.kind === 'prune-scripts') {
+      const pruned = pruneLegacyScripts(targetDir, it.source ? { scriptsSrc: it.source } : {});
+      plan.pruned = pruned;
+      prunedScripts = true;
+      updated.push(`${it.path}(pruned:${pruned.removedFiles.length})`);
     } else if (it.kind === 'scripts') {
       const copied = copyScriptsClean(it.source, dst);
       copiedScriptEntries = copied.entries;
@@ -807,7 +964,7 @@ export function validateTree(targetDir, mode = 'M') {
     'ledger/experiments.md', 'ledger/research.md', 'ledger/archive/.keep',
     'work/stages/_template/contract.md', 'work/stages/_template/execution.md',
     '.agents/skills/codinghub-discipline/SKILL.md'];
-  if (mode === 'M') expect.push('work/stages/_template/submission.md', 'scripts/send.mjs', 'scripts/protocol.mjs', 'scripts/revive.mjs', 'scripts/hc.mjs', 'scripts/engines.json', 'scripts/engines.mjs', 'scripts/mail.mjs', 'scripts/mail-admin.mjs', 'scripts/courier.mjs', 'scripts/input-row.mjs', 'scripts/registry.mjs', 'scripts/watchdog.mjs', 'scripts/watchdog-start.mjs', 'scripts/watchdog-stop.mjs', '.agents/skills/codinghub-leader/SKILL.md', '.agents/skills/codinghub-supervisor/SKILL.md', '.agents/skills/codinghub-verifier/SKILL.md', 'work/coordination/README.md', 'work/status/README.md', 'work/verification/README.md');
+  if (mode === 'M') expect.push('work/stages/_template/submission.md', '.agents/skills/codinghub-leader/SKILL.md', '.agents/skills/codinghub-supervisor/SKILL.md', '.agents/skills/codinghub-verifier/SKILL.md', 'work/coordination/README.md', 'work/status/README.md', 'work/verification/README.md');
   const missing = expect.filter((p) => !existsSync(join(targetDir, p)));
   const roster = readFileSync(join(targetDir, 'ledger/roster.md'), 'utf8');
   const modeOk = roster.includes(`mode: ${mode}`);
@@ -820,6 +977,7 @@ if (process.argv[1] && process.argv[1].endsWith('scaffold.mjs')) {
   for (let i = 2; i < process.argv.length; i++) {
     const a = process.argv[i];
     if (a === '--apply' || a === '--sync') opts[a.slice(2)] = true;
+    else if (a === '--prune-scripts') opts.pruneScripts = true;
     else if (a.startsWith('--')) {
       const key = a.replace(/^--/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
       opts[key] = process.argv[++i];
@@ -829,12 +987,15 @@ if (process.argv[1] && process.argv[1].endsWith('scaffold.mjs')) {
   if (opts.fullAccess !== undefined) opts.fullAccess = opts.fullAccess !== 'false';
   if (opts.sync) {
     if (!opts.targetDir) { console.error('✗ 缺少 --dir'); process.exit(2); }
-    const sp = buildSyncPlan(opts.targetDir);
+    const sp = buildSyncPlan(opts.targetDir, { pruneScripts: Boolean(opts.pruneScripts) });
     if (sp.missing) { console.error(`✗ ${sp.reason}`); process.exit(3); }
     console.log(`同步计划（mode ${sp.mode}，${sp.items.length} 项，不动 ledger/ 与 work/）：`);
-    for (const it of sp.items) console.log(`  ${it.path}`);
+    for (const it of sp.items) console.log(`  ${it.path}${it.kind === 'prune-scripts' ? '  # 清退工具箱脚本（保留业务脚本）' : ''}`);
     if (!opts.apply) { console.log('\n（干跑——加 --apply 覆盖同步）'); process.exit(0); }
     const updated = applySyncPlan(sp, opts.targetDir);
+    if (sp.pruned) {
+      console.log(`清退 scripts/：删除工具箱脚本 ${sp.pruned.removedFiles.length} 个，保留业务脚本 ${sp.pruned.keptForeignFiles.length} 个${sp.pruned.removedDir ? '，目录已移除' : ''}`);
+    }
     console.log(`\n✓ 已同步 ${updated.length} 项`);
     process.exit(0);
   }

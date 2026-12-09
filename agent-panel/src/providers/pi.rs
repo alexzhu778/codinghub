@@ -902,6 +902,7 @@ fn prune_provider_entries_under_key(
 /// [`prune_pi_provider_from_settings_path_with`] with
 /// `cleared_subagent_from_global = false`, keeping the signature and the
 /// semantics every existing caller relies on.
+#[cfg(test)]
 pub fn prune_pi_provider_from_settings_path(
     settings_path: &Path,
     provider_id: &str,
@@ -909,7 +910,7 @@ pub fn prune_pi_provider_from_settings_path(
     prune_pi_provider_from_settings_path_with(settings_path, provider_id, false)
 }
 
-/// I-084: bare-aware variant of [`prune_pi_provider_from_settings_path`] with
+/// I-084: bare-aware variant of `prune_pi_provider_from_settings_path` with
 /// the caller-supplied `cleared_subagent_from_global` hint (true when the
 /// global runtime config recorded `provider_id`'s `subagent_model` and the
 /// cascade just cleared it). Removes `<provider_id>/*` entries from

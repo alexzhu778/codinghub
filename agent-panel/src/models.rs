@@ -739,19 +739,6 @@ pub struct SystemOverview {
     pub network: NetworkInfo,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LaunchInstanceRequest {
-    pub agent: AgentKind,
-    pub profile_id: String,
-    pub name: String,
-    pub cwd: String,
-    #[serde(default = "default_true")]
-    pub full_access: bool,
-    pub extra_args: Option<Vec<String>>,
-    pub initial_prompt: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineLaunchMeta {

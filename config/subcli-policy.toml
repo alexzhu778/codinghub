@@ -1,0 +1,45 @@
+# CodingHub subcli 能力与目录访问策略（单源真身，零硬编码）
+schema_version = 1
+
+[defaults]
+allowed_read_dirs = ["repo", "ref", "download", "tmp", "release"]
+forbidden_dirs = ["ledger", "work", ".agents", ".ovis"]
+
+[profiles.leader.read]
+network = true
+allow_task_network_override = true
+
+[profiles.supervisor.read]
+network = false
+allow_task_network_override = true
+
+[profiles.verifier.read]
+network = false
+allow_task_network_override = false
+
+[profiles.default.read]
+network = false
+allow_task_network_override = true
+
+[profiles.default.write]
+network = false
+allow_task_network_override = false
+write_scope = "worktree"
+
+[adapters.opencode]
+network_tools = ["webfetch", "websearch"]
+denied_tools = ["browser"]
+external_dir_mode = "permission_map"
+
+[adapters.omp]
+network_tools = ["web_search"]
+denied_tools = []
+external_dir_mode = "none"
+
+[adapters.pi]
+network_tools = ["web_search", "fetch_content", "get_search_content", "source_check", "web_enable"]
+denied_tools = []
+external_dir_mode = "none"
+network_extension_package = "pi-web-access"
+network_extension_entries = ["dist/index.js", "index.ts"]
+network_retrieval_only = true

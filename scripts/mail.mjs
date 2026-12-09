@@ -970,7 +970,7 @@ export function expireAndNotify(root, { now = Date.now(), settle = settleMail, a
       const leader = resolveLeaderRole(root);
       if (!leader) continue; // S 模式 / 无 leader：dead/ 永久保留可查（mail.mjs ls）
       if (letter.to === leader) {
-        appendWatchdogAlarm(root, `死信 ${letter.id}（收件人 ${letter.to}，原因 expired）已转死信盒，请 node scripts/mail.mjs ls ${leader} 核查`);
+        appendWatchdogAlarm(root, `死信 ${letter.id}（收件人 ${letter.to}，原因 expired）已转死信盒，请运行 codinghub mail list 核查`);
         alarmed += 1;
         continue;
       }

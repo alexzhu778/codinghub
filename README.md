@@ -4,7 +4,7 @@
 
 **The Linux-native command deck for multi-AI-agent engineering — with a zero-copy control plane for every coding account you run.**
 
-![Release](https://img.shields.io/badge/Release-v4.8.0-blue)
+![Release](https://img.shields.io/badge/Release-v4.9.1-blue)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20Native-2ea44f)
 ![Docker](https://img.shields.io/badge/Docker-Planned-orange)
 ![Stack](https://img.shields.io/badge/Stack-Node%2022%2B%20%26%20Rust-informational)
@@ -58,10 +58,11 @@
 |---|---|
 | *Init wizard — dry-run plan first, apply second.* | *Open an existing project — drift check, then sync.* |
 
-- **Single-skeleton scaffolding with dynamic seats and dry-run.** `codinghub-scaffold` lays out a governed workspace (`ledger/`, `work/stages/`, `.agents/skills/`) with one required leader (`--leader <term>`), 0–3 supervisors (`--supervisor <term>`) and an optional verifier (`--verifier <term>`): dry-run prints the full plan first, `--apply` writes it, and a target that already has a `ledger/` is refused.
+- **Single-skeleton scaffolding with dynamic seats, zero `scripts/` copies, and dry-run.** `codinghub-scaffold` lays out a clean governed workspace (`ledger/`, `work/stages/`, `.agents/skills/`, `repo/`) with one required leader (`--leader <term>`), 0–3 supervisors (`--supervisor <term>`) and an optional verifier (`--verifier <term>`): dry-run prints the full plan first, `--apply` writes it, and a target that already has a `ledger/` is refused. All collaboration commands run through the global **`codinghub`** CLI + `codinghub.service` daemon kernel (zero per-project `scripts/` copies; legacy workspaces can clean up safely via `codinghub-scaffold --sync --prune-scripts --apply`).
 - **Open existing projects & role-drift repair.** Adopt an existing repository, let the panel detect configuration/role drift, and repair it with `--sync` — with self-protection that blocks syncing CodingHub's own toolbox repo.
 - **Unified watchdog HQ & `subcli` isolated worktrees.** One watchdog ledger covers self-heal after crashes, anti-fake-idle detection and completion cleanup (with per-role hold markers to pause auto-revival for one member); delegated `subcli` jobs execute in isolated git worktrees and private `tmux -L codinghub` panes, backed by 10 declarative engine TOML files in `config/agents/`.
 - **Three-mode session rotation.** Rebirth the same agent in place (`/new`), cascade to a different engine/model/thinking level through the three-level picker, or force a rebirth (`--force`) when a session is wedged — past handoffs stay retrievable on demand from the archive.
+- **Scheduled mail tasks & native MCP integration.** Manage one-shot or recurring timed messages (`once_at` / `once_delay` / `daily` / `weekly` / `monthly`) from the Project Panel's Scheduled Tasks card or `codinghub schedule`, and expose minimal per-seat collaboration tools to MCP-capable engines via `codinghub mcp`.
 
 ### ③ Agent Panel (/_panel/) — accounts, instances & quotas
 
@@ -132,8 +133,13 @@ Ordinary terminal-injection scripts only know how to wait and blindly collide on
 
 - **① Master–worker division and cost tiers.** The main session (`leader` / `supervisor`) owns design, `git diff` review and evidence; high-volume coding, search and mechanical edits are delegated asynchronously across waves to configurable heterogeneous child CLIs such as `pi`, `opencode`, `codex` and `claude`. The `## subcli` table in `ledger/roster.md` binds each worker row to a CLI, model and thinking effort.
 - **② Isolated Git worktrees and dependency seeding.** Every write job is checked out to `work/subcli/worktrees/<job>` on branch `subcli/<job>` and runs in a private `tmux -L codinghub` pane. Front-end dependencies are linked or copied according to `worktree_seed`, Rust jobs share `work/subcli/cargo-target/`, and parallel waves therefore never pollute the main tree.
-- **③ Diff-gated merge and failover handoff.** The main session reviews each job's `git diff` and lands it one job at a time with `subcli.mjs merge`; substandard work is sent back with `resume` or dropped with `discard`. A `needs_context` job can be resumed with more context, and when a parent seat runs out of quota or goes offline, the `leader` can transfer the job seamlessly with `subcli.mjs adopt`.
+- **③ Diff-gated merge and failover handoff.** The main session reviews each job's `git diff` and lands it one job at a time with `subcli.mjs merge`; substandard work is sent back with `resume` or dropped with `discard`. A `needs_context` job can be resumed with more context, and when a parent seat runs out of quota or goes offline, the `leader` can transfer the job seamlessly with `subcli.mjs adopt`. Every merge automatically records a checkpoint in `meta.json`, so any landed job can be reverted cleanly without rewriting history via `codinghub subcli rollback <job> [--dry-run]`.
 - **④ Built-in safety boundaries.** Write jobs are launched with `CODINGHUB_TEST=1` by default, so accidental writes to the production project registry or ledger are refused. Delegated jobs are also forbidden from calling host collaboration scripts back (`send.mjs`, `mail.mjs`, `rotate.mjs`, `watchdog.mjs`), and per-job worktrees, private panes and isolated branches keep concurrent waves from colliding.
+- **⑤ Tiered capability policy & optional Pi web-access extension.**
+  The single-source policy `config/subcli-policy.toml` automatically authorizes each job by parent position × role: `leader` read-only research gets network access by default, `supervisor` read-only runs offline by default and can opt in per task with `network: true` in the task brief, and all write jobs have network access forcibly disabled.
+  Read-only directory access is permitted only for the five non-governance directories (`repo/`, `ref/`, `download/`, `tmp/`, `release/`), keeping `ledger/`, `work/`, `.agents/`, and `.ovis/` isolated.
+  `opencode` and `omp` provide native read-only web access; if you use `pi` as a networked read-only research `subcli`, optionally install the MIT extension via `pi install npm:pi-web-access`.
+  In networked read-only mode, CodingHub automatically loads `pi-web-access` and enforces `PI_WEB_ACCESS_RETRIEVAL_ONLY=1`; if it is not installed, CodingHub degrades gracefully to local-only read-only with zero errors.
 
 <a name="compliance"></a>
 ## 🛡️ Compliance & Anti-Ban Design
@@ -214,12 +220,19 @@ Every account lives in its own isolated directory where the native CLI logs in a
 
 **Prerequisites.** Linux x86_64 / arm64; Node.js on `PATH` (`>= 18` required; unflagged `node:sqlite` requires `>= 22.13`), `curl`, `ss` (`iproute2`), and `tar`; `herdr-core` / `hc` installed separately (session discovery and the multi-agent bridge depend on it); Ovis (`ovis-server`) optional — the portal proxies it at `127.0.0.1:7317` when present; `tmux` for `subcli` isolated task panes (`tmux -L codinghub`); `agy >= 1.5.22` for Antigravity's official `agy usage --json` quota reads; `systemd --user` recommended (skippable with `CODINGHUB_SKIP_SYSTEMD=1` in containers and tests).
 
-1. **Grab the offline bundle** for your architecture from [Releases](https://github.com/alexzhu778/codinghub/releases) — e.g. `codinghub-v4.8.0-linux-x86_64.tar.gz`.
+**Linux `inotify` limit (multi-agent tuning).** Debian/Ubuntu defaults `fs.inotify.max_user_instances` to `128`, which can trigger `EMFILE` under multi-seat workspaces (`leader` + `supervisor` + `verifier` + `subcli`). Raise it immediately with `sudo sysctl -w fs.inotify.max_user_instances=512`, or persist it across reboots via `/etc/sysctl.d/99-codinghub-inotify.conf`:
+
+```bash
+echo 'fs.inotify.max_user_instances=512' | sudo tee /etc/sysctl.d/99-codinghub-inotify.conf
+sudo sysctl --system
+```
+
+1. **Grab the offline bundle** for your architecture from [Releases](https://github.com/alexzhu778/codinghub/releases) — e.g. `codinghub-v4.9.1-linux-x86_64.tar.gz`.
 2. **Extract & install** (one command, no sudo):
 
    ```bash
-   tar -xzf codinghub-v4.8.0-linux-x86_64.tar.gz
-   cd codinghub-v4.8.0-linux-x86_64
+   tar -xzf codinghub-v4.9.1-linux-x86_64.tar.gz
+   cd codinghub-v4.9.1-linux-x86_64
    ./install.sh --no-apt --start
    ```
 
@@ -232,8 +245,11 @@ Every account lives in its own isolated directory where the native CLI logs in a
 <summary><b>Common CLI commands</b></summary>
 
 ```bash
+codinghub              # unified global CLI (status / who / read / send / mail / subcli / schedule / mcp / rotate / revive / watchdog / hc)
+codinghub schedule     # manage scheduled timed mail tasks (list / add / enable / disable / run / delete)
+codinghub mcp          # minimal per-seat native MCP JSON-RPC 2.0 server & config snippet generator
 codinghub-start        # start / inspect the unified :7320 service
-codinghub-scaffold     # scaffold a governed multi-agent project workspace
+codinghub-scaffold     # scaffold a clean governed workspace (--sync --prune-scripts cleans legacy scripts/ copies)
 codinghub-auth token   # mint a 10-minute one-time pairing token over SSH
 codinghub-uninstall    # remove the user-level deployment cleanly
 ```
@@ -296,7 +312,9 @@ And a heartfelt thanks to the wider open-source ecosystem: `xterm.js`, `React`, 
 
 CodingHub targets **Linux native plus a planned Docker edition only** — there are no macOS / Windows builds on the roadmap.
 
-- ✅ **v4.8.0 (current)** — anti-collision post office with 6 official hard channels, `subcli` isolated Git worktrees and a multi-CLI async worker pool, S/M-unified single-skeleton dynamic seat orchestration (1 leader + 0–3 supervisors + 0–1 verifier), mandatory first-device password change, seat-environment persistence with whole-machine reboot self-healing, 10 declarative TOML engine configs, and platform purity gates.
+- ✅ **v4.9.1 (current)** — single-source `subcli` capability policy (`config/subcli-policy.toml` 5-directory read-only allowlist & role-based network gating) with workspace `tmp/` isolation, optional read-only `pi-web-access` extension with graceful fallback, per-worktree dynamic ports (`CODINGHUB_WORKTREE_PORT`), `.worktreeinclude` safe ignored-file copying, `worktree_setup`/`worktree_teardown` lifecycle hooks & `:7320` Project Panel Worktree Inspector/Safe GC card, offline `codinghub -v/--version`, and anti-orphan mail/schedule governance for removed seats.
+- ✅ **v4.9.0** — unified L1/L2/L3 UDS RPC daemon kernel & global `codinghub` CLI (zero per-project `scripts/` copies with `--prune-scripts` cleanup), event-driven instant mail push & zero-`hc`-subprocess snapshot bridge, minimal per-seat `codinghub mcp` native JSON-RPC server, `codinghub subcli rollback` lossless checkpoint revert, `codinghub schedule` timed mail tasks with bilingual Project Panel UI, Linux `inotify` multi-agent warning & tuning guidance, and protocol version handshake with single-source engine capability reads.
+- ✅ **v4.8.0** — anti-collision post office with 6 official hard channels, `subcli` isolated Git worktrees and a multi-CLI async worker pool, S/M-unified single-skeleton dynamic seat orchestration (1 leader + 0–3 supervisors + 0–1 verifier), mandatory first-device password change, seat-environment persistence with whole-machine reboot self-healing, 10 declarative TOML engine configs, and platform purity gates.
 - ✅ **v4.7.0** — unified anti-collision mail delivery with 6 official hard channels (graduated from the earlier Mail Switcher roadmap item), `/new` cross-engine session rotation, `subcli` isolated git worktrees, 10 declarative TOML engine configs, five-platform zero-copy account directories, live EN/中文 switching across all three panels, this bilingual visual homepage, and the mobile-compact top bar.
 - 🚧 **Headless Linux & outbound proxy verification** — live VM verification for SSH-only headless Linux (without desktop keyring) and HTTP/SOCKS proxy environments, backfilling compatibility results once verified.
 - 🚧 **Docker edition** — a dual-volume minimal container: CodingHub core baked into the image at `/opt/codinghub`, a named volume for `$HOME` (your own CLIs & state), `/workspace` bind-mounted to your business projects, and `tmpfs /tmp`.

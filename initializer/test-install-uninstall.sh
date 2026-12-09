@@ -26,6 +26,9 @@ rm -rf "$TMP/bundle/initializer/logs" "$TMP/bundle/initializer/node_modules"
 cp -a "$REPO_ROOT/scripts" "$TMP/bundle/scripts"
 # 088 S17（D1.1）：agent 定义随包交付（面板与脚本的能力表真身）
 cp -a "$REPO_ROOT/config" "$TMP/bundle/config"
+# 103 T467（D-054 1A）：分层内核 core/ 与全局薄 CLI cli/ 随包交付
+cp -a "$REPO_ROOT/core" "$TMP/bundle/core"
+cp -a "$REPO_ROOT/cli" "$TMP/bundle/cli"
 mkdir -p "$TMP/bundle/.agents" "$TMP/bundle/bin"
 cp -a "$REPO_ROOT/.agents/skills" "$TMP/bundle/.agents/skills"
 printf '#!/usr/bin/env bash\necho "mock-agent-panel"\n' > "$TMP/bundle/bin/agent-panel"
@@ -135,6 +138,80 @@ for agent_toml in _sample claude codex agy zcode pi kimi opencode omp grok; do
 done
 # 幂等升级：重复安装后 config/ 不得重复堆积
 test "$(find "$CFG_HOME/.local/share/codinghub/config/agents" -maxdepth 1 -type f -name '*.toml' | wc -l)" -eq 10
+# 115 S2（C388-reply）：若源码含 config/subcli-policy.toml，断言其已安装到部署根
+if [[ -f "$REPO_ROOT/config/subcli-policy.toml" ]]; then
+  test -f "$CFG_HOME/.local/share/codinghub/config/subcli-policy.toml"
+fi
+# 104 T469（D-054 修订）：主命令实体扶正为 codinghub、短别名 chub -> codinghub 软链落盘，--help 零连接退出 0，CODINGHUB_TEST=1 无 socket 退出 3
+CHUB_HOME="$TMP/home"
+test -f "$CHUB_HOME/.local/share/codinghub/core/l3/rpc-server.mjs"
+test -x "$CHUB_HOME/.local/share/codinghub/cli/chub.mjs"
+test -f "$CHUB_HOME/.local/bin/codinghub"
+test -x "$CHUB_HOME/.local/bin/codinghub"
+test ! -L "$CHUB_HOME/.local/bin/codinghub"
+test -L "$CHUB_HOME/.local/bin/chub"
+test "$(readlink "$CHUB_HOME/.local/bin/chub")" = "codinghub"
+codinghub_help_out="$(HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" "$CHUB_HOME/.local/bin/codinghub" --help)"
+echo "$codinghub_help_out" | grep -q "codinghub"
+echo "$codinghub_help_out" | grep -q "status"
+echo "$codinghub_help_out" | grep -q "mail read"
+chub_help_out="$(HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" "$CHUB_HOME/.local/bin/chub" --help)"
+echo "$chub_help_out" | grep -q "status"
+echo "$chub_help_out" | grep -q "mail read"
+set +e
+chub_test_err="$(env -u CODINGHUB_CORE_SOCK HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_TEST=1 "$CHUB_HOME/.local/bin/codinghub" status 2>&1)"
+chub_test_rc=$?
+set -e
+test "$chub_test_rc" -eq 3
+echo "$chub_test_err" | grep -q "CODINGHUB_CORE_SOCK"
+# 115 S2（I-239）：安装后离线查询版本号（-v / --version / version 及 --json）均退 0 且与 package.json 一致，多余参数退 2
+EXPECTED_CLI_VER="$(node -e 'const fs = require("node:fs"); console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).version);' "$REPO_ROOT/initializer/package.json")"
+test -n "$EXPECTED_CLI_VER"
+for ver_arg in -v --version version; do
+  ver_out="$(env -u CODINGHUB_CORE_SOCK HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_TEST=1 "$CHUB_HOME/.local/bin/codinghub" "$ver_arg")"
+  test "$ver_out" = "codinghub v$EXPECTED_CLI_VER"
+  ver_json="$(env -u CODINGHUB_CORE_SOCK HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_TEST=1 "$CHUB_HOME/.local/bin/codinghub" "$ver_arg" --json)"
+  printf '%s' "$ver_json" | EXPECTED_CLI_VER="$EXPECTED_CLI_VER" node -e '
+const fs = require("node:fs");
+const data = JSON.parse(fs.readFileSync(0, "utf8"));
+if (data?.name !== "codinghub" || data?.version !== process.env.EXPECTED_CLI_VER) {
+  console.error("invalid version --json output:", data);
+  process.exit(1);
+}
+'
+done
+set +e
+ver_extra_err="$(env -u CODINGHUB_CORE_SOCK HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_TEST=1 "$CHUB_HOME/.local/bin/codinghub" version extra 2>&1)"
+ver_extra_rc=$?
+set -e
+test "$ver_extra_rc" -eq 2
+echo "$ver_extra_err" | grep -q "codinghub"
+# 109 T485：MCP stdio 服务脚本部署、--help 零连接与 mcp config 只读片段生成（零副作用）
+test -x "$CHUB_HOME/.local/share/codinghub/cli/mcp-server.mjs"
+mcp_help_out="$(HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" "$CHUB_HOME/.local/bin/codinghub" mcp --help)"
+echo "$mcp_help_out" | grep -q "codinghub mcp"
+mcp_cfg_out="$(HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" "$CHUB_HOME/.local/bin/codinghub" mcp config --engine agy)"
+echo "$mcp_cfg_out" | head -n 1 | grep -q "^# 目标配置路径："
+printf '%s\n' "$mcp_cfg_out" | sed '1d' | node -e '
+const fs = require("node:fs");
+const data = JSON.parse(fs.readFileSync(0, "utf8"));
+const srv = data?.mcpServers?.codinghub;
+if (!srv || srv.command !== "codinghub" || !Array.isArray(srv.args) || srv.args[0] !== "mcp") {
+  console.error("invalid mcp config snippet:", data);
+  process.exit(1);
+}
+'
+mcp_cfg_json="$(HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" "$CHUB_HOME/.local/bin/codinghub" mcp config --engine agy --json)"
+printf '%s' "$mcp_cfg_json" | node -e '
+const fs = require("node:fs");
+const data = JSON.parse(fs.readFileSync(0, "utf8"));
+const srv = data?.snippet?.mcpServers?.codinghub;
+if (!srv || srv.command !== "codinghub" || !Array.isArray(srv.args) || srv.args[0] !== "mcp") {
+  console.error("invalid mcp config --json:", data);
+  process.exit(1);
+}
+'
+test ! -e "$CHUB_HOME/.gemini"
 test -f "$TMP/home/.config/systemd/user/codinghub.service"
 HEALTH_USER_HOME="$TMP/home"
 HEALTH_UNIT_DIR="$HEALTH_USER_HOME/.config/systemd/user"
@@ -168,6 +245,23 @@ svc_path_with="$(sed -n 's/^Environment=PATH=//p' "$OC_TEST_HOME/.config/systemd
 opencode_count="$(printf '%s\n' "$svc_path_with" | tr ':' '\n' | grep -cFx "$OC_TEST_HOME/.opencode/bin")"
 test "$opencode_count" -eq 1
 rm -rf "$OC_TEST_HOME"
+# 4c. Stage 110 (T488): CODINGHUB_INOTIFY_LIMIT_FILE isolated check (128 => [WARN] + 512 hint, 512 => [OK] without warn)
+INOTIFY_TEST_HOME="$TMP/inotify-user"
+mkdir -p "$INOTIFY_TEST_HOME"
+printf '128\n' > "$TMP/inotify-128"
+inotify_warn_out="$(HOME="$INOTIFY_TEST_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$INOTIFY_TEST_HOME/.local" \
+  CODINGHUB_INOTIFY_LIMIT_FILE="$TMP/inotify-128" TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none 2>&1)"
+echo "$inotify_warn_out" | grep -q '\[WARN\]'
+echo "$inotify_warn_out" | grep -q 'max_user_instances=128'
+echo "$inotify_warn_out" | grep -q 'fs.inotify.max_user_instances=512'
+printf '512\n' > "$TMP/inotify-512"
+inotify_ok_out="$(HOME="$INOTIFY_TEST_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$INOTIFY_TEST_HOME/.local" \
+  CODINGHUB_INOTIFY_LIMIT_FILE="$TMP/inotify-512" TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none 2>&1)"
+echo "$inotify_ok_out" | grep -q '\[OK\] fs.inotify.max_user_instances=512'
+! echo "$inotify_ok_out" | grep -q 'max_user_instances=512 (<= 128)'
+rm -rf "$INOTIFY_TEST_HOME" "$TMP/inotify-128" "$TMP/inotify-512"
 
 mkdir -p "$TMP/proj"
 S100_HOME="$TMP/home"
@@ -180,8 +274,7 @@ for skill in codinghub-discipline codinghub-leader codinghub-supervisor codinghu
 done
 test -d "$TMP/proj/repo"
 test -f "$TMP/proj/work/stages/_template/submission.md"
-test -f "$TMP/proj/scripts/send.mjs"
-test -f "$TMP/proj/scripts/mail.mjs"
+test ! -e "$TMP/proj/scripts"
 for shared in coordination status verification; do
   test -f "$TMP/proj/work/$shared/README.md"
 done
@@ -196,10 +289,12 @@ grep -q "/.ovis/" "$TMP/proj/.gitignore"
 grep -q "/release/" "$TMP/proj/.gitignore"
 grep -q "/ref/" "$TMP/proj/.gitignore"
 grep -q "/download/" "$TMP/proj/.gitignore"
-grep -qx "/scripts/" "$TMP/proj/.gitignore"
+grep -q "/tmp/" "$TMP/proj/.gitignore"
+! grep -qx "/scripts/" "$TMP/proj/.gitignore"
 grep -q "repo/" "$TMP/proj/AGENTS.md"
 grep -q "ref/" "$TMP/proj/AGENTS.md"
 grep -q "release/" "$TMP/proj/AGENTS.md"
+grep -q "tmp/" "$TMP/proj/AGENTS.md"
 ! grep -q "CodingHub 工具箱自身" "$TMP/proj/AGENTS.md"
 ! grep -q "multi_cli 工具箱自身" "$TMP/proj/AGENTS.md"
 
@@ -215,6 +310,10 @@ test ! -e "$TMP/home/.local/bin/codinghub-start"
 test ! -e "$TMP/home/.local/bin/codinghub-scaffold"
 test ! -e "$TMP/home/.local/bin/codinghub-auth"
 test ! -e "$TMP/home/.local/bin/codinghub-uninstall"
+test ! -e "$CHUB_HOME/.local/bin/chub"
+test ! -L "$CHUB_HOME/.local/bin/chub"
+test ! -e "$CHUB_HOME/.local/bin/codinghub"
+test ! -L "$CHUB_HOME/.local/bin/codinghub"
 test ! -e "$TMP/home/.local/bin/agent-panel"
 test ! -d "$TMP/home/.local/share/codinghub"
 test ! -d "$CFG_HOME/.local/share/codinghub/config"
@@ -237,6 +336,34 @@ HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TMP/home/.lo
 test -x "$TMP/home/.local/bin/agent-panel"
 test ! -L "$TMP/home/.local/bin/agent-panel"
 test -f "$TMP/home/.agent-panel/vault.db"
+
+# 5c. Stage 104 (T469): pre-existing third-party chub must NOT be overwritten by install.sh nor deleted by uninstall.sh
+FOREIGN_CHUB_HOME="$TMP/foreign-chub-home"
+mkdir -p "$FOREIGN_CHUB_HOME/.local/bin"
+cat > "$FOREIGN_CHUB_HOME/.local/bin/chub" <<'EOF'
+#!/usr/bin/env bash
+echo FOREIGN_CHUB_SENTINEL
+EOF
+chmod +x "$FOREIGN_CHUB_HOME/.local/bin/chub"
+foreign_inst_out="$(HOME="$FOREIGN_CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$FOREIGN_CHUB_HOME/.local" \
+  TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
+  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none 2>&1)"
+test -f "$FOREIGN_CHUB_HOME/.local/bin/codinghub"
+test -x "$FOREIGN_CHUB_HOME/.local/bin/codinghub"
+test ! -L "$FOREIGN_CHUB_HOME/.local/bin/codinghub"
+HOME="$FOREIGN_CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" "$FOREIGN_CHUB_HOME/.local/bin/codinghub" --help | grep -q "status"
+echo "$foreign_inst_out" | grep -q "Existing non-CodingHub"
+echo "$foreign_inst_out" | grep -q "skipping short alias"
+test ! -L "$FOREIGN_CHUB_HOME/.local/bin/chub"
+test "$("$FOREIGN_CHUB_HOME/.local/bin/chub")" = "FOREIGN_CHUB_SENTINEL"
+HOME="$FOREIGN_CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$FOREIGN_CHUB_HOME/.local" \
+  CODINGHUB_SKIP_SYSTEMD=1 "$FOREIGN_CHUB_HOME/.local/bin/codinghub-uninstall" --yes >/dev/null
+test ! -e "$FOREIGN_CHUB_HOME/.local/bin/codinghub"
+test ! -L "$FOREIGN_CHUB_HOME/.local/bin/codinghub"
+test -f "$FOREIGN_CHUB_HOME/.local/bin/chub"
+test ! -L "$FOREIGN_CHUB_HOME/.local/bin/chub"
+test "$("$FOREIGN_CHUB_HOME/.local/bin/chub")" = "FOREIGN_CHUB_SENTINEL"
+rm -rf "$FOREIGN_CHUB_HOME"
 
 # 6. Verify v3.8.0 security, portal Ovis auth reuse, proc ancestry anti-spoofing, watchdog reconciliation & scaffold guards
 REPO_ROOT="$REPO_ROOT" TMP_DIR="$TMP" node --input-type=module - <<'EOF'
@@ -436,6 +563,7 @@ assert.match(envISpoofLeader.stderr, /禁止伪造 --from leader/);
 const foreignScriptProj = join(TMP, 'foreign-scripts-proj');
 mkdirSync(join(foreignScriptProj, 'scripts'), { recursive: true });
 mkdirSync(join(foreignScriptProj, '.git', 'info'), { recursive: true });
+writeFileSync(join(foreignScriptProj, 'scripts', 'send.mjs'), '// legacy\n');
 writeFileSync(join(foreignScriptProj, 'scripts', 'business-build.sh'), '#!/bin/sh\necho build\n');
 ensureTargetGitignore(foreignScriptProj, { mode: 'M' });
 const giText = readFileSync(join(foreignScriptProj, '.gitignore'), 'utf8');
@@ -445,6 +573,16 @@ assert.match(giText, /\/\.ovis\//);
 assert.match(giText, /\/release\//);
 const exText = readFileSync(join(foreignScriptProj, '.git', 'info', 'exclude'), 'utf8');
 assert.match(exText, /\/scripts\/send\.mjs/);
+
+// 1C: pure business scripts/ (no toolbox script) must not be marked as /scripts/send.mjs
+const pureBusinessScriptProj = join(TMP, 'pure-business-scripts-proj');
+mkdirSync(join(pureBusinessScriptProj, 'scripts'), { recursive: true });
+mkdirSync(join(pureBusinessScriptProj, '.git', 'info'), { recursive: true });
+writeFileSync(join(pureBusinessScriptProj, 'scripts', 'business-build.sh'), '#!/bin/sh\necho build\n');
+ensureTargetGitignore(pureBusinessScriptProj, { mode: 'M' });
+const pureBizGiText = readFileSync(join(pureBusinessScriptProj, '.gitignore'), 'utf8');
+assert.ok(!pureBizGiText.split('\n').includes('/scripts/'), 'pure business scripts/ must not ignore whole /scripts/');
+assert.ok(!pureBizGiText.split('\n').includes('/scripts/send.mjs'), 'pure business scripts/ must not be marked as /scripts/send.mjs');
 
 // 6h. Watchdog hcCoreDown short-circuit + idle mailbox reconciliation + pipe escaping
 const wdProj = join(TMP, 'wd-proj');
@@ -774,12 +912,14 @@ try {
   assert.equal(saveRes.json.saved, true);
   assert.equal(saveRes.json.upgradedFromLegacyS, true, 'save 应识别旧版 S -> 统一架构升级');
   assert.ok(Array.isArray(saveRes.json.modeSynced));
-  assert.equal(existsSync(join(s2mProj, 'scripts', 'send.mjs')), true);
+  assert.equal(existsSync(join(s2mProj, 'scripts')), false, '1C S→M 升级不再建根 scripts/');
+  assert.equal(existsSync(join(s2mProj, '.agents', 'skills', 'codinghub-leader', 'SKILL.md')), true, '1C S→M 升级必须补齐 leader skill');
+  assert.equal(existsSync(join(s2mProj, 'work', 'stages', '_template', 'submission.md')), true, '1C S→M 升级必须补齐 submission 模板');
   assert.equal(existsSync(join(s2mProj, 'scripts', 'auth-cli.mjs')), false, 'toolbox-only auth-cli.mjs must not be copied into target M projects');
   assert.equal(existsSync(join(s2mProj, 'scripts', 'agy-shim.sh')), false, 'toolbox-only agy-shim.sh must not be copied into target M projects');
   assert.equal(existsSync(join(s2mProj, 'scripts', 'agent-shim.sh')), false, 'toolbox-only agent-shim.sh must not be copied into target M projects (C053-A)');
   assert.equal(existsSync(join(s2mProj, 'scripts', 'claude-statusline-hook.sh')), false, 'toolbox-only claude-statusline-hook.sh must not be copied into target M projects (C053-A)');
-  assert.match(readFileSync(join(s2mProj, '.gitignore'), 'utf8'), /^\/scripts\/$/m, 'clean M project must ignore whole /scripts/ without false foreign-script trigger');
+  assert.equal(readFileSync(join(s2mProj, '.gitignore'), 'utf8').split('\n').includes('/scripts/'), false, '1C S→M 升级 .gitignore 不得含 /scripts/');
   assert.equal(existsSync(join(s2mProj, 'work', 'coordination', 'README.md')), true);
   assert.equal(existsSync(join(s2mProj, 'work', 'status', 'README.md')), true);
   assert.equal(existsSync(join(s2mProj, 'work', 'verification', 'README.md')), true);

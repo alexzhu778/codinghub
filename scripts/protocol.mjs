@@ -445,7 +445,7 @@ export function buildProtocolMessage(opts) {
     return {
       ok: true,
       isWatchdog: true,
-      signed: `[from: ${fromRole}] [MAIL_DEAD ${deadId}] 死信通知：信件 ${deadId}（原收件人 ${origTo}）已过期转入死信盒（原因 ${reason}）。核查: node scripts/mail.mjs show ${toRole} ${deadId}；重投: node scripts/mail.mjs retry ${toRole} ${deadId}`,
+      signed: `[from: ${fromRole}] [MAIL_DEAD ${deadId}] 死信通知：信件 ${deadId}（原收件人 ${origTo}）已过期转入死信盒（原因 ${reason}）。核查: codinghub mail list；重投: codinghub mail retry ${deadId}`,
     };
   }
 

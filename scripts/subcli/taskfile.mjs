@@ -3,9 +3,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
-const ALLOWED_KEYS = new Set(['title', 'role', 'cwd', 'repo', 'timeout', 'verify', 'files', 'rust']);
+const ALLOWED_KEYS = new Set(['title', 'role', 'cwd', 'repo', 'timeout', 'verify', 'files', 'rust', 'network']);
 const LIST_ONLY_KEYS = new Set(['verify', 'files']);
-const SCALAR_ONLY_KEYS = new Set(['title', 'role', 'cwd', 'repo', 'timeout', 'rust']);
+const SCALAR_ONLY_KEYS = new Set(['title', 'role', 'cwd', 'repo', 'timeout', 'rust', 'network']);
 
 /**
  * 剥离未被引号包裹的 YAML 行尾注释（# ...）。
@@ -241,6 +241,16 @@ export function parseTaskMarkdown(rawText, {
     rust = fields.rust === 'true';
   }
 
+  // network: 可选显式声明，仅接受小写 true/false；未声明时为 null（区别于显式 network: false）
+  const networkExplicit = fields.network !== undefined;
+  let network = null;
+  if (networkExplicit) {
+    if (fields.network !== 'true' && fields.network !== 'false') {
+      throw new Error(`任务单 network 必须为 true 或 false，收到: "${fields.network}"`);
+    }
+    network = fields.network === 'true';
+  }
+
   return {
     title,
     role,
@@ -251,6 +261,8 @@ export function parseTaskMarkdown(rawText, {
     files,
     rust,
     rustExplicit,
+    network,
+    networkExplicit,
     body,
     rawText: text,
   };

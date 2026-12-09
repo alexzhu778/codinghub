@@ -31,6 +31,14 @@ export function resolveNotifyMailPath(root) {
   return MAIL_SCRIPT_PATH;
 }
 
+/** 项目根遗留 `scripts/mail.mjs`（未清退的存量老项目）；不存在返回 null。 */
+function resolveProjectMailScript(root) {
+  if (!root) return null;
+  const projectMail = join(String(root), 'scripts', 'mail.mjs');
+  try { if (statSync(projectMail).isFile()) return projectMail; } catch { /* 无遗留脚本 */ }
+  return null;
+}
+
 /** POSIX shell 单引号引用：`'` → `'\''`，路径含空格/单引号/中文都能被 agent 原样复制执行。 */
 export function shellSingleQuote(value) {
   return `'${String(value ?? '').replace(/'/g, `'\\''`)}'`;
@@ -48,8 +56,14 @@ export function composeNotifyText(unreadCount, notificationId, { mailPath = null
   const n = Math.max(0, Number(unreadCount) || 0);
   // 防空投：调用方已按 unread>0 守卫，这里再兜一层——空信箱绝不产生假通知。
   if (n <= 0) return null;
-  const script = mailPath ?? resolveNotifyMailPath(root);
-  return `[邮局] 你有新信：node ${shellSingleQuote(script)} read 读取 ${notificationMarker(notificationId)}`;
+  if (mailPath != null) {
+    return `[邮局] 你有新信：node ${shellSingleQuote(mailPath)} read 读取 ${notificationMarker(notificationId)}`;
+  }
+  const projectMail = resolveProjectMailScript(root);
+  if (projectMail) {
+    return `[邮局] 你有新信：node ${shellSingleQuote(projectMail)} read 读取 ${notificationMarker(notificationId)}`;
+  }
+  return `[邮局] 你有新信：codinghub mail read 读取 ${notificationMarker(notificationId)}`;
 }
 
 /**
