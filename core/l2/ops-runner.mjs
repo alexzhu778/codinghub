@@ -108,14 +108,23 @@ function createStreamCollector() {
   };
 }
 
+function normalizeOpsLang(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  if (s === 'zh' || s === 'en') return s;
+  return null;
+}
+
 /** 按调用方上下文构造子进程环境变量：绝不泄漏服务端自身 HC_TERMINAL_ID。 */
-function buildChildEnv(env, caller, projectRoot) {
+function buildChildEnv(env, caller, projectRoot, lang = null) {
   const childEnv = { ...(isPlainObject(env) ? env : process.env) };
   delete childEnv.HC_TERMINAL_ID;
   if (caller?.inHc && caller?.hcTerm) {
     childEnv.HC_TERMINAL_ID = String(caller.hcTerm);
   }
   if (projectRoot) childEnv.CODINGHUB_PROJECT_ROOT = String(projectRoot);
+  const normLang = normalizeOpsLang(lang);
+  if (normLang) childEnv.CODINGHUB_LANG = normLang;
   return childEnv;
 }
 
@@ -252,6 +261,7 @@ export async function runGlobalScriptOp({
   projectRoot = null,
   caller = null,
   env = process.env,
+  lang = null,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   idempotencyKey = null,
   spawnImpl = null,
@@ -284,7 +294,7 @@ export async function runGlobalScriptOp({
 
   const scriptPath = join(GLOBAL_SCRIPTS_DIR, OP_SCRIPT_MAP[opText]);
   const cwd = rootText || process.cwd();
-  const childEnv = buildChildEnv(env, caller, rootText);
+  const childEnv = buildChildEnv(env, caller, rootText, lang);
   const rawTimeout = Number(timeoutMs);
   const effectiveTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
     ? Math.trunc(rawTimeout)

@@ -1,13 +1,32 @@
 #!/usr/bin/env node
-// CodingHub 全局极薄 CLI 壳（codinghub / 短别名 chub）
-// 零业务逻辑、仅导入 Node 内建模块（异步 spawn 仅用于 subcli attach 本地 TTY 透传，零同步子进程）；
-// 本地先做 --help 与参数校验，合法后再经 UDS NDJSON 调用统一内核。
+// CodingHub global thin CLI shell (codinghub).
+// Zero business logic, imports only Node built-ins (async spawn only for
+// subcli attach local TTY passthrough); validates locally first, then calls
+// the unified core over UDS NDJSON.
 
 import { spawn } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+function loadCliLocaleDict(readDict) {
+  try {
+    return readDict();
+  } catch {
+    return {};
+  }
+}
+
+const CLI_LOCALE_EN = loadCliLocaleDict(() => JSON.parse(readFileSync(new URL('./locales/en.json', import.meta.url), 'utf8')));
+const CLI_LOCALE_ZH = loadCliLocaleDict(() => JSON.parse(readFileSync(new URL('./locales/zh.json', import.meta.url), 'utf8')));
+
+export const CLI_LOCALES = Object.freeze({
+  en: Object.freeze(CLI_LOCALE_EN && typeof CLI_LOCALE_EN === 'object' ? CLI_LOCALE_EN : {}),
+  zh: Object.freeze(CLI_LOCALE_ZH && typeof CLI_LOCALE_ZH === 'object' ? CLI_LOCALE_ZH : {}),
+});
 
 export const DEFAULT_RETRY_DELAYS_MS = Object.freeze([150, 300, 600, 900, 1200]);
 export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
@@ -30,121 +49,349 @@ export const ERROR_EXIT_MAP = Object.freeze({
   INTERNAL_ERROR: 1,
 });
 
+export function normalizeCliLang(raw) {
+  if (raw === null || raw === undefined) return null;
+  let text = String(raw).trim().toLowerCase();
+  if (!text) return null;
+  text = text.split(':')[0].split('.')[0].split('@')[0].replace(/_/g, '-');
+  if (!text) return null;
+  if (text === 'zh' || text.startsWith('zh-')) return 'zh';
+  if (text === 'en' || text.startsWith('en-') || text === 'c' || text === 'posix') return 'en';
+  return null;
+}
+
+export function normalizeCliLangPreference(raw) {
+  if (raw === null || raw === undefined) return null;
+  const text = String(raw).trim().toLowerCase();
+  if (text === 'auto') return 'auto';
+  return normalizeCliLang(text);
+}
+
+export function resolveCliConfigPath(env = process.env) {
+  const source = env && typeof env === 'object' ? env : {};
+  const base = source.XDG_CONFIG_HOME
+    ? String(source.XDG_CONFIG_HOME)
+    : join(source.HOME ? String(source.HOME) : homedir(), '.config');
+  return join(base, 'codinghub', 'cli.json');
+}
+
+export function readCliLangConfig(env = process.env) {
+  try {
+    const configPath = resolveCliConfigPath(env);
+    if (!existsSync(configPath)) return 'auto';
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return 'auto';
+    return normalizeCliLangPreference(parsed.lang) || 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function writeCliLangConfig(pref, env = process.env) {
+  const normalized = normalizeCliLangPreference(pref);
+  if (!normalized) {
+    const fallbackLang = resolveCliLang({ env }).lang;
+    const error = new Error(tCli(fallbackLang, 'error.invalidLangPreference', { value: String(pref ?? '') }));
+    error.code = 'INVALID_PARAMS';
+    throw error;
+  }
+  const configPath = resolveCliConfigPath(env);
+  const dir = dirname(configPath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = join(dir, `.cli.json.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify({ version: 1, lang: normalized }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpPath, configPath);
+  } catch (error) {
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw error;
+  }
+  try { chmodSync(configPath, 0o600); } catch { /* ignore */ }
+  return normalized;
+}
+
+export function resolveCliLang({ flagLang = null, env = process.env, configLang = undefined } = {}) {
+  const sourceEnv = env && typeof env === 'object' ? env : {};
+  const configured = normalizeCliLangPreference(
+    configLang === undefined ? readCliLangConfig(sourceEnv) : configLang,
+  ) || 'auto';
+  if (flagLang !== null && flagLang !== undefined) {
+    const fromFlag = normalizeCliLang(flagLang);
+    if (fromFlag) return { lang: fromFlag, source: 'flag', configured };
+  }
+  const codinghubLangRaw = sourceEnv.CODINGHUB_LANG;
+  if (codinghubLangRaw !== null && codinghubLangRaw !== undefined) {
+    const codinghubLangText = String(codinghubLangRaw).trim();
+    if (codinghubLangText && codinghubLangText.toLowerCase() !== 'auto') {
+      const fromEnv = normalizeCliLang(codinghubLangText);
+      if (fromEnv) return { lang: fromEnv, source: 'env_codinghub', configured };
+    }
+  }
+  if (configured === 'zh' || configured === 'en') {
+    return { lang: configured, source: 'config', configured };
+  }
+  for (const key of ['LC_ALL', 'LC_MESSAGES', 'LANG', 'LANGUAGE']) {
+    const rawValue = sourceEnv[key];
+    if (rawValue === null || rawValue === undefined) continue;
+    const text = String(rawValue).trim();
+    if (!text) continue;
+    if (key === 'LANGUAGE') {
+      for (const part of text.split(':')) {
+        const matched = normalizeCliLang(part);
+        if (matched) return { lang: matched, source: 'env_locale', configured };
+      }
+      continue;
+    }
+    const matched = normalizeCliLang(text);
+    if (matched) return { lang: matched, source: 'env_locale', configured };
+  }
+  return { lang: 'en', source: 'default', configured };
+}
+
+export function tCli(lang, key, vars = {}) {
+  const normalized = normalizeCliLang(lang) || 'en';
+  const primary = CLI_LOCALES[normalized] || {};
+  const fallback = CLI_LOCALES.en || {};
+  const template = typeof primary[key] === 'string'
+    ? primary[key]
+    : (typeof fallback[key] === 'string' ? fallback[key] : String(key));
+  const values = vars && typeof vars === 'object' ? vars : {};
+  return template.replace(/\{(\w+)\}/g, (match, name) => (
+    Object.prototype.hasOwnProperty.call(values, name) ? String(values[name] ?? '') : match
+  ));
+}
+
+function effectiveCliLang(lang) {
+  return normalizeCliLang(lang) || 'en';
+}
+
+function cliSummary(spec, lang) {
+  const summaryKey = spec?.summaryKey || spec?.summary || '';
+  return tCli(lang, summaryKey);
+}
+
+export function extractGlobalLangFlag(argv, opts = {}) {
+  let env = process.env;
+  let explicitFallback = null;
+  if (opts && typeof opts === 'object' && !Array.isArray(opts)) {
+    if (opts.env && typeof opts.env === 'object') {
+      env = opts.env;
+    } else if (
+      'HOME' in opts || 'CODINGHUB_LANG' in opts || 'LANG' in opts
+      || 'LC_ALL' in opts || 'LC_MESSAGES' in opts || 'LANGUAGE' in opts || 'XDG_CONFIG_HOME' in opts
+    ) {
+      env = opts;
+    }
+    if (opts.lang !== undefined && opts.lang !== null) explicitFallback = opts.lang;
+  }
+  const fallbackLang = normalizeCliLang(explicitFallback) || resolveCliLang({ env }).lang;
+  const args = Array.isArray(argv) ? [...argv] : [];
+  const stripped = [];
+  let flagLang = null;
+  let rawLang = null;
+  let error = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === '--') {
+      stripped.push(...args.slice(i));
+      break;
+    }
+    let isLangFlag = false;
+    let inlineValue = null;
+    if (token === '--lang' || token === '--language') {
+      isLangFlag = true;
+    } else if (typeof token === 'string' && token.startsWith('--lang=')) {
+      isLangFlag = true;
+      inlineValue = token.slice('--lang='.length);
+    } else if (typeof token === 'string' && token.startsWith('--language=')) {
+      isLangFlag = true;
+      inlineValue = token.slice('--language='.length);
+    }
+    if (!isLangFlag) {
+      stripped.push(token);
+      continue;
+    }
+    let rawValue = null;
+    if (inlineValue !== null) {
+      rawValue = inlineValue;
+    } else if (i + 1 < args.length && args[i + 1] !== '--' && !String(args[i + 1]).startsWith('-')) {
+      rawValue = args[i + 1];
+      i += 1;
+    }
+    if (error) continue;
+    if (rawValue === null || rawValue === undefined || !String(rawValue).trim()) {
+      error = tCli(fallbackLang, 'error.missingLangFlagValue');
+      rawLang = rawValue === null || rawValue === undefined ? null : String(rawValue);
+    } else {
+      const normalized = normalizeCliLang(rawValue);
+      if (!normalized) {
+        error = tCli(fallbackLang, 'error.invalidLangFlag', { value: String(rawValue) });
+        rawLang = String(rawValue);
+      } else {
+        flagLang = normalized;
+        rawLang = String(rawValue).trim();
+      }
+    }
+  }
+  return {
+    argv: stripped,
+    args: stripped,
+    rest: stripped,
+    lang: flagLang,
+    flagLang,
+    rawLang,
+    rawValue: rawLang,
+    value: rawLang,
+    raw: rawLang,
+    error,
+    message: error,
+    exitCode: error ? 2 : 0,
+    ok: !error,
+  };
+}
+
 export const COMMAND_SPECS = Object.freeze({
   status: Object.freeze({
     usage: 'codinghub status [--json]',
-    summary: '查看内核 RPC 服务与 herdr 长连接健康态',
+    summary: 'cmd.status.summary',
+    summaryKey: 'cmd.status.summary',
     method: 'core.health',
     options: ['--json'],
   }),
   resolve: Object.freeze({
     usage: 'codinghub resolve [--json] [--project-root <dir>]',
-    summary: '自动解析当前调用方归属项目与席位身份',
+    summary: 'cmd.resolve.summary',
+    summaryKey: 'cmd.resolve.summary',
     method: 'project.resolve',
     options: ['--json', '--project-root'],
   }),
   who: Object.freeze({
     usage: 'codinghub who [--json] [--project-root <dir>]',
-    summary: '列出项目成员花名册与实时忙闲态（effectiveState）',
+    summary: 'cmd.who.summary',
+    summaryKey: 'cmd.who.summary',
     method: 'who.list',
     options: ['--json', '--project-root'],
   }),
   'hc ls': Object.freeze({
     usage: 'codinghub hc ls [--all] [--json] [--project-root <dir>]',
-    summary: '从内核快照列出 herdr 终端及实时态',
+    summary: 'cmd.hcLs.summary',
+    summaryKey: 'cmd.hcLs.summary',
     method: 'hc.list',
     options: ['--all', '--json', '--project-root'],
   }),
   'hc get': Object.freeze({
     usage: 'codinghub hc get <term> [--json] [--project-root <dir>]',
-    summary: '查询指定 herdr 终端详情',
+    summary: 'cmd.hcGet.summary',
+    summaryKey: 'cmd.hcGet.summary',
     method: 'hc.get',
     options: ['--json', '--project-root'],
     positional: 'terminal',
   }),
   'mail read': Object.freeze({
     usage: 'codinghub mail read [--role <role>] [--json] [--project-root <dir>]',
-    summary: '读取当前席位（或宿主机指定角色）未读邮局信件',
+    summary: 'cmd.mailRead.summary',
+    summaryKey: 'cmd.mailRead.summary',
     method: 'mail.read',
     options: ['--role', '--json', '--project-root'],
   }),
   'mail list': Object.freeze({
     usage: 'codinghub mail list [--json] [--project-root <dir>]',
-    summary: '查看项目邮局队列、已投递与死信清单',
+    summary: 'cmd.mailList.summary',
+    summaryKey: 'cmd.mailList.summary',
     method: 'ops.exec',
     op: 'mail-admin',
   }),
   'mail recall': Object.freeze({
     usage: 'codinghub mail recall <id> [--project-root <dir>]',
-    summary: '撤回排队中的非在途邮局信件',
+    summary: 'cmd.mailRecall.summary',
+    summaryKey: 'cmd.mailRecall.summary',
     method: 'ops.exec',
     op: 'mail-admin',
   }),
   'mail retry': Object.freeze({
     usage: 'codinghub mail retry <id> [--project-root <dir>]',
-    summary: '重置卡信计数并立即重新进入投递',
+    summary: 'cmd.mailRetry.summary',
+    summaryKey: 'cmd.mailRetry.summary',
     method: 'ops.exec',
     op: 'mail-admin',
   }),
   'mail requeue': Object.freeze({
     usage: 'codinghub mail requeue <id> [--project-root <dir>]',
-    summary: '将死信重新放回待投队列',
+    summary: 'cmd.mailRequeue.summary',
+    summaryKey: 'cmd.mailRequeue.summary',
     method: 'ops.exec',
     op: 'mail-admin',
   }),
   send: Object.freeze({
     usage: 'codinghub send <to> --type <t> [...] | --next-id',
-    summary: '原子领取协调编号或按协议投递邮局信件（支持幂等键）',
+    summary: 'cmd.send.summary',
+    summaryKey: 'cmd.send.summary',
     method: 'mail.send',
   }),
   read: Object.freeze({
     usage: 'codinghub read <category> [selector] [--latest N]',
-    summary: '按类别/编号/最近 N 行读取项目 ledger 台账',
+    summary: 'cmd.read.summary',
+    summaryKey: 'cmd.read.summary',
     method: 'ledger.read',
   }),
   subcli: Object.freeze({
     usage: 'codinghub subcli <subcmd> [args...]',
-    summary: '管理 subcli 隔离任务（attach 透传本地 TTY，其余走内核）',
+    summary: 'cmd.subcli.summary',
+    summaryKey: 'cmd.subcli.summary',
     method: 'ops.exec',
     op: 'subcli',
   }),
   rotate: Object.freeze({
     usage: 'codinghub rotate <args...>',
-    summary: '执行会话新生（--prepare / --exec / --complete 等）',
+    summary: 'cmd.rotate.summary',
+    summaryKey: 'cmd.rotate.summary',
     method: 'ops.exec',
     op: 'rotate',
   }),
   revive: Object.freeze({
     usage: 'codinghub revive <args...>',
-    summary: '按花名册配置复活离线席位会话',
+    summary: 'cmd.revive.summary',
+    summaryKey: 'cmd.revive.summary',
     method: 'ops.exec',
     op: 'revive',
   }),
   watchdog: Object.freeze({
     usage: 'codinghub watchdog [tick|start|stop] [args...]',
-    summary: '触发看门狗单次巡检或启停项目看门狗',
+    summary: 'cmd.watchdog.summary',
+    summaryKey: 'cmd.watchdog.summary',
     method: 'ops.exec',
     op: 'watchdog',
   }),
   'seat-env': Object.freeze({
     usage: 'codinghub seat-env [args...]',
-    summary: '查看或校验在职席位账户环境配置',
+    summary: 'cmd.seatEnv.summary',
+    summaryKey: 'cmd.seatEnv.summary',
     method: 'ops.exec',
     op: 'seat-env',
   }),
   mcp: Object.freeze({
-    usage: 'codinghub mcp [config] [选项]',
-    summary: '启动原生 MCP stdio 服务或打印便携 MCP 客户端配置片段',
+    usage: 'codinghub mcp [config] [options]',
+    summary: 'cmd.mcp.summary',
+    summaryKey: 'cmd.mcp.summary',
     method: 'mcp.stdio',
   }),
   schedule: Object.freeze({
-    usage: 'codinghub schedule <list|add|enable|disable|run|delete> [选项]',
-    summary: '管理项目计划任务（单次定时/倒计时、每天/每周/每月循环发信）',
+    usage: 'codinghub schedule <list|add|enable|disable|run|delete> [options]',
+    summary: 'cmd.schedule.summary',
+    summaryKey: 'cmd.schedule.summary',
     method: 'schedule.list',
+  }),
+  lang: Object.freeze({
+    usage: 'codinghub lang [zh|en|auto] [--json]',
+    summary: 'cmd.lang.summary',
+    summaryKey: 'cmd.lang.summary',
+    method: 'local.lang',
+    options: ['--json'],
   }),
   version: Object.freeze({
     usage: 'codinghub version [--json]',
-    summary: '显示 CodingHub 版本号（离线可用）',
+    summary: 'cmd.version.summary',
+    summaryKey: 'cmd.version.summary',
     method: 'local.version',
     options: ['--json'],
   }),
@@ -187,102 +434,77 @@ export function readCliVersion() {
   }
 }
 
-export function formatTopHelp() {
-  const rows = Object.values(COMMAND_SPECS).map((s) => `  ${s.usage.padEnd(56)} ${s.summary}`);
+export function formatTopHelp(lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
+  const rows = Object.values(COMMAND_SPECS).map((s) => `  ${s.usage.padEnd(56)} ${cliSummary(s, effectiveLang)}`);
   return [
-    'CodingHub CLI (codinghub / 短别名 chub) — 统一内核极薄客户端',
+    tCli(effectiveLang, 'help.top.title'),
     '',
-    '用法：codinghub <命令> [选项]',
+    tCli(effectiveLang, 'help.top.usage'),
     '',
-    '命令：',
+    tCli(effectiveLang, 'help.top.commands'),
     ...rows,
     '',
-    '全局选项：',
-    '  -h, --help                                               显示本帮助（零连接）',
-    '  -v, --version                                            显示 CodingHub 版本号（离线可用，支持 --json）',
-    '  --json                                                   以 JSON 格式输出（原生命令）或透传至目标脚本',
-    '  --project-root <dir>                                     显式指定项目根目录',
-    '  --idempotency-key <key>                                  写操作幂等回执键（同键重试防重复副作用）',
+    tCli(effectiveLang, 'help.top.globalOptions'),
+    tCli(effectiveLang, 'help.top.optHelp'),
+    tCli(effectiveLang, 'help.top.optVersion'),
+    tCli(effectiveLang, 'help.top.optLang'),
+    tCli(effectiveLang, 'help.top.optJson'),
+    tCli(effectiveLang, 'help.top.optProjectRoot'),
+    tCli(effectiveLang, 'help.top.optIdempotencyKey'),
     '',
-    '环境变量：',
-    '  CODINGHUB_CORE_SOCK                                      覆盖内核 UDS 路径',
-    '  CODINGHUB_TEST=1                                         测试隔离态：未设 CODINGHUB_CORE_SOCK 时拒绝连宿主机（exit 3）',
-    '  CHUB_CONNECT_RETRIES                                     断线重连次数上限（默认 5，设 0 立即失败）',
+    tCli(effectiveLang, 'help.top.envVars'),
+    tCli(effectiveLang, 'help.top.envCoreSock'),
+    tCli(effectiveLang, 'help.top.envTest'),
+    tCli(effectiveLang, 'help.top.envRetries'),
+    tCli(effectiveLang, 'help.top.envLang'),
     '',
   ].join('\n');
 }
 
-export function formatCommandHelp(key) {
+export function formatCommandHelp(key, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   const spec = COMMAND_SPECS[key];
-  if (!spec) return formatTopHelp();
+  if (!spec) return formatTopHelp(effectiveLang);
   const extra = [];
   if (key === 'send') {
-    extra.push('说明：');
-    extra.push('  codinghub send --next-id [--idempotency-key <k>] [--json] [--project-root <dir>]');
-    extra.push('  codinghub send <to> --type <枚举> [--stage NNN | --id C### | --round R1|R2 ...] [--wait] [--idempotency-key <k>] [--json]');
-    extra.push('  宿主机 human 特权：codinghub send <to> "<消息>" [--from <role>] [--wait] [--bypass-rotate-queue]');
+    extra.push(tCli(effectiveLang, 'help.send.extra'));
   } else if (key === 'read') {
-    extra.push('类别白名单：tasks log decisions gotchas issues params experiments research roster');
-    extra.push('选项：[selector] 与 [--latest N] 互斥；支持 [--json] [--project-root <dir>]');
+    extra.push(tCli(effectiveLang, 'help.read.extra'));
   } else if (key === 'subcli') {
-    extra.push('子命令：spawn / list / status / tail / wait / resume / cancel / merge / rollback / discard / adopt / gc / attach');
-    extra.push('说明：attach 在本地直连交互 TTY；其余子命令经内核 ops.exec 调用全局 scripts/subcli.mjs');
-    extra.push('可选顶层选项：[--project-root <dir>] [--idempotency-key <k>] [--timeout-ms <ms>]');
+    extra.push(tCli(effectiveLang, 'help.subcli.extra'));
   } else if (key === 'watchdog') {
-    extra.push('子命令：tick（单次巡检，自动带 --tick）| start（启动）| stop（停止）');
-    extra.push('可选顶层选项：[--project-root <dir>] [--idempotency-key <k>] [--timeout-ms <ms>]');
+    extra.push(tCli(effectiveLang, 'help.watchdog.extra'));
   } else if (key === 'mcp') {
-    extra.push('用法：');
-    extra.push('  codinghub mcp [--role <leader|supervisor|verifier>]');
-    extra.push('  codinghub mcp config [--engine agy|claude|codex|opencode|generic] [--command <bin>] [--role <leader|supervisor|verifier>] [--json]');
-    extra.push('说明：不带 config 时启动 stdio JSON-RPC 2.0 MCP 服务（经 codinghub-core.sock 同源转发）；');
-    extra.push('      mcp config 仅只读打印目标引擎配置片段，绝不修改磁盘上的任何配置文件。');
+    extra.push(tCli(effectiveLang, 'help.mcp.extra'));
   } else if (key === 'schedule') {
-    extra.push('子命令：');
-    extra.push('  codinghub schedule list [--json] [--project-root <dir>]');
-    extra.push('  codinghub schedule add --name <名> --to <席位> --message <内容> <触发参数> [--id <已有id>] [--disabled] [--json] [--project-root <dir>]');
-    extra.push('  codinghub schedule enable <id> [--json] [--project-root <dir>]');
-    extra.push('  codinghub schedule disable <id> [--json] [--project-root <dir>]');
-    extra.push('  codinghub schedule run <id> [--json] [--project-root <dir>]');
-    extra.push('  codinghub schedule delete <id> [--json] [--project-root <dir>]');
-    extra.push('触发参数（五选一，互斥必填）：');
-    extra.push('  --at "YYYY-MM-DD HH:MM"                                  单次定点（支持 YYYY-MM-DD HH:MM 或 ISO8601）');
-    extra.push('  --after <Nm|Nh|NhMm>                                     单次倒计时（如 30m、2h、1h30m，1..525600 分钟）');
-    extra.push('  --daily HH:MM                                            每天定时（如 09:00）');
-    extra.push('  --weekly <days>@HH:MM                                    每周定时（如 mon,wed,fri@09:30 或 1,3,5@09:30）');
-    extra.push('  --monthly <DD>@HH:MM                                     每月定时（如 15@09:00，DD 范围 1..31）');
-    extra.push('示例：');
-    extra.push('  codinghub schedule list --json');
-    extra.push('  codinghub schedule add --name "早会提醒" --to leader --message "检查阶段进度" --daily 09:30');
-    extra.push('  codinghub schedule add --name "半小时复盘" --to supervisor --message "汇报进展" --after 30m');
-    extra.push('  codinghub schedule add --name "周报汇总" --to leader --message "整理本周进展" --weekly mon,fri@18:00');
-    extra.push('  codinghub schedule add --name "月度巡检" --to leader --message "复核版本状态" --monthly 1@10:00');
-    extra.push('  codinghub schedule add --name "定点提醒" --to supervisor --message "提交验证结果" --at "2026-12-31 15:00"');
-    extra.push('  codinghub schedule enable sch-001');
-    extra.push('  codinghub schedule disable sch-001');
-    extra.push('  codinghub schedule run sch-001 --json');
-    extra.push('  codinghub schedule delete sch-001');
+    extra.push(tCli(effectiveLang, 'help.schedule.extra'));
+  } else if (key === 'lang') {
+    extra.push(tCli(effectiveLang, 'help.lang.extra'));
   } else if (spec.method === 'ops.exec') {
-    extra.push('可选顶层选项：[--project-root <dir>] [--idempotency-key <k>] [--timeout-ms <ms>]');
+    extra.push(tCli(effectiveLang, 'help.ops.optionalOptions'));
   }
   return [
-    `用法：${spec.usage}`,
-    `说明：${spec.summary}`,
-    `RPC 方法：${spec.method}${spec.op ? ` (op: ${spec.op})` : ''}`,
+    tCli(effectiveLang, 'help.command.usage', { usage: spec.usage }),
+    tCli(effectiveLang, 'help.command.description', { summary: cliSummary(spec, effectiveLang) }),
+    spec.op
+      ? tCli(effectiveLang, 'help.command.rpcMethodOp', { method: spec.method, op: spec.op })
+      : tCli(effectiveLang, 'help.command.rpcMethod', { method: spec.method }),
     ...extra,
     '',
   ].join('\n');
 }
 
-function formatGroupHelp(group) {
+export function formatGroupHelp(group, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   const prefix = `${group} `;
   const specs = Object.entries(COMMAND_SPECS)
     .filter(([k]) => k.startsWith(prefix))
-    .map(([, s]) => `  ${s.usage.padEnd(56)} ${s.summary}`);
+    .map(([, s]) => `  ${s.usage.padEnd(56)} ${cliSummary(s, effectiveLang)}`);
   return [
-    `用法：codinghub ${group} <子命令> [选项]`,
+    tCli(effectiveLang, 'help.group.usage', { group }),
     '',
-    '子命令：',
+    tCli(effectiveLang, 'help.group.subcommands'),
     ...specs,
     '',
   ].join('\n');
@@ -303,7 +525,8 @@ function splitFlagToken(token, rest, idx) {
  * 为 ops.exec 透传命令抽取顶层控制旗标（--project-root / --idempotency-key / --timeout-ms），
  * 其余全部参数（含目标脚本原生 --json / --all / --tick 等）原样保留。
  */
-function extractOpsTopFlags(rest) {
+function extractOpsTopFlags(rest, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   let projectRoot = null;
   let idempotencyKey = null;
   let timeoutMs = null;
@@ -314,7 +537,7 @@ function extractOpsTopFlags(rest) {
     if (token === '--project-root' || token.startsWith('--project-root=')) {
       const { value, nextIdx } = splitFlagToken(token, rest, i);
       if (value === null || !value.trim()) {
-        return { error: '--project-root 缺少路径参数' };
+        return { error: tCli(effectiveLang, 'error.projectRootMissing') };
       }
       projectRoot = resolve(value.trim());
       i = nextIdx;
@@ -323,7 +546,7 @@ function extractOpsTopFlags(rest) {
     if (token === '--idempotency-key' || token.startsWith('--idempotency-key=')) {
       const { value, nextIdx } = splitFlagToken(token, rest, i);
       if (value === null || !value.trim()) {
-        return { error: '--idempotency-key 缺少键值参数' };
+        return { error: tCli(effectiveLang, 'error.idempotencyKeyMissing') };
       }
       idempotencyKey = value.trim();
       i = nextIdx;
@@ -332,11 +555,11 @@ function extractOpsTopFlags(rest) {
     if (token === '--timeout-ms' || token.startsWith('--timeout-ms=')) {
       const { value, nextIdx } = splitFlagToken(token, rest, i);
       if (value === null || !value.trim()) {
-        return { error: '--timeout-ms 缺少毫秒数参数' };
+        return { error: tCli(effectiveLang, 'error.timeoutMsMissing') };
       }
       const parsed = Number.parseInt(value.trim(), 10);
       if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== value.trim()) {
-        return { error: `--timeout-ms 必须为正整数：${value}` };
+        return { error: tCli(effectiveLang, 'error.timeoutMsPositive', { value }) };
       }
       timeoutMs = parsed;
       i = nextIdx;
@@ -348,9 +571,10 @@ function extractOpsTopFlags(rest) {
   return { projectRoot, idempotencyKey, timeoutMs, forwardArgs };
 }
 
-function parseSendArgs(rest) {
+function parseSendArgs(rest, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   if (rest.length === 0 || rest.includes('-h') || rest.includes('--help')) {
-    return { kind: 'help', text: formatCommandHelp('send') };
+    return { kind: 'help', text: formatCommandHelp('send', effectiveLang) };
   }
 
   const opts = {
@@ -384,13 +608,13 @@ function parseSendArgs(rest) {
     if (SEND_VALUE_FLAGS.has(flagName)) {
       const { value, nextIdx } = splitFlagToken(token, rest, i);
       if (value === null) {
-        return { kind: 'error', exitCode: 2, message: `${flagName} 缺少参数值` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.flagMissingValue', { flag: flagName }) };
       }
       if (!value.trim()) {
-        return { kind: 'error', exitCode: 2, message: `${flagName} 参数值不能为空` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.flagEmptyValue', { flag: flagName }) };
       }
       if (flagName !== '--project-root' && value.startsWith('-')) {
-        return { kind: 'error', exitCode: 2, message: `${flagName} 参数值不能以 '-' 开头（防旗标注入）：${value}` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.flagStartsWithDash', { flag: flagName, value }) };
       }
       i = nextIdx;
       const camelKey = flagName.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -399,7 +623,7 @@ function parseSendArgs(rest) {
       } else if (flagName === '--wait-timeout-ms') {
         const ms = Number.parseInt(value.trim(), 10);
         if (!Number.isFinite(ms) || ms <= 0 || String(ms) !== value.trim()) {
-          return { kind: 'error', exitCode: 2, message: `--wait-timeout-ms 必须为正整数：${value}` };
+          return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.waitTimeoutPositive', { value }) };
         }
         opts.waitTimeoutMs = ms;
       } else {
@@ -409,14 +633,14 @@ function parseSendArgs(rest) {
     }
 
     if (token.startsWith('-')) {
-      return { kind: 'error', exitCode: 2, message: `未知选项：${token}（运行 codinghub send --help 查看用法）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: 'send' }) };
     }
     pos.push(token);
   }
 
   if (opts.nextId) {
     if (pos.length > 0) {
-      return { kind: 'error', exitCode: 2, message: `--next-id 不接受多余参数：${pos.join(' ')}` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.nextIdExtra', { args: pos.join(' ') }) };
     }
     return {
       kind: 'run',
@@ -432,7 +656,7 @@ function parseSendArgs(rest) {
 
   const [to, ...freeText] = pos;
   if (!to) {
-    return { kind: 'error', exitCode: 2, message: '缺少目标职位（用法：codinghub send <to> --type <枚举> [...] 或 codinghub send --next-id）' };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.sendMissingTo') };
   }
 
   const waitTimeoutMs = opts.waitTimeoutMs ?? null;
@@ -475,9 +699,10 @@ function parseSendArgs(rest) {
   };
 }
 
-function parseReadArgs(rest) {
+function parseReadArgs(rest, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   if (rest.length === 0 || rest.includes('-h') || rest.includes('--help')) {
-    return { kind: 'help', text: formatCommandHelp('read') };
+    return { kind: 'help', text: formatCommandHelp('read', effectiveLang) };
   }
 
   let projectRoot = null;
@@ -494,7 +719,7 @@ function parseReadArgs(rest) {
     if (token === '--project-root' || token.startsWith('--project-root=')) {
       const { value, nextIdx } = splitFlagToken(token, rest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--project-root 缺少路径参数' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.projectRootMissing') };
       }
       projectRoot = resolve(value.trim());
       i = nextIdx;
@@ -503,31 +728,31 @@ function parseReadArgs(rest) {
     if (token === '--latest' || token.startsWith('--latest=')) {
       const { value, nextIdx } = splitFlagToken(token, rest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--latest 缺少正整数参数' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.latestMissing') };
       }
       const n = Number.parseInt(value.trim(), 10);
       if (!Number.isFinite(n) || n <= 0 || String(n) !== value.trim()) {
-        return { kind: 'error', exitCode: 2, message: `--latest 必须为正整数：${value}` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.latestPositive', { value }) };
       }
       latest = n;
       i = nextIdx;
       continue;
     }
     if (token.startsWith('-')) {
-      return { kind: 'error', exitCode: 2, message: `未知选项：${token}（运行 codinghub read --help 查看用法）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: 'read' }) };
     }
     pos.push(token);
   }
 
   if (pos.length === 0) {
-    return { kind: 'error', exitCode: 2, message: '缺少台账类别（用法：codinghub read <category> [selector] [--latest N]）' };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.readMissingCategory') };
   }
   if (pos.length > 2) {
-    return { kind: 'error', exitCode: 2, message: `多余参数：${pos.slice(2).join(' ')}` };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.extraArgs', { args: pos.slice(2).join(' ') }) };
   }
   const [category, selector = null] = pos;
   if (selector && latest !== null) {
-    return { kind: 'error', exitCode: 2, message: '选择器与 --latest 互斥，不可同时指定' };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.selectorLatestMutex') };
   }
 
   return {
@@ -544,11 +769,12 @@ function parseReadArgs(rest) {
   };
 }
 
-function buildOpsPlan(cmdKey, op, rest, { allowEmpty = false, prependArgs = [] } = {}) {
+function buildOpsPlan(cmdKey, op, rest, { allowEmpty = false, prependArgs = [], lang = 'en' } = {}) {
+  const effectiveLang = effectiveCliLang(lang);
   if ((!allowEmpty && rest.length === 0) || rest[0] === '-h' || rest[0] === '--help') {
-    return { kind: 'help', text: formatCommandHelp(cmdKey) };
+    return { kind: 'help', text: formatCommandHelp(cmdKey, effectiveLang) };
   }
-  const extracted = extractOpsTopFlags(rest);
+  const extracted = extractOpsTopFlags(rest, effectiveLang);
   if (extracted.error) {
     return { kind: 'error', exitCode: 2, message: extracted.error };
   }
@@ -564,21 +790,23 @@ function buildOpsPlan(cmdKey, op, rest, { allowEmpty = false, prependArgs = [] }
       args,
       timeoutMs: effectiveTimeoutMs,
       idempotencyKey: extracted.idempotencyKey,
+      lang: effectiveLang,
     },
     json: false,
     rpcTimeoutMs: Math.max(180_000, effectiveTimeoutMs + 15_000),
   };
 }
 
-function parseMcpArgs(rest) {
+function parseMcpArgs(rest, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   if (rest.includes('-h') || rest.includes('--help')) {
-    return { kind: 'help', text: formatCommandHelp('mcp') };
+    return { kind: 'help', text: formatCommandHelp('mcp', effectiveLang) };
   }
 
   if (rest[0] === 'config') {
     const subRest = rest.slice(1);
     if (subRest.includes('-h') || subRest.includes('--help')) {
-      return { kind: 'help', text: formatCommandHelp('mcp') };
+      return { kind: 'help', text: formatCommandHelp('mcp', effectiveLang) };
     }
     let engine = 'agy';
     let command = 'codinghub';
@@ -594,10 +822,10 @@ function parseMcpArgs(rest) {
       if (token === '--engine' || token.startsWith('--engine=')) {
         const { value, nextIdx } = splitFlagToken(token, subRest, i);
         if (value === null || !value.trim()) {
-          return { kind: 'error', exitCode: 2, message: '--engine 缺少目标引擎参数（可选：agy|claude|codex|opencode|generic）' };
+          return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.mcpEngineMissing') };
         }
         if (value.startsWith('-')) {
-          return { kind: 'error', exitCode: 2, message: `--engine 参数值不能以 '-' 开头：${value}` };
+          return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.flagStartsWithDash', { flag: '--engine', value }) };
         }
         engine = value.trim();
         i = nextIdx;
@@ -606,10 +834,10 @@ function parseMcpArgs(rest) {
       if (token === '--command' || token.startsWith('--command=')) {
         const { value, nextIdx } = splitFlagToken(token, subRest, i);
         if (value === null || !value.trim()) {
-          return { kind: 'error', exitCode: 2, message: '--command 缺少可执行命令名参数' };
+          return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.mcpCommandMissing') };
         }
         if (value.startsWith('-')) {
-          return { kind: 'error', exitCode: 2, message: `--command 参数值不能以 '-' 开头：${value}` };
+          return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.flagStartsWithDash', { flag: '--command', value }) };
         }
         command = value.trim();
         i = nextIdx;
@@ -618,20 +846,20 @@ function parseMcpArgs(rest) {
       if (token === '--role' || token.startsWith('--role=')) {
         const { value, nextIdx } = splitFlagToken(token, subRest, i);
         if (value === null || !value.trim()) {
-          return { kind: 'error', exitCode: 2, message: '--role 缺少角色参数（可选：leader|supervisor|verifier）' };
+          return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.mcpRoleMissing') };
         }
         const trimmed = value.trim();
         if (!MCP_ALLOWED_ROLES.has(trimmed)) {
-          return { kind: 'error', exitCode: 2, message: `非法 --role 参数：${trimmed}（仅允许 leader|supervisor|verifier）` };
+          return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.mcpRoleInvalid', { value: trimmed }) };
         }
         role = trimmed;
         i = nextIdx;
         continue;
       }
       if (token.startsWith('-')) {
-        return { kind: 'error', exitCode: 2, message: `未知选项：${token}（运行 codinghub mcp --help 查看用法）` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: 'mcp' }) };
       }
-      return { kind: 'error', exitCode: 2, message: `多余参数：${token}（运行 codinghub mcp --help 查看用法）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.extraTokenWithHelp', { token, command: 'mcp' }) };
     }
 
     return { kind: 'mcp_config', engine, command, role, json };
@@ -643,20 +871,20 @@ function parseMcpArgs(rest) {
     if (token === '--role' || token.startsWith('--role=')) {
       const { value, nextIdx } = splitFlagToken(token, rest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--role 缺少角色参数（可选：leader|supervisor|verifier）' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.mcpRoleMissing') };
       }
       const trimmed = value.trim();
       if (!MCP_ALLOWED_ROLES.has(trimmed)) {
-        return { kind: 'error', exitCode: 2, message: `非法 --role 参数：${trimmed}（仅允许 leader|supervisor|verifier）` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.mcpRoleInvalid', { value: trimmed }) };
       }
       role = trimmed;
       i = nextIdx;
       continue;
     }
     if (token.startsWith('-')) {
-      return { kind: 'error', exitCode: 2, message: `未知选项：${token}（运行 codinghub mcp --help 查看用法）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: 'mcp' }) };
     }
-    return { kind: 'error', exitCode: 2, message: `未知子命令或多余参数：${token}（运行 codinghub mcp --help 查看用法）` };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.mcpUnknownSubOrExtra', { token }) };
   }
 
   return { kind: 'mcp_serve', role };
@@ -688,16 +916,17 @@ function parseScheduleHourMinute(raw) {
   return { hour, minute };
 }
 
-function parseScheduleTrigger(flag, rawValue) {
+function parseScheduleTrigger(flag, rawValue, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   const trimmed = String(rawValue ?? '').trim();
   if (!trimmed) {
-    return { error: `${flag} 参数值不能为空` };
+    return { error: tCli(effectiveLang, 'error.flagEmptyValue', { flag }) };
   }
 
   if (flag === '--at') {
     const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-](\d{2}):(\d{2}))?$/.exec(trimmed);
     if (!m) {
-      return { error: `非法 --at 时间格式：${trimmed}（期望 "YYYY-MM-DD HH:MM" 或 ISO8601）` };
+      return { error: tCli(effectiveLang, 'error.atInvalidFormat', { value: trimmed }) };
     }
     const year = Number.parseInt(m[1], 10);
     const month = Number.parseInt(m[2], 10);
@@ -706,13 +935,13 @@ function parseScheduleTrigger(flag, rawValue) {
     const minute = Number.parseInt(m[5], 10);
     const second = m[6] !== undefined ? Number.parseInt(m[6], 10) : 0;
     if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
-      return { error: `非法 --at 日期或时间：${trimmed}` };
+      return { error: tCli(effectiveLang, 'error.atInvalidDateTime', { value: trimmed }) };
     }
     if (m[9] !== undefined && m[10] !== undefined) {
       const tzHour = Number.parseInt(m[9], 10);
       const tzMinute = Number.parseInt(m[10], 10);
       if (tzHour > 23 || tzMinute > 59) {
-        return { error: `非法 --at 时区偏移：${trimmed}` };
+        return { error: tCli(effectiveLang, 'error.atInvalidTzOffset', { value: trimmed }) };
       }
     }
     const checkDate = new Date(Date.UTC(year, month - 1, day));
@@ -721,7 +950,7 @@ function parseScheduleTrigger(flag, rawValue) {
       || checkDate.getUTCMonth() + 1 !== month
       || checkDate.getUTCDate() !== day
     ) {
-      return { error: `非法 --at 日历日期：${trimmed}` };
+      return { error: tCli(effectiveLang, 'error.atInvalidCalendarDate', { value: trimmed }) };
     }
     return { trigger: { kind: 'once_at', runAt: trimmed } };
   }
@@ -737,14 +966,14 @@ function parseScheduleTrigger(flag, rawValue) {
       const hours = Number.parseInt(m[1], 10);
       const mins = Number.parseInt(m[2], 10);
       if (mins < 0 || mins > 59) {
-        return { error: `非法 --after 倒计时格式：${trimmed}（小时与分钟并用时分钟须在 0..59）` };
+        return { error: tCli(effectiveLang, 'error.afterInvalidMinutesJoin', { value: trimmed }) };
       }
       delayMinutes = hours * 60 + mins;
     } else {
-      return { error: `非法 --after 倒计时格式：${trimmed}（期望 <Nm>、<Nh> 或 <NhMm>，如 30m、2h、1h30m）` };
+      return { error: tCli(effectiveLang, 'error.afterInvalidFormat', { value: trimmed }) };
     }
     if (!Number.isSafeInteger(delayMinutes) || delayMinutes < 1 || delayMinutes > 525600) {
-      return { error: `--after 倒计时须为 1..525600 分钟的整数：${trimmed}` };
+      return { error: tCli(effectiveLang, 'error.afterOutOfRange', { value: trimmed }) };
     }
     return { trigger: { kind: 'once_delay', delayMinutes } };
   }
@@ -752,7 +981,7 @@ function parseScheduleTrigger(flag, rawValue) {
   if (flag === '--daily') {
     const hm = parseScheduleHourMinute(trimmed);
     if (!hm) {
-      return { error: `非法 --daily 时间格式：${trimmed}（期望 HH:MM，范围 00:00..23:59）` };
+      return { error: tCli(effectiveLang, 'error.dailyInvalidFormat', { value: trimmed }) };
     }
     return { trigger: { kind: 'daily', hour: hm.hour, minute: hm.minute } };
   }
@@ -760,21 +989,21 @@ function parseScheduleTrigger(flag, rawValue) {
   if (flag === '--weekly') {
     const parts = trimmed.split('@');
     if (parts.length !== 2) {
-      return { error: `非法 --weekly 格式：${trimmed}（期望 <days>@HH:MM，如 mon,wed@09:30）` };
+      return { error: tCli(effectiveLang, 'error.weeklyInvalidFormat', { value: trimmed }) };
     }
     const [daysRaw, timeRaw] = parts;
     const hm = parseScheduleHourMinute(timeRaw);
     if (!hm) {
-      return { error: `非法 --weekly 时间格式：${trimmed}（期望 HH:MM，范围 00:00..23:59）` };
+      return { error: tCli(effectiveLang, 'error.weeklyInvalidTime', { value: trimmed }) };
     }
     if (!daysRaw.trim()) {
-      return { error: `非法 --weekly 星期列表：${trimmed}（不能为空）` };
+      return { error: tCli(effectiveLang, 'error.weeklyEmptyDays', { value: trimmed }) };
     }
     const weekdaySet = new Set();
     for (const part of daysRaw.split(',')) {
       const tok = part.trim().toLowerCase();
       if (!tok || !Object.prototype.hasOwnProperty.call(SCHEDULE_WEEKDAY_MAP, tok)) {
-        return { error: `非法 --weekly 星期项：${part || '(空)'}（仅允许 sun..sat 或 0..6）` };
+        return { error: tCli(effectiveLang, 'error.weeklyInvalidWeekday', { value: part || tCli(effectiveLang, 'error.scheduleEmptyValueParen') }) };
       }
       weekdaySet.add(SCHEDULE_WEEKDAY_MAP[tok]);
     }
@@ -785,27 +1014,28 @@ function parseScheduleTrigger(flag, rawValue) {
   if (flag === '--monthly') {
     const parts = trimmed.split('@');
     if (parts.length !== 2) {
-      return { error: `非法 --monthly 格式：${trimmed}（期望 <DD>@HH:MM，如 15@09:00）` };
+      return { error: tCli(effectiveLang, 'error.monthlyInvalidFormat', { value: trimmed }) };
     }
     const dayRaw = parts[0].trim();
     const hm = parseScheduleHourMinute(parts[1]);
     if (!hm) {
-      return { error: `非法 --monthly 时间格式：${trimmed}（期望 HH:MM，范围 00:00..23:59）` };
+      return { error: tCli(effectiveLang, 'error.monthlyInvalidTime', { value: trimmed }) };
     }
     if (!/^\d{1,2}$/.test(dayRaw)) {
-      return { error: `非法 --monthly 日期：${dayRaw || '(空)'}（须为 1..31 的整数）` };
+      return { error: tCli(effectiveLang, 'error.monthlyInvalidDay', { value: dayRaw || tCli(effectiveLang, 'error.scheduleEmptyValueParen') }) };
     }
     const dayOfMonth = Number.parseInt(dayRaw, 10);
     if (dayOfMonth < 1 || dayOfMonth > 31) {
-      return { error: `非法 --monthly 日期：${dayRaw}（须为 1..31 的整数）` };
+      return { error: tCli(effectiveLang, 'error.monthlyInvalidDay', { value: dayRaw }) };
     }
     return { trigger: { kind: 'monthly', dayOfMonth, hour: hm.hour, minute: hm.minute } };
   }
 
-  return { error: `未知触发参数：${flag}` };
+  return { error: tCli(effectiveLang, 'error.unknownTriggerFlag', { flag }) };
 }
 
-function parseScheduleAddArgs(subRest) {
+function parseScheduleAddArgs(subRest, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   let projectRoot = null;
   let json = false;
   let disabled = false;
@@ -819,7 +1049,7 @@ function parseScheduleAddArgs(subRest) {
   for (let i = 0; i < subRest.length; i += 1) {
     const token = subRest[i];
     if (token === '-h' || token === '--help') {
-      return { kind: 'help', text: formatCommandHelp('schedule') };
+      return { kind: 'help', text: formatCommandHelp('schedule', effectiveLang) };
     }
     if (token === '--json') {
       json = true;
@@ -836,7 +1066,7 @@ function parseScheduleAddArgs(subRest) {
     if (flagName === '--project-root') {
       const { value, nextIdx } = splitFlagToken(token, subRest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--project-root 缺少路径参数' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.projectRootMissing') };
       }
       projectRoot = resolve(value.trim());
       i = nextIdx;
@@ -845,10 +1075,10 @@ function parseScheduleAddArgs(subRest) {
     if (flagName === '--id') {
       const { value, nextIdx } = splitFlagToken(token, subRest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--id 缺少任务编号参数' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleIdMissing') };
       }
       if (value.startsWith('-')) {
-        return { kind: 'error', exitCode: 2, message: `--id 参数值不能以 '-' 开头：${value}` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.flagStartsWithDash', { flag: '--id', value }) };
       }
       id = value.trim();
       i = nextIdx;
@@ -857,11 +1087,11 @@ function parseScheduleAddArgs(subRest) {
     if (flagName === '--name') {
       const { value, nextIdx } = splitFlagToken(token, subRest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--name 缺少或为空（需 1..80 字符）' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleNameMissingValue') };
       }
       const trimmed = value.trim();
       if (trimmed.length > 80) {
-        return { kind: 'error', exitCode: 2, message: `--name 长度超出上限（${trimmed.length} > 80 字符）` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleNameTooLong', { length: trimmed.length }) };
       }
       name = trimmed;
       i = nextIdx;
@@ -870,14 +1100,14 @@ function parseScheduleAddArgs(subRest) {
     if (flagName === '--to') {
       const { value, nextIdx } = splitFlagToken(token, subRest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--to 缺少目标席位参数' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleToMissingValue') };
       }
       if (value.startsWith('-') || value.trim().startsWith('-')) {
-        return { kind: 'error', exitCode: 2, message: `--to 参数值不能以 '-' 开头：${value}` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.flagStartsWithDash', { flag: '--to', value }) };
       }
       const trimmed = value.trim();
       if (trimmed.toLowerCase() === 'human') {
-        return { kind: 'error', exitCode: 2, message: '--to 不允许指向 human，请指定项目内席位（如 leader / supervisor）' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleToHuman') };
       }
       to = trimmed;
       i = nextIdx;
@@ -886,11 +1116,11 @@ function parseScheduleAddArgs(subRest) {
     if (flagName === '--message') {
       const { value, nextIdx } = splitFlagToken(token, subRest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--message 缺少或为空（需 1..4000 字符）' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleMessageMissingValue') };
       }
       const trimmed = value.trim();
       if (trimmed.length > 4000) {
-        return { kind: 'error', exitCode: 2, message: `--message 长度超出上限（${trimmed.length} > 4000 字符）` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleMessageTooLong', { length: trimmed.length }) };
       }
       message = trimmed;
       i = nextIdx;
@@ -899,7 +1129,7 @@ function parseScheduleAddArgs(subRest) {
     if (triggerFlags.has(flagName)) {
       const { value, nextIdx } = splitFlagToken(token, subRest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: `${flagName} 缺少触发参数值` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleTriggerMissingValue', { flag: flagName }) };
       }
       triggerSpecs.push({ flag: flagName, rawValue: value });
       i = nextIdx;
@@ -907,32 +1137,32 @@ function parseScheduleAddArgs(subRest) {
     }
 
     if (token.startsWith('-')) {
-      return { kind: 'error', exitCode: 2, message: `未知选项：${token}（运行 codinghub schedule --help 查看用法）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: 'schedule' }) };
     }
-    return { kind: 'error', exitCode: 2, message: `多余参数：${token}（运行 codinghub schedule --help 查看用法）` };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.extraTokenWithHelp', { token, command: 'schedule' }) };
   }
 
   if (!name) {
-    return { kind: 'error', exitCode: 2, message: '缺少必填选项 --name <名>（运行 codinghub schedule --help 查看用法）' };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleMissingNameOption') };
   }
   if (!to) {
-    return { kind: 'error', exitCode: 2, message: '缺少必填选项 --to <席位>（运行 codinghub schedule --help 查看用法）' };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleMissingToOption') };
   }
   if (!message) {
-    return { kind: 'error', exitCode: 2, message: '缺少必填选项 --message <内容>（运行 codinghub schedule --help 查看用法）' };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleMissingMessageOption') };
   }
   if (triggerSpecs.length === 0) {
-    return { kind: 'error', exitCode: 2, message: '缺少必填触发选项（须从 --at / --after / --daily / --weekly / --monthly 中选择其一）' };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleTriggerRequired') };
   }
   if (triggerSpecs.length > 1) {
     return {
       kind: 'error',
       exitCode: 2,
-      message: `触发选项互斥，仅允许指定一个（已提供：${triggerSpecs.map((t) => t.flag).join(', ')}）`,
+      message: tCli(effectiveLang, 'error.scheduleTriggerMutex', { flags: triggerSpecs.map((t) => t.flag).join(', ') }),
     };
   }
 
-  const parsedTrigger = parseScheduleTrigger(triggerSpecs[0].flag, triggerSpecs[0].rawValue);
+  const parsedTrigger = parseScheduleTrigger(triggerSpecs[0].flag, triggerSpecs[0].rawValue, effectiveLang);
   if (parsedTrigger.error) {
     return { kind: 'error', exitCode: 2, message: parsedTrigger.error };
   }
@@ -958,21 +1188,22 @@ function parseScheduleAddArgs(subRest) {
   };
 }
 
-function parseScheduleArgs(rest) {
+function parseScheduleArgs(rest, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   if (rest.length === 0 || rest[0] === '-h' || rest[0] === '--help') {
-    return { kind: 'help', text: formatCommandHelp('schedule') };
+    return { kind: 'help', text: formatCommandHelp('schedule', effectiveLang) };
   }
 
   const sub = rest[0];
   const subRest = rest.slice(1);
 
   if (sub === 'add') {
-    return parseScheduleAddArgs(subRest);
+    return parseScheduleAddArgs(subRest, effectiveLang);
   }
 
   if (sub === 'list') {
     if (subRest.includes('-h') || subRest.includes('--help')) {
-      return { kind: 'help', text: formatCommandHelp('schedule') };
+      return { kind: 'help', text: formatCommandHelp('schedule', effectiveLang) };
     }
     let projectRoot = null;
     let json = false;
@@ -985,16 +1216,16 @@ function parseScheduleArgs(rest) {
       if (token === '--project-root' || token.startsWith('--project-root=')) {
         const { value, nextIdx } = splitFlagToken(token, subRest, i);
         if (value === null || !value.trim()) {
-          return { kind: 'error', exitCode: 2, message: '--project-root 缺少路径参数' };
+          return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.projectRootMissing') };
         }
         projectRoot = resolve(value.trim());
         i = nextIdx;
         continue;
       }
       if (token.startsWith('-')) {
-        return { kind: 'error', exitCode: 2, message: `未知选项：${token}（运行 codinghub schedule --help 查看用法）` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: 'schedule' }) };
       }
-      return { kind: 'error', exitCode: 2, message: `多余参数：${token}（用法：codinghub schedule list [--json] [--project-root <dir>]）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleListExtra', { token }) };
     }
     return {
       kind: 'run',
@@ -1007,7 +1238,7 @@ function parseScheduleArgs(rest) {
 
   if (sub === 'enable' || sub === 'disable' || sub === 'run' || sub === 'delete') {
     if (subRest.includes('-h') || subRest.includes('--help')) {
-      return { kind: 'help', text: formatCommandHelp('schedule') };
+      return { kind: 'help', text: formatCommandHelp('schedule', effectiveLang) };
     }
     let projectRoot = null;
     let json = false;
@@ -1021,27 +1252,27 @@ function parseScheduleArgs(rest) {
       if (token === '--project-root' || token.startsWith('--project-root=')) {
         const { value, nextIdx } = splitFlagToken(token, subRest, i);
         if (value === null || !value.trim()) {
-          return { kind: 'error', exitCode: 2, message: '--project-root 缺少路径参数' };
+          return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.projectRootMissing') };
         }
         projectRoot = resolve(value.trim());
         i = nextIdx;
         continue;
       }
       if (token.startsWith('-')) {
-        return { kind: 'error', exitCode: 2, message: `未知选项：${token}（运行 codinghub schedule --help 查看用法）` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: 'schedule' }) };
       }
       positionals.push(token);
     }
 
     if (positionals.length === 0) {
-      return { kind: 'error', exitCode: 2, message: `缺少必需参数 <id>（用法：codinghub schedule ${sub} <id> [--json] [--project-root <dir>]）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleMissingId', { sub }) };
     }
     if (positionals.length > 1) {
-      return { kind: 'error', exitCode: 2, message: `多余参数：${positionals.slice(1).join(' ')}（用法：codinghub schedule ${sub} <id> [--json] [--project-root <dir>]）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleExtraArgs', { args: positionals.slice(1).join(' '), sub }) };
     }
     const id = positionals[0].trim();
     if (!id) {
-      return { kind: 'error', exitCode: 2, message: '参数 <id> 不能为空' };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleIdEmpty') };
     }
 
     if (sub === 'enable' || sub === 'disable') {
@@ -1071,12 +1302,13 @@ function parseScheduleArgs(rest) {
     };
   }
 
-  return { kind: 'error', exitCode: 2, message: `未知子命令：codinghub schedule ${sub}（运行 codinghub schedule --help 查看用法）` };
+  return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.scheduleUnknownSub', { sub }) };
 }
 
-function parseVersionArgs(rest) {
+function parseVersionArgs(rest, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   if (rest.includes('-h') || rest.includes('--help')) {
-    return { kind: 'help', text: formatCommandHelp('version') };
+    return { kind: 'help', text: formatCommandHelp('version', effectiveLang) };
   }
   let json = false;
   for (const token of rest) {
@@ -1085,54 +1317,108 @@ function parseVersionArgs(rest) {
       continue;
     }
     if (token.startsWith('-')) {
-      return { kind: 'error', exitCode: 2, message: `未知选项：${token}（运行 codinghub version --help 查看用法）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: 'version' }) };
     }
-    return { kind: 'error', exitCode: 2, message: `多余参数：${token}（用法：${COMMAND_SPECS.version.usage}）` };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.extraArgsWithUsage', { args: token, usage: COMMAND_SPECS.version.usage }) };
   }
   return { kind: 'version', json };
 }
 
+function parseLangArgs(rest, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
+  if (rest.includes('-h') || rest.includes('--help')) {
+    return { kind: 'help', text: formatCommandHelp('lang', effectiveLang) };
+  }
+  let json = false;
+  const positionals = [];
+  for (const token of rest) {
+    if (token === '--json') {
+      json = true;
+      continue;
+    }
+    if (typeof token === 'string' && token.startsWith('-')) {
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: 'lang' }) };
+    }
+    positionals.push(token);
+  }
+  if (positionals.length > 1) {
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.extraArgs', { args: positionals.slice(1).join(' ') }) };
+  }
+  if (positionals.length === 1) {
+    const pref = normalizeCliLangPreference(positionals[0]);
+    if (!pref) {
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.invalidLangPreference', { value: positionals[0] }) };
+    }
+    return {
+      kind: 'lang',
+      cmdKey: 'lang',
+      method: 'local.lang',
+      action: 'set',
+      updated: true,
+      pref,
+      preference: pref,
+      value: pref,
+      json,
+      lang: effectiveLang,
+    };
+  }
+  return {
+    kind: 'lang',
+    cmdKey: 'lang',
+    method: 'local.lang',
+    action: 'show',
+    updated: false,
+    pref: null,
+    preference: null,
+    value: null,
+    json,
+    lang: effectiveLang,
+  };
+}
+
 /**
- * 纯本地命令行参数解析与校验（不触碰网络/socket）。
+ * Pure local CLI argument parsing and validation (no network/socket).
  */
-export function parseCliArgs(argv) {
-  const args = Array.isArray(argv) ? [...argv] : [];
+function parseCliArgsWithLang(args, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   if (args.length === 0 || args[0] === '-h' || args[0] === '--help' || args[0] === 'help') {
     if (args[0] === 'help' && args.length > 1) {
       const k2 = `${args[1]} ${args[2] || ''}`.trim();
-      if (COMMAND_SPECS[k2]) return { kind: 'help', text: formatCommandHelp(k2) };
-      if (COMMAND_SPECS[args[1]]) return { kind: 'help', text: formatCommandHelp(args[1]) };
-      if (args[1] === 'hc' || args[1] === 'mail') return { kind: 'help', text: formatGroupHelp(args[1]) };
+      if (COMMAND_SPECS[k2]) return { kind: 'help', text: formatCommandHelp(k2, effectiveLang) };
+      if (COMMAND_SPECS[args[1]]) return { kind: 'help', text: formatCommandHelp(args[1], effectiveLang) };
+      if (args[1] === 'hc' || args[1] === 'mail') return { kind: 'help', text: formatGroupHelp(args[1], effectiveLang) };
     }
-    return { kind: 'help', text: formatTopHelp() };
+    return { kind: 'help', text: formatTopHelp(effectiveLang) };
   }
 
   const head = args[0];
 
+  if (head === 'lang') return parseLangArgs(args.slice(1), effectiveLang);
+
   // 本地版本号查询（离线零连接）
   if (head === '-v' || head === '--version' || head === 'version') {
-    return parseVersionArgs(args.slice(1));
+    return parseVersionArgs(args.slice(1), effectiveLang);
   }
 
   // MCP 原生协议服务与只读配置生成
-  if (head === 'mcp') return parseMcpArgs(args.slice(1));
+  if (head === 'mcp') return parseMcpArgs(args.slice(1), effectiveLang);
 
   // 1B 专用与透传命令族
-  if (head === 'send') return parseSendArgs(args.slice(1));
-  if (head === 'read') return parseReadArgs(args.slice(1));
-  if (head === 'schedule') return parseScheduleArgs(args.slice(1));
+  if (head === 'send') return parseSendArgs(args.slice(1), effectiveLang);
+  if (head === 'read') return parseReadArgs(args.slice(1), effectiveLang);
+  if (head === 'schedule') return parseScheduleArgs(args.slice(1), effectiveLang);
 
   if (head === 'subcli') {
     const rest = args.slice(1);
     if (rest.length === 0 || rest[0] === '-h' || rest[0] === '--help') {
-      return { kind: 'help', text: formatCommandHelp('subcli') };
+      return { kind: 'help', text: formatCommandHelp('subcli', effectiveLang) };
     }
     if (rest[0] === 'attach') {
       const subRest = rest.slice(1);
       if (subRest[0] === '-h' || subRest[0] === '--help') {
-        return { kind: 'help', text: formatCommandHelp('subcli') };
+        return { kind: 'help', text: formatCommandHelp('subcli', effectiveLang) };
       }
-      const extracted = extractOpsTopFlags(subRest);
+      const extracted = extractOpsTopFlags(subRest, effectiveLang);
       if (extracted.error) return { kind: 'error', exitCode: 2, message: extracted.error };
       return {
         kind: 'subcli_attach',
@@ -1140,57 +1426,59 @@ export function parseCliArgs(argv) {
         attachArgs: extracted.forwardArgs,
       };
     }
-    return buildOpsPlan('subcli', 'subcli', rest, { allowEmpty: false });
+    return buildOpsPlan('subcli', 'subcli', rest, { allowEmpty: false, lang: effectiveLang });
   }
 
-  if (head === 'rotate') return buildOpsPlan('rotate', 'rotate', args.slice(1), { allowEmpty: false });
-  if (head === 'revive') return buildOpsPlan('revive', 'revive', args.slice(1), { allowEmpty: false });
-  if (head === 'seat-env') return buildOpsPlan('seat-env', 'seat-env', args.slice(1), { allowEmpty: true });
+  if (head === 'rotate') return buildOpsPlan('rotate', 'rotate', args.slice(1), { allowEmpty: false, lang: effectiveLang });
+  if (head === 'revive') return buildOpsPlan('revive', 'revive', args.slice(1), { allowEmpty: false, lang: effectiveLang });
+  if (head === 'seat-env') return buildOpsPlan('seat-env', 'seat-env', args.slice(1), { allowEmpty: true, lang: effectiveLang });
 
   if (head === 'watchdog') {
     const rest = args.slice(1);
     if (rest.length === 0 || rest[0] === '-h' || rest[0] === '--help') {
-      return { kind: 'help', text: formatCommandHelp('watchdog') };
+      return { kind: 'help', text: formatCommandHelp('watchdog', effectiveLang) };
     }
     const sub = rest[0];
     if (sub === 'start') {
-      return buildOpsPlan('watchdog', 'watchdog-start', rest.slice(1), { allowEmpty: true });
+      return buildOpsPlan('watchdog', 'watchdog-start', rest.slice(1), { allowEmpty: true, lang: effectiveLang });
     }
     if (sub === 'stop') {
-      return buildOpsPlan('watchdog', 'watchdog-stop', rest.slice(1), { allowEmpty: true });
+      return buildOpsPlan('watchdog', 'watchdog-stop', rest.slice(1), { allowEmpty: true, lang: effectiveLang });
     }
     if (sub === 'tick') {
       const subRest = rest.slice(1);
       if (subRest[0] === '-h' || subRest[0] === '--help') {
-        return { kind: 'help', text: formatCommandHelp('watchdog') };
+        return { kind: 'help', text: formatCommandHelp('watchdog', effectiveLang) };
       }
       const hasTickFlag = subRest.includes('--tick');
       return buildOpsPlan('watchdog', 'watchdog', subRest, {
         allowEmpty: true,
         prependArgs: hasTickFlag ? [] : ['--tick'],
+        lang: effectiveLang,
       });
     }
-    return buildOpsPlan('watchdog', 'watchdog', rest, { allowEmpty: false });
+    return buildOpsPlan('watchdog', 'watchdog', rest, { allowEmpty: false, lang: effectiveLang });
   }
 
   // mail 组：mail read 走原生 mail.read，mail list|recall|retry|requeue 走 ops.exec(mail-admin)
   if (head === 'mail') {
     if (args.length === 1 || args[1] === '-h' || args[1] === '--help') {
-      return { kind: 'help', text: formatGroupHelp('mail') };
+      return { kind: 'help', text: formatGroupHelp('mail', effectiveLang) };
     }
     const sub = args[1];
     if (sub === 'list' || sub === 'recall' || sub === 'retry' || sub === 'requeue') {
       const subRest = args.slice(2);
       if (subRest[0] === '-h' || subRest[0] === '--help') {
-        return { kind: 'help', text: formatCommandHelp(`mail ${sub}`) };
+        return { kind: 'help', text: formatCommandHelp(`mail ${sub}`, effectiveLang) };
       }
       return buildOpsPlan(`mail ${sub}`, 'mail-admin', subRest, {
         allowEmpty: true,
         prependArgs: [sub],
+        lang: effectiveLang,
       });
     }
     if (sub !== 'read') {
-      return { kind: 'error', exitCode: 2, message: `未知子命令：codinghub mail ${sub}（运行 codinghub mail --help 查看用法）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.mailUnknownSub', { sub }) };
     }
   }
 
@@ -1200,11 +1488,11 @@ export function parseCliArgs(argv) {
 
   if (head === 'hc' || head === 'mail') {
     if (args.length === 1 || args[1] === '-h' || args[1] === '--help') {
-      return { kind: 'help', text: formatGroupHelp(head) };
+      return { kind: 'help', text: formatGroupHelp(head, effectiveLang) };
     }
     const candidate = `${head} ${args[1]}`;
     if (!COMMAND_SPECS[candidate]) {
-      return { kind: 'error', exitCode: 2, message: `未知子命令：codinghub ${head} ${args[1]}（运行 codinghub ${head} --help 查看用法）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.groupUnknownSub', { group: head, sub: args[1] }) };
     }
     cmdKey = candidate;
     rest = args.slice(2);
@@ -1212,12 +1500,12 @@ export function parseCliArgs(argv) {
     cmdKey = head;
     rest = args.slice(1);
   } else {
-    return { kind: 'error', exitCode: 2, message: `未知命令：${head}（运行 codinghub --help 查看用法）` };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownCommandTop', { command: head }) };
   }
 
   const spec = COMMAND_SPECS[cmdKey];
   if (rest.includes('-h') || rest.includes('--help')) {
-    return { kind: 'help', text: formatCommandHelp(cmdKey) };
+    return { kind: 'help', text: formatCommandHelp(cmdKey, effectiveLang) };
   }
 
   const allowed = new Set(spec.options || []);
@@ -1233,18 +1521,18 @@ export function parseCliArgs(argv) {
     }
     if (token === '--all') {
       if (!allowed.has('--all')) {
-        return { kind: 'error', exitCode: 2, message: `命令 ${cmdKey} 不支持选项 --all` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.commandUnsupportedAll', { command: cmdKey }) };
       }
       params.all = true;
       continue;
     }
     if (token === '--project-root' || token.startsWith('--project-root=')) {
       if (!allowed.has('--project-root')) {
-        return { kind: 'error', exitCode: 2, message: `命令 ${cmdKey} 不支持选项 --project-root` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.commandUnsupportedProjectRoot', { command: cmdKey }) };
       }
       const { value, nextIdx } = splitFlagToken(token, rest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--project-root 缺少路径参数' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.projectRootMissing') };
       }
       params.projectRoot = resolve(value.trim());
       i = nextIdx;
@@ -1252,35 +1540,91 @@ export function parseCliArgs(argv) {
     }
     if (token === '--role' || token.startsWith('--role=')) {
       if (!allowed.has('--role')) {
-        return { kind: 'error', exitCode: 2, message: `命令 ${cmdKey} 不支持选项 --role` };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.commandUnsupportedRole', { command: cmdKey }) };
       }
       const { value, nextIdx } = splitFlagToken(token, rest, i);
       if (value === null || !value.trim()) {
-        return { kind: 'error', exitCode: 2, message: '--role 缺少角色名参数' };
+        return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.roleMissingValue') };
       }
       params.role = value.trim();
       i = nextIdx;
       continue;
     }
     if (token.startsWith('-')) {
-      return { kind: 'error', exitCode: 2, message: `未知选项：${token}（运行 codinghub ${cmdKey} --help 查看用法）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: cmdKey }) };
     }
     positionals.push(token);
   }
 
   if (spec.positional) {
     if (positionals.length === 0) {
-      return { kind: 'error', exitCode: 2, message: `缺少必需参数 <${spec.positional}>（用法：${spec.usage}）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.missingPositional', { name: spec.positional, usage: spec.usage }) };
     }
     if (positionals.length > 1) {
-      return { kind: 'error', exitCode: 2, message: `多余参数：${positionals.slice(1).join(' ')}（用法：${spec.usage}）` };
+      return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.extraArgsWithUsage', { args: positionals.slice(1).join(' '), usage: spec.usage }) };
     }
     params[spec.positional] = positionals[0];
   } else if (positionals.length > 0) {
-    return { kind: 'error', exitCode: 2, message: `多余参数：${positionals.join(' ')}（用法：${spec.usage}）` };
+    return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.extraArgsWithUsage', { args: positionals.join(' '), usage: spec.usage }) };
   }
 
   return { kind: 'run', cmdKey, method: spec.method, params, json };
+}
+
+export function parseCliArgs(argv, opts = {}) {
+  let env = process.env;
+  let optLang = null;
+  if (opts && typeof opts === 'object' && !Array.isArray(opts)) {
+    if (opts.env && typeof opts.env === 'object') {
+      env = opts.env;
+    } else if (
+      !('env' in opts) && !('lang' in opts)
+      && ('HOME' in opts || 'CODINGHUB_LANG' in opts || 'LANG' in opts
+        || 'LC_ALL' in opts || 'LC_MESSAGES' in opts || 'LANGUAGE' in opts || 'XDG_CONFIG_HOME' in opts)
+    ) {
+      env = opts;
+    }
+    if (opts.lang !== undefined) optLang = opts.lang;
+  }
+  const extracted = extractGlobalLangFlag(Array.isArray(argv) ? argv : [], { env, lang: optLang });
+  if (extracted.error) {
+    const fallbackLang = normalizeCliLang(optLang) || resolveCliLang({ env }).lang;
+    return {
+      kind: 'error',
+      exitCode: 2,
+      message: extracted.error,
+      lang: fallbackLang,
+      flagLang: extracted.flagLang,
+      rawLang: extracted.rawLang,
+    };
+  }
+  let lang;
+  let langSource;
+  let configured;
+  if (extracted.flagLang) {
+    const resolved = resolveCliLang({ flagLang: extracted.flagLang, env });
+    lang = resolved.lang;
+    langSource = resolved.source;
+    configured = resolved.configured;
+  } else if (normalizeCliLang(optLang)) {
+    lang = normalizeCliLang(optLang);
+    const resolved = resolveCliLang({ flagLang: lang, env });
+    langSource = resolved.source;
+    configured = resolved.configured;
+  } else {
+    const resolved = resolveCliLang({ env });
+    lang = resolved.lang;
+    langSource = resolved.source;
+    configured = resolved.configured;
+  }
+  const result = parseCliArgsWithLang(extracted.argv, lang);
+  if (result && typeof result === 'object') {
+    result.lang = lang;
+    result.flagLang = extracted.flagLang;
+    result.langSource = langSource;
+    result.configured = configured;
+  }
+  return result;
 }
 
 function sleep(ms) {
@@ -1301,7 +1645,8 @@ function resolveRetryDelays(env = process.env) {
   return out;
 }
 
-function singleUdsRpc(socketPath, reqObj, timeoutMs) {
+function singleUdsRpc(socketPath, reqObj, timeoutMs, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
     let connected = false;
@@ -1318,7 +1663,7 @@ function singleUdsRpc(socketPath, reqObj, timeoutMs) {
     };
 
     const timer = setTimeout(() => {
-      const err = new Error(`请求内核超时（${timeoutMs}ms）`);
+      const err = new Error(tCli(effectiveLang, 'rpc.timeout', { timeoutMs }));
       err.code = 'ETIMEDOUT';
       err.phase = connected ? 'rpc' : 'connect';
       done(err);
@@ -1337,7 +1682,7 @@ function singleUdsRpc(socketPath, reqObj, timeoutMs) {
         try {
           done(null, JSON.parse(line));
         } catch (e) {
-          const err = new Error(`内核返回非法 JSON：${e.message}`);
+          const err = new Error(tCli(effectiveLang, 'rpc.badJson', { message: e.message }));
           err.code = 'BAD_RESPONSE';
           err.phase = 'rpc';
           done(err);
@@ -1348,7 +1693,7 @@ function singleUdsRpc(socketPath, reqObj, timeoutMs) {
       if (settled) return;
       const line = buf.trim();
       if (!line) {
-        const err = new Error('内核在返回响应前关闭了连接');
+        const err = new Error(tCli(effectiveLang, 'rpc.closedBeforeResponse'));
         err.code = 'ECONNRESET';
         err.phase = 'rpc';
         done(err);
@@ -1357,7 +1702,7 @@ function singleUdsRpc(socketPath, reqObj, timeoutMs) {
       try {
         done(null, JSON.parse(line));
       } catch (e) {
-        const err = new Error(`内核返回非法 JSON：${e.message}`);
+        const err = new Error(tCli(effectiveLang, 'rpc.badJson', { message: e.message }));
         err.code = 'BAD_RESPONSE';
         err.phase = 'rpc';
         done(err);
@@ -1370,29 +1715,36 @@ function singleUdsRpc(socketPath, reqObj, timeoutMs) {
   });
 }
 
-export async function callCoreRpc(socketPath, method, params, { env = process.env, caller = null, timeoutMs = null } = {}) {
+export async function callCoreRpc(socketPath, method, params, { env = process.env, caller = null, timeoutMs = null, lang = null } = {}) {
   const envTimeout = Number.parseInt(String(env.CHUB_RPC_TIMEOUT_MS || ''), 10);
   const resolvedTimeoutMs = Number.isFinite(envTimeout) && envTimeout > 0
     ? envTimeout
     : (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_RPC_TIMEOUT_MS);
   const retryDelays = resolveRetryDelays(env);
+  const effectiveLang = normalizeCliLang(lang)
+    || (caller && typeof caller === 'object' ? normalizeCliLang(caller.lang) : null)
+    || resolveCliLang({ env }).lang;
+  const baseCaller = caller && typeof caller === 'object' && !Array.isArray(caller)
+    ? { ...caller }
+    : {
+      pid: process.pid,
+      cwd: process.cwd(),
+      hcTermId: env.HC_TERMINAL_ID || null,
+      subcliJob: env.CODINGHUB_SUBCLI_JOB || null,
+    };
+  baseCaller.lang = effectiveLang;
   const reqObj = {
     id: `req-${process.pid}-${Date.now()}`,
     v: 1,
     method,
     params: params ?? {},
-    caller: caller ?? {
-      pid: process.pid,
-      cwd: process.cwd(),
-      hcTermId: env.HC_TERMINAL_ID || null,
-      subcliJob: env.CODINGHUB_SUBCLI_JOB || null,
-    },
+    caller: baseCaller,
   };
 
   let lastErr = null;
   for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
     try {
-      return await singleUdsRpc(socketPath, reqObj, resolvedTimeoutMs);
+      return await singleUdsRpc(socketPath, reqObj, resolvedTimeoutMs, effectiveLang);
     } catch (err) {
       lastErr = err;
       const retryable = err?.phase === 'connect' && (err.code === 'ENOENT' || err.code === 'ECONNREFUSED');
@@ -1441,7 +1793,8 @@ function formatScheduleTrigger(trigger) {
   return String(kind || '—');
 }
 
-export function formatResultText(cmdKey, result) {
+export function formatResultText(cmdKey, result, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   if (cmdKey === 'mail read' || cmdKey === 'send' || cmdKey === 'read') {
     const out = typeof result?.output === 'string' ? result.output : '';
     return ensureTrailingNewline(out);
@@ -1449,6 +1802,27 @@ export function formatResultText(cmdKey, result) {
 
   if (cmdKey === 'send --next-id') {
     return `${result?.coordId || ''}\n`;
+  }
+
+  if (cmdKey === 'lang') {
+    const langValue = result?.lang || effectiveLang;
+    const lines = [];
+    if (result?.updated) {
+      lines.push(tCli(effectiveLang, 'lang.updated', { lang: langValue }));
+    } else {
+      lines.push(tCli(effectiveLang, 'lang.current', {
+        lang: langValue,
+        source: result?.source || '—',
+        configured: result?.configured || 'auto',
+      }));
+    }
+    lines.push(`lang: ${langValue}`);
+    lines.push(`source: ${result?.source || '—'}`);
+    lines.push(`configured: ${result?.configured || 'auto'}`);
+    lines.push(`configPath: ${result?.configPath || '—'}`);
+    if (result?.updated) lines.push('updated: true');
+    lines.push('');
+    return lines.join('\n');
   }
 
   if (cmdKey === 'status') {
@@ -1495,7 +1869,7 @@ export function formatResultText(cmdKey, result) {
   if (cmdKey === 'who') {
     const lines = [];
     lines.push(`mode: ${result?.mode ?? 'M'}`);
-    lines.push('名字\t职位\t引擎\thc终端\t原生会话id\t状态\t实时态');
+    lines.push(tCli(effectiveLang, 'result.who.header'));
     const live = result?.liveByTerm && typeof result.liveByTerm === 'object' ? result.liveByTerm : {};
     for (const m of Array.isArray(result?.members) ? result.members : []) {
       const name = m.name || m.role || '—';
@@ -1510,8 +1884,8 @@ export function formatResultText(cmdKey, result) {
 
   if (cmdKey === 'hc ls') {
     const terms = Array.isArray(result?.terminals) ? result.terminals : [];
-    if (terms.length === 0) return '(无终端)\n';
-    const lines = ['地址\t名称\t状态\t实时态\tPID\t目录'];
+    if (terms.length === 0) return `${tCli(effectiveLang, 'result.hcLs.empty')}\n`;
+    const lines = [tCli(effectiveLang, 'result.hcLs.header')];
     for (const t of terms) {
       lines.push(`${t.address || '—'}\t${t.name || '—'}\t${t.state || '—'}\t${t.effectiveState || '—'}\t${t.pid ?? '—'}\t${t.cwd || '—'}`);
     }
@@ -1535,16 +1909,16 @@ export function formatResultText(cmdKey, result) {
 
   if (cmdKey === 'schedule list') {
     const tasks = Array.isArray(result?.tasks) ? result.tasks : (Array.isArray(result) ? result : []);
-    if (tasks.length === 0) return '(无计划任务)\n';
-    const lines = ['ID\t状态\t名称\t收件人\t规则\t下次执行\t上次状态'];
+    if (tasks.length === 0) return `${tCli(effectiveLang, 'result.scheduleList.empty')}\n`;
+    const lines = [tCli(effectiveLang, 'result.scheduleList.header')];
     for (const t of tasks) {
       const id = t?.id || '—';
-      const status = t?.enabled === false ? '停用' : '启用';
+      const status = t?.enabled === false ? tCli(effectiveLang, 'result.scheduleList.disabled') : tCli(effectiveLang, 'result.scheduleList.enabled');
       const name = String(t?.name || '—').replace(/[\t\r\n]+/g, ' ');
       const to = t?.to || '—';
       const rule = formatScheduleTrigger(t?.trigger);
       const nextRunAt = t?.nextRunAt || '—';
-      const lastStatus = t?.lastStatus || (t?.lastError ? `失败(${t.lastError})` : '—');
+      const lastStatus = t?.lastStatus || (t?.lastError ? tCli(effectiveLang, 'result.scheduleList.failed', { error: t.lastError }) : '—');
       lines.push(`${id}\t${status}\t${name}\t${to}\t${rule}\t${nextRunAt}\t${lastStatus}`);
     }
     return `${lines.join('\n')}\n`;
@@ -1604,28 +1978,35 @@ export function formatResultText(cmdKey, result) {
   return `${JSON.stringify(result, null, 2)}\n`;
 }
 
-function reportRpcFailure(resp) {
+export function reportRpcFailure(resp, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   const errObj = resp?.error || {};
   const errCode = typeof errObj.code === 'string' ? errObj.code : 'INTERNAL_ERROR';
   const exitCode = Number.isInteger(errObj.exitCode) ? errObj.exitCode : (ERROR_EXIT_MAP[errCode] ?? 1);
-  let msg = errObj.message || `内核返回失败（${errCode}）`;
-  if (errCode === 'SUBCLI_FORBIDDEN' && !msg.includes('subcli 任务内禁止调用')) {
-    msg = `subcli 任务内禁止调用：${msg}`;
+  let msg = errObj.message || tCli(effectiveLang, 'error.rpcFailureFallback', { code: errCode });
+  const zhForbiddenPrefix = tCli('zh', 'error.subcliForbiddenPrefix', { message: '' }).replace(/[：:]\s*$/, '').trim();
+  if (
+    errCode === 'SUBCLI_FORBIDDEN'
+    && !msg.includes(zhForbiddenPrefix)
+    && !msg.includes('Forbidden inside a subcli job')
+  ) {
+    msg = tCli(effectiveLang, 'error.subcliForbiddenPrefix', { message: msg });
   }
   process.stderr.write(`codinghub: [${errCode}] ${msg}\n`);
   return exitCode;
 }
 
-function runLocalSubcliAttach(scriptsDir, projectRoot, attachArgs, env) {
+function runLocalSubcliAttach(scriptsDir, projectRoot, attachArgs, env, lang = 'en') {
+  const effectiveLang = effectiveCliLang(lang);
   return new Promise((resolveExit) => {
     const scriptPath = join(scriptsDir, 'subcli.mjs');
     const childArgs = [scriptPath, 'attach', ...attachArgs, '--project-root', projectRoot];
     const child = spawn(process.execPath, childArgs, {
       stdio: 'inherit',
-      env: { ...env, CODINGHUB_PROJECT_ROOT: projectRoot },
+      env: { ...env, CODINGHUB_PROJECT_ROOT: projectRoot, CODINGHUB_LANG: effectiveLang },
     });
     child.on('error', (err) => {
-      process.stderr.write(`codinghub: 启动 subcli attach 失败：${err?.message || String(err)}\n`);
+      process.stderr.write(`codinghub: ${tCli(effectiveLang, 'run.subcliAttachStartFailed', { message: err?.message || String(err) })}\n`);
       resolveExit(1);
     });
     child.on('close', (code, signal) => {
@@ -1636,7 +2017,10 @@ function runLocalSubcliAttach(scriptsDir, projectRoot, attachArgs, env) {
 }
 
 export async function runCli(argv = process.argv.slice(2), env = process.env) {
-  const parsed = parseCliArgs(argv);
+  const parsed = parseCliArgs(argv, { env });
+  const effectiveLang = effectiveCliLang(
+    parsed.lang || parsed.flagLang || resolveCliLang({ env }).lang,
+  );
   if (parsed.kind === 'help') {
     process.stdout.write(parsed.text);
     return 0;
@@ -1653,6 +2037,56 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   if (parsed.kind === 'error') {
     process.stderr.write(`codinghub: ${parsed.message}\n`);
     return parsed.exitCode;
+  }
+
+  if (parsed.kind === 'lang') {
+    const configPath = resolveCliConfigPath(env);
+    if (parsed.action === 'set' || parsed.pref) {
+      try {
+        writeCliLangConfig(parsed.pref, env);
+      } catch (err) {
+        process.stderr.write(`codinghub: ${err?.message || String(err)}\n`);
+        return 2;
+      }
+      const resolved = resolveCliLang({ flagLang: parsed.flagLang ?? null, env });
+      if (parsed.json) {
+        process.stdout.write(`${JSON.stringify({
+          ok: true,
+          updated: true,
+          lang: resolved.lang,
+          source: resolved.source,
+          configured: resolved.configured,
+          configPath,
+        }, null, 2)}\n`);
+      } else {
+        process.stdout.write(formatResultText('lang', {
+          updated: true,
+          lang: resolved.lang,
+          source: resolved.source,
+          configured: resolved.configured,
+          configPath,
+        }, resolved.lang));
+      }
+      return 0;
+    }
+    const resolved = resolveCliLang({ flagLang: parsed.flagLang ?? null, env });
+    if (parsed.json) {
+      process.stdout.write(`${JSON.stringify({
+        ok: true,
+        lang: resolved.lang,
+        source: resolved.source,
+        configured: resolved.configured,
+        configPath,
+      }, null, 2)}\n`);
+    } else {
+      process.stdout.write(formatResultText('lang', {
+        lang: resolved.lang,
+        source: resolved.source,
+        configured: resolved.configured,
+        configPath,
+      }, resolved.lang));
+    }
+    return 0;
   }
 
   if (parsed.kind === 'mcp_config') {
@@ -1672,7 +2106,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
     } else {
       const body = ensureTrailingNewline(String(res?.content ?? ''));
-      process.stdout.write(`# 目标配置路径：${res?.configPathHint || ''}\n${body}`);
+      process.stdout.write(`${tCli(effectiveLang, 'run.mcpConfigPath', { path: res?.configPathHint || '' })}\n${body}`);
     }
     return 0;
   }
@@ -1680,7 +2114,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   if (parsed.kind === 'mcp_serve') {
     const { runMcpStdioServer } = await import('./mcp-server.mjs');
     return await runMcpStdioServer({
-      env,
+      env: { ...env, CODINGHUB_LANG: effectiveLang },
       cwd: process.cwd(),
       roleOverride: parsed.role ?? null,
     });
@@ -1688,48 +2122,44 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
 
   if (parsed.kind === 'subcli_attach') {
     if (String(env.CODINGHUB_SUBCLI_JOB ?? '').trim()) {
-      process.stderr.write('codinghub: [SUBCLI_FORBIDDEN] subcli 任务内禁止调用 subcli attach\n');
+      process.stderr.write(`codinghub: ${tCli(effectiveLang, 'run.subcliAttachForbidden')}\n`);
       return 2;
     }
     const sockPath = resolveCoreSocketPath(env);
     if (!sockPath) {
-      process.stderr.write(
-        'codinghub: 测试隔离态（CODINGHUB_TEST=1）禁止默认连向宿主机 socket；请显式设置 CODINGHUB_CORE_SOCK 指向临时测试 socket。\n'
-      );
+      process.stderr.write(`codinghub: ${tCli(effectiveLang, 'run.testIsolation')}\n`);
       return 3;
     }
     let healthResp;
     let resolveResp;
     try {
-      healthResp = await callCoreRpc(sockPath, 'core.health', {}, { env });
-      if (!healthResp || healthResp.ok !== true) return reportRpcFailure(healthResp);
-      resolveResp = await callCoreRpc(sockPath, 'project.resolve', { projectRoot: parsed.projectRoot ?? null }, { env });
-      if (!resolveResp || resolveResp.ok !== true) return reportRpcFailure(resolveResp);
+      healthResp = await callCoreRpc(sockPath, 'core.health', {}, { env, lang: effectiveLang });
+      if (!healthResp || healthResp.ok !== true) return reportRpcFailure(healthResp, effectiveLang);
+      resolveResp = await callCoreRpc(sockPath, 'project.resolve', { projectRoot: parsed.projectRoot ?? null }, { env, lang: effectiveLang });
+      if (!resolveResp || resolveResp.ok !== true) return reportRpcFailure(resolveResp, effectiveLang);
     } catch (err) {
       const code = err?.code || 'ERR';
       process.stderr.write(
-        `codinghub: 无法连接内核服务（${sockPath}，${code}）：${err?.message || String(err)}；请检查 codinghub.service 状态（systemctl --user status codinghub.service）。\n`
+        `codinghub: ${tCli(effectiveLang, 'run.connectCoreFailed', { socket: sockPath, code, message: err?.message || String(err) })}\n`
       );
       return 3;
     }
     const scriptsDir = String(healthResp.result?.scriptsDir ?? '').trim();
     const resolvedRoot = String(resolveResp.result?.projectRoot ?? '').trim();
     if (!scriptsDir) {
-      process.stderr.write('codinghub: [CORE_UNAVAILABLE] 内核 core.health 未返回 scriptsDir，无法启动 subcli attach\n');
+      process.stderr.write(`codinghub: ${tCli(effectiveLang, 'run.subcliAttachNoScriptsDir')}\n`);
       return 3;
     }
     if (!resolvedRoot) {
-      process.stderr.write('codinghub: [PROJECT_NOT_FOUND] 未解析出目标项目根目录\n');
+      process.stderr.write(`codinghub: ${tCli(effectiveLang, 'run.subcliAttachNoProjectRoot')}\n`);
       return 3;
     }
-    return await runLocalSubcliAttach(scriptsDir, resolvedRoot, parsed.attachArgs, env);
+    return await runLocalSubcliAttach(scriptsDir, resolvedRoot, parsed.attachArgs, env, effectiveLang);
   }
 
   const sockPath = resolveCoreSocketPath(env);
   if (!sockPath) {
-    process.stderr.write(
-      'codinghub: 测试隔离态（CODINGHUB_TEST=1）禁止默认连向宿主机 socket；请显式设置 CODINGHUB_CORE_SOCK 指向临时测试 socket。\n'
-    );
+    process.stderr.write(`codinghub: ${tCli(effectiveLang, 'run.testIsolation')}\n`);
     return 3;
   }
 
@@ -1738,17 +2168,18 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     resp = await callCoreRpc(sockPath, parsed.method, parsed.params, {
       env,
       timeoutMs: parsed.rpcTimeoutMs ?? null,
+      lang: effectiveLang,
     });
   } catch (err) {
     const code = err?.code || 'ERR';
     process.stderr.write(
-      `codinghub: 无法连接内核服务（${sockPath}，${code}）：${err?.message || String(err)}；请检查 codinghub.service 状态（systemctl --user status codinghub.service）。\n`
+      `codinghub: ${tCli(effectiveLang, 'run.connectCoreFailed', { socket: sockPath, code, message: err?.message || String(err) })}\n`
     );
     return 3;
   }
 
   if (!resp || resp.ok !== true) {
-    return reportRpcFailure(resp);
+    return reportRpcFailure(resp, effectiveLang);
   }
 
   if (parsed.method === 'ops.exec') {
@@ -1762,7 +2193,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   if (parsed.json) {
     process.stdout.write(`${JSON.stringify(resp.result, null, 2)}\n`);
   } else {
-    process.stdout.write(formatResultText(parsed.cmdKey, resp.result));
+    process.stdout.write(formatResultText(parsed.cmdKey, resp.result, effectiveLang));
   }
   return 0;
 }
@@ -1780,7 +2211,12 @@ if (IS_MAIN) {
   runCli(process.argv.slice(2), process.env)
     .then((code) => { process.exit(code); })
     .catch((err) => {
-      process.stderr.write(`codinghub: 未捕获异常：${err?.message || String(err)}\n`);
+      let fallbackLang = 'en';
+      try {
+        const extracted = extractGlobalLangFlag(process.argv.slice(2), { env: process.env });
+        fallbackLang = extracted.flagLang || resolveCliLang({ env: process.env }).lang;
+      } catch { /* keep default */ }
+      process.stderr.write(`codinghub: ${tCli(fallbackLang, 'run.uncaught', { message: err?.message || String(err) })}\n`);
       process.exit(1);
     });
 }

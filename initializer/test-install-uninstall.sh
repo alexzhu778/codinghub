@@ -191,7 +191,7 @@ test -x "$CHUB_HOME/.local/share/codinghub/cli/mcp-server.mjs"
 mcp_help_out="$(HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" "$CHUB_HOME/.local/bin/codinghub" mcp --help)"
 echo "$mcp_help_out" | grep -q "codinghub mcp"
 mcp_cfg_out="$(HOME="$CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" "$CHUB_HOME/.local/bin/codinghub" mcp config --engine agy)"
-echo "$mcp_cfg_out" | head -n 1 | grep -q "^# 目标配置路径："
+echo "$mcp_cfg_out" | head -n 1 | grep -Eq "^# (目标配置路径：|Target config path: )"
 printf '%s\n' "$mcp_cfg_out" | sed '1d' | node -e '
 const fs = require("node:fs");
 const data = JSON.parse(fs.readFileSync(0, "utf8"));

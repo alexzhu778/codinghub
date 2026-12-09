@@ -32,7 +32,7 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8067,15 +8067,23 @@ fn global_runtime_settings_agent(raw: &str) -> Result<AgentKind, ApiError> {
 /// (entries whose key shape yields a comparable plaintext key — the same
 /// `Some(key)` criterion as the live-status mutex judgment), sorted for
 /// deterministic responses.
-fn pi_family_active_providers(user_home: &FsPath, agent: AgentKind) -> Vec<String> {
+/// I-164: host OAuth subscription providers (`type == "oauth"` with a
+/// non-empty `access`/`refresh`, read-only via
+/// [`crate::providers::pi::read_pi_auth_oauth_providers_in`]) merge into the
+/// same active set — the API-key mutex reader above is unchanged (it stays
+/// the sole source for plaintext `api_key` comparison).
+pub(crate) fn pi_family_active_providers(user_home: &FsPath, agent: AgentKind) -> Vec<String> {
     let dir = crate::providers::pi::pi_family_dir(user_home, agent);
-    let mut providers: Vec<String> = crate::providers::pi::read_pi_auth_provider_keys_in(&dir)
-        .into_iter()
-        .filter(|(_, key)| key.is_some())
-        .map(|(pid, _)| pid)
-        .collect();
-    providers.sort();
-    providers
+    let mut providers: BTreeSet<String> = BTreeSet::new();
+    for (pid, key) in crate::providers::pi::read_pi_auth_provider_keys_in(&dir) {
+        if key.is_some() {
+            providers.insert(pid);
+        }
+    }
+    for pid in crate::providers::pi::read_pi_auth_oauth_providers_in(&dir) {
+        providers.insert(pid);
+    }
+    providers.into_iter().collect()
 }
 
 /// I-238: fill the metadata a live card left blank (`name` /
@@ -8213,7 +8221,11 @@ fn pi_live_card_configured_models_by_provider(
 /// rows), and no other catalog model is ever appended. Providers without
 /// a restriction (no live card, or a live card configuring zero models)
 /// keep the original full fallback catalog.
-fn pi_family_active_provider_models(
+/// I-164: OAuth-only providers (no API card, hence no `card_restricted`
+/// entry) therefore automatically walk the full fallback catalog
+/// (store + host + builtin + CLI rows) while card-backed providers keep
+/// the I-238 strict allowlist — both coexist in one response.
+pub(crate) fn pi_family_active_provider_models(
     user_home: &FsPath,
     agent: AgentKind,
     active_providers: &[String],
@@ -12066,6 +12078,142 @@ gpt-oss-120b-medium	GPT-OSS 120B (Medium)"#;
         assert!(parse_pi_release_version("1.9.0").is_some());
         assert!(parse_pi_release_version("v2.10.3").is_some());
         assert!(parse_pi_release_version("1.9.0-beta.1").is_none());
+    }
+
+    /// I-164: `auth.json` 同时含 API 卡供应商与 OAuth 供应商时，
+    /// `pi_family_active_providers` / `build_global_runtime_settings_response`
+    /// 的 `active_providers` 两者并存；API 卡供应商仍走 I-238 严格白名单
+    /// （仅卡内 2 个模型，宿主目录里的额外模型绝不漏出），无 API 卡的 OAuth
+    /// 供应商自动走全量 fallback 目录（store + host + CLI 行）。
+    #[test]
+    fn i164_oauth_provider_merges_with_api_card_restricted_models_in_global_response() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = d3_test_state(&tmp);
+        let user_home = state.config.user_home.clone();
+        let agent_dir = crate::providers::pi::pi_family_dir(&user_home, AgentKind::Pi);
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("auth.json"),
+            r#"{"opencode-go":{"type":"api_key","key":"sk-ocg-i164"},"openai-codex":{"type":"oauth","access":"acc-i164"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join("models.json"),
+            r#"{"providers":{"opencode-go":{"models":[{"id":"ocg-extra","name":"OCG Extra"},{"id":"ocg-a","name":"OCG A"}]},"openai-codex":{"models":[{"id":"gpt-5-codex","name":"GPT-5 Codex"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join("models-store.json"),
+            r#"{"openai-codex":{"models":[{"id":"gpt-store","name":"Store Codex"}]}}"#,
+        )
+        .unwrap();
+
+        // 生效 API 卡：opencode-go 仅限 2 个模型（密钥与 auth.json 一致）。
+        let mut provider_options = HashMap::new();
+        provider_options.insert("piProviderId".to_string(), "opencode-go".to_string());
+        provider_options.insert(
+            "piModelConfigs".to_string(),
+            r#"[{"id":"ocg-a","name":"OCG A"},{"id":"ocg-b","name":"OCG B"}]"#.to_string(),
+        );
+        let payload = SecretPayload {
+            api_key: Some("sk-ocg-i164".to_string()),
+            model: Some("ocg-a".to_string()),
+            provider_options,
+            ..Default::default()
+        };
+        d3_insert_profile(&state, "pi-ocg-i164", AgentKind::Pi, AuthKind::ApiKey, &payload);
+
+        let active = pi_family_active_providers(&user_home, AgentKind::Pi);
+        assert_eq!(
+            active,
+            vec!["openai-codex".to_string(), "opencode-go".to_string()],
+            "API 与 OAuth 供应商并存且去重排序"
+        );
+
+        let response = build_global_runtime_settings_response(&state, AgentKind::Pi);
+        assert_eq!(response.active_providers, active);
+        let ids: Vec<&str> = response
+            .available_models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert!(ids.contains(&"opencode-go/ocg-a"), "ids: {ids:?}");
+        assert!(ids.contains(&"opencode-go/ocg-b"), "ids: {ids:?}");
+        assert!(
+            !ids.contains(&"opencode-go/ocg-extra"),
+            "I-238 严格白名单：卡外目录模型绝不漏出，ids: {ids:?}"
+        );
+        assert_eq!(
+            ids.iter()
+                .filter(|id| id.starts_with("opencode-go/"))
+                .count(),
+            2,
+            "opencode-go 严格仅出卡片 2 个模型，ids: {ids:?}"
+        );
+        assert!(ids.contains(&"openai-codex/gpt-5-codex"), "ids: {ids:?}");
+        assert!(ids.contains(&"openai-codex/gpt-store"), "ids: {ids:?}");
+        assert!(
+            !serde_json::to_string(&response.available_models)
+                .unwrap()
+                .contains("acc-i164"),
+            "OAuth token 绝不进入模型响应"
+        );
+
+        // 直调 `pi_family_active_provider_models`：CLI 行进 OAuth 全量池，
+        // 但仍不得漏进 I-238 受限供应商。
+        let card_restricted: HashMap<String, Vec<RuntimeModelOption>> = HashMap::from([(
+            "opencode-go".to_string(),
+            vec![
+                RuntimeModelOption {
+                    id: "opencode-go/ocg-a".to_string(),
+                    name: None,
+                    context_window: None,
+                    reasoning_levels: None,
+                },
+                RuntimeModelOption {
+                    id: "opencode-go/ocg-b".to_string(),
+                    name: None,
+                    context_window: None,
+                    reasoning_levels: None,
+                },
+            ],
+        )]);
+        let cli_rows = vec![
+            (
+                Some("openai-codex".to_string()),
+                RuntimeModelOption {
+                    id: "gpt-cli".to_string(),
+                    name: None,
+                    context_window: None,
+                    reasoning_levels: None,
+                },
+            ),
+            (
+                Some("opencode-go".to_string()),
+                RuntimeModelOption {
+                    id: "ocg-cli-extra".to_string(),
+                    name: None,
+                    context_window: None,
+                    reasoning_levels: None,
+                },
+            ),
+        ];
+        let direct = pi_family_active_provider_models(
+            &user_home,
+            AgentKind::Pi,
+            &active,
+            &card_restricted,
+            &cli_rows,
+        );
+        let direct_ids: Vec<&str> = direct.iter().map(|m| m.id.as_str()).collect();
+        assert!(
+            direct_ids.contains(&"openai-codex/gpt-cli"),
+            "OAuth 供应商走 CLI fallback，ids: {direct_ids:?}"
+        );
+        assert!(
+            !direct_ids.contains(&"opencode-go/ocg-cli-extra"),
+            "受限供应商绝不混入 CLI 目录模型，ids: {direct_ids:?}"
+        );
     }
 
     /// `pi_snapshot_merged_models`：三源合并（models-store + models.json +

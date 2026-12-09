@@ -245,7 +245,9 @@ sudo sysctl --system
 <summary><b>Common CLI commands</b></summary>
 
 ```bash
-codinghub              # unified global CLI (status / who / read / send / mail / subcli / schedule / mcp / rotate / revive / watchdog / hc)
+codinghub              # unified global CLI (status / who / read / send / mail / subcli / schedule / mcp / lang / rotate / revive / watchdog / hc)
+codinghub --lang en    # one-shot CLI language override (--lang <en|zh> or --language <en|zh>)
+codinghub lang zh      # persist CLI language (zh | en | auto) in ~/.config/codinghub/cli.json
 codinghub schedule     # manage scheduled timed mail tasks (list / add / enable / disable / run / delete)
 codinghub mcp          # minimal per-seat native MCP JSON-RPC 2.0 server & config snippet generator
 codinghub-start        # start / inspect the unified :7320 service
@@ -262,6 +264,7 @@ codinghub-uninstall    # remove the user-level deployment cleanly
 | Variable | Purpose |
 |---|---|
 | `CODINGHUB_PREFIX` | Install prefix, default `~/.local` |
+| `CODINGHUB_LANG` | CLI language override (`en` / `zh` / `auto`); 4-tier priority: `--lang` → `CODINGHUB_LANG` → `~/.config/codinghub/cli.json` (`codinghub lang`) → POSIX locale (`LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE`, fallback `en`) |
 | `INITIALIZER_PORT` / `PORTAL_PORT` | Unified listen port, default `7320` |
 | `CODINGHUB_SKIP_SYSTEMD` | Skip systemd user-unit setup (containers, tests) |
 | `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `KIMI_CODE_HOME` / `GROK_HOME` | Per-agent config-dir overrides (see matrix above) |

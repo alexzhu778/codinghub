@@ -27,6 +27,7 @@ import {
 import { parseRoster, findProjectRoot } from './roster.mjs';
 import { resolveFromProcAncestry } from './hc.mjs';
 import { assertNotInSubcli } from './identity.mjs';
+import { formatLang, pickLang, resolveCliLang } from './cli-i18n.mjs';
 
 /** recall/retry 拒绝的在途状态：claimed/sending 可能已有外部副作用，必须人工核实。 */
 export const IN_FLIGHT_STATES = new Set(['claimed', 'sending']);
@@ -234,16 +235,20 @@ const IS_ADMIN_CLI = (() => {
   catch { return false; }
 })();
 
-const USAGE = '用法：node scripts/mail-admin.mjs <list [--json] | recall <ID> | retry <ID> | requeue <ID>> [--project-root <dir>]';
+const USAGE_ZH = '用法：node scripts/mail-admin.mjs <list [--json] | recall <ID> | retry <ID> | requeue <ID>> [--project-root <dir>]';
+const USAGE_EN = 'Usage: codinghub mail-admin <list [--json] | recall <ID> | retry <ID> | requeue <ID>> [--project-root <dir>]';
 
 if (IS_ADMIN_CLI) {
   assertNotInSubcli('mail-admin.mjs');
+  const { lang } = resolveCliLang({ env: process.env });
+  const usageText = pickLang(lang, USAGE_ZH, USAGE_EN);
   const args = process.argv.slice(2);
   const pos = [];
   let projectRoot = null;
   let json = false;
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
+    if (a === '--help' || a === '-h') { console.log(usageText); process.exit(0); }
     if (a === '--project-root') { projectRoot = args[++i] ?? null; continue; }
     if (a === '--json') { json = true; continue; }
     pos.push(a);
@@ -251,12 +256,24 @@ if (IS_ADMIN_CLI) {
   const [cmd, a1] = pos;
   const root = findProjectRoot(projectRoot);
   if (!root) {
-    console.error('未找到项目根——请传 --project-root <dir>（或设置 CODINGHUB_PROJECT_ROOT）');
+    console.error(pickLang(
+      lang,
+      '未找到项目根——请传 --project-root <dir>（或设置 CODINGHUB_PROJECT_ROOT）',
+      'Project root not found — pass --project-root <dir> (or set CODINGHUB_PROJECT_ROOT)',
+    ));
     process.exit(2);
   }
   const caller = await resolveAdminCaller(root);
   if (!caller.ok) {
-    console.error(`✗ 权限拒绝：${caller.error}${caller.role ? `（${caller.role}）` : ''}——处置仅限 ${caller.mode === 'S' ? '本项目 agent / 宿主机 human' : 'leader / 宿主机 human'}`);
+    const allowedWho = caller.mode === 'S'
+      ? pickLang(lang, '本项目 agent / 宿主机 human', 'project agent / host human')
+      : pickLang(lang, 'leader / 宿主机 human', 'leader / host human');
+    console.error(formatLang(
+      lang,
+      '✗ 权限拒绝：{err}{role}——处置仅限 {who}',
+      '✗ Permission denied: {err}{role} — allowed only for {who}',
+      { err: caller.error, role: caller.role ? ` (${caller.role})` : '', who: allowedWho },
+    ));
     process.exit(2);
   }
   const fmtWait = (ms) => {
@@ -266,24 +283,42 @@ if (IS_ADMIN_CLI) {
   if (cmd === 'list') {
     const rows = listUndelivered(root);
     if (json) { console.log(JSON.stringify({ ok: true, caller: caller.role, count: rows.length, letters: rows })); process.exit(0); }
-    if (rows.length === 0) { console.log('（没有未送达信件）'); process.exit(0); }
-    console.log(`== 未送达信件 ${rows.length} 封（调用者 ${caller.role}）==`);
+    if (rows.length === 0) { console.log(pickLang(lang, '（没有未送达信件）', '(No undelivered mail)')); process.exit(0); }
+    console.log(formatLang(
+      lang,
+      '== 未送达信件 {n} 封（调用者 {caller}）==',
+      '== Undelivered mail: {n} (caller: {caller}) ==',
+      { n: rows.length, caller: caller.role },
+    ));
     for (const r of rows) {
       console.log(`${r.id}  → ${r.to}  state=${r.state}  hold=${r.hold ?? '-'}  waited=${fmtWait(r.waitsMs)}  attempts=${r.attempts}  from=${r.from ?? '-'}`);
     }
     process.exit(0);
   }
   if (cmd === 'recall' || cmd === 'retry' || cmd === 'requeue') {
-    if (!a1) { console.error(USAGE); process.exit(2); }
+    if (!a1) { console.error(usageText); process.exit(2); }
     const found = findLetterRole(root, a1);
     if (!found.ok) {
-      console.error(`✗ ${found.error === 'ambiguous_id' ? `信件 ID 在多个信箱重号（${found.roles.join(', ')}），拒绝猜测` : `未找到信件 ${a1}`}`);
+      const msg = found.error === 'ambiguous_id'
+        ? formatLang(lang, '信件 ID 在多个信箱重号（{roles}），拒绝猜测', 'Ambiguous mail ID across multiple mailboxes ({roles}), refusing to guess', { roles: found.roles.join(', ') })
+        : formatLang(lang, '未找到信件 {id}', 'Mail not found: {id}', { id: a1 });
+      console.error(`✗ ${msg}`);
       process.exit(1);
     }
     const fn = cmd === 'recall' ? recallMail : cmd === 'retry' ? retryMail : requeueMail;
     const r = fn(root, found.role, a1);
     if (!r.ok) {
-      console.error(`✗ ${cmd} 失败：${r.error}${r.state ? `（state=${r.state}）` : ''}${r.deadReason ? `（deadReason=${r.deadReason}）` : ''}`);
+      console.error(formatLang(
+        lang,
+        '✗ {cmd} 失败：{err}{st}{dr}',
+        '✗ {cmd} failed: {err}{st}{dr}',
+        {
+          cmd,
+          err: r.error,
+          st: r.state ? ` (state=${r.state})` : '',
+          dr: r.deadReason ? ` (deadReason=${r.deadReason})` : '',
+        },
+      ));
       process.exit(1);
     }
     if (json) {
@@ -295,14 +330,32 @@ if (IS_ADMIN_CLI) {
       process.exit(0);
     }
     if (cmd === 'recall') {
-      console.log(`✓ 已撤回 ${a1}（${found.role} → dead/recalled${r.idempotent ? '，此前已撤回' : `；删除暂存 ${r.stashesDeleted} 份`}）`);
+      const extra = r.idempotent
+        ? pickLang(lang, '，此前已撤回', ', already recalled')
+        : formatLang(lang, '；删除暂存 {n} 份', '; deleted {n} stash(es)', { n: r.stashesDeleted });
+      console.log(formatLang(
+        lang,
+        '✓ 已撤回 {id}（{role} → dead/recalled{extra}）',
+        '✓ Recalled {id} ({role} → dead/recalled{extra})',
+        { id: a1, role: found.role, extra },
+      ));
     } else if (cmd === 'retry') {
-      console.log(`↻ 已重投 ${a1}（${found.role}：hold/通知/计时清零，attempts=0，已唤醒投递员）`);
+      console.log(formatLang(
+        lang,
+        '↻ 已重投 {id}（{role}：hold/通知/计时清零，attempts=0，已唤醒投递员）',
+        '↻ Retried {id} ({role}: cleared hold/notify/timers, attempts=0, courier kicked)',
+        { id: a1, role: found.role },
+      ));
     } else {
-      console.log(`↻ 已重新入队 ${a1}（${found.role}：dead → queue，新 TTL，已唤醒投递员）`);
+      console.log(formatLang(
+        lang,
+        '↻ 已重新入队 {id}（{role}：dead → queue，新 TTL，已唤醒投递员）',
+        '↻ Requeued {id} ({role}: dead → queue, fresh TTL, courier kicked)',
+        { id: a1, role: found.role },
+      ));
     }
     process.exit(0);
   }
-  console.error(USAGE);
+  console.error(usageText);
   process.exit(2);
 }

@@ -226,7 +226,9 @@ sudo sysctl --system
 <summary><b>常用 CLI 命令</b></summary>
 
 ```bash
-codinghub              # 全局统一协作 CLI（status / who / read / send / mail / subcli / schedule / mcp / rotate / revive / watchdog / hc）
+codinghub              # 全局统一协作 CLI（status / who / read / send / mail / subcli / schedule / mcp / lang / rotate / revive / watchdog / hc）
+codinghub --lang en    # 单次覆盖 CLI 输出语言（--lang <en|zh> 或 --language <en|zh>）
+codinghub lang zh      # 持久化 CLI 语言偏好（zh | en | auto）至 ~/.config/codinghub/cli.json
 codinghub schedule     # 管理计划任务定时发信（list / add / enable / disable / run / delete）
 codinghub mcp          # 极简三席原生 MCP JSON-RPC 2.0 服务与配置片段生成
 codinghub-start        # 启动 / 查看统一 :7320 服务
@@ -243,6 +245,7 @@ codinghub-uninstall    # 干净卸载用户级部署
 | 变量 | 用途 |
 |---|---|
 | `CODINGHUB_PREFIX` | 安装前缀，默认 `~/.local` |
+| `CODINGHUB_LANG` | CLI 语言环境变量（`en` / `zh` / `auto`）；四层优先级：`--lang` → `CODINGHUB_LANG` → `~/.config/codinghub/cli.json`（`codinghub lang`）→ 系统 Locale（`LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE`，回退 `en`） |
 | `INITIALIZER_PORT` / `PORTAL_PORT` | 统一监听端口，默认 `7320` |
 | `CODINGHUB_SKIP_SYSTEMD` | 跳过 systemd user-unit 配置（容器、测试用） |
 | `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `KIMI_CODE_HOME` / `GROK_HOME` | 各 Agent 配置目录覆盖（见上表） |

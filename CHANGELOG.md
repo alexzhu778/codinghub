@@ -39,6 +39,16 @@ All notable changes to `CodingHub` (formerly `multi_cli`) are documented in this
 
 ### Added & Fixed
 
+- **阶段 120 收口：全局 `codinghub` CLI 与核心协作输出四层双语化（阶段 `120`，`v4.9.14-internal`，`T517`–`T519`，`I-240`）**：
+  - **S1（`T517`）**：新建四层优先级双语词典 `cli/locales/en.json` 与 `cli/locales/zh.json`（键集合与 `{var}` 占位符集合完全对齐、零空值），全局 CLI 新增单次 `--lang` / `--language` 旗标与完全离线 `codinghub lang` 持久化子命令；生效语言按「本次旗标 → `CODINGHUB_LANG` → `cli.json` 持久化偏好 → 系统 POSIX Locale（回退英文）」四层解析，全部帮助、报错与结果文本按目标语言输出且零短名残留。
+  - **S2（`T518`）**：新建零外部依赖共享解析模块 `scripts/cli-i18n.mjs` 与全局 CLI 同口径实现四层解析；内核 RPC 透传调用方语言（`caller.lang` → `ops-runner` 注入 `CODINGHUB_LANG`），台账读取参数错误、空信箱、计划任务收件人等报错与 `seat-env` / `mail-admin` 文本中英切换、JSON 字段与退出码不变；双语 `README.md` / `README.zh-CN.md` 同步补入 `--lang` 与 `codinghub lang` 说明（正式版本号仍为 `v4.9.1`）。
+  - **S3（`T519`）**：新增聚合门禁 `initializer/test-stage120.mjs`（`100755`，覆盖 AT1–AT5：词典奇偶性与离线四层矩阵、语言持久化与非法参数拒止、全命令帮助/报错/结果文本双语实证、内核 RPC 语言端到端透传、架构红线与交付净度及封箱核验，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'120'` 紧排 `'119'` 之前，`stage120: 25`），并对齐历史测试 `test-stage105.mjs` / `test-stage106.mjs` / `test-stage098.mjs` 在英文宿主机下的双语兼容断言（不削弱原语义）。
+
+- **阶段 119 收口：Pi 本机 OAuth 订阅供应商只读识别与一键公开发版脚本（阶段 `119`，`v4.9.13-internal`，`T514`–`T516`，`I-164` / `I-243`）**：
+  - **S1（`T514`）**：只读识别 Pi 本机 OAuth 订阅供应商（`agent-panel/src/providers/pi.rs::read_pi_auth_oauth_providers_in` 仅认 OAuth 形状）；`agent-panel/src/api/profiles.rs` 全局响应中 OAuth 供应商与 API 卡限定模型合并，`agent-panel/src/api/system.rs` `rotate-capabilities` 在无卡时使用宿主 OAuth 入口、OAuth 模型可进入已存全局配置或在无全局配置时追加（`I-164`）。
+  - **S2（`T515`）**：新增受控一键公开发版脚本 `initializer/publish-public.mjs`（默认 `--dry-run` 零写远端，显式 `--confirm-publish` 才在隔离临时 worktree 生成纯净公开提交、仅推公开分支至 `main` 与精确正式标签并经 GitHub Releases API 上传与回读校验，硬拒 `*-internal` 标签且全程脱敏不泄露凭据）；`initializer/package-release.mjs` 将该脚本排除出交付清单并在拆包终审中拒收（`I-243`）。
+  - **S3（`T516`）**：新增聚合门禁 `initializer/test-stage119.mjs`（`100755`，覆盖 AT1–AT5 含 Rust OAuth 单测与零告警、隔离 `--dry-run`、本地裸远端与本地回环假 GitHub API 端到端发版上传及失败脱敏、打包禁入与交付净度，逐项 `[timing]` 且零 skip）、收敛阶段 115–118 的 `agent-panel` 专属封箱区间、登记 `initializer/fullrun.mjs`（`'119'` 紧排 `'118'` 之前，`stage119: 30`），并落盘轻量部署脚本 `work/runtime/deploy-119.sh` / `rollback-119.sh`（`--build-panel`）。
+
 - **阶段 118 收口：计划任务离线收件人防孤儿与 `v4.9.1` 发版（阶段 `118`，`v4.9.1`，`T511`–`T513`，`I-242`）**：
   - **S1（`T511`）**：调度核心与 L3 RPC、HTTP/Ticker 投递前校验收件人席位，已撤席位任务落盘 `lastStatus: error` 并自动停用且绝不新建孤儿信箱；`toggle` 拒启已撤席位；邮局撤席全态队列一次直落 `dead/no_route`；面板「席位已撤」徽章与 `Seat removed` 双语词条。
   - **S2（`T512`）**：`initializer/package.json` 升级至 `4.9.1`，补齐 `## [4.9.1] - 2026-12-10` 发行节并同步双语 README 徽章与离线包名至 `v4.9.1`（`## [4.9.0]` 逐字节原样保留）。

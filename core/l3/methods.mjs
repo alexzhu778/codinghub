@@ -692,8 +692,17 @@ function rethrowScheduleError(err) {
   throw new CoreRpcError('INTERNAL_ERROR', err?.message ?? String(err ?? '计划任务操作失败'), 1);
 }
 
+function resolveCallerLang(ctx) {
+  const candidate = typeof ctx?.caller?.lang === 'string' && ctx.caller.lang.trim()
+    ? ctx.caller.lang
+    : (typeof ctx?.request?.caller?.lang === 'string' ? ctx.request.caller.lang : '');
+  const raw = candidate.trim().toLowerCase();
+  return raw === 'zh' || raw === 'en' ? raw : null;
+}
+
 async function handleMailRead(ctx, params) {
   await assertNotInSubcliRpc(ctx, 'mail.read');
+  const lang = resolveCallerLang(ctx);
 
   const resolved = await resolveProjectOrThrow(ctx, params.projectRoot ?? null);
   const resolvedCaller = isPlainObject(resolved.caller) ? resolved.caller : {};
@@ -704,7 +713,9 @@ async function handleMailRead(ctx, params) {
     if (resolvedCaller.unmapped || !ownRole) {
       throw new CoreRpcError(
         'ROLE_UNMAPPED',
-        '无法将调用方 herdr 终端映射到项目 roster 席位，禁止读取信箱',
+        lang === 'en'
+          ? 'Unable to map caller herdr terminal to a project roster seat; mailbox read denied'
+          : '无法将调用方 herdr 终端映射到项目 roster 席位，禁止读取信箱',
         3,
       );
     }
@@ -720,14 +731,20 @@ async function handleMailRead(ctx, params) {
   } else {
     const requested = toText(params.role);
     if (!requested) {
-      throw new CoreRpcError('INVALID_PARAMS', '宿主机调用 mail.read 必须传入 role', 2);
+      throw new CoreRpcError(
+        'INVALID_PARAMS',
+        lang === 'en' ? 'Host call to mail.read requires role' : '宿主机调用 mail.read 必须传入 role',
+        2,
+      );
     }
     const member = filterNonHumanMembers(resolved.roster)
       .find((item) => toText(item.role) === requested || toText(item.name) === requested) ?? null;
     if (!member) {
       throw new CoreRpcError(
         'ROLE_UNMAPPED',
-        `role 不在项目 roster 非 human 成员内：${requested}`,
+        lang === 'en'
+          ? `Role is not a non-human member in project roster: ${requested}`
+          : `role 不在项目 roster 非 human 成员内：${requested}`,
         3,
       );
     }
@@ -740,14 +757,19 @@ async function handleMailRead(ctx, params) {
     out: (line) => lines.push(String(line ?? '')),
     kick,
   });
+  const count = toCount(readResult?.count);
+  let output = lines.join('\n');
+  if (lang === 'en' && count === 0 && output.includes('没有未读信')) {
+    output = `(Post office: ${targetRole} has no unread mail)`;
+  }
   return {
     ok: Boolean(readResult?.ok),
     projectRoot: resolved.projectRoot,
     role: targetRole,
-    count: toCount(readResult?.count),
+    count,
     delivered: Array.isArray(readResult?.delivered) ? readResult.delivered.slice() : [],
     remaining: toCount(readResult?.remaining),
-    output: lines.join('\n'),
+    output,
   };
 }
 
@@ -806,12 +828,28 @@ async function handleMailSend(ctx, params) {
 /** 1B：ledger.read —— 直接转发 L2 台账只读查询，错误码与 scripts/read.mjs 对齐。 */
 async function handleLedgerRead(ctx, params) {
   await assertNotInSubcliRpc(ctx, 'ledger.read');
+  const lang = resolveCallerLang(ctx);
   const resolved = await resolveProjectOrThrow(ctx, params.projectRoot ?? null);
-  return readLedgerDocument(resolved.projectRoot, {
-    category: params.category,
-    selector: params.selector ?? null,
-    latest: params.latest ?? null,
-  });
+  try {
+    return readLedgerDocument(resolved.projectRoot, {
+      category: params.category,
+      selector: params.selector ?? null,
+      latest: params.latest ?? null,
+    });
+  } catch (err) {
+    if (lang === 'en' && err && typeof err === 'object' && err.code) {
+      const code = String(err.code);
+      const exitCode = Number.isInteger(err.exitCode) ? err.exitCode : (code === 'INVALID_PARAMS' ? 2 : 1);
+      if (code === 'NOT_FOUND') {
+        const target = [params.category, params.selector].filter(Boolean).join(' ');
+        throw new CoreRpcError('NOT_FOUND', `No matching ledger entry found: ${target || '(empty)'}`, exitCode);
+      }
+      if (code === 'INVALID_PARAMS') {
+        throw new CoreRpcError('INVALID_PARAMS', `Invalid ledger.read parameters: ${params.category || '(empty)'}`, exitCode);
+      }
+    }
+    throw err;
+  }
 }
 
 /** seat-env --all 允许无项目根；其余 op 必须命中项目。 */
@@ -859,6 +897,7 @@ async function handleOpsExec(ctx, params) {
     projectRoot: target.projectRoot,
     caller: target.caller,
     env: ctx?.env ?? process.env,
+    lang: resolveCallerLang(ctx),
     timeoutMs: params.timeoutMs ?? undefined,
     idempotencyKey: params.idempotencyKey ?? null,
     spawnImpl: typeof ctx?.spawnImpl === 'function' ? ctx.spawnImpl : null,
@@ -898,21 +937,32 @@ async function handleScheduleDelete(ctx, params) {
 
 async function handleScheduleToggle(ctx, params) {
   await assertNotInSubcliRpc(ctx, 'schedule.toggle');
+  const lang = resolveCallerLang(ctx);
   const resolved = await resolveProjectOrThrow(ctx, params.projectRoot ?? null);
   try {
     return toggleSchedule(resolved.projectRoot, params.id, params.enabled, { allowedRecipients: nonHumanRosterRecipients(resolved.roster) });
   } catch (err) {
+    if (lang === 'en' && err?.code === 'INVALID_PARAMS' && typeof err.message === 'string' && err.message.includes('收件人不在允许列表内')) {
+      const idx = err.message.indexOf('：');
+      const seat = idx >= 0 ? err.message.slice(idx + 1).trim() : '';
+      throw new CoreRpcError('INVALID_PARAMS', `Recipient is not in allowed roster list: ${seat}`, 2);
+    }
     rethrowScheduleError(err);
   }
 }
 
 async function handleScheduleRunNow(ctx, params) {
   await assertNotInSubcliRpc(ctx, 'schedule.runNow');
+  const lang = resolveCallerLang(ctx);
   const resolved = await resolveProjectOrThrow(ctx, params.projectRoot ?? null);
   const allowedRecipients = nonHumanRosterRecipients(resolved.roster);
   const deliverFn = async ({ projectRoot, task, signed }) => {
     if (!allowedRecipients.includes(task.to)) {
-      const err = new Error(`收件人已不在席位表（roster.md）中：${task.to}`);
+      const err = new Error(
+        lang === 'en'
+          ? `Recipient is no longer in roster.md: ${task.to}`
+          : `收件人已不在席位表（roster.md）中：${task.to}`,
+      );
       err.code = 'RECIPIENT_NOT_IN_ROSTER';
       err.disableSchedule = true;
       throw err;

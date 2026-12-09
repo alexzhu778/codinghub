@@ -21,6 +21,7 @@ import { hc, hcGet } from './hc.mjs';
 import { readRegistry } from './registry.mjs';
 import { expandTilde, parseRosterContent, upsertRosterSeatEnv } from './roster.mjs';
 import { assertWritableRoot } from './test-guard.mjs';
+import { formatLang, pickLang, resolveCliLang } from './cli-i18n.mjs';
 
 const DEFAULT_PROC_ROOT = '/proc';
 
@@ -312,23 +313,29 @@ const IS_MAIN = (() => {
 })();
 
 if (IS_MAIN) {
+  const { lang } = resolveCliLang({ env: process.env });
+  const usageText = pickLang(
+    lang,
+    '用法：node scripts/seat-env.mjs --project-root <dir> ｜ node scripts/seat-env.mjs --all',
+    'Usage: codinghub seat-env --project-root <dir> | codinghub seat-env --all',
+  );
   const args = process.argv.slice(2);
   let projectRoot = null;
   let all = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--project-root') {
       if (i + 1 >= args.length) {
-        console.error('--project-root 缺少路径');
+        console.error(pickLang(lang, '--project-root 缺少路径', '--project-root requires a path'));
         process.exit(2);
       }
       projectRoot = args[++i];
     } else if (args[i] === '--all') {
       all = true;
     } else if (args[i] === '--help' || args[i] === '-h') {
-      console.log('用法：node scripts/seat-env.mjs --project-root <dir> ｜ node scripts/seat-env.mjs --all');
+      console.log(usageText);
       process.exit(0);
     } else {
-      console.error(`未知选项: ${args[i]}`);
+      console.error(formatLang(lang, '未知选项: {opt}', 'Unknown option: {opt}', { opt: args[i] }));
       process.exit(2);
     }
   }
@@ -336,22 +343,31 @@ if (IS_MAIN) {
   if (all) {
     const res = syncAllActiveProjectsSeatEnv();
     for (const p of res.projects) {
-      console.log(`${p.ok ? '✓' : '✗'} ${p.root}：${p.changed ? `已更新 ${p.count} 条` : `无变动（${p.count} 条）`}${p.error ? ` ｜ ${p.error}` : ''}`);
+      const detail = p.changed
+        ? formatLang(lang, '已更新 {n} 条', 'updated {n} entries', { n: p.count })
+        : formatLang(lang, '无变动（{n} 条）', 'unchanged ({n} entries)', { n: p.count });
+      console.log(`${p.ok ? '✓' : '✗'} ${p.root}${pickLang(lang, '：', ': ')}${detail}${p.error ? ` | ${p.error}` : ''}`);
     }
     if (res.error) console.error(`✗ ${res.error}`);
     process.exit(res.ok ? 0 : 1);
   }
 
   if (!projectRoot) {
-    console.error('用法：node scripts/seat-env.mjs --project-root <dir> ｜ node scripts/seat-env.mjs --all');
+    console.error(usageText);
     process.exit(2);
   }
   const root = resolve(projectRoot);
   if (!existsSync(join(root, 'ledger', 'roster.md'))) {
-    console.error(`未找到项目根（ledger/roster.md）: ${root}`);
+    console.error(formatLang(lang, '未找到项目根（ledger/roster.md）: {root}', 'Project root (ledger/roster.md) not found: {root}', { root }));
     process.exit(3);
   }
   const res = syncProjectSeatEnv(root);
-  console.log(`${res.ok ? '✓' : '✗'} ${root}：${res.changed ? `已更新 ${res.count} 条` : `无变动（${res.count} 条）`}${res.labelsUpdated.length ? `；校准标签 ${res.labelsUpdated.length} 个` : ''}${res.error ? ` ｜ ${res.error}` : ''}`);
+  const detail = res.changed
+    ? formatLang(lang, '已更新 {n} 条', 'updated {n} entries', { n: res.count })
+    : formatLang(lang, '无变动（{n} 条）', 'unchanged ({n} entries)', { n: res.count });
+  const labelExtra = res.labelsUpdated.length
+    ? formatLang(lang, '；校准标签 {n} 个', '; calibrated {n} labels', { n: res.labelsUpdated.length })
+    : '';
+  console.log(`${res.ok ? '✓' : '✗'} ${root}${pickLang(lang, '：', ': ')}${detail}${labelExtra}${res.error ? ` | ${res.error}` : ''}`);
   process.exit(res.ok ? 0 : 1);
 }

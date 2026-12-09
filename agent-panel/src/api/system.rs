@@ -979,6 +979,12 @@ fn pi_rotate_model_capability(
 /// `<provider_id>/<model_id>` (ids already containing `/` stay verbatim) and
 /// deduplicated by qualified id in card order. `None` when Pi has neither
 /// live cards nor an active default.
+/// I-164: host OAuth subscription providers (read-only `auth.json` `oauth`
+/// entries in the Pi dir) additionally qualify — alone (host-OAuth fallback
+/// entry), alongside a saved global config (unioned into the live-provider
+/// filter), or alongside live API cards with no saved global config
+/// (catalog models appended). `None` only when there is no card, no active
+/// default, and no OAuth provider.
 fn build_pi_rotate_capability(
     db: &Db,
     crypto: &CryptoService,
@@ -988,6 +994,9 @@ fn build_pi_rotate_capability(
     label: &str,
     supports_effort_cli: bool,
 ) -> anyhow::Result<Option<RotateAgentCapability>> {
+    // I-164: read-only host OAuth providers from the Pi dir (never tokens).
+    let pi_dir = crate::providers::pi::pi_family_dir(user_home, AgentKind::Pi);
+    let oauth_providers = crate::providers::pi::read_pi_auth_oauth_providers_in(&pi_dir);
     let mut summaries = db.list_profiles(Some(AgentKind::Pi))?;
     crate::api::profiles::annotate_pi_live_status_with(db, crypto, user_home, &mut summaries);
     let mut cards: Vec<ProfileSummary> = summaries
@@ -999,15 +1008,25 @@ fn build_pi_rotate_capability(
         })
         .cloned()
         .collect();
+    // I-164 scenario 1: no live card and no active default — only the
+    // host-OAuth fallback entry qualifies (when OAuth providers exist).
+    let mut oauth_host_only = false;
     if cards.is_empty() {
-        let Some(default) = db.get_active_default(AgentKind::Pi)? else {
-            return Ok(None);
-        };
-        // Reuse the annotated copy of the fallback card so its
-        // `pi_provider_id` is already resolved (qualification needs it).
-        match summaries.iter().find(|p| p.id == default.id).cloned() {
-            Some(annotated) => cards.push(annotated),
-            None => cards.push(default),
+        match db.get_active_default(AgentKind::Pi)? {
+            Some(default) => {
+                // Reuse the annotated copy of the fallback card so its
+                // `pi_provider_id` is already resolved (qualification needs it).
+                match summaries.iter().find(|p| p.id == default.id).cloned() {
+                    Some(annotated) => cards.push(annotated),
+                    None => cards.push(default),
+                }
+            }
+            None => {
+                if oauth_providers.is_empty() {
+                    return Ok(None);
+                }
+                oauth_host_only = true;
+            }
         }
     } else {
         cards.sort_by(|a, b| {
@@ -1018,18 +1037,36 @@ fn build_pi_rotate_capability(
         });
     }
 
-    let first = &cards[0];
-    let pi_subagents_installed = crate::providers::pi::detect_pi_subagents_in_agent_dir(
-        &crate::providers::pi::pi_family_dir(user_home, AgentKind::Pi),
-    )
-    .installed;
-    let capabilities = crate::api::profiles::runtime_capabilities_for_paths(
-        AgentKind::Pi,
-        Some(first.auth_kind),
-        Some(pi_subagents_installed),
-        data_dir.unwrap_or_else(|| FsPath::new("")),
-        user_home,
-    );
+    let pi_subagents_installed =
+        crate::providers::pi::detect_pi_subagents_in_agent_dir(&pi_dir).installed;
+    let (profile_id, profile_name, auth_kind, capabilities) = if oauth_host_only {
+        (
+            Some("pi-host-oauth".to_string()),
+            Some("Pi 本机 OAuth 订阅".to_string()),
+            "oauth".to_string(),
+            crate::api::profiles::runtime_capabilities_for_paths(
+                AgentKind::Pi,
+                Some(AuthKind::OAuth),
+                Some(pi_subagents_installed),
+                data_dir.unwrap_or_else(|| FsPath::new("")),
+                user_home,
+            ),
+        )
+    } else {
+        let first = &cards[0];
+        (
+            Some(first.id.clone()),
+            Some(sanitize_rotate_profile_name(&first.name, label)),
+            first.auth_kind.as_str().to_string(),
+            crate::api::profiles::runtime_capabilities_for_paths(
+                AgentKind::Pi,
+                Some(first.auth_kind),
+                Some(pi_subagents_installed),
+                data_dir.unwrap_or_else(|| FsPath::new("")),
+                user_home,
+            ),
+        )
+    };
     // Stage-049: with a saved global Pi config, models come STRICTLY from its
     // enabled_models (capped at MAX_GLOBAL_ENABLED_MODELS), filtered to
     // providers still live per the shared annotate judgment; an empty enabled
@@ -1040,11 +1077,14 @@ fn build_pi_rotate_capability(
     if let Some(global) = data_dir.and_then(|dir| {
         crate::api::profiles::load_global_pi_family_runtime_settings(dir, AgentKind::Pi)
     }) {
-        let live_providers: std::collections::BTreeSet<String> = summaries
+        let mut live_providers: std::collections::BTreeSet<String> = summaries
             .iter()
             .filter(|p| p.pi_live_enabled == Some(true))
             .filter_map(|p| p.pi_provider_id.clone())
             .collect();
+        // I-164 scenario 2: saved-global enabled OAuth models (no API card)
+        // pass the same live-provider filter as live API-card providers.
+        live_providers.extend(oauth_providers.iter().cloned());
         let mut models: Vec<RotateModelCapability> = Vec::new();
         for option in global
             .enabled_models
@@ -1075,9 +1115,9 @@ fn build_pi_rotate_capability(
             label: label.to_string(),
             binary: AgentKind::Pi.default_binary().to_string(),
             installed: true,
-            profile_id: Some(first.id.clone()),
-            profile_name: Some(sanitize_rotate_profile_name(&first.name, label)),
-            auth_kind: first.auth_kind.as_str().to_string(),
+            profile_id: profile_id.clone(),
+            profile_name: profile_name.clone(),
+            auth_kind: auth_kind.clone(),
             default_model: global.default_model,
             default_effort: global.default_thinking_level,
             supports_effort_cli,
@@ -1109,33 +1149,66 @@ fn build_pi_rotate_capability(
         }
     }
 
-    let default_provider_id = first.pi_provider_id.clone().unwrap_or_default();
-    let default_model = first
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|m| {
-            if m.contains('/') || default_provider_id.is_empty() {
-                m.to_string()
-            } else {
-                format!("{default_provider_id}/{m}")
+    // I-164 scenario 3 (and scenario 1 host-only without a saved global
+    // config): append OAuth catalog models after the card models. The
+    // provider id is split from the qualified `<pid>/<model_id>` id so the
+    // label keeps its ` · <provider_id>` suffix.
+    if !oauth_providers.is_empty() {
+        for option in crate::api::profiles::pi_family_active_provider_models(
+            user_home,
+            AgentKind::Pi,
+            &oauth_providers,
+            &HashMap::new(),
+            &[],
+        ) {
+            let provider_id = option
+                .id
+                .split_once('/')
+                .map(|(pid, _)| pid.to_string())
+                .unwrap_or_default();
+            let capability =
+                pi_rotate_model_capability(&capabilities, &option, &provider_id, None);
+            if models.iter().any(|existing| existing.id == capability.id) {
+                continue;
             }
-        });
+            models.push(capability);
+        }
+    }
+
+    let (default_model, default_effort) = if oauth_host_only {
+        (None, None)
+    } else {
+        let first = &cards[0];
+        let default_provider_id = first.pi_provider_id.clone().unwrap_or_default();
+        let default_model = first
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|m| {
+                if m.contains('/') || default_provider_id.is_empty() {
+                    m.to_string()
+                } else {
+                    format!("{default_provider_id}/{m}")
+                }
+            });
+        let default_effort = first
+            .runtime_settings
+            .as_ref()
+            .and_then(|settings| settings.default_thinking_level.clone());
+        (default_model, default_effort)
+    };
     Ok(Some(RotateAgentCapability {
         agent: AgentKind::Pi,
         engine: engine.to_string(),
         label: label.to_string(),
         binary: AgentKind::Pi.default_binary().to_string(),
         installed: true,
-        profile_id: Some(first.id.clone()),
-        profile_name: Some(sanitize_rotate_profile_name(&first.name, label)),
-        auth_kind: first.auth_kind.as_str().to_string(),
+        profile_id,
+        profile_name,
+        auth_kind,
         default_model,
-        default_effort: first
-            .runtime_settings
-            .as_ref()
-            .and_then(|settings| settings.default_thinking_level.clone()),
+        default_effort,
         supports_effort_cli,
         models,
     }))
@@ -2782,5 +2855,215 @@ mod tests {
             "仅 zai 生效卡聚合"
         );
         assert_eq!(pi.profile_id.as_deref(), Some("pi-zai-g"));
+    }
+
+    // ---- I-164：Pi 本机 OAuth 订阅供应商三场景 ----
+
+    fn write_pi_host_models(state: &AppState, json: &str) {
+        let agent_dir = state.config.user_home.join(".pi").join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("models.json"), json).unwrap();
+    }
+
+    fn make_i164_zai_card(state: &AppState) {
+        let mut provider_options = std::collections::HashMap::new();
+        provider_options.insert("piProviderId".to_string(), "zai-coding-cn".to_string());
+        provider_options.insert(
+            "piModelConfigs".to_string(),
+            r#"[{"id":"glm-5.3-flash","name":"GLM 5.3 Flash"}]"#.to_string(),
+        );
+        let payload = crate::models::SecretPayload {
+            api_key: Some("sk-zai-i164".to_string()),
+            model: Some("glm-5.3-flash".to_string()),
+            provider_options,
+            ..Default::default()
+        };
+        let mut row = rotate_profile_row("pi-zai-i164", AgentKind::Pi);
+        row.summary.model = Some("glm-5.3-flash".into());
+        row.encrypted_payload = state.crypto.encrypt_json(&payload).unwrap().into_bytes();
+        state.db.insert_profile(&row).unwrap();
+    }
+
+    /// 场景 1：零 API 卡 + 无 active default 时，仅 OAuth 供应商以宿主机
+    /// OAuth 兜底元信息（`pi-host-oauth` / oauth）进入响应；无 OAuth 时仍
+    /// 返回 `None`（Pi 不在响应中）。OAuth token 绝不出现在响应中。
+    #[test]
+    fn i164_rotate_capabilities_pi_oauth_only_without_cards_uses_host_oauth_entry() {
+        let tmp = tempdir().unwrap();
+        let state = rotate_test_state(&tmp);
+        let all = |_: AgentKind| true;
+
+        // 无卡、无 OAuth → 仍无 Pi 条目。
+        let response = build_rotate_capabilities_response_with_data_dir(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            Some(&state.config.data_dir),
+            &all,
+        )
+        .unwrap();
+        assert!(
+            response.agents.iter().all(|a| a.agent != AgentKind::Pi),
+            "无卡且无 OAuth 时 Pi 不应出现"
+        );
+
+        write_pi_host_auth(
+            &state,
+            r#"{
+              "openai-codex": {"type":"oauth","access":"acc-i164-secret"},
+              "anthropic": {"type":"OAUTH","refresh":"ref-i164-secret"}
+            }"#,
+        );
+        write_pi_host_models(
+            &state,
+            r#"{"providers":{
+              "openai-codex":{"models":[{"id":"gpt-5-codex","name":"GPT-5 Codex"}]},
+              "anthropic":{"models":[{"id":"claude-sonnet-4","name":"Claude Sonnet 4"}]}
+            }}"#,
+        );
+
+        let response = build_rotate_capabilities_response_with_data_dir(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            Some(&state.config.data_dir),
+            &all,
+        )
+        .unwrap();
+        let pi = response
+            .agents
+            .iter()
+            .find(|a| a.agent == AgentKind::Pi)
+            .expect("仅 OAuth（零 API 卡）→ Pi 宿主机 OAuth 条目");
+        assert_eq!(pi.profile_id.as_deref(), Some("pi-host-oauth"));
+        assert_eq!(pi.profile_name.as_deref(), Some("Pi 本机 OAuth 订阅"));
+        assert_eq!(pi.auth_kind, "oauth");
+        let ids: Vec<&str> = pi.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["anthropic/claude-sonnet-4", "openai-codex/gpt-5-codex"],
+            "OAuth 供应商按字典序全量目录，ids: {ids:?}"
+        );
+        assert_eq!(pi.models[1].label, "GPT-5 Codex · openai-codex");
+        assert_eq!(pi.models[0].label, "Claude Sonnet 4 · anthropic");
+        let serialized = serde_json::to_string(pi).unwrap();
+        assert!(
+            !serialized.contains("acc-i164-secret") && !serialized.contains("ref-i164-secret"),
+            "OAuth token 绝不进入 rotate 响应: {serialized}"
+        );
+    }
+
+    /// 场景 2：已保存全局配置时，`live_providers` 并上 OAuth 供应商——
+    /// 全局配置中勾选的 `openai-codex/*` 模型完整进入响应（条目元数据仍
+    /// 取生效 API 卡）。
+    #[test]
+    fn i164_rotate_capabilities_pi_oauth_models_enter_saved_global_config() {
+        let tmp = tempdir().unwrap();
+        let state = rotate_test_state(&tmp);
+        write_pi_host_auth(
+            &state,
+            r#"{
+              "zai-coding-cn": {"type":"api_key","key":"sk-zai-i164"},
+              "openai-codex": {"type":"oauth","access":"acc-i164"}
+            }"#,
+        );
+        make_i164_zai_card(&state);
+
+        let global = ProfileRuntimeSettings {
+            default_model: Some("openai-codex/gpt-5-codex".into()),
+            enabled_models: Some(vec![
+                RuntimeModelOption {
+                    id: "openai-codex/gpt-5-codex".into(),
+                    name: Some("GPT-5 Codex".into()),
+                    context_window: None,
+                    reasoning_levels: None,
+                },
+                RuntimeModelOption {
+                    id: "zai-coding-cn/glm-5.4".into(),
+                    name: Some("GLM 5.4".into()),
+                    context_window: None,
+                    reasoning_levels: None,
+                },
+            ]),
+            ..Default::default()
+        };
+        crate::api::profiles::save_global_pi_family_runtime_settings(
+            &state.config.data_dir,
+            AgentKind::Pi,
+            &global,
+        )
+        .unwrap();
+
+        let all = |_: AgentKind| true;
+        let response = build_rotate_capabilities_response_with_data_dir(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            Some(&state.config.data_dir),
+            &all,
+        )
+        .unwrap();
+        let pi = response
+            .agents
+            .iter()
+            .find(|a| a.agent == AgentKind::Pi)
+            .expect("全局配置 + 生效卡 + OAuth → Pi 在响应中");
+        let ids: Vec<&str> = pi.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["openai-codex/gpt-5-codex", "zai-coding-cn/glm-5.4"],
+            "全局启用列表中的 OAuth 模型完整进入，ids: {ids:?}"
+        );
+        assert_eq!(pi.models[0].label, "GPT-5 Codex · openai-codex");
+        assert_eq!(pi.profile_id.as_deref(), Some("pi-zai-i164"));
+        assert_eq!(pi.auth_kind, "api_key");
+        assert_eq!(
+            pi.default_model.as_deref(),
+            Some("openai-codex/gpt-5-codex")
+        );
+    }
+
+    /// 场景 3：无已保存全局配置时，生效 API 卡模型之后追加 OAuth 供应商
+    /// 全量目录模型（按 id 去重）；label 必须由 `<pid>/<model>` 正确拆出
+    /// provider 后缀。
+    #[test]
+    fn i164_rotate_capabilities_pi_oauth_models_appended_without_global_config() {
+        let tmp = tempdir().unwrap();
+        let state = rotate_test_state(&tmp);
+        write_pi_host_auth(
+            &state,
+            r#"{
+              "zai-coding-cn": {"type":"api_key","key":"sk-zai-i164"},
+              "openai-codex": {"type":"oauth","access":"acc-i164"}
+            }"#,
+        );
+        write_pi_host_models(
+            &state,
+            r#"{"providers":{"openai-codex":{"models":[{"id":"gpt-5-codex","name":"GPT-5 Codex"}]}}}"#,
+        );
+        make_i164_zai_card(&state);
+
+        let all = |_: AgentKind| true;
+        let response = build_rotate_capabilities_response_with_data_dir(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            Some(&state.config.data_dir),
+            &all,
+        )
+        .unwrap();
+        let pi = response
+            .agents
+            .iter()
+            .find(|a| a.agent == AgentKind::Pi)
+            .expect("API 卡与 OAuth 共存 → Pi 在响应中");
+        let ids: Vec<&str> = pi.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["zai-coding-cn/glm-5.3-flash", "openai-codex/gpt-5-codex"],
+            "卡模型在先、OAuth 目录模型追加在后，ids: {ids:?}"
+        );
+        assert_eq!(pi.models[1].label, "GPT-5 Codex · openai-codex");
+        assert_eq!(pi.profile_id.as_deref(), Some("pi-zai-i164"));
     }
 }

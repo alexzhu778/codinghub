@@ -138,7 +138,7 @@ function walkFiles(dir) {
 // —— 拆包终审门禁（D-020 · T235）——
 // 禁入路径/文件名：治理与工地目录、开发期测试与打包脚本、本机账号/凭据/数据库/日志残留
 const AUDIT_FORBIDDEN_RE =
-  /^(?:ledger\/|work\/|ref\/|download\/|tmp\/|release\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs)$|(?:^|\/)git-credentials$|\.(?:db|sqlite|bak|log)$/;
+  /^(?:ledger\/|work\/|ref\/|download\/|tmp\/|release\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs)$|(?:^|\/)initializer\/publish-public\.mjs$|(?:^|\/)git-credentials$|\.(?:db|sqlite|bak|log)$/;
 // 明文密钥/token 形状（GitHub PAT / OpenAI / Google OAuth / 通用 API Key / 私钥头）
 const AUDIT_SECRET_RES = [
   /\bghp_[A-Za-z0-9]{16,}\b/,
@@ -277,7 +277,7 @@ const RELEASE_INCLUDE_EXACT = new Set(['CHANGELOG.md', 'README.md', 'README.zh-C
 // D-020：开发期测试与打包脚本自身（initializer/test-*、initializer/package-release.mjs）不进最终用户包，
 // 打包前 test-install-uninstall.sh 等回归照常在仓库执行（见 5b），只是不打入 .tar.gz
 const RELEASE_FORBIDDEN_RE =
-  /^(ledger\/|AGENTS\.md$|CLAUDE\.md$|ref\/|work\/|download\/|tmp\/|release\/|tests\/|initializer\/logs\/|\.ovis\/|agent-panel\/target\/|agent-panel\/web\/node_modules\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs|fullrun\.mjs)$/;
+  /^(ledger\/|AGENTS\.md$|CLAUDE\.md$|ref\/|work\/|download\/|tmp\/|release\/|tests\/|initializer\/logs\/|\.ovis\/|agent-panel\/target\/|agent-panel\/web\/node_modules\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs|fullrun\.mjs|publish-public\.mjs)$/;
 
 // 088 S17（D1.1 / AT14）：agent 定义必须齐全（`_sample.toml` 变量字典 + 9 家运行设置表）
 const REQUIRED_CONFIG_AGENT_FILES = [

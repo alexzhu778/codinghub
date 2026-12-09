@@ -1144,6 +1144,49 @@ pub fn read_pi_auth_provider_keys_in(dir: &Path) -> HashMap<String, Option<Strin
         .collect()
 }
 
+/// I-164: read-only provider ids whose `auth.json` entry is an OAuth
+/// subscription — `type` equals `"oauth"` ignoring case and at least one of
+/// `access` / `refresh` is a non-empty string. Missing file / bad JSON /
+/// non-object root → empty `Vec`. Only provider ids leave this function;
+/// token values are never returned or logged. Returned ids are deduped and
+/// sorted (`BTreeSet`).
+pub fn read_pi_auth_oauth_providers_in(dir: &Path) -> Vec<String> {
+    let bytes = match fs::read(dir.join("auth.json")) {
+        Ok(bytes) => bytes,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let Some(obj) = val.as_object() else {
+        return Vec::new();
+    };
+    let mut providers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (pid, entry) in obj {
+        if pid.trim().is_empty() {
+            continue;
+        }
+        let is_oauth = entry
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|t| t.eq_ignore_ascii_case("oauth"));
+        if !is_oauth {
+            continue;
+        }
+        let has_token = ["access", "refresh"].iter().any(|field| {
+            entry
+                .get(*field)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+        if has_token {
+            providers.insert(pid.clone());
+        }
+    }
+    providers.into_iter().collect()
+}
+
 /// Host Pi directory delegate over [`read_pi_auth_provider_keys_in`]
 /// (048 signature kept for the existing call sites and unit tests).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3958,6 +4001,54 @@ mod tests {
         fs::write(agent_dir.join("auth.json"), "not json {{{").unwrap();
         assert!(read_pi_auth_providers(&home).is_empty());
         assert!(read_pi_auth_provider_keys(&home).is_empty());
+    }
+
+    /// I-164: `read_pi_auth_oauth_providers_in` 只读识别 OAuth 订阅供应商——
+    /// 仅 `access`、仅 `refresh`、双齐全均收录（`type` 大小写不敏感）；空/空白
+    /// token、`api_key` 条目不混入；缺文件/坏 JSON 安全返回空；结果去重排序
+    /// 且绝不透出 token 值。
+    #[test]
+    fn read_pi_auth_oauth_providers_in_recognizes_oauth_shapes_only() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("agent");
+        // 缺文件 → 空。
+        assert!(read_pi_auth_oauth_providers_in(&dir).is_empty());
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("auth.json"),
+            r#"{
+                "openai-codex": {"type":"oauth","access":"acc-token-1"},
+                "anthropic": {"type":"OAUTH","refresh":"ref-token-1"},
+                "github-copilot": {"type":"OAuth","access":"acc-2","refresh":"ref-2"},
+                "empty-access": {"type":"oauth","access":"   ","refresh":""},
+                "no-tokens": {"type":"oauth","expires":123},
+                "api-vendor": {"type":"api_key","key":"sk-api-1"},
+                "oauth-bad-token-type": {"type":"oauth","access":123}
+            }"#,
+        )
+        .unwrap();
+        let providers = read_pi_auth_oauth_providers_in(&dir);
+        assert_eq!(
+            providers,
+            vec![
+                "anthropic".to_string(),
+                "github-copilot".to_string(),
+                "openai-codex".to_string()
+            ],
+            "仅 OAuth 且 access/refresh 至少一个非空才收录，去重排序: {providers:?}"
+        );
+        // token 值绝不出现在返回值中。
+        let joined = providers.join(",");
+        assert!(!joined.contains("acc-token-1") && !joined.contains("ref-token-1"));
+
+        // 坏 JSON → 空。
+        fs::write(dir.join("auth.json"), "not json {{{").unwrap();
+        assert!(read_pi_auth_oauth_providers_in(&dir).is_empty());
+
+        // 非对象根 → 空。
+        fs::write(dir.join("auth.json"), r#"["openai-codex"]"#).unwrap();
+        assert!(read_pi_auth_oauth_providers_in(&dir).is_empty());
     }
 
     /// `apply_pi_provider_coexist`：合并不清旧厂商；stage-049 红线 ——
