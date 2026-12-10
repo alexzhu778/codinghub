@@ -83,14 +83,27 @@ pub fn create_backup(
         backup_dir: backup_dir.display().to_string(),
         files: backed_up_files,
         created_at: now.to_rfc3339(),
+        restore_base_dir: Some(base_dir.display().to_string()),
     })
 }
 
 pub fn restore_backup(backup: &BackupRecord, user_home: &Path) -> Result<()> {
+    restore_backup_in(backup, user_home, None)
+}
+
+pub fn restore_backup_in(
+    backup: &BackupRecord,
+    user_home: &Path,
+    data_dir: Option<&Path>,
+) -> Result<()> {
     let backup_root = Path::new(&backup.backup_dir);
     if !backup_root.exists() {
         bail!("backup directory does not exist: {}", backup_root.display());
     }
+    let resolved_data_dir: Option<PathBuf> = data_dir
+        .map(PathBuf::from)
+        .or_else(|| infer_data_dir_from_backup_dir(backup_root));
+    let restore_root = resolve_restore_root(backup, user_home, resolved_data_dir.as_deref())?;
 
     for rel_str in &backup.files {
         if rel_str == AGY_KEYRING_SNAPSHOT_KEY {
@@ -121,18 +134,106 @@ pub fn restore_backup(backup: &BackupRecord, user_home: &Path) -> Result<()> {
         if !src.exists() {
             bail!("backup file missing: {}", src.display());
         }
-        let dst = user_home.join(rel);
+        let dst = restore_root.join(rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create target parent {}", parent.display()))?;
         }
         let bytes =
             fs::read(&src).with_context(|| format!("failed to read backup file {}", src.display()))?;
-        let is_secret = is_sensitive_filename(rel);
-        atomic_write_file(&dst, &bytes, is_secret)?;
+        atomic_write_file(&dst, &bytes, true)?;
     }
 
     Ok(())
+}
+
+fn allowed_account_api_dir(data_dir: &Path, agent: AgentKind) -> PathBuf {
+    match agent {
+        AgentKind::Antigravity => data_dir.join("antigravity-accounts").join("account-api"),
+        other => data_dir.join("accounts").join(other.as_str()).join("account-api"),
+    }
+}
+
+fn allowed_account_api_dirs(data_dir: &Path, agent: AgentKind) -> Vec<PathBuf> {
+    let mut dirs = vec![allowed_account_api_dir(data_dir, agent)];
+    if agent == AgentKind::Antigravity {
+        dirs.push(
+            data_dir
+                .join("accounts")
+                .join(agent.as_str())
+                .join("account-api"),
+        );
+    }
+    dirs
+}
+
+fn infer_data_dir_from_backup_dir(backup_dir: &Path) -> Option<PathBuf> {
+    for ancestor in backup_dir.ancestors() {
+        if ancestor.file_name().map(|n| n == "backups").unwrap_or(false) {
+            return ancestor.parent().map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push("/"),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+fn resolve_restore_root(
+    backup: &BackupRecord,
+    user_home: &Path,
+    data_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let Some(raw) = backup
+        .restore_base_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(user_home.to_path_buf());
+    };
+    let normalized = normalize_path_lexically(Path::new(raw));
+    if let Some(data_dir) = data_dir {
+        let api_dir = normalize_path_lexically(&allowed_account_api_dir(data_dir, backup.agent));
+        for allowed in allowed_account_api_dirs(data_dir, backup.agent) {
+            let allowed_norm = normalize_path_lexically(&allowed);
+            if normalized == allowed_norm || normalized.starts_with(&allowed_norm) {
+                return Ok(normalized);
+            }
+        }
+        let data_norm = normalize_path_lexically(data_dir);
+        if normalized == data_norm || normalized.starts_with(&data_norm) {
+            bail!(
+                "restore_base_dir {:?} is inside data_dir but outside the allowed account-api directory {}",
+                raw,
+                api_dir.display()
+            );
+        }
+    }
+    let home_norm = normalize_path_lexically(user_home);
+    if normalized == home_norm || normalized.starts_with(&home_norm) {
+        return Ok(normalized);
+    }
+    bail!(
+        "restore_base_dir {:?} is outside allowed restore roots (user_home or account-api directory)",
+        raw
+    )
 }
 
 pub fn atomic_write_file(path: &Path, bytes: &[u8], mode_0600: bool) -> Result<()> {
@@ -188,6 +289,7 @@ fn validate_relative_path(rel: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 fn is_sensitive_filename(rel: &Path) -> bool {
     let name = rel
         .file_name()
@@ -202,6 +304,14 @@ fn is_sensitive_filename(rel: &Path) -> bool {
             | ".claude.json"
             | "antigravity-oauth-token"
             | "jetski-standalone-oauth-token"
+            | "settings.json"
+            | "config.toml"
+            | "models.json"
+            | "providers.json"
+            | "oauth_token.json"
+            | "kimi-code.json"
+            | "credentials.json"
+            | "opencode.json"
     )
 }
 
@@ -290,5 +400,191 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(restored_kr, old_kr);
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn account_api_backup_restores_exactly_to_account_api_not_user_home() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let api_dir = data_dir.join("accounts").join("claude").join("account-api");
+        fs::create_dir_all(&api_dir).unwrap();
+        let settings = api_dir.join("settings.json");
+        fs::write(&settings, br#"{"apiKey":"old-account-api-key"}"#).unwrap();
+
+        let record = create_backup(
+            &data_dir,
+            AgentKind::Claude,
+            "activate:account-api",
+            &[settings.clone()],
+            &api_dir,
+        )
+        .unwrap();
+        assert_eq!(
+            record.restore_base_dir.as_deref(),
+            Some(api_dir.display().to_string().as_str())
+        );
+        assert_eq!(record.files, vec!["settings.json".to_string()]);
+
+        fs::write(&settings, br#"{"apiKey":"new-account-api-key"}"#).unwrap();
+        // Legacy entry point infers data_dir from backup_dir.
+        restore_backup(&record, &home).unwrap();
+        assert_eq!(
+            fs::read_to_string(&settings).unwrap(),
+            r#"{"apiKey":"old-account-api-key"}"#
+        );
+        assert!(
+            !home.join("settings.json").exists(),
+            "account-api backup must never scatter into user_home root"
+        );
+
+        // Explicit data_dir entry point behaves identically.
+        fs::write(&settings, br#"{"apiKey":"third-key"}"#).unwrap();
+        restore_backup_in(&record, &home, Some(&data_dir)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&settings).unwrap(),
+            r#"{"apiKey":"old-account-api-key"}"#
+        );
+        #[cfg(unix)]
+        assert_eq!(file_mode(&settings), 0o600);
+    }
+
+    #[test]
+    fn antigravity_account_api_root_is_allowed_restore_target() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let api_dir = data_dir.join("antigravity-accounts").join("account-api");
+        fs::create_dir_all(&api_dir).unwrap();
+        let staged = api_dir.join("settings.json");
+        fs::write(&staged, br#"{"staged":true}"#).unwrap();
+
+        // Stage a backup manually so this test exercises restore-root
+        // validation only (no keyring involvement).
+        let backup_dir = data_dir
+            .join("backups")
+            .join("antigravity")
+            .join("20260101T000000Z-deadbeef");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join("settings.json"), br#"{"restored":true}"#).unwrap();
+        let record = BackupRecord {
+            id: "agy-api-1".into(),
+            agent: AgentKind::Antigravity,
+            reason: "activate:agy".into(),
+            backup_dir: backup_dir.display().to_string(),
+            files: vec!["settings.json".into()],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            restore_base_dir: Some(api_dir.display().to_string()),
+        };
+        restore_backup_in(&record, &home, Some(&data_dir)).unwrap();
+        assert_eq!(fs::read_to_string(&staged).unwrap(), r#"{"restored":true}"#);
+        assert!(!home.join("settings.json").exists());
+    }
+
+    #[test]
+    fn out_of_bounds_restore_base_dir_is_rejected() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let api_dir = data_dir.join("accounts").join("claude").join("account-api");
+        fs::create_dir_all(&api_dir).unwrap();
+        let settings = api_dir.join("settings.json");
+        fs::write(&settings, br#"{"k":"old"}"#).unwrap();
+        let base_record = create_backup(
+            &data_dir,
+            AgentKind::Claude,
+            "activate:evil",
+            &[settings.clone()],
+            &api_dir,
+        )
+        .unwrap();
+
+        let evil_outside = tmp.path().join("evil");
+        let mut evil = base_record.clone();
+        evil.restore_base_dir = Some(evil_outside.display().to_string());
+        assert!(restore_backup(&evil, &home).is_err());
+        assert!(!evil_outside.join("settings.json").exists());
+
+        // Traversal escaping user_home must normalize outside and reject.
+        let mut traversal = base_record.clone();
+        traversal.restore_base_dir = Some(format!("{}/../evil", home.display()));
+        assert!(restore_backup(&traversal, &home).is_err());
+
+        // Inside data_dir but outside account-api must also reject.
+        let mut wrong_data_subdir = base_record.clone();
+        wrong_data_subdir.restore_base_dir =
+            Some(data_dir.join("accounts/claude/evil").display().to_string());
+        assert!(restore_backup(&wrong_data_subdir, &home).is_err());
+
+        // Absolute system path rejects.
+        let mut absolute = base_record;
+        absolute.restore_base_dir = Some("/etc/evil".into());
+        assert!(restore_backup(&absolute, &home).is_err());
+    }
+
+    #[test]
+    fn legacy_backup_without_restore_base_restores_to_user_home_with_0600() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let settings = claude_dir.join("settings.json");
+        let notes = claude_dir.join("notes.txt");
+        fs::write(&settings, br#"{"theme":"dark"}"#).unwrap();
+        fs::write(&notes, b"plain-notes").unwrap();
+
+        let mut record = create_backup(
+            &data_dir,
+            AgentKind::Claude,
+            "activate:legacy",
+            &[settings.clone(), notes.clone()],
+            &home,
+        )
+        .unwrap();
+        // Simulate a pre-migration backup row.
+        record.restore_base_dir = None;
+
+        fs::write(&settings, br#"{"theme":"light"}"#).unwrap();
+        fs::write(&notes, b"changed-notes").unwrap();
+        restore_backup(&record, &home).unwrap();
+        assert_eq!(fs::read_to_string(&settings).unwrap(), r#"{"theme":"dark"}"#);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "plain-notes");
+        #[cfg(unix)]
+        {
+            assert_eq!(file_mode(&settings), 0o600);
+            assert_eq!(file_mode(&notes), 0o600);
+        }
+    }
+
+    #[test]
+    fn sensitive_filename_list_covers_new_names() {
+        for name in [
+            "settings.json",
+            "config.toml",
+            "models.json",
+            "providers.json",
+            "oauth_token.json",
+            "kimi-code.json",
+            "credentials.json",
+            "opencode.json",
+            ".credentials.json",
+            "auth.json",
+        ] {
+            assert!(
+                is_sensitive_filename(Path::new(name)),
+                "{name} must be classified sensitive"
+            );
+        }
+        assert!(!is_sensitive_filename(Path::new("notes.txt")));
     }
 }

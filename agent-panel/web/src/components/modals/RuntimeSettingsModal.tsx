@@ -47,6 +47,7 @@ const COMPACT_QUICK_PRESETS: { label: string; value: number | null }[] = [
   { label: '恢复默认', value: null },
 ];
 function formatContextWindow(tokens: number): string {
+  if (tokens <= 0) return String(tokens);
   if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
   if (tokens % 1_000 === 0) return `${tokens / 1_000}K`;
   return String(tokens);
@@ -86,11 +87,11 @@ function parsePercentExpr(raw: string): number | null {
   return percent;
 }
 
-/** K/M 后缀表达式折算 tokens（800K / 0.5M），非法返回 null */
+/** K/M 后缀表达式折算 tokens（800K / 800k / 0.5M / 0.5m），非法返回 null */
 function parseSuffixTokens(raw: string): number | null {
-  const match = /^(\d+(?:\.\d+)?)([KM])$/.exec(raw);
+  const match = /^(\d+(?:\.\d+)?)([kKmM])$/.exec(raw);
   if (!match) return null;
-  const factor = match[2] === 'M' ? 1_000_000 : 1_000;
+  const factor = match[2].toUpperCase() === 'M' ? 1_000_000 : 1_000;
   const tokens = Math.round(Number(match[1]) * factor);
   return Number.isSafeInteger(tokens) ? tokens : null;
 }
@@ -120,13 +121,14 @@ function parseCompactTriggerInput(
     }
     return { valid: true, tokens: null, expr: trimmed };
   }
+  const effectiveMin = Math.max(1, minTokens ?? 1);
   if (mode === 'tokens_kmp') {
     const suffixed = parseSuffixTokens(trimmed);
     if (suffixed != null) {
-      if (minTokens != null && suffixed < minTokens) {
+      if (suffixed < effectiveMin) {
         return {
           valid: false,
-          reason: translateText('{label}不能低于 {min} tokens', { label, min: minTokens }),
+          reason: translateText('{label}不能低于 {min} tokens', { label, min: effectiveMin }),
         };
       }
       return { valid: true, tokens: suffixed, expr: trimmed };
@@ -139,13 +141,13 @@ function parseCompactTriggerInput(
       reason:
         mode === 'tokens'
           ? parsed.reason
-          : translateText('{label}需为 1%-99% 的百分比或非负整数 tokens', { label }),
+          : translateText('{label}需为 1%-99% 的百分比或正整数 tokens', { label }),
     };
   }
-  if (parsed.value != null && minTokens != null && parsed.value < minTokens) {
+  if (parsed.value != null && parsed.value < effectiveMin) {
     return {
       valid: false,
-      reason: translateText('{label}不能低于 {min} tokens', { label, min: minTokens }),
+      reason: translateText('{label}不能低于 {min} tokens', { label, min: effectiveMin }),
     };
   }
   return { valid: true, tokens: parsed.value, expr: mode === 'tokens_kmp' ? trimmed : null };
@@ -725,7 +727,7 @@ export function RuntimeSettingsModal({
     }
     if (defaultModel.trim() === modelId) {
       const remaining = activeModels.filter((m) => m.id !== modelId);
-      setDefaultModel(remaining[0]?.id ?? '');
+      applyDefaultModelChange(remaining[0]?.id ?? '');
       setDefaultModelCustomMode(false);
     }
     configuredModelIdsRef.current.delete(modelId);
@@ -927,8 +929,9 @@ export function RuntimeSettingsModal({
         return;
       }
       if (parsed.value != null) {
-        if (minCompactTokens != null && parsed.value < minCompactTokens) {
-          toast.error(t('保存失败'), t('「{model}」触发上限不能低于 {min} tokens', { model: modelId, min: minCompactTokens }));
+        const effectiveOverrideMin = Math.max(1, minCompactTokens ?? 1);
+        if (parsed.value < effectiveOverrideMin) {
+          toast.error(t('保存失败'), t('「{model}」触发上限不能低于 {min} tokens', { model: modelId, min: effectiveOverrideMin }));
           return;
         }
         overrides[modelId] = parsed.value;
@@ -1692,21 +1695,33 @@ export function RuntimeSettingsModal({
                   })}
                 </div>
                 {piMode &&
-                  (triggerPreview.valid && triggerPreview.value != null ? (
-                    triggerPreview.value > 1_000_000 ? (
-                      <p className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
-                        {t('触发上限超过 1M 窗口（换算 reserveTokens 将归零，请确认模型实际窗口）')}
-                      </p>
-                    ) : (
+                  (() => {
+                    const piWindow =
+                      defaultModelMeta?.contextWindow && defaultModelMeta.contextWindow > 0
+                        ? defaultModelMeta.contextWindow
+                        : 1_000_000;
+                    const piWindowLabel = formatContextWindow(piWindow);
+                    if (triggerPreview.valid && triggerPreview.value != null && triggerPreview.value > 0) {
+                      return triggerPreview.value > piWindow ? (
+                        <p className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                          {t('触发上限超过 {ctx} 窗口（换算 reserveTokens 将归零，请确认模型实际窗口）', { ctx: piWindowLabel })}
+                        </p>
+                      ) : (
+                        <p className="mt-2 rounded-lg bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+                          {t('按 {ctx} 窗口换算 ≈ reserveTokens: {remain}（触发上限 {window}）', {
+                            ctx: piWindowLabel,
+                            remain: piWindow - triggerPreview.value,
+                            window: formatContextWindow(triggerPreview.value),
+                          })}
+                        </p>
+                      );
+                    }
+                    return (
                       <p className="mt-2 rounded-lg bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] text-slate-500 dark:bg-slate-900 dark:text-slate-400">
-                        {t('按 1M 窗口换算 ≈ reserveTokens: {remain}（触发上限 {window}）', { remain: 1_000_000 - triggerPreview.value, window: formatContextWindow(triggerPreview.value) })}
+                        {t('未设置时跟随 Pi 默认 compaction.reserveTokens')}
                       </p>
-                    )
-                  ) : (
-                    <p className="mt-2 rounded-lg bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] text-slate-500 dark:bg-slate-900 dark:text-slate-400">
-                      {t('未设置时跟随 Pi 默认 compaction.reserveTokens')}
-                    </p>
-                  ))}
+                    );
+                  })()}
                 <div className="mt-2.5">
                   <label className={LABEL_CLS}>{t('keepRecentTokens（保留最近上下文，可选）')}</label>
                   <input

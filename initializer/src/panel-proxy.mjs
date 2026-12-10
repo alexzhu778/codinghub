@@ -219,7 +219,13 @@ export function createAgentPanelProxy({
     }
   }
 
-  function proxyHttp(req, res, rawUrl) {
+  function proxyHttp(req, res, rawUrl, auth = null) {
+    // 纵深防御：调用方（server.mjs）已完成鉴权时透传 auth，watch 角色直拒；未透传时保持旧行为。
+    if (auth?.role === 'watch') {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: '只读角色无权访问管理面板', code: 'forbidden_watch' }));
+      return;
+    }
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method || 'GET')) {
       const og = checkSameOrigin(req);
       if (!og.ok) {
@@ -254,7 +260,12 @@ export function createAgentPanelProxy({
     req.pipe(upReq);
   }
 
-  function proxyUpgrade(req, clientSocket, head) {
+  function proxyUpgrade(req, clientSocket, head, auth = null) {
+    if (auth?.role === 'watch') {
+      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
     const og = checkSameOrigin(req);
     if (!og.ok) {
       clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');

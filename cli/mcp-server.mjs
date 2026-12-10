@@ -264,21 +264,24 @@ export function createMcpSession({
       cachedPosition = overrideRole;
       return cachedPosition;
     }
-    let resolved = null;
     const sock = socketPath ?? resolveSocketPath(env);
-    if (sock) {
-      try {
-        const resp = await call(sock, 'project.resolve', { projectRoot: null }, PROJECT_RESOLVE_TIMEOUT_MS);
-        if (resp && resp.ok === true) {
-          const raw = resp.result?.caller?.position;
-          resolved = toText(raw) || null;
+    if (!sock) return null;
+    try {
+      const resp = await call(sock, 'project.resolve', { projectRoot: null }, PROJECT_RESOLVE_TIMEOUT_MS);
+      if (resp && resp.ok === true) {
+        const callerObj = resp.result?.caller;
+        const rawPos = toText(callerObj?.position);
+        const rawRole = toText(callerObj?.role);
+        const resolved = rawPos || (rawRole === 'human' ? 'human' : null);
+        if (resolved) {
+          cachedPosition = resolved;
+          return cachedPosition;
         }
-      } catch {
-        resolved = null;
       }
+    } catch {
+      // 瞬时失败绝不缓存 null，允许后续调用重试
     }
-    cachedPosition = resolved;
-    return cachedPosition;
+    return null;
   }
 
   function getResolvedPosition() {
@@ -352,6 +355,9 @@ export function createMcpSession({
     const position = await resolvePosition(socketPath);
     if (position === 'verifier') {
       return toolResponse(id, SUBCLI_VERIFIER_TEXT, true);
+    }
+    if (!position) {
+      return toolResponse(id, '无法确认当前席位身份（project.resolve 不可用或未映射），已按 Fail-Closed 策略拒绝执行 subcli。', true);
     }
 
     const requested = Number(args.timeoutMs);

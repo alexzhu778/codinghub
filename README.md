@@ -4,7 +4,7 @@
 
 **The Linux-native command deck for multi-AI-agent engineering — with a zero-copy control plane for every coding account you run.**
 
-![Release](https://img.shields.io/badge/Release-v4.9.1-blue)
+![Release](https://img.shields.io/badge/Release-v4.9.2-blue)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20Native-2ea44f)
 ![Docker](https://img.shields.io/badge/Docker-Planned-orange)
 ![Stack](https://img.shields.io/badge/Stack-Node%2022%2B%20%26%20Rust-informational)
@@ -227,12 +227,12 @@ echo 'fs.inotify.max_user_instances=512' | sudo tee /etc/sysctl.d/99-codinghub-i
 sudo sysctl --system
 ```
 
-1. **Grab the offline bundle** for your architecture from [Releases](https://github.com/alexzhu778/codinghub/releases) — e.g. `codinghub-v4.9.1-linux-x86_64.tar.gz`.
+1. **Grab the offline bundle** for your architecture from [Releases](https://github.com/alexzhu778/codinghub/releases) — e.g. `codinghub-v4.9.2-linux-x86_64.tar.gz`.
 2. **Extract & install** (one command, no sudo):
 
    ```bash
-   tar -xzf codinghub-v4.9.1-linux-x86_64.tar.gz
-   cd codinghub-v4.9.1-linux-x86_64
+   tar -xzf codinghub-v4.9.2-linux-x86_64.tar.gz
+   cd codinghub-v4.9.2-linux-x86_64
    ./install.sh --no-apt --start
    ```
 
@@ -315,7 +315,8 @@ And a heartfelt thanks to the wider open-source ecosystem: `xterm.js`, `React`, 
 
 CodingHub targets **Linux native plus a planned Docker edition only** — there are no macOS / Windows builds on the roadmap.
 
-- ✅ **v4.9.1 (current)** — single-source `subcli` capability policy (`config/subcli-policy.toml` 5-directory read-only allowlist & role-based network gating) with workspace `tmp/` isolation, optional read-only `pi-web-access` extension with graceful fallback, per-worktree dynamic ports (`CODINGHUB_WORKTREE_PORT`), `.worktreeinclude` safe ignored-file copying, `worktree_setup`/`worktree_teardown` lifecycle hooks & `:7320` Project Panel Worktree Inspector/Safe GC card, offline `codinghub -v/--version`, and anti-orphan mail/schedule governance for removed seats.
+- ✅ **v4.9.2 (current)** — full-stack security & concurrency hardening across `agent-panel` (Rust backend + React frontend read-only PTY lock, force-kill confirmation, `extraEnvPatch`/`clearApiKey`, endpoint URL drift protection), atomic mail/watchdog/revive locking, non-blocking event-loop coordination & schedule updates, and bilingual CLI `--` / `--lang` argument hardening.
+- ✅ **v4.9.1** — single-source `subcli` capability policy (`config/subcli-policy.toml` 5-directory read-only allowlist & role-based network gating) with workspace `tmp/` isolation, optional read-only `pi-web-access` extension with graceful fallback, per-worktree dynamic ports (`CODINGHUB_WORKTREE_PORT`), `.worktreeinclude` safe ignored-file copying, `worktree_setup`/`worktree_teardown` lifecycle hooks & `:7320` Project Panel Worktree Inspector/Safe GC card, offline `codinghub -v/--version`, and anti-orphan mail/schedule governance for removed seats.
 - ✅ **v4.9.0** — unified L1/L2/L3 UDS RPC daemon kernel & global `codinghub` CLI (zero per-project `scripts/` copies with `--prune-scripts` cleanup), event-driven instant mail push & zero-`hc`-subprocess snapshot bridge, minimal per-seat `codinghub mcp` native JSON-RPC server, `codinghub subcli rollback` lossless checkpoint revert, `codinghub schedule` timed mail tasks with bilingual Project Panel UI, Linux `inotify` multi-agent warning & tuning guidance, and protocol version handshake with single-source engine capability reads.
 - ✅ **v4.8.0** — anti-collision post office with 6 official hard channels, `subcli` isolated Git worktrees and a multi-CLI async worker pool, S/M-unified single-skeleton dynamic seat orchestration (1 leader + 0–3 supervisors + 0–1 verifier), mandatory first-device password change, seat-environment persistence with whole-machine reboot self-healing, 10 declarative TOML engine configs, and platform purity gates.
 - ✅ **v4.7.0** — unified anti-collision mail delivery with 6 official hard channels (graduated from the earlier Mail Switcher roadmap item), `/new` cross-engine session rotation, `subcli` isolated git worktrees, 10 declarative TOML engine configs, five-platform zero-copy account directories, live EN/中文 switching across all three panels, this bilingual visual homepage, and the mobile-compact top bar.

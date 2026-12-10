@@ -133,6 +133,7 @@ function hasConfiguredRuntimeSettings(
 
 /** token 数 → 600K / 1M / 原样数字 */
 function formatCompactTokens(tokens: number): string {
+  if (tokens <= 0) return String(tokens);
   if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
   if (tokens % 1_000 === 0) return `${tokens / 1_000}K`;
   return String(tokens);
@@ -268,22 +269,28 @@ export function ProfilesPage({
     useState<OmpProvidersResponse | null>(null);
   const [ompProvidersLoading, setOmpProvidersLoading] = useState(false);
   const [ompProvidersError, setOmpProvidersError] = useState<string | null>(null);
+  const profilesReqIdRef = useRef(0);
 
   useEffect(() => {
     setFilterAgent(initialFilter);
   }, [initialFilter]);
 
   const loadProfiles = useCallback(async () => {
+    const reqId = ++profilesReqIdRef.current;
     setLoading(true);
     try {
       const list = await api.listProfiles(filterAgent);
+      if (reqId !== profilesReqIdRef.current) return;
       // 049（T177/D-016）：ZCode 收口——前端全站隐藏 zcode 档案（存量数据后端仍返回）
       setProfiles(list.filter((p) => p.agent !== 'zcode'));
     } catch (err) {
+      if (reqId !== profilesReqIdRef.current) return;
       const msg = err instanceof ApiError ? err.message : t('无法获取鉴权列表');
       toast.error(t('加载失败'), msg);
     } finally {
-      setLoading(false);
+      if (reqId === profilesReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [filterAgent, toast]);
 

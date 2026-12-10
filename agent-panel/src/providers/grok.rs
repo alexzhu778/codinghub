@@ -422,7 +422,7 @@ impl GrokProvider {
         if !changed && !had_file {
             return Ok(false);
         }
-        atomic_write_file(config_path, doc.to_string().as_bytes(), false)?;
+        atomic_write_file(config_path, doc.to_string().as_bytes(), true)?;
         Ok(changed)
     }
 
@@ -483,7 +483,7 @@ impl GrokProvider {
                 None
             };
             let merged = Self::merge_config_toml(existing_toml.as_deref(), payload)?;
-            atomic_write_file(&config_path, merged.as_bytes(), false)?;
+            atomic_write_file(&config_path, merged.as_bytes(), true)?;
             touched.push(config_path);
         }
 
@@ -626,7 +626,7 @@ impl AgentProvider for GrokProvider {
             })
         {
             let merged = Self::merge_config_toml(base_toml.as_deref(), payload)?;
-            atomic_write_file(&grok_dir.join("config.toml"), merged.as_bytes(), false)?;
+            atomic_write_file(&grok_dir.join("config.toml"), merged.as_bytes(), true)?;
         }
 
         let mut env = HashMap::new();
@@ -1458,5 +1458,49 @@ mod tests {
         // 宿主 `~/.grok/` 字节 + mtime 100% 零改动。
         assert_eq!(file_stamp(&host_grok.join("auth.json")), auth_before);
         assert_eq!(file_stamp(&host_grok.join("config.toml")), config_before);
+    }
+
+    #[test]
+    fn grok_config_toml_mode_0600_via_apply_and_runtime_channels() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let payload = SecretPayload {
+            api_key: Some("xai-mode-6000".into()),
+            base_url: Some("https://xai-relay.example.com/v1".into()),
+            model: Some("grok-5".into()),
+            ..Default::default()
+        };
+        GrokProvider.apply_to_default(&home, &payload).unwrap();
+        let config_path = home.join(".grok/config.toml");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let settings = ProfileRuntimeSettings {
+            subagent_model: Some("grok-5-mini".into()),
+            ..Default::default()
+        };
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: false,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        GrokProvider
+            .apply_runtime_settings_only(&home, &settings, &ctx)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

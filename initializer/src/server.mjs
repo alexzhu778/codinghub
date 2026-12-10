@@ -16,6 +16,8 @@ import {
   existsSync,
   copyFileSync,
   mkdirSync,
+  openSync,
+  closeSync,
   realpathSync,
   renameSync,
   statSync,
@@ -40,7 +42,7 @@ import {
   SUPERVISOR_SLOT_NAMES,
 } from './scaffold.mjs';
 import { hcLsAsync, hcRunAsync, registerHerdrSnapshotProvider, getSessionsHcMetrics } from './sessions.mjs';
-import { engineFromHcAgent, matchCustomShellEngine, extractIdFromArgv, measureSessionStorage, loadEngines, listSubcliClis, canSpawnSubcli, getSubcliSpec } from '../../scripts/engines.mjs';
+import { engineFromHcAgent, matchCustomShellEngine, extractIdFromArgv, measureSessionStorage, loadEngines, listSubcliClis, canSpawnSubcli, getSubcliSpec, validateEngineEffort } from '../../scripts/engines.mjs';
 import { isRoleRotating, buildRotateWriteInstruction } from '../../scripts/rotate.mjs';
 import {
   DEFAULT_ROTATE_SETTINGS,
@@ -59,7 +61,6 @@ import { createWsGate } from './ws-gate.mjs';
 import { forBrowse, forTarget, forSaveFile, allowedRoots } from './allowlist.mjs';
 import { readProject } from './project.mjs';
 import { rosterMd } from './render.mjs';
-import { syncAllActiveProjectsSeatEnv, syncProjectSeatEnv } from '../../scripts/seat-env.mjs';
 import { isTestMode } from '../../scripts/test-guard.mjs';
 import { createOvisProxy, checkSameOrigin, parseCookies } from './portal.mjs';
 import { createAgyProxy } from './agy-proxy.mjs';
@@ -117,6 +118,7 @@ const WATCHDOG_STOP = join(HERE, '..', '..', 'scripts', 'watchdog-stop.mjs');
 const WATCHDOG_STOP_TIMEOUT_MS = 15_000;
 const TOOLBOX_WATCHDOG = join(HERE, '..', '..', 'scripts', 'watchdog.mjs');
 const TOOLBOX_ROTATE = join(HERE, '..', '..', 'scripts', 'rotate.mjs');
+const SEAT_ENV_SCRIPT = join(HERE, '..', '..', 'scripts', 'seat-env.mjs');
 const WATCHDOG_INTERVAL_MS = Number(process.env.CODINGHUB_WATCHDOG_INTERVAL_MS || process.env.MULTI_CLI_WATCHDOG_INTERVAL_MS || 5 * 60 * 1000);
 
 // ---------- 阶段 098（T449）：席位环境定时巡查 / 面板实例操作触发 ----------
@@ -152,20 +154,125 @@ export function isPanelSeatEnvTriggerPath(method, pathname) {
 }
 
 /**
+ * 异步运行 codinghub 席位环境脚本（scripts/seat-env.mjs）：以子进程执行并收集输出，
+ * 超时先发终止信号、宽限期后升级强杀；绝不在门户进程内同步探测终端，避免阻塞事件循环。
+ * 测试态或设置了 HC_BIN 时由调用层安全跳过；本函数对环境参数同样做跳过判定。
+ * 返回 Promise，恒不抛错：{ ok, skipped, exitCode, code, signal, timedOut, stdout, stderr, error? }。
+ */
+function runSeatEnvScriptAsync(scriptArguments, options = {}) {
+  const environment = options.env ?? options.environment ?? process.env;
+  const spawnImplementation = options.spawnImpl ?? options.spawnImplementation ?? spawn;
+  const scriptPath = options.scriptPath ?? SEAT_ENV_SCRIPT;
+  const timeoutMilliseconds = Math.max(1, Number(options.timeoutMs ?? options.timeoutMilliseconds ?? 180_000) || 180_000);
+  const killGraceMilliseconds = Math.max(1, Number(options.killGraceMs ?? options.killGraceMilliseconds ?? 5_000) || 5_000);
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    let timedOut = false;
+    let collectedStdout = '';
+    let collectedStderr = '';
+    let timeoutHandle = null;
+    let killHandle = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (killHandle) clearTimeout(killHandle);
+      resolvePromise(result);
+    };
+    let childProcess;
+    try {
+      childProcess = spawnImplementation(process.execPath, [scriptPath, ...scriptArguments], {
+        env: environment,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (spawnError) {
+      finish({
+        ok: false, skipped: false, changed: false, count: 0,
+        exitCode: -1, code: -1, signal: null, timedOut: false,
+        stdout: '', stderr: '', error: String(spawnError?.message ?? spawnError),
+      });
+      return;
+    }
+    try {
+      childProcess.stdout?.on('data', (chunk) => {
+        if (collectedStdout.length < 16_384) collectedStdout += chunk.toString();
+      });
+      childProcess.stderr?.on('data', (chunk) => {
+        if (collectedStderr.length < 16_384) collectedStderr += chunk.toString();
+      });
+    } catch { /* 无标准输出管道的注入实现按空输出收口 */ }
+    childProcess.on?.('error', (spawnError) => finish({
+      ok: false, skipped: false, changed: false, count: 0,
+      exitCode: -1, code: -1, signal: null, timedOut,
+      stdout: collectedStdout.trim(), stderr: collectedStderr.trim(),
+      error: String(spawnError?.message ?? spawnError),
+    }));
+    childProcess.on?.('close', (exitCode, signal) => finish({
+      ok: !timedOut && exitCode === 0, skipped: false, changed: false, count: 0,
+      exitCode: exitCode ?? -1, code: exitCode ?? -1, signal: signal ?? null, timedOut,
+      stdout: collectedStdout.trim(), stderr: collectedStderr.trim(),
+      ...(timedOut ? { error: 'timeout' } : {}),
+    }));
+    timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      try { childProcess.kill?.('SIGTERM'); } catch { /* 子进程已退出 */ }
+      killHandle = setTimeout(() => {
+        try { childProcess.kill?.('SIGKILL'); } catch { /* 子进程已退出 */ }
+        finish({
+          ok: false, skipped: false, changed: false, count: 0,
+          exitCode: -1, code: -1, signal: 'SIGKILL', timedOut: true,
+          stdout: collectedStdout.trim(), stderr: collectedStderr.trim(), error: 'timeout',
+        });
+      }, killGraceMilliseconds);
+      killHandle.unref?.();
+    }, timeoutMilliseconds);
+    timeoutHandle.unref?.();
+  });
+}
+
+/**
+ * 异步刷新单个项目的席位环境（替代门户进程内同步调用）：子进程运行 seat-env.mjs --project-root。
+ * options 支持 env / spawnImpl / scriptPath / timeoutMs 注入（沿用本文件既有助手签名习惯）。
+ */
+export function syncProjectSeatEnvAsync(projectRoot, options = {}) {
+  const environment = options.env ?? options.environment ?? process.env;
+  const targetProjectRoot = String(projectRoot ?? '').trim();
+  if (!targetProjectRoot) {
+    return Promise.resolve({ ok: false, skipped: true, changed: false, count: 0, error: 'missing_project_root' });
+  }
+  if (isTestMode(environment) || String(environment?.HC_BIN ?? '').trim() !== '') {
+    return Promise.resolve({ ok: false, skipped: true, changed: false, count: 0, error: 'test_mode_or_hc_bin' });
+  }
+  return runSeatEnvScriptAsync(['--project-root', targetProjectRoot], options);
+}
+
+/** 异步刷新全部在册项目的席位环境：子进程运行 seat-env.mjs --all（定时巡查默认通道）。 */
+export function syncAllActiveProjectsSeatEnvAsync(options = {}) {
+  const environment = options.env ?? options.environment ?? process.env;
+  if (isTestMode(environment) || String(environment?.HC_BIN ?? '').trim() !== '') {
+    return Promise.resolve({ ok: false, skipped: true, changed: false, count: 0, error: 'test_mode_or_hc_bin' });
+  }
+  return runSeatEnvScriptAsync(['--all'], options);
+}
+
+/**
  * 面板实例操作成功后短延迟（1500ms）合并触发一轮全项目席位环境同步；测试态 / NO_LISTEN 直接跳过，
  * 定时器 `.unref?.()` 且 `syncFn` 异常静默——绝不拖住或影响代理响应。
  */
 export function scheduleSeatEnvSyncAfterPanelAction({
   env = process.env,
   delayMs = PANEL_SEAT_ENV_SYNC_DELAY_MS,
-  syncFn = syncAllActiveProjectsSeatEnv,
+  syncFn = syncAllActiveProjectsSeatEnvAsync,
 } = {}) {
   if (noListenRequested(env) || isTestMode(env)) return null;
   if (panelSeatEnvSyncTimer) return panelSeatEnvSyncTimer;
   const delay = Number.isFinite(Number(delayMs)) ? Math.max(0, Number(delayMs)) : PANEL_SEAT_ENV_SYNC_DELAY_MS;
   panelSeatEnvSyncTimer = setTimeout(() => {
     panelSeatEnvSyncTimer = null;
-    try { syncFn(); } catch { /* 探测失败不影响服务 */ }
+    try {
+      const syncResult = syncFn();
+      if (syncResult && typeof syncResult.then === 'function') syncResult.catch(() => { /* 探测失败不影响服务 */ });
+    } catch { /* 探测失败不影响服务 */ }
   }, delay);
   panelSeatEnvSyncTimer.unref?.();
   return panelSeatEnvSyncTimer;
@@ -179,7 +286,7 @@ export function scheduleSeatEnvSyncAfterPanelAction({
 export function setupSeatEnvAuditScheduler({
   env = process.env,
   intervalMs = resolveSeatEnvAuditIntervalMs(env),
-  syncFn = syncAllActiveProjectsSeatEnv,
+  syncFn = syncAllActiveProjectsSeatEnvAsync,
 } = {}) {
   if (noListenRequested(env) || isTestMode(env)) return null;
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) return null;
@@ -188,8 +295,14 @@ export function setupSeatEnvAuditScheduler({
   seatEnvAuditTimer = setInterval(() => {
     if (seatEnvAuditRunning) return; // 防重入：上一轮探测未结束时跳过本轮
     seatEnvAuditRunning = true;
-    try { syncFn(); } catch { /* 探测失败不影响服务 */ }
-    finally { seatEnvAuditRunning = false; }
+    try {
+      const syncResult = syncFn();
+      if (syncResult && typeof syncResult.then === 'function') {
+        syncResult.catch(() => { /* 探测失败不影响服务 */ }).finally(() => { seatEnvAuditRunning = false; });
+      } else {
+        seatEnvAuditRunning = false;
+      }
+    } catch { seatEnvAuditRunning = false; /* 探测失败不影响服务 */ }
   }, intervalMs);
   seatEnvAuditTimer.unref?.();
   return seatEnvAuditTimer;
@@ -252,10 +365,137 @@ export function stopWatchdogProjectAsync(
   });
 }
 
-async function readBody(req) {
-  let data = '';
-  for await (const chunk of req) data += chunk;
-  return data ? JSON.parse(data) : {};
+/** readBody 默认上限：环境变量 CODINGHUB_MAX_BODY_BYTES 指定合法非负整数时优先，否则 1 MiB（供单测收紧阈值）。 */
+function defaultReadBodyMaxBytes() {
+  const raw = process.env.CODINGHUB_MAX_BODY_BYTES;
+  if (raw !== undefined && /^\d+$/.test(String(raw).trim())) {
+    const n = Number(String(raw).trim());
+    if (Number.isSafeInteger(n) && n >= 0) return n;
+  }
+  return 1024 * 1024;
+}
+
+/** 请求体超过上限时抛出的统一错误（statusCode 413 / code payload_too_large），调用方据此回 413 而非 400。 */
+function payloadTooLargeError() {
+  const err = new Error('请求体超过大小限制');
+  err.statusCode = 413;
+  err.code = 'payload_too_large';
+  return err;
+}
+
+/**
+ * 读取并解析 JSON 请求体：按 Buffer 累加字节长度，超过 maxBytes（默认 1024 * 1024，
+ * 或 CODINGHUB_MAX_BODY_BYTES）立即停止累计并抛出 413 错误；真实请求流超限后 resume 排空残流，
+ * 保证 413 响应能完整送达客户端。无 `.on` 的异步迭代假请求回落 for-await 路径，超限直接抛错。
+ */
+export async function readBody(req, maxBytes = defaultReadBodyMaxBytes()) {
+  const limit = (typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0)
+    ? Math.floor(maxBytes)
+    : defaultReadBodyMaxBytes();
+  if (req && typeof req.on === 'function') {
+    return await new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      let settled = false;
+      const cleanup = () => {
+        try { req.removeListener?.('data', onData); } catch { /* ignore */ }
+        try { req.removeListener?.('end', onEnd); } catch { /* ignore */ }
+        try { req.removeListener?.('error', onError); } catch { /* ignore */ }
+        try { req.removeListener?.('aborted', onAbort); } catch { /* ignore */ }
+      };
+      const onData = (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk ?? ''), 'utf8');
+        total += buf.length;
+        if (total > limit) {
+          settled = true;
+          cleanup();
+          try { req.resume?.(); } catch { /* ignore */ }
+          reject(payloadTooLargeError());
+          return;
+        }
+        chunks.push(buf);
+      };
+      const onEnd = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const text = Buffer.concat(chunks).toString('utf8');
+        try {
+          resolve(text ? JSON.parse(text) : {});
+        } catch (e) {
+          reject(e);
+        }
+      };
+      const onError = (e) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(e);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('request aborted'));
+      };
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', onError);
+      req.on('aborted', onAbort);
+    });
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk ?? ''), 'utf8');
+    total += buf.length;
+    if (total > limit) throw payloadTooLargeError();
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  return text ? JSON.parse(text) : {};
+}
+
+/**
+ * 成员 status 合法性：允许空值（undefined/null/''/纯空白）与既有状态符号
+ * （🟢🟡🔴⏸⚪✅❌🟠🔵🟣●○— 及 '⏸ 暂停'、'🟢闲' 这类符号+短后缀、pause/paused/hold 关键词）；
+ * 拒绝含换行/`|`、非字符串、或无符号任意长串注入（总长上限 16 码点）。
+ */
+function isValidMemberStatus(status) {
+  if (status === undefined || status === null || status === '') return true;
+  if (typeof status !== 'string') return false;
+  if (/[\r\n|]/.test(status)) return false;
+  const trimmed = status.trim();
+  if (!trimmed) return true;
+  if ([...trimmed].length > 16) return false;
+  if (trimmed === '-') return true;
+  if (/^(?:pause|paused|hold)$/i.test(trimmed)) return true;
+  return /^(?:🟢|🟡|🔴|🟠|🔵|🟣|⚪|⚫|✅|❌|⏸|●|○|—)\uFE0F?(?:\s*(?:[\p{L}\p{N}_][\p{L}\p{N}_\-·：: ]{0,14}))?$/u.test(trimmed);
+}
+
+/**
+ * /api/save 的 worktree 钩子换行校验：递归检查 subcliConfig 内与顶层同名字段
+ * （worktreeSeed/worktreeSetup/worktreeTeardown 及下划线别名）中任意字符串是否含 \r 或 \n，
+ * 命中返回字段名（供回 400），未命中返回 null。合法 null/undefined/数组种子对象放行。
+ */
+function findNewlineInWorktreeHooks(body) {
+  const hookKeys = ['worktreeSeed', 'worktreeSetup', 'worktreeTeardown', 'worktree_seed', 'worktree_setup', 'worktree_teardown'];
+  const sources = [];
+  if (body && typeof body === 'object' && !Array.isArray(body)) sources.push(body);
+  if (body?.subcliConfig && typeof body.subcliConfig === 'object' && !Array.isArray(body.subcliConfig)) sources.push(body.subcliConfig);
+  const hasNewline = (value) => {
+    if (typeof value === 'string') return /[\r\n]/.test(value);
+    if (Array.isArray(value)) return value.some(hasNewline);
+    if (value && typeof value === 'object') return Object.values(value).some(hasNewline);
+    return false;
+  };
+  for (const src of sources) {
+    for (const key of hookKeys) {
+      if (Object.prototype.hasOwnProperty.call(src, key) && hasNewline(src[key])) return key;
+    }
+  }
+  return null;
 }
 
 /** 校验 save 的成员表：显式 S=恰一个 agent；统一架构=恰 1 位 leader + 0–3 位 supervisor + 0–1 位 verifier；禁止同终端多角色。 */
@@ -297,6 +537,7 @@ export function validateMembers(mode, members) {
   for (let i = 0; i < members.length; i += 1) {
     const m = members[i];
     const mName = names[i];
+    if (!isValidMemberStatus(m?.status)) return `角色 ${mName} 的 status 不合法`;
     if (!m.hcTerm || m.hcTerm === '—') return `角色 ${mName} 缺 hc 终端名`;
     if (seenTerms.has(m.hcTerm)) return `角色 ${seenTerms.get(m.hcTerm)} 与 ${mName} 不能绑定同一 hc 终端 "${m.hcTerm}"`;
     seenTerms.set(m.hcTerm, mName);
@@ -442,6 +683,15 @@ function writeFileAtomic(targetPath, content) {
  * S 模式直调工具箱本体 watchdog.mjs（不向 S 项目复制 scripts/）。
  */
 const activeWatchdogProcs = new Map();
+
+/** 项目注销/移除时取消其在途看门狗 tick（C446 方案 B）：先销账再 SIGTERM，防在途写回已停账本。 */
+function cancelProjectWatchdogTick(projectDir) {
+  if (!activeWatchdogProcs.has(projectDir)) return;
+  const child = activeWatchdogProcs.get(projectDir);
+  activeWatchdogProcs.delete(projectDir);
+  try { child?.kill?.('SIGTERM'); } catch { /* ignore */ }
+}
+
 export function triggerProjectWatchdogTick(projectDir) {
   if (!projectDir || !existsSync(projectDir)) return false;
   if (activeWatchdogProcs.has(projectDir)) return false;
@@ -463,18 +713,25 @@ export function triggerProjectWatchdogTick(projectDir) {
       cwd: projectDir,
       stdio: 'ignore',
     });
-    activeWatchdogProcs.set(projectDir, child.pid);
+    activeWatchdogProcs.set(projectDir, child);
+    let killGraceTimer = null;
     const killer = setTimeout(() => {
       try { child.kill('SIGTERM'); } catch { /* ignore */ }
-    }, 60_000);
+      killGraceTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }, 5_000);
+      killGraceTimer.unref?.();
+    }, 240_000);
     killer.unref?.();
     child.on('close', () => {
       clearTimeout(killer);
-      activeWatchdogProcs.delete(projectDir);
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+      if (activeWatchdogProcs.get(projectDir) === child) activeWatchdogProcs.delete(projectDir);
     });
     child.on('error', () => {
       clearTimeout(killer);
-      activeWatchdogProcs.delete(projectDir);
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+      if (activeWatchdogProcs.get(projectDir) === child) activeWatchdogProcs.delete(projectDir);
     });
     return true;
   } catch {
@@ -536,7 +793,7 @@ export async function sendAutoRotateShout(term, role, { runHc = null, projectRoo
     const member = parseRoster(projectRoot)?.members?.find((m) => m.role === role || m.name === role);
     boundNativeId = normalizeNativeId(member?.nativeId);
   } catch { boundNativeId = null; }
-  const r = await deliverSystemNow(ctx, role, buildRotateWriteInstruction(role, { mode: 'auto' }), {
+  const r = await runMailExclusive(() => deliverSystemNow(ctx, role, buildRotateWriteInstruction(role, { mode: 'auto' }), {
     // C085：0 在 deliverSystemNow 里等价 60s 默认；HC_BIN 测试档用 1ms 表达「零真实等待」
     awaitMs: awaitMs ?? (process.env.HC_BIN ? 1 : PTY_SEND_TIMEOUT_MS),
     from: 'rotate',
@@ -547,7 +804,7 @@ export async function sendAutoRotateShout(term, role, { runHc = null, projectRoo
     // D1 / C097：显式钉住老会话窗格与引擎；未传时退回 roster 默认路由。
     ...(term ? { term } : {}),
     ...(engine ? { engine } : {}),
-  });
+  }));
   const ok = Boolean(r.ok);
   const error = ok ? null : (r.dead ? `dead:${r.dead}` : r.timeout ? 'courier_timeout' : String(r.error ?? 'courier_hold'));
   const draftStashed = stashCount() > before;
@@ -1296,7 +1553,8 @@ async function handlePortalMailManualSend(req, _res, json) {
   let body;
   try {
     body = await readBody(req);
-  } catch {
+  } catch (err) {
+    if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' });
     return json(400, { error: '非法 JSON 请求体' });
   }
   const paneId = String(body?.pane_id || '').trim();
@@ -1353,6 +1611,75 @@ function findLetterOwner(id) {
 }
 
 /**
+ * 解析撤回成功后需要复核的门禁窗格候选：优先 roster 中该成员的 hcTerm，
+ * 门禁快照里没有该键时再用真实 address 索引补充（hc ls 只读、短超时、失败静默）。
+ */
+async function resolveRecallGatePaneCandidates(projectDirectory, role) {
+  const candidatePaneIdentifiers = new Set();
+  let targetMember = null;
+  try {
+    const roster = parseRoster(projectDirectory);
+    targetMember = roster.members.find((candidateMember) => candidateMember.role === role || candidateMember.name === role) ?? null;
+  } catch { targetMember = null; }
+  const rosterTerminal = String(targetMember?.hcTerm ?? '').trim();
+  if (rosterTerminal && rosterTerminal !== '—') candidatePaneIdentifiers.add(rosterTerminal);
+  try {
+    const gateSnapshot = mailGate.snapshot();
+    if (rosterTerminal && gateSnapshot?.panes && Object.prototype.hasOwnProperty.call(gateSnapshot.panes, rosterTerminal)) {
+      return candidatePaneIdentifiers;
+    }
+  } catch { /* 快照不可用时继续尝试 address 解析 */ }
+  try {
+    const paneAddressIndex = await loadPaneAddressIndex((args, timeoutMs) => hcRunAsync(args, Math.min(Number(timeoutMs) || 2_000, 2_000)));
+    const resolvedPaneAddress = paneAddressIndex && targetMember ? memberPaneAddress(targetMember, paneAddressIndex) : null;
+    if (resolvedPaneAddress) candidatePaneIdentifiers.add(resolvedPaneAddress);
+  } catch { /* address 解析失败时仅用 roster 终端名 */ }
+  return candidatePaneIdentifiers;
+}
+
+/**
+ * 撤回成功后复核目标窗格：仍有活跃 manual_clear 暂存或待投信则保留横幅；
+ * 两者皆无且目标窗格不在 rotating 锁态时，立即解除门禁相位（绝不误清 rotating 锁）。
+ * 调用方须已在邮局串行链内执行撤回，本函数只做同步复核与相位解除。
+ */
+function clearManualClearGateAfterRecall(projectDirectory, role, candidatePaneIdentifiers) {
+  if (!candidatePaneIdentifiers || candidatePaneIdentifiers.size === 0) return false;
+  let hasActiveManualClearStash = false;
+  try {
+    hasActiveManualClearStash = listProjectStashes(projectDirectory, role).some((stashEntry) => {
+      if (String(stashEntry.meta?.state ?? '') !== 'manual_clear') return false;
+      const stashTerminal = String(stashEntry.meta?.term ?? '').trim();
+      return !stashTerminal || candidatePaneIdentifiers.has(stashTerminal);
+    });
+  } catch { hasActiveManualClearStash = false; }
+  if (hasActiveManualClearStash) return false;
+  let hasPendingMail = false;
+  try {
+    hasPendingMail = listQueue(projectDirectory, role).some((queueLetter) => {
+      const letterState = String(queueLetter.state ?? '');
+      if (letterState === 'delivered' || letterState === 'dead') return false;
+      const targetTerminal = String(queueLetter.targetTerm ?? '').trim();
+      return !targetTerminal || candidatePaneIdentifiers.has(targetTerminal);
+    });
+  } catch { hasPendingMail = false; }
+  if (hasPendingMail) return false;
+  let snapshotPanes = {};
+  try { snapshotPanes = mailGate.snapshot()?.panes ?? {}; } catch { snapshotPanes = {}; }
+  const presentCandidates = [...candidatePaneIdentifiers].filter((paneIdentifier) => Object.prototype.hasOwnProperty.call(snapshotPanes, paneIdentifier));
+  const targetCandidates = presentCandidates.length > 0 ? presentCandidates : [...candidatePaneIdentifiers].slice(0, 1);
+  let clearedGatePhase = false;
+  for (const paneIdentifier of targetCandidates) {
+    const paneState = snapshotPanes[paneIdentifier] ?? {};
+    if (paneState.rotating === true) continue;
+    try {
+      mailGate.setPhase(paneIdentifier, '');
+      clearedGatePhase = true;
+    } catch { /* 单窗格解除失败不影响其余候选 */ }
+  }
+  return clearedGatePhase;
+}
+
+/**
  * POST /_portal/api/mail/recall {id} | {stash_id}（C107/C108 + I-134）：门户【丢弃】。
  * 只做逻辑终结：信→dead/recalled，信体保留；关联暂存删除；mail.log 记 recalled。不物理删除。
  * 在途 claimed/sending 拒绝；已读拒绝。watch/跨源由 guardMailJsonPost 拦。
@@ -1364,7 +1691,8 @@ async function handlePortalMailRecall(req, _res, json) {
   let body;
   try {
     body = await readBody(req);
-  } catch {
+  } catch (err) {
+    if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' });
     return json(400, { error: '非法 JSON 请求体' });
   }
   const id = String(body?.id || '').trim();
@@ -1387,7 +1715,14 @@ async function handlePortalMailRecall(req, _res, json) {
   }
   let result;
   try {
-    result = recallMail(owner.dir, owner.role, mailId);
+    const candidatePaneIdentifiers = await resolveRecallGatePaneCandidates(owner.dir, owner.role);
+    result = await runMailExclusive(() => {
+      const recallResult = recallMail(owner.dir, owner.role, mailId);
+      if (recallResult.ok) {
+        try { clearManualClearGateAfterRecall(owner.dir, owner.role, candidatePaneIdentifiers); } catch { /* 门禁复核失败不改变撤回结果 */ }
+      }
+      return recallResult;
+    });
   } catch (e) {
     return json(500, { ok: false, error: String(e?.message ?? e) });
   }
@@ -1417,23 +1752,30 @@ async function handlePortalMailCopied(req, _res, json) {
   let body;
   try {
     body = await readBody(req);
-  } catch {
+  } catch (err) {
+    if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' });
     return json(400, { error: '非法 JSON 请求体' });
   }
   const stashId = String(body?.stash_id || '').trim();
   if (!stashId) return json(400, { error: '缺少 stash_id', code: 'invalid_stash_id' });
-  let rows = [];
-  try { rows = readWatchdogRegistry(); } catch { /* 按空 */ }
-  for (const p of Array.isArray(rows) ? rows : []) {
-    const dir = p?.dir;
-    if (!dir || !existsSync(join(dir, 'ledger', 'roster.md'))) continue;
-    try {
-      const r = markCopied(buildCourierCtx({ root: dir, gate: mailGate, hcTimeoutMs: serverMailHcTimeoutMs() }), stashId);
-      if (r?.ok) return json(200, { ok: true, stashId, role: r.role });
-    } catch {
-      /* 下一个项目 */
-    }
-  }
+  let copiedResult = null;
+  try {
+    await runMailExclusive(() => {
+      let rows = [];
+      try { rows = readWatchdogRegistry(); } catch { /* 按空 */ }
+      for (const p of Array.isArray(rows) ? rows : []) {
+        const dir = p?.dir;
+        if (!dir || !existsSync(join(dir, 'ledger', 'roster.md'))) continue;
+        try {
+          const r = markCopied(buildCourierCtx({ root: dir, gate: mailGate, hcTimeoutMs: serverMailHcTimeoutMs() }), stashId);
+          if (r?.ok) { copiedResult = r; break; }
+        } catch {
+          /* 下一个项目 */
+        }
+      }
+    });
+  } catch { /* 串行链异常按未找到收口 */ }
+  if (copiedResult?.ok) return json(200, { ok: true, stashId, role: copiedResult.role });
   return json(404, { error: `未找到暂存 ${stashId}`, code: 'stash_not_found' });
 }
 
@@ -1939,6 +2281,7 @@ export async function collectWatchdogAlerts() {
       // I-078：保留完整 machine 对象——机器级 hcCoreDown 判定「hc core 不可达」陈年行是否已恢复
       let machineObj = null;
       let membersArr = null;
+      let machineMembersByName = null;
       const machineMatch = /<!--\s*machine\s*([\s\S]*?)-->/m.exec(wText);
       if (machineMatch) {
         try {
@@ -1946,11 +2289,35 @@ export async function collectWatchdogAlerts() {
           if (machine && typeof machine === 'object') {
             machineObj = machine;
             if (machine?.members && typeof machine.members === 'object') {
+              machineMembersByName = machine.members;
               membersArr = Object.values(machine.members);
             }
           }
         } catch { /* ignore malformed machine json */ }
       }
+      // 按成员维度消警：账本行格式为 | 时间 | 事件 | 详情 |，事件以成员名开头（如 supervisor 回到在线）；
+      // 机器级事件（hc core / 全员死 / 项目暂停）无具体成员，归机器维度。
+      const extractRowCells = (row) => String(row).split('|').map((c) => c.trim()).filter(Boolean);
+      const extractRowMemberName = (row) => {
+        const eventText = extractRowCells(row)[1] ?? '';
+        const firstToken = eventText.split(/\s+/).filter(Boolean)[0] ?? '';
+        if (!firstToken || firstToken === 'hc') return null;
+        if (machineMembersByName && Object.prototype.hasOwnProperty.call(machineMembersByName, firstToken)) return firstToken;
+        if (/^[A-Za-z0-9_-]+$/.test(firstToken) && eventText.length > firstToken.length) return firstToken;
+        return null;
+      };
+      const watchdogRowDimension = (row) => {
+        const eventText = extractRowCells(row)[1] ?? '';
+        if (/hc core/.test(eventText)) return 'machine:hc-core';
+        if (/全员死|项目暂停|成员复活/.test(eventText)) return 'machine:project-pause';
+        const memberName = extractRowMemberName(row);
+        return memberName ? `member:${memberName}` : 'machine:project';
+      };
+      const isResolvedWatchdogRow = (row) => {
+        if (!RESOLVED_RE.test(row)) return false;
+        if (!WARN_RE.test(row)) return true;
+        return /告警解除/.test(row);
+      };
       const isRowStillActive = (row) => {
         // I-078 机器级行先于成员级判定：hc core 不可达 / 全员死·项目暂停 归 machine.hcCoreDown 与全局 state 管，不依赖 membersArr
         if (/hc core 不可达/.test(row)) {
@@ -1962,19 +2329,36 @@ export async function collectWatchdogAlerts() {
         // I-091：对账提醒行按磁盘闭环事实核验；必须排在 membersArr 早退之前，否则无 machine 块的账本永远 return true 不可达
         if (/对账提醒/.test(row)) return isReconcileAlertStillActive(dir, row);
         if (!membersArr || membersArr.length === 0) return true;
+        // 成员级行优先看该成员自身机读状态（已恢复成员不再冒充其它成员的活跃告警）；查不到才回落全员 some 判定。
+        const rowMemberName = extractRowMemberName(row);
+        const specificMember = rowMemberName && machineMembersByName ? machineMembersByName[rowMemberName] : null;
+        const membersToCheck = specificMember && typeof specificMember === 'object' ? [specificMember] : membersArr;
         // 会话新生阻塞行须先于通用 blocked 判定：看 rotateBlocked 而非 bl（watchdog 恢复后置 false 即自动解除）
-        if (/会话新生阻塞|rotating_blocked/.test(row)) return membersArr.some((m) => m?.rotateBlocked === true);
-        if (/blocked/i.test(row)) return membersArr.some((m) => m?.bl === true);
-        if (/内存占用偏高/.test(row)) return membersArr.some((m) => m?.rssWarned === true);
-        if (/疑似假闲置/.test(row)) return membersArr.some((m) => m?.falseIdleMtimeMs != null);
-        if (/判定卡死/.test(row)) return membersArr.some((m) => m?.st === 'stuck');
+        if (/会话新生阻塞|rotating_blocked/.test(row)) return membersToCheck.some((m) => m?.rotateBlocked === true);
+        if (/blocked/i.test(row)) return membersToCheck.some((m) => m?.bl === true);
+        if (/内存占用偏高/.test(row)) return membersToCheck.some((m) => m?.rssWarned === true);
+        if (/疑似假闲置/.test(row)) return membersToCheck.some((m) => m?.falseIdleMtimeMs != null);
+        if (/判定卡死/.test(row)) return membersToCheck.some((m) => m?.st === 'stuck');
         return true;
       };
       const rows = wText.split('\n').filter((l) => l.startsWith('| 2')).slice(0, 8);
-      if (state !== 'paused' && rows.length > 0 && RESOLVED_RE.test(rows[0]) && !WARN_RE.test(rows[0])) {
-        continue;
+      // 按维度从新到旧扫描（新在上）：某维度最新一行已恢复（RESOLVED_RE 且非 WARN_RE，
+      // 「告警解除」行事件名词本身含 WARN 词形时同样视为该维度已恢复）则其旧告警不再触发，
+      // 但绝不因一条已恢复行跳过整项目——其它成员仍活跃的告警行必须照常浮出。
+      const resolvedDimensions = new Set();
+      let topWarn = null;
+      for (const row of rows) {
+        const dimension = watchdogRowDimension(row);
+        if (resolvedDimensions.has(dimension)) continue;
+        if (isResolvedWatchdogRow(row)) {
+          resolvedDimensions.add(dimension);
+          continue;
+        }
+        if (WARN_RE.test(row) && isRowStillActive(row)) {
+          topWarn = row;
+          break;
+        }
       }
-      const topWarn = rows.find((r) => WARN_RE.test(r) && isRowStillActive(r));
       if (state === 'paused' || topWarn) {
         const cells = (topWarn || '').split('|').map((c) => c.trim()).filter(Boolean);
         alerts.push({
@@ -2116,6 +2500,10 @@ export function resolveSteerKeyForEngine(engine) {
  */
 async function readPaneBodyViaGate(req) {
   const guard = await mailGate.httpGuard(req);
+  if (guard && guard.engaged && (guard.status === 413 || guard.code === 'payload_too_large')) {
+    if (guard.rest) guard.rest.resume(); // 排空剩余请求体残流
+    return { locked: false, status: 413, code: 'payload_too_large', error: guard.error || '请求体超过 1 MiB 限制', tooLarge: true };
+  }
   if (guard && guard.engaged && guard.locked) {
     if (guard.rest) guard.rest.resume(); // 丢弃剩余请求体
     // I-125：保留门禁原因码（rotating / mail_delivering），由调用方回 423 时原样带出。
@@ -2153,12 +2541,16 @@ async function handlePortalPaneKeys(req, _res, json, { runHc = hcRunAsync } = {}
     // 实现 locked 真锁——pane_id 处于 locked → 423 {ok:false, code:"mail_delivering"}；未拦截时把门禁
     // 已消费的请求体前缀按原字节恢复（httpGuard 消费过流，旧 readBody 无法再读）。
     const guarded = await readPaneBodyViaGate(req);
+    if (guarded.tooLarge || guarded.status === 413 || guarded.code === 'payload_too_large') {
+      return json(413, { ok: false, code: 'payload_too_large', error: guarded.error || '请求体超过 1 MiB 限制' });
+    }
     if (guarded.locked) {
       if (guarded.code && guarded.code !== 'mail_delivering') return json(423, { ok: false, code: guarded.code });
       return json(423, { ok: false, code: 'mail_delivering' });
     }
     body = guarded.body;
-  } catch {
+  } catch (err) {
+    if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { ok: false, code: 'payload_too_large', error: err.message || '请求体超过 1 MiB 限制' });
     return json(400, { error: '非法 JSON 请求体' });
   }
   const paneId = String(body?.pane_id || '').trim();
@@ -2330,7 +2722,7 @@ async function handlePortalAuthApi(subPath, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/login-password') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     const v = verifyCredentials(body.username, body.password, getClientIp(req));
     if (!v.ok) return json(v.status || 401, { error: v.error });
     // Docker 友好首设备免 SSH 直通（D-020 / 阶段 067）：全新安装态密码校验通过后免一次性 Token 直接入白名单。
@@ -2399,7 +2791,7 @@ async function handlePortalAuthApi(subPath, req, res, json) {
       return json(401, { error: '请先完成第一步账号密码验证', code: 'password_step_required' });
     }
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     const consumed = consumePairingToken(body.token);
     if (!consumed.ok) {
       return json(403, { error: consumed.error, code: consumed.code });
@@ -2433,7 +2825,7 @@ async function handlePortalAuthApi(subPath, req, res, json) {
       return json(409, { error: '首机免配对码引导已关闭，请走标准两步配对登录', code: 'bootstrap_already_claimed' });
     }
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     // ④ readBody 期间可能被另一请求抢占：await 之后再次同步复检，杜绝并发竞态。
     if (!isFirstDeviceBootstrapAvailable()) {
       return json(409, { error: '首机免配对码引导已关闭，请走标准两步配对登录', code: 'bootstrap_already_claimed' });
@@ -2474,7 +2866,7 @@ async function handlePortalAuthApi(subPath, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/change-password') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     const r = changePassword(body.currentPassword, body.newPassword);
     if (!r.ok) return json(r.status || 400, { error: r.error });
     return json(200, { ok: true, isDefaultPassword: r.isDefaultPassword });
@@ -2492,7 +2884,7 @@ async function handlePortalAuthApi(subPath, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/devices/revoke') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     if (!body.id) return json(400, { error: '缺少设备 id' });
     const r = revokeWhitelistedDevice(String(body.id));
     if (!r.ok) return json(404, { error: r.error });
@@ -2546,6 +2938,12 @@ async function handleInitializer(subUrl, req, res, json) {
     });
   }
 
+  // watch 只读角色统一拦截：所有非 GET/HEAD/OPTIONS 写/管理请求一律 403（覆盖 schedules/preview/scaffold/save/sync/watchdogs/remove/rotate/subcli gc 等全部写接口）。
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method || 'GET') && auth.role === 'watch') {
+    const code = subPath.startsWith('/api/rotate/') ? 'forbidden_watch_role' : 'forbidden_watch';
+    return json(403, { error: '只读角色无权执行写操作', code });
+  }
+
   if (req.method === 'GET' && subPath === '/api/health') {
     return json(200, {
       ok: true,
@@ -2568,12 +2966,13 @@ async function handleInitializer(subUrl, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/api/watchdogs/remove') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     if (!body.dir) return json(400, { error: '缺少 dir' });
     const dir = expandHome(body.dir);
     const guard = forBrowse(dir);
     if (!guard.ok) return json(403, { error: guard.reason });
     const realTarget = existsSync(guard.resolved) ? realpathSync(guard.resolved) : guard.resolved;
+    cancelProjectWatchdogTick(realTarget);
     await stopWatchdogProjectAsync(realTarget);
     unregisterWatchdogProject(realTarget);
     const remaining = await scanWatchdogRegistry({ runTicks: false, enrich: false });
@@ -2596,7 +2995,7 @@ async function handleInitializer(subUrl, req, res, json) {
       return json(403, { error: '只读观察设备无权修改全局会话新生设置', code: 'forbidden_watch_role' });
     }
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     // 兼容两种承载形状：{ settings: {...} } 或键平铺 body 本身（前端表单直发 settings）
     const patch = body?.settings && typeof body.settings === 'object' && !Array.isArray(body.settings)
       ? body.settings
@@ -2635,7 +3034,7 @@ async function handleInitializer(subUrl, req, res, json) {
       return json(403, { error: '只读观察设备无权触发会话新生', code: 'forbidden_watch_role' });
     }
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     const dir = expandHome(String(body?.dir || '').trim());
     if (!dir) return json(400, { error: '缺少 dir' });
     const guard = forBrowse(dir);
@@ -2667,6 +3066,15 @@ async function handleInitializer(subUrl, req, res, json) {
     if (!modelV.ok) return json(400, { error: `targetModel ${modelV.reason}`, code: 'invalid_target_model' });
     const effortV = sanitizeRotateTargetArg(body?.targetEffort);
     if (!effortV.ok) return json(400, { error: `targetEffort ${effortV.reason}`, code: 'invalid_target_effort' });
+    if (effortV.value) {
+      const effectiveEngine = engineV.value || member.engine || '';
+      if (effectiveEngine && !validateEngineEffort(effectiveEngine, effortV.value)) {
+        return json(400, {
+          error: `targetEffort 不被引擎 ${effectiveEngine} 支持: ${effortV.value}`,
+          code: 'invalid_target_effort',
+        });
+      }
+    }
     const rotateScript = resolveRotateScriptPath(guard.resolved, proj.mode);
     const childArgs = [rotateScript, role, '--project-root', guard.resolved];
     if (engineV.value) childArgs.push('--engine', engineV.value);
@@ -2685,13 +3093,18 @@ async function handleInitializer(subUrl, req, res, json) {
       if (activeRotateProcs.has(procKey)) {
         return json(409, { error: `${role} 已有强制重生进程在执行（pid=${activeRotateProcs.get(procKey)}）`, code: 'rotate_in_progress' });
       }
+      let stderrFd = null;
       try {
+        const logDir = join(guard.resolved, 'work', 'handoffs', role);
+        mkdirSync(logDir, { recursive: true });
+        stderrFd = openSync(join(logDir, 'rotate.log'), 'a', 0o600);
         const child = spawn(process.execPath, [...childArgs, '--force'], {
           cwd: guard.resolved,
           env: childEnv,
           detached: true,
-          stdio: 'ignore',
+          stdio: ['ignore', 'ignore', stderrFd],
         });
+        try { closeSync(stderrFd); stderrFd = null; } catch { /* ignore */ }
         child.unref();
         activeRotateProcs.set(procKey, child.pid);
         // 兜底杀手：force 子进程自身有分级超时（写作限时 + 手术各阶段超时），20 分钟仍不退则 SIGTERM
@@ -2717,6 +3130,7 @@ async function handleInitializer(subUrl, req, res, json) {
           message: `强制重生已启动（后台手术进程 pid=${child.pid}，${skipWait ? '已跳过写作等待，立即硬切新会话' : '写作限时取全局 prepareTimeoutMin'}）`,
         });
       } catch (e) {
+        if (stderrFd !== null) { try { closeSync(stderrFd); } catch { /* ignore */ } }
         return json(502, { error: `强制重生进程拉起失败：${e.message}`, code: 'rotate_spawn_failed' });
       }
     }
@@ -2803,7 +3217,7 @@ async function handleInitializer(subUrl, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/api/schedules') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
     if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
     try {
@@ -2818,7 +3232,7 @@ async function handleInitializer(subUrl, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/api/schedules/toggle') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
     if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
     try {
@@ -2832,7 +3246,7 @@ async function handleInitializer(subUrl, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/api/schedules/delete') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
     if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
     try {
@@ -2846,7 +3260,7 @@ async function handleInitializer(subUrl, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/api/schedules/run-now') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
     if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
     try {
@@ -2873,7 +3287,7 @@ async function handleInitializer(subUrl, req, res, json) {
       return json(403, { ok: false, code: 'forbidden', error: '只读观察模式不允许执行 GC 清理' });
     }
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     const resolvedGuard = resolveScheduleProjectGuard(body?.dir);
     if (!resolvedGuard.ok) return json(resolvedGuard.status, { error: resolvedGuard.error });
     let days;
@@ -2920,7 +3334,7 @@ async function handleInitializer(subUrl, req, res, json) {
 
   if (req.method === 'POST' && (subPath === '/api/preview' || subPath === '/api/scaffold')) {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     if (!body.dir) return json(400, { error: '缺少 dir' });
     if (body.members !== undefined && !Array.isArray(body.members)) {
       return json(400, { error: 'members 必须为数组' });
@@ -2959,7 +3373,7 @@ async function handleInitializer(subUrl, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/api/save') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     if (!body.dir) return json(400, { error: '缺少 dir' });
     const dir = expandHome(body.dir);
     const guard = forBrowse(dir);
@@ -2972,6 +3386,8 @@ async function handleInitializer(subUrl, req, res, json) {
     const fullAccess = body.fullAccess !== undefined ? Boolean(body.fullAccess) : (proj.fullAccess ?? true);
     const bad = validateMembers(mode, body.members);
     if (bad) return json(400, { error: bad });
+    const newlineHookField = findNewlineInWorktreeHooks(body);
+    if (newlineHookField) return json(400, { error: `${newlineHookField} 包含非法换行符`, code: 'invalid_worktree_hook' });
     let resolvedMembers;
     try {
       resolvedMembers = await resolveMembersFromList(
@@ -3044,7 +3460,7 @@ async function handleInitializer(subUrl, req, res, json) {
     }));
     // 阶段 098（T449）：roster 落盘后尽力刷新本次绑定/更新的活终端席位环境；测试态 / 无 hc 安全降级。
     if (!isTestMode() && !process.env.HC_BIN) {
-      try { syncProjectSeatEnv(guard.resolved); } catch { /* 探测/回写失败不阻断保存 */ }
+      try { void syncProjectSeatEnvAsync(guard.resolved).catch(() => { /* 探测/回写失败不阻断保存 */ }); } catch { /* 探测/回写失败不阻断保存 */ }
     }
     // 088 S18（D6 / C159）：roster 落盘后补齐各成员运行目录（交接区 / 状态文件首行），幂等不覆盖。
     const runtimeDirsCreated = mode === 'M'
@@ -3113,7 +3529,7 @@ async function handleInitializer(subUrl, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/api/sync') {
     let body;
-    try { body = await readBody(req); } catch { return json(400, { error: '非法 JSON 请求体' }); }
+    try { body = await readBody(req); } catch (err) { if (err?.statusCode === 413 || err?.code === 'payload_too_large') return json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' }); return json(400, { error: '非法 JSON 请求体' }); }
     if (!body.dir) return json(400, { error: '缺少 dir' });
     const guard = forBrowse(expandHome(body.dir));
     if (!guard.ok) return json(403, { error: guard.reason });
@@ -3488,6 +3904,9 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end('<!doctype html><meta charset="utf-8"><body style="background:#16181d;color:#dce1ea;font:14px monospace;padding:28px">🔒 请先在门户顶层完成设备白名单登录认证。</body>');
       }
+      if (auth.role === 'watch') {
+        return json(403, { error: '只读角色无权访问管理面板', code: 'forbidden_watch' });
+      }
       // 阶段 098（T449）：面板实例操作（resume / restart / switch-profile）成功后短延迟合并刷新席位环境。
       // 必须在 proxyHttp 之前挂 finish 监听；任何非 2xx（含 4xx/5xx/网络失败）零触发，且绝不等待刷新完成。
       if (isPanelSeatEnvTriggerPath(req.method, pathname)) {
@@ -3495,7 +3914,7 @@ const server = http.createServer(async (req, res) => {
           if (res.statusCode >= 200 && res.statusCode < 300) scheduleSeatEnvSyncAfterPanelAction();
         });
       }
-      return agentPanel.proxyHttp(req, res, pathname + url.search);
+      return agentPanel.proxyHttp(req, res, pathname + url.search, auth);
     }
 
     // D-013 方案 A+：已鉴权请求命中 agy 只读聊天接口时由纯 JSONL 反代接管（Fail-safe：未鉴权/非 agy/空白/异常一律回退原版 Ovis）
@@ -3532,7 +3951,12 @@ server.on('upgrade', async (req, clientSocket, head) => {
       clientSocket.destroy();
       return;
     }
-    return agentPanel.proxyUpgrade(req, clientSocket, head);
+    if (auth.role === 'watch') {
+      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+    return agentPanel.proxyUpgrade(req, clientSocket, head, auth);
   }
   return ovis.attachUpgrade(req, clientSocket, head);
 });
@@ -3560,6 +3984,11 @@ function setupWatchdogScheduler() {
           for (const dir of nextSet) {
             if (!knownRegisteredDirs.has(dir)) {
               triggerProjectWatchdogTick(dir);
+            }
+          }
+          for (const dir of knownRegisteredDirs) {
+            if (!nextSet.has(dir)) {
+              cancelProjectWatchdogTick(dir);
             }
           }
           knownRegisteredDirs = nextSet;

@@ -495,6 +495,7 @@ export function createHerdrClient({
     eventsConnecting = false;
     eventsConnected = false;
     eventSnapshotReady = false;
+    seq = 0;
     rejectPending(eventsPending, error || makeError('herdr-core event connection closed', 'DISCONNECTED'));
     finishInitialEvents();
     try {
@@ -557,7 +558,7 @@ export function createHerdrClient({
     }
     terminals = next;
     const snapshotSeq = Number(result?.seq);
-    if (Number.isFinite(snapshotSeq)) seq = snapshotSeq;
+    seq = Number.isFinite(snapshotSeq) && snapshotSeq >= 0 ? snapshotSeq : 0;
     lastEventMs = Date.now();
     eventSnapshotReady = true;
   }
@@ -871,6 +872,7 @@ export function createHerdrClient({
     if (target === '') return { terminal: null, fromCache: false };
 
     if (!fresh && eventSnapshotReady) {
+      let firstMatch = null;
       for (const terminal of terminals.values()) {
         const address = terminal?.address === null || terminal?.address === undefined
           ? ''
@@ -879,8 +881,14 @@ export function createHerdrClient({
           ? ''
           : String(terminal.name);
         if (address === target || name === target) {
-          return { terminal: normalizeTerminal(terminal), fromCache: true };
+          if (terminal?.state === 'live') {
+            return { terminal: normalizeTerminal(terminal), fromCache: true };
+          }
+          if (firstMatch === null) firstMatch = terminal;
         }
+      }
+      if (firstMatch !== null) {
+        return { terminal: normalizeTerminal(firstMatch), fromCache: true };
       }
       return { terminal: null, fromCache: false };
     }
@@ -928,6 +936,7 @@ export function createHerdrClient({
   function getRawTerminal(term) {
     const target = term === null || term === undefined ? '' : String(term);
     if (target === '') return null;
+    let firstMatch = null;
     for (const terminal of terminals.values()) {
       const address = terminal?.address === null || terminal?.address === undefined
         ? ''
@@ -936,10 +945,13 @@ export function createHerdrClient({
         ? ''
         : String(terminal.name);
       if ((address !== '' && address === target) || (name !== '' && name === target)) {
-        return cloneRawTerminal(terminal);
+        if (terminal?.state === 'live') {
+          return cloneRawTerminal(terminal);
+        }
+        if (firstMatch === null) firstMatch = terminal;
       }
     }
-    return null;
+    return firstMatch === null ? null : cloneRawTerminal(firstMatch);
   }
 
   /** All raw snapshot records, defensively cloned. */

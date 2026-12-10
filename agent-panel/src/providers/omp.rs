@@ -101,7 +101,7 @@ impl AgentProvider for OmpProvider {
         let settings_path = dir.join("settings.json");
         let existing_settings = fs::read(&settings_path).ok();
         if let Some(merged_settings) = merge_settings_json(existing_settings.as_deref(), payload)? {
-            atomic_write_file(&settings_path, &merged_settings, false)?;
+            atomic_write_file(&settings_path, &merged_settings, true)?;
             touched.push(settings_path);
         }
 
@@ -111,7 +111,7 @@ impl AgentProvider for OmpProvider {
         ] {
             if let Some(raw) = payload.files.get(key) {
                 let path = dir.join(filename);
-                write_snapshot_file(&path, raw, false)?;
+                write_snapshot_file(&path, raw, true)?;
                 touched.push(path);
             }
         }
@@ -154,9 +154,9 @@ impl AgentProvider for OmpProvider {
 
         let live_settings = fs::read(live_dir.join("settings.json")).ok();
         if let Some(merged_settings) = merge_settings_json(live_settings.as_deref(), payload)? {
-            atomic_write_file(&agent_dir.join("settings.json"), &merged_settings, false)?;
+            atomic_write_file(&agent_dir.join("settings.json"), &merged_settings, true)?;
         } else if let Some(bytes) = live_settings {
-            let _ = atomic_write_file(&agent_dir.join("settings.json"), &bytes, false);
+            let _ = atomic_write_file(&agent_dir.join("settings.json"), &bytes, true);
         }
 
         for (key, filename) in [
@@ -164,10 +164,10 @@ impl AgentProvider for OmpProvider {
             (CONFIG_YML_KEY, "config.yml"),
         ] {
             if let Some(raw) = payload.files.get(key) {
-                write_snapshot_file(&agent_dir.join(filename), raw, false)?;
+                write_snapshot_file(&agent_dir.join(filename), raw, true)?;
             } else if live_dir.join(filename).exists() {
                 if let Ok(bytes) = fs::read(live_dir.join(filename)) {
-                    let _ = atomic_write_file(&agent_dir.join(filename), &bytes, false);
+                    let _ = atomic_write_file(&agent_dir.join(filename), &bytes, true);
                 }
             }
         }
@@ -528,5 +528,30 @@ mod tests {
         assert_eq!(val["subagents"]["defaultThinking"], "high");
         assert_eq!(val["subagents"]["agentOverrides"]["scout"]["thinking"], "high");
         assert!(!inst_dir.join("agent/auth.json").exists());
+    }
+
+    #[test]
+    fn omp_models_and_settings_mode_0600_via_apply_channel() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let payload = SecretPayload {
+            api_key: Some("sk-omp-mode-6000".into()),
+            base_url: Some("https://api.openai.com/v1".into()),
+            model: Some("gpt-4.1".into()),
+            ..Default::default()
+        };
+        OmpProvider.apply_to_default(&home, &payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["models.json", "auth.json", "settings.json"] {
+                let path = home.join(".omp/agent").join(name);
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{name}"
+                );
+            }
+        }
     }
 }

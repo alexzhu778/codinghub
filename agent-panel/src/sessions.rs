@@ -117,6 +117,9 @@ pub struct ZeroCopyAccountRoot {
     pub account_dir: PathBuf,
     pub is_host_default: bool,
     pub profile_name: String,
+    /// Owning profile (account card) id for secondary roots; `None` when the
+    /// caller cannot supply it (discovered sessions then carry no `profile_id`).
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,12 +142,30 @@ struct IsolatedAccountEntry {
     account_dir: PathBuf,
     norm_dir: PathBuf,
     ownership: AccountOwnership,
+    /// Owning profile id (only meaningful for `Unique` ownership).
+    profile_id: Option<String>,
+}
+
+impl IsolatedAccountEntry {
+    fn profile_id_if_unique(&self) -> Option<String> {
+        match &self.ownership {
+            AccountOwnership::Unique(_) => self.profile_id.clone(),
+            AccountOwnership::Ambiguous => None,
+        }
+    }
 }
 
 enum CanonicalIsolatedMatch {
     NotMatched,
     Unambiguous(String),
     Ambiguous,
+}
+
+struct CanonicalIsolatedMatchWithId {
+    matched: CanonicalIsolatedMatch,
+    /// Owning profile id when the match is unambiguous and every root claiming
+    /// the directory agrees on the same id; otherwise `None`.
+    profile_id: Option<String>,
 }
 
 struct AccountLookupIndex {
@@ -175,8 +196,11 @@ fn host_default_normalized_roots(user_home: &Path, agent: AgentKind) -> Vec<Path
 impl AccountLookupIndex {
     fn build(user_home: &Path, account_roots: &[ZeroCopyAccountRoot]) -> Self {
         let mut has_host_default: HashMap<AgentKind, bool> = HashMap::new();
-        let mut grouped: BTreeMap<(AgentKind, PathBuf), (PathBuf, AccountOwnership)> =
-            BTreeMap::new();
+        // (account_dir, ownership, agreed profile_id, profile_id_conflicted)
+        let mut grouped: BTreeMap<
+            (AgentKind, PathBuf),
+            (PathBuf, AccountOwnership, Option<String>, bool),
+        > = BTreeMap::new();
         let agy_host_gemini = normalize_path_for_match(&user_home.join(".gemini"));
 
         for root in account_roots {
@@ -200,17 +224,41 @@ impl AccountLookupIndex {
             } else {
                 AccountOwnership::Unique(name.to_string())
             };
+            let incoming_id = root
+                .profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             grouped
                 .entry((root.agent, norm_dir))
-                .and_modify(|(_, existing)| match (&*existing, &incoming) {
-                    (AccountOwnership::Unique(a), AccountOwnership::Unique(b)) if a == b => {}
-                    _ => *existing = AccountOwnership::Ambiguous,
+                .and_modify(|(_, existing, agreed_id, id_conflicted)| {
+                    match (&*existing, &incoming) {
+                        (AccountOwnership::Unique(a), AccountOwnership::Unique(b)) if a == b => {}
+                        _ => *existing = AccountOwnership::Ambiguous,
+                    }
+                    match (&*agreed_id, &incoming_id) {
+                        (Some(a), Some(b)) if a != b => *id_conflicted = true,
+                        (None, Some(_)) if !*id_conflicted => *agreed_id = incoming_id.clone(),
+                        _ => {}
+                    }
+                    if incoming_id.is_none() {
+                        *id_conflicted = true;
+                    }
                 })
-                .or_insert_with(|| (root.account_dir.clone(), incoming));
+                .or_insert_with(|| {
+                    (
+                        root.account_dir.clone(),
+                        incoming,
+                        incoming_id.clone(),
+                        incoming_id.is_none(),
+                    )
+                });
         }
 
         let mut isolated_by_agent: HashMap<AgentKind, Vec<IsolatedAccountEntry>> = HashMap::new();
-        for ((agent, norm_dir), (account_dir, ownership)) in grouped {
+        for ((agent, norm_dir), (account_dir, ownership, agreed_id, id_conflicted)) in grouped {
+            let profile_id = if id_conflicted { None } else { agreed_id };
             isolated_by_agent
                 .entry(agent)
                 .or_default()
@@ -218,6 +266,7 @@ impl AccountLookupIndex {
                     account_dir,
                     norm_dir,
                     ownership,
+                    profile_id,
                 });
         }
 
@@ -239,31 +288,77 @@ impl AccountLookupIndex {
     }
 
     fn match_canonical_isolated(&self, agent: AgentKind, canon_path: &Path) -> CanonicalIsolatedMatch {
+        self.match_canonical_isolated_with_id(agent, canon_path).matched
+    }
+
+    fn match_canonical_isolated_with_id(
+        &self,
+        agent: AgentKind,
+        canon_path: &Path,
+    ) -> CanonicalIsolatedMatchWithId {
         let mut resolved_name: Option<&str> = None;
+        let mut resolved_id: Option<&str> = None;
+        let mut id_conflicted = false;
         let mut matched_any = false;
         for entry in self.isolated_for(agent) {
             if canon_path.starts_with(&entry.norm_dir) {
                 matched_any = true;
                 match &entry.ownership {
-                    AccountOwnership::Ambiguous => return CanonicalIsolatedMatch::Ambiguous,
+                    AccountOwnership::Ambiguous => {
+                        return CanonicalIsolatedMatchWithId {
+                            matched: CanonicalIsolatedMatch::Ambiguous,
+                            profile_id: None,
+                        }
+                    }
                     AccountOwnership::Unique(name) => match resolved_name {
-                        None => resolved_name = Some(name.as_str()),
-                        Some(prev) if prev == name.as_str() => {}
-                        Some(_) => return CanonicalIsolatedMatch::Ambiguous,
+                        None => {
+                            resolved_name = Some(name.as_str());
+                            resolved_id = entry.profile_id.as_deref();
+                        }
+                        Some(prev) if prev == name.as_str() => {
+                            match (resolved_id, entry.profile_id.as_deref()) {
+                                (Some(a), Some(b)) if a != b => id_conflicted = true,
+                                (None, Some(_)) => id_conflicted = true,
+                                _ => {}
+                            }
+                        }
+                        Some(_) => {
+                            return CanonicalIsolatedMatchWithId {
+                                matched: CanonicalIsolatedMatch::Ambiguous,
+                                profile_id: None,
+                            }
+                        }
                     },
                 }
             }
         }
         if !matched_any {
-            CanonicalIsolatedMatch::NotMatched
+            CanonicalIsolatedMatchWithId {
+                matched: CanonicalIsolatedMatch::NotMatched,
+                profile_id: None,
+            }
         } else if let Some(name) = resolved_name {
-            CanonicalIsolatedMatch::Unambiguous(name.to_string())
+            CanonicalIsolatedMatchWithId {
+                matched: CanonicalIsolatedMatch::Unambiguous(name.to_string()),
+                profile_id: if id_conflicted {
+                    None
+                } else {
+                    resolved_id.map(str::to_string)
+                },
+            }
         } else {
-            CanonicalIsolatedMatch::Ambiguous
+            CanonicalIsolatedMatchWithId {
+                matched: CanonicalIsolatedMatch::Ambiguous,
+                profile_id: None,
+            }
         }
     }
 
-    fn resolve_host_profile(
+    /// Resolve the owning profile name (and id, for isolated secondaries) for a
+    /// host-discovered leaf path; also returns the owning profile id when the
+    /// leaf canonically belongs to an isolated secondary account.
+    /// Genuine host-default paths return `(Some(HOST_DEFAULT_PROFILE_NAME), None)`.
+    fn resolve_host_profile_and_id(
         &self,
         agent: AgentKind,
         host_symlink_anchor: &Path,
@@ -271,7 +366,7 @@ impl AccountLookupIndex {
         leaf_path: &Path,
         extra_symlink_checks: &[&Path],
         allow_external_real: bool,
-    ) -> Option<String> {
+    ) -> (Option<String>, Option<String>) {
         let symlinked = has_symlink_between(host_symlink_anchor, leaf_path)
             || extra_symlink_checks.iter().any(|p| {
                 fs::symlink_metadata(p)
@@ -281,26 +376,30 @@ impl AccountLookupIndex {
 
         if symlinked {
             let Ok(canon) = fs::canonicalize(leaf_path) else {
-                return None;
+                return (None, None);
             };
-            return match self.match_canonical_isolated(agent, &canon) {
-                CanonicalIsolatedMatch::Unambiguous(name) => Some(name),
-                CanonicalIsolatedMatch::Ambiguous | CanonicalIsolatedMatch::NotMatched => None,
+            let hit = self.match_canonical_isolated_with_id(agent, &canon);
+            return match hit.matched {
+                CanonicalIsolatedMatch::Unambiguous(name) => (Some(name), hit.profile_id),
+                CanonicalIsolatedMatch::Ambiguous | CanonicalIsolatedMatch::NotMatched => {
+                    (None, None)
+                }
             };
         }
 
         let canon = fs::canonicalize(leaf_path).unwrap_or_else(|_| normalize_path_for_match(leaf_path));
-        match self.match_canonical_isolated(agent, &canon) {
-            CanonicalIsolatedMatch::Unambiguous(name) => return Some(name),
-            CanonicalIsolatedMatch::Ambiguous => return None,
+        let hit = self.match_canonical_isolated_with_id(agent, &canon);
+        match hit.matched {
+            CanonicalIsolatedMatch::Unambiguous(name) => return (Some(name), hit.profile_id),
+            CanonicalIsolatedMatch::Ambiguous => return (None, None),
             CanonicalIsolatedMatch::NotMatched => {}
         }
 
         let canon_host = normalize_path_for_match(host_session_root);
         if (canon.starts_with(&canon_host) || allow_external_real) && self.has_host_default(agent) {
-            Some(HOST_DEFAULT_PROFILE_NAME.to_string())
+            (Some(HOST_DEFAULT_PROFILE_NAME.to_string()), None)
         } else {
-            None
+            (None, None)
         }
     }
 }
@@ -370,6 +469,7 @@ impl ProfileMergeState {
 struct MergedSessionEntry {
     session: DiscoveredSession,
     profile_state: ProfileMergeState,
+    profile_id_state: ProfileMergeState,
 }
 
 fn merge_agent_sessions(mut all: Vec<DiscoveredSession>, limit: usize) -> Vec<DiscoveredSession> {
@@ -377,6 +477,9 @@ fn merge_agent_sessions(mut all: Vec<DiscoveredSession>, limit: usize) -> Vec<Di
     for mut sess in all.drain(..) {
         let incoming_state = ProfileMergeState::from_profile_name(sess.profile_name.as_deref());
         sess.profile_name = incoming_state.as_profile_name();
+        let incoming_id_state =
+            ProfileMergeState::from_profile_name(sess.profile_id.as_deref());
+        sess.profile_id = incoming_id_state.as_profile_name();
         match by_id.get_mut(&sess.session_id) {
             None => {
                 by_id.insert(
@@ -384,6 +487,7 @@ fn merge_agent_sessions(mut all: Vec<DiscoveredSession>, limit: usize) -> Vec<Di
                     MergedSessionEntry {
                         session: sess,
                         profile_state: incoming_state,
+                        profile_id_state: incoming_id_state,
                     },
                 );
             }
@@ -392,9 +496,12 @@ fn merge_agent_sessions(mut all: Vec<DiscoveredSession>, limit: usize) -> Vec<Di
                 if ord == std::cmp::Ordering::Less {
                     entry.session = sess;
                     entry.profile_state = incoming_state;
+                    entry.profile_id_state = incoming_id_state;
                 } else if ord == std::cmp::Ordering::Equal {
                     entry.profile_state.merge_state(&incoming_state);
                     entry.session.profile_name = entry.profile_state.as_profile_name();
+                    entry.profile_id_state.merge_state(&incoming_id_state);
+                    entry.session.profile_id = entry.profile_id_state.as_profile_name();
                 }
             }
         }
@@ -1097,11 +1204,133 @@ pub fn lookup_session_id_for_terminal(
     lookup_session_id_for_terminal_in_proc(user_home, agent, term, Path::new("/proc"))
 }
 
+/// Lookup variant whose cwd fallback additionally excludes session ids already
+/// occupied by other live terminals (`occupied`).
+pub fn lookup_session_id_for_terminal_excluding(
+    user_home: &Path,
+    agent: AgentKind,
+    term: &HerdrTerminal,
+    occupied: &HashSet<String>,
+) -> Option<String> {
+    lookup_session_id_for_terminal_in_proc_excluding(
+        user_home,
+        agent,
+        term,
+        Path::new("/proc"),
+        occupied,
+    )
+}
+
 pub(crate) fn lookup_session_id_for_terminal_in_proc(
     user_home: &Path,
     agent: AgentKind,
     term: &HerdrTerminal,
     proc_root: &Path,
+) -> Option<String> {
+    lookup_session_id_for_terminal_in_proc_excluding(
+        user_home,
+        agent,
+        term,
+        proc_root,
+        &HashSet::new(),
+    )
+}
+
+/// Normalized host session roots for cwd-fallback host exclusion checks.
+fn host_session_roots(user_home: &Path, agent: AgentKind) -> Vec<PathBuf> {
+    let mut roots = host_default_normalized_roots(user_home, agent);
+    match agent {
+        AgentKind::Pi => {
+            roots.push(normalize_path_for_match(
+                &user_home.join(".pi").join("agent").join("sessions"),
+            ));
+            roots.push(normalize_path_for_match(
+                &user_home.join(".pi").join("agent"),
+            ));
+        }
+        AgentKind::Grok => {
+            roots.push(normalize_path_for_match(&user_home.join(".grok")));
+        }
+        AgentKind::Zcode => {
+            roots.push(normalize_path_for_match(&user_home.join(".zcode")));
+        }
+        _ => {}
+    }
+    roots
+}
+
+/// True when the terminal is explicitly bound to a non-host isolated account
+/// location: an `agent_panel.instance_dir` label, a non-host
+/// `codinghub.agy_home` / `agent_panel.account_home` label, or an account-dir
+/// env var (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, ...) in its live process tree
+/// pointing outside the host roots. Such terminals must never fall back to
+/// scanning the host `user_home` in the cwd fallback below.
+fn term_has_explicit_nonhost_account_binding(
+    user_home: &Path,
+    agent: AgentKind,
+    term: &HerdrTerminal,
+    proc_root: &Path,
+) -> bool {
+    let label_nonempty = |key: &str| {
+        term.labels
+            .get(key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if label_nonempty("agent_panel.instance_dir").is_some() {
+        return true;
+    }
+    let home_norm = normalize_path_for_match(user_home);
+    for key in ["codinghub.agy_home", "agent_panel.account_home"] {
+        if let Some(raw) = label_nonempty(key) {
+            if normalize_path_for_match(Path::new(&raw)) != home_norm {
+                return true;
+            }
+        }
+    }
+    if term.foreground_pid().is_none() && term.pid.is_none() {
+        return false;
+    }
+    let env_keys: &[&str] = match agent {
+        AgentKind::Claude => &["CLAUDE_CONFIG_DIR"],
+        AgentKind::Codex => &["CODEX_HOME"],
+        AgentKind::Kimi => &["KIMI_CODE_HOME"],
+        AgentKind::Pi => &["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"],
+        AgentKind::Grok => &["GROK_HOME"],
+        AgentKind::Antigravity => &["HOME"],
+        AgentKind::Zcode => &["ZCODE_DATA_BASE_DIR", "ZCODE_HOME"],
+        _ => &[],
+    };
+    if env_keys.is_empty() {
+        return false;
+    }
+    let host_roots = host_session_roots(user_home, agent);
+    let tree_pids =
+        collect_terminal_process_tree_pids_in_proc(proc_root, term.pid, term.foreground_pid());
+    for pid in tree_pids {
+        for key in env_keys {
+            if let Some(val) = read_proc_env_var(proc_root, pid, key) {
+                let norm = normalize_path_for_match(Path::new(&val));
+                if agent == AgentKind::Antigravity {
+                    if norm != home_norm {
+                        return true;
+                    }
+                } else if !host_roots.contains(&norm) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn lookup_session_id_for_terminal_in_proc_excluding(
+    user_home: &Path,
+    agent: AgentKind,
+    term: &HerdrTerminal,
+    proc_root: &Path,
+    occupied: &HashSet<String>,
 ) -> Option<String> {
     if let Some(sid) = term
         .labels
@@ -1315,57 +1544,72 @@ pub(crate) fn lookup_session_id_for_terminal_in_proc(
     let term_cwd = term.cwd.trim();
     if !term_cwd.is_empty() {
         let term_cwd_norm = term_cwd.trim_end_matches('/');
+        // B6-06: a terminal explicitly bound to a non-host isolated account
+        // dir must never fall back to scanning host `user_home`; cwd-fallback
+        // hits already occupied by other live terminals are excluded.
+        let isolated_binding =
+            term_has_explicit_nonhost_account_binding(user_home, agent, term, proc_root);
+        let host_roots = host_session_roots(user_home, agent);
+        let root_is_host = |root: &Path| host_roots.contains(&normalize_path_for_match(root));
+        let cwd_hit = |s: &DiscoveredSession| {
+            cwd_matches_term(&s.cwd, term_cwd, term_cwd_norm) && !occupied.contains(&s.session_id)
+        };
         if agent == AgentKind::Codex {
             for sdir in &codex_env_sessions_dirs {
-                let discovered = discover_codex_sessions_in_dir(sdir, 20);
-                if let Some(found) = discovered
-                    .into_iter()
-                    .find(|s| cwd_matches_term(&s.cwd, term_cwd, term_cwd_norm))
+                if isolated_binding
+                    && (root_is_host(sdir)
+                        || root_is_host(&sdir.parent().unwrap_or(sdir)))
                 {
+                    continue;
+                }
+                let discovered = discover_codex_sessions_in_dir(sdir, 20);
+                if let Some(found) = discovered.into_iter().find(&cwd_hit) {
                     return Some(found.session_id);
                 }
             }
         }
         if agent == AgentKind::Claude {
             for root in &claude_extra_dirs {
-                let discovered = discover_claude_sessions_at(root, 20, false, &|_| None);
-                if let Some(found) = discovered
-                    .into_iter()
-                    .find(|s| cwd_matches_term(&s.cwd, term_cwd, term_cwd_norm))
-                {
+                if isolated_binding && root_is_host(root) {
+                    continue;
+                }
+                let discovered = discover_claude_sessions_at(root, 20, false, &|_| (None, None));
+                if let Some(found) = discovered.into_iter().find(&cwd_hit) {
                     return Some(found.session_id);
                 }
             }
         }
         if agent == AgentKind::Kimi {
             for root in &kimi_extra_roots {
+                if isolated_binding && root_is_host(root) {
+                    continue;
+                }
                 let discovered =
-                    discover_kimi_sessions_at_root(root, user_home, 20, false, &|_, _| None);
-                if let Some(found) = discovered
-                    .into_iter()
-                    .find(|s| cwd_matches_term(&s.cwd, term_cwd, term_cwd_norm))
-                {
+                    discover_kimi_sessions_at_root(root, user_home, 20, false, &|_, _| (None, None));
+                if let Some(found) = discovered.into_iter().find(&cwd_hit) {
                     return Some(found.session_id);
                 }
             }
         }
         if agent == AgentKind::Pi {
             for root in &pi_extra_roots {
+                if isolated_binding && root_is_host(root) {
+                    continue;
+                }
                 for (path, mtime) in collect_pi_session_files(root).into_iter().take(40) {
                     if let Some(found) = parse_pi_session_file(&path, mtime) {
-                        if cwd_matches_term(&found.cwd, term_cwd, term_cwd_norm) {
+                        if cwd_hit(&found) {
                             return Some(found.session_id);
                         }
                     }
                 }
             }
         }
-        let discovered = discover_sessions(user_home, Some(agent), 20);
-        if let Some(found) = discovered
-            .into_iter()
-            .find(|s| cwd_matches_term(&s.cwd, term_cwd, term_cwd_norm))
-        {
-            return Some(found.session_id);
+        if !isolated_binding {
+            let discovered = discover_sessions(user_home, Some(agent), 20);
+            if let Some(found) = discovered.into_iter().find(&cwd_hit) {
+                return Some(found.session_id);
+            }
         }
     }
 
@@ -1491,7 +1735,7 @@ fn discover_antigravity_sessions_with_accounts(
         limit,
         false,
         &|db_file| {
-            lookup.resolve_host_profile(
+            lookup.resolve_host_profile_and_id(
                 AgentKind::Antigravity,
                 &host_gemini,
                 &host_app,
@@ -1507,7 +1751,7 @@ fn discover_antigravity_sessions_with_accounts(
             &app_dir,
             limit,
             true,
-            &|_| iso.ownership.as_option(),
+            &|_| (iso.ownership.as_option(), iso.profile_id_if_unique()),
         ));
     }
     let mut merged = merge_agent_sessions(all, limit);
@@ -1518,14 +1762,14 @@ fn discover_antigravity_sessions_with_accounts(
 #[cfg(test)]
 fn discover_antigravity_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
     let app_dir = user_home.join(".gemini").join("antigravity-cli");
-    discover_antigravity_sessions_at(&app_dir, limit, false, &|_| None)
+    discover_antigravity_sessions_at(&app_dir, limit, false, &|_| (None, None))
 }
 
 fn discover_antigravity_sessions_at(
     app_dir: &Path,
     limit: usize,
     is_isolated: bool,
-    resolve_profile: &dyn Fn(&Path) -> Option<String>,
+    resolve_profile: &dyn Fn(&Path) -> (Option<String>, Option<String>),
 ) -> Vec<DiscoveredSession> {
     let conv_dir = app_dir.join("conversations");
     let summaries_db = app_dir.join("conversation_summaries.db");
@@ -1616,7 +1860,7 @@ fn discover_antigravity_sessions_at(
                         &normalize_timestamp(modified_opt.as_deref()),
                         &system_time_to_rfc3339(file_mtime(&db_file)),
                     );
-                    let profile_name = resolve_profile(&db_file);
+                    let (profile_name, profile_id) = resolve_profile(&db_file);
                     out.push(DiscoveredSession {
                         agent: AgentKind::Antigravity,
                         session_id: conv_id,
@@ -1629,6 +1873,7 @@ fn discover_antigravity_sessions_at(
                         project_active: false,
                         lifecycle: None,
                         profile_name,
+                        profile_id,
                     });
                     if out.len() >= limit {
                         break;
@@ -1673,7 +1918,7 @@ fn discover_antigravity_sessions_at(
         .into_iter()
         .take(limit)
         .map(|(path, mtime, sid)| {
-            let profile_name = resolve_profile(&path);
+            let (profile_name, profile_id) = resolve_profile(&path);
             DiscoveredSession {
                 agent: AgentKind::Antigravity,
                 session_id: sid.clone(),
@@ -1686,6 +1931,7 @@ fn discover_antigravity_sessions_at(
                 project_active: false,
                 lifecycle: None,
                 profile_name,
+                profile_id,
             }
         })
         .collect()
@@ -1795,7 +2041,7 @@ fn discover_claude_sessions_with_accounts(
         limit,
         false,
         &|path| {
-            lookup.resolve_host_profile(
+            lookup.resolve_host_profile_and_id(
                 AgentKind::Claude,
                 &host_claude,
                 &host_claude,
@@ -1810,7 +2056,7 @@ fn discover_claude_sessions_with_accounts(
             &iso.account_dir,
             limit,
             true,
-            &|_| iso.ownership.as_option(),
+            &|_| (iso.ownership.as_option(), iso.profile_id_if_unique()),
         ));
     }
     merge_agent_sessions(all, limit)
@@ -1820,7 +2066,7 @@ fn discover_claude_sessions_at(
     claude_dir: &Path,
     limit: usize,
     is_isolated: bool,
-    resolve_profile: &dyn Fn(&Path) -> Option<String>,
+    resolve_profile: &dyn Fn(&Path) -> (Option<String>, Option<String>),
 ) -> Vec<DiscoveredSession> {
     let projects_dir = claude_dir.join("projects");
     if is_isolated {
@@ -1954,7 +2200,7 @@ fn discover_claude_sessions_at(
         let title = ai_title
             .or(first_user_title)
             .unwrap_or_else(|| sid.clone());
-        let profile_name = resolve_profile(&path);
+        let (profile_name, profile_id) = resolve_profile(&path);
 
         out.push(DiscoveredSession {
             agent: AgentKind::Claude,
@@ -1968,6 +2214,7 @@ fn discover_claude_sessions_at(
             project_active: false,
             lifecycle: None,
             profile_name,
+            profile_id,
         });
         if out.len() >= limit {
             break;
@@ -2089,7 +2336,7 @@ fn discover_codex_sessions_with_accounts(
         limit,
         false,
         &|path| {
-            lookup.resolve_host_profile(
+            lookup.resolve_host_profile_and_id(
                 AgentKind::Codex,
                 &host_codex,
                 &host_codex,
@@ -2105,21 +2352,21 @@ fn discover_codex_sessions_with_accounts(
             &iso_sessions,
             limit,
             true,
-            &|_| iso.ownership.as_option(),
+            &|_| (iso.ownership.as_option(), iso.profile_id_if_unique()),
         ));
     }
     merge_agent_sessions(all, limit)
 }
 
 fn discover_codex_sessions_in_dir(sessions_dir: &Path, limit: usize) -> Vec<DiscoveredSession> {
-    discover_codex_sessions_in_dir_with_profile(sessions_dir, limit, true, &|_| None)
+    discover_codex_sessions_in_dir_with_profile(sessions_dir, limit, true, &|_| (None, None))
 }
 
 fn discover_codex_sessions_in_dir_with_profile(
     sessions_dir: &Path,
     limit: usize,
     is_isolated: bool,
-    resolve_profile: &dyn Fn(&Path) -> Option<String>,
+    resolve_profile: &dyn Fn(&Path) -> (Option<String>, Option<String>),
 ) -> Vec<DiscoveredSession> {
     if is_isolated {
         let dir_ok = fs::symlink_metadata(sessions_dir)
@@ -2221,7 +2468,7 @@ fn discover_codex_sessions_in_dir_with_profile(
 
         let short_id: String = sid.chars().take(12).collect();
         let title = event_prompt.or(response_prompt).unwrap_or(short_id);
-        let profile_name = resolve_profile(&path);
+        let (profile_name, profile_id) = resolve_profile(&path);
 
         out.push(DiscoveredSession {
             agent: AgentKind::Codex,
@@ -2235,6 +2482,7 @@ fn discover_codex_sessions_in_dir_with_profile(
             project_active: false,
             lifecycle: None,
             profile_name,
+            profile_id,
         });
         if out.len() >= limit {
             break;
@@ -2302,6 +2550,7 @@ fn discover_zcode_sessions(user_home: &Path, limit: usize) -> Vec<DiscoveredSess
             project_active: false,
             lifecycle: None,
             profile_name: None,
+            profile_id: None,
         });
     }
     out
@@ -2434,6 +2683,7 @@ fn parse_pi_session_file(path: &Path, mtime: SystemTime) -> Option<DiscoveredSes
         project_active: false,
         lifecycle: None,
         profile_name: None,
+        profile_id: None,
     })
 }
 
@@ -2482,7 +2732,7 @@ fn discover_kimi_sessions_with_accounts(
             } else {
                 &[]
             };
-            lookup.resolve_host_profile(
+            lookup.resolve_host_profile_and_id(
                 AgentKind::Kimi,
                 &kimi_primary,
                 &kimi_primary,
@@ -2512,7 +2762,7 @@ fn discover_kimi_sessions_with_accounts(
                 } else {
                     &[]
                 };
-                lookup.resolve_host_profile(
+                lookup.resolve_host_profile_and_id(
                     AgentKind::Kimi,
                     &kimi_fallback,
                     &kimi_fallback,
@@ -2530,7 +2780,7 @@ fn discover_kimi_sessions_with_accounts(
             user_home,
             limit,
             true,
-            &|_, _| iso.ownership.as_option(),
+            &|_, _| (iso.ownership.as_option(), iso.profile_id_if_unique()),
         ));
     }
 
@@ -2551,7 +2801,7 @@ fn discover_kimi_sessions_at_root(
     tilde_home: &Path,
     limit: usize,
     is_isolated: bool,
-    resolve_profile: &dyn Fn(&Path, &Path) -> Option<String>,
+    resolve_profile: &dyn Fn(&Path, &Path) -> (Option<String>, Option<String>),
 ) -> Vec<DiscoveredSession> {
     let sessions_root = kimi_root.join("sessions");
 
@@ -2765,7 +3015,7 @@ fn discover_kimi_sessions_at_root(
                 )
             });
 
-        let profile_name = resolve_profile(&dir, &index_path);
+        let (profile_name, profile_id) = resolve_profile(&dir, &index_path);
         out.push(DiscoveredSession {
             agent: AgentKind::Kimi,
             session_id,
@@ -2778,6 +3028,7 @@ fn discover_kimi_sessions_at_root(
             project_active: false,
             lifecycle: None,
             profile_name,
+            profile_id,
         });
     }
 
@@ -2785,17 +3036,55 @@ fn discover_kimi_sessions_at_root(
     out
 }
 
+/// Precise Pi session-file match for deletion (B6-01): never substring-match
+/// the file name. A file matches only when its first line is a JSON
+/// `{"type":"session","id":sid}` header with `id == sid`, or — headless
+/// fallback — when the `file_stem` tail after the last `_` (the whole stem
+/// when it contains no `_`) strictly equals `sid`. Symlinked files are
+/// skipped entirely.
+fn pi_session_file_matches_sid(path: &Path, sid: &str) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    // Header check: strictly the first line (mirrors `parse_pi_session_file`
+    // header semantics without scanning the whole file).
+    if let Ok(file) = File::open(path) {
+        let mut lines = BufReader::new(file).lines();
+        if let Some(Ok(first)) = lines.next() {
+            if let Ok(val) = serde_json::from_str::<Value>(first.trim()) {
+                if val.get("type").and_then(Value::as_str) == Some("session") {
+                    return val.get("id").and_then(Value::as_str) == Some(sid);
+                }
+            }
+        }
+    }
+    // Headless fallback: strict file_stem tail equality (never substring).
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let tail = stem
+        .rsplit_once('_')
+        .map(|(_, tail)| tail)
+        .unwrap_or(stem);
+    tail == sid
+}
+
+#[cfg(test)]
 fn delete_pi_session(user_home: &Path, sid: &str) -> Result<usize> {
+    let sessions_root = user_home.join(".pi").join("agent").join("sessions");
+    delete_pi_session_at_sessions_root(&sessions_root, sid)
+}
+
+fn delete_pi_session_at_sessions_root(sessions_root: &Path, sid: &str) -> Result<usize> {
     let mut removed = 0usize;
     let mut companions: Vec<(PathBuf, String)> = Vec::new();
-    for (path, mtime) in pi_session_files(user_home) {
-        let name_matches = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.contains(sid));
-        let header_matches = !name_matches
-            && parse_pi_session_file(&path, mtime).is_some_and(|s| s.session_id == sid);
-        if !(name_matches || header_matches) {
+    for (path, _mtime) in collect_pi_session_files(sessions_root) {
+        if !pi_session_file_matches_sid(&path, sid) {
             continue;
         }
         // Collect the companion directory stem before deleting the .jsonl so a
@@ -2891,6 +3180,30 @@ fn remove_file_if_exists(path: &Path) -> Result<bool> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Strict variant for session deletion: removes only a real regular file;
+/// symlinks (and anything outside the expected root via a symlinked parent
+/// component checked by callers) are refused and left untouched.
+fn remove_real_regular_file_if_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Ok(false);
+            }
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// True only for a real (non-symlink) directory.
+fn is_real_dir_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 fn remove_real_dir_if_exists(path: &Path, expected_parent: &Path) -> Result<bool> {
@@ -3013,31 +3326,47 @@ fn sqlite_table_has_column(conn: &Connection, table_name: &str, column_name: &st
     found
 }
 
-fn delete_antigravity_session(user_home: &Path, sid: &str) -> Result<usize> {
-    let app_dir = user_home.join(".gemini").join("antigravity-cli");
+/// Deletes one Antigravity session inside a single `antigravity-cli` app dir.
+/// Refuses a symlinked app dir outright and skips every symlinked subdir /
+/// file, so an out-of-bounds symlink can never redirect deletion outside.
+fn delete_antigravity_session_in_app_dir(app_dir: &Path, sid: &str) -> Result<usize> {
+    if !is_real_dir_no_symlink(app_dir) {
+        return Ok(0);
+    }
     let conv_dir = app_dir.join("conversations");
     let brain_dir = app_dir.join("brain");
     let ann_dir = app_dir.join("annotations");
     let presence_dir = app_dir.join("presence");
 
     let mut removed = 0usize;
-    for suffix in ["db", "db-wal", "db-shm"] {
-        if remove_file_if_exists(&conv_dir.join(format!("{sid}.{suffix}")))? {
-            removed += 1;
+    if is_real_dir_no_symlink(&conv_dir) {
+        for suffix in ["db", "db-wal", "db-shm"] {
+            if remove_real_regular_file_if_exists(&conv_dir.join(format!("{sid}.{suffix}")))? {
+                removed += 1;
+            }
         }
     }
-    if remove_real_dir_if_exists(&brain_dir.join(sid), &brain_dir)? {
+    if is_real_dir_no_symlink(&brain_dir)
+        && remove_real_dir_if_exists(&brain_dir.join(sid), &brain_dir)?
+    {
         removed += 1;
     }
-    if remove_file_if_exists(&ann_dir.join(format!("{sid}.pbtxt")))? {
+    if is_real_dir_no_symlink(&ann_dir)
+        && remove_real_regular_file_if_exists(&ann_dir.join(format!("{sid}.pbtxt")))?
+    {
         removed += 1;
     }
-    if remove_file_if_exists(&presence_dir.join(format!("{sid}.lock")))? {
+    if is_real_dir_no_symlink(&presence_dir)
+        && remove_real_regular_file_if_exists(&presence_dir.join(format!("{sid}.lock")))?
+    {
         removed += 1;
     }
 
     let summaries_db = app_dir.join("conversation_summaries.db");
-    if summaries_db.is_file() {
+    let summaries_is_real_file = fs::symlink_metadata(&summaries_db)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if summaries_is_real_file {
         let conn = open_sqlite_readwrite(&summaries_db)?;
         if sqlite_table_exists(&conn, "conversation_summaries") {
             removed += conn.execute(
@@ -3091,49 +3420,63 @@ fn claude_jsonl_matches_sid(path: &Path, sid: &str) -> bool {
     false
 }
 
-fn delete_claude_session(user_home: &Path, sid: &str) -> Result<usize> {
-    let claude_dir = user_home.join(".claude");
+/// Deletes one Claude session inside a single claude config dir (`~/.claude`,
+/// `~/.config/claude`, a zero-copy secondary account dir, or an isolated
+/// instance dir). Symlinked roots/projects/files are refused outright.
+fn delete_claude_session_in_dir(claude_dir: &Path, sid: &str) -> Result<usize> {
+    if !is_real_dir_no_symlink(claude_dir) {
+        return Ok(0);
+    }
     let projects_dir = claude_dir.join("projects");
     let mut removed = 0usize;
 
-    if let Ok(project_entries) = fs::read_dir(&projects_dir) {
-        for proj_entry in project_entries.flatten() {
-            let proj_path = proj_entry.path();
-            if !proj_path.is_dir() {
-                continue;
-            }
-            if let Ok(entries) = fs::read_dir(&proj_path) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file()
-                        && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
-                        && claude_jsonl_matches_sid(&path, sid)
-                    {
-                        if remove_file_if_exists(&path)? {
+    if is_real_dir_no_symlink(&projects_dir) {
+        if let Ok(project_entries) = fs::read_dir(&projects_dir) {
+            for proj_entry in project_entries.flatten() {
+                let proj_path = proj_entry.path();
+                if !is_real_dir_no_symlink(&proj_path) {
+                    continue;
+                }
+                if let Ok(entries) = fs::read_dir(&proj_path) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let is_real_file = fs::symlink_metadata(&path)
+                            .map(|m| m.is_file() && !m.file_type().is_symlink())
+                            .unwrap_or(false);
+                        if is_real_file
+                            && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                            && claude_jsonl_matches_sid(&path, sid)
+                            && remove_real_regular_file_if_exists(&path)?
+                        {
                             removed += 1;
                         }
                     }
                 }
-            }
-            if remove_real_dir_if_exists(&proj_path.join(sid), &proj_path)? {
-                removed += 1;
+                if remove_real_dir_if_exists(&proj_path.join(sid), &proj_path)? {
+                    removed += 1;
+                }
             }
         }
     }
 
     let sessions_dir = claude_dir.join("sessions");
-    if let Ok(entries) = fs::read_dir(&sessions_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                    if val.get("sessionId").and_then(Value::as_str).map(str::trim) == Some(sid)
-                        && remove_file_if_exists(&path)?
-                    {
-                        removed += 1;
+    if is_real_dir_no_symlink(&sessions_dir) {
+        if let Ok(entries) = fs::read_dir(&sessions_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_real_file = fs::symlink_metadata(&path)
+                    .map(|m| m.is_file() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_real_file || path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                        if val.get("sessionId").and_then(Value::as_str).map(str::trim) == Some(sid)
+                            && remove_real_regular_file_if_exists(&path)?
+                        {
+                            removed += 1;
+                        }
                     }
                 }
             }
@@ -3141,16 +3484,17 @@ fn delete_claude_session(user_home: &Path, sid: &str) -> Result<usize> {
     }
 
     let file_history_dir = claude_dir.join("file-history");
-    if remove_real_dir_if_exists(&file_history_dir.join(sid), &file_history_dir)? {
+    if is_real_dir_no_symlink(&file_history_dir)
+        && remove_real_dir_if_exists(&file_history_dir.join(sid), &file_history_dir)?
+    {
         removed += 1;
     }
 
     Ok(removed)
 }
 
-fn delete_codex_session(user_home: &Path, sid: &str) -> Result<usize> {
-    let sessions_dir = user_home.join(".codex").join("sessions");
-    if !sessions_dir.is_dir() {
+fn delete_codex_session_in_sessions_dir(sessions_dir: &Path, sid: &str) -> Result<usize> {
+    if !is_real_dir_no_symlink(sessions_dir) {
         return Ok(0);
     }
     let mut files = Vec::new();
@@ -3207,8 +3551,7 @@ fn delete_zcode_session(user_home: &Path, sid: &str) -> Result<usize> {
     Ok(removed)
 }
 
-fn delete_kimi_session(user_home: &Path, sid: &str) -> Result<usize> {
-    let kimi_root = user_home.join(".kimi-code");
+fn delete_kimi_session_in_root(kimi_root: &Path, sid: &str) -> Result<usize> {
     let sessions_root = kimi_root.join("sessions");
     let locks_dir = kimi_root.join("locks").join("sessions");
     let index_path = kimi_root.join("session_index.jsonl");
@@ -3292,7 +3635,7 @@ fn delete_kimi_session(user_home: &Path, sid: &str) -> Result<usize> {
                 if !rewritten.is_empty() {
                     rewritten.push('\n');
                 }
-                fs::write(&canon_index, rewritten)?;
+                crate::backup::atomic_write_file(&canon_index, rewritten.as_bytes(), false)?;
                 removed += matched;
             }
         }
@@ -3301,22 +3644,128 @@ fn delete_kimi_session(user_home: &Path, sid: &str) -> Result<usize> {
     Ok(removed)
 }
 
+/// Host-roots-only deletion entrypoint retained for compatibility; the HTTP
+/// handler uses [`delete_session_on_disk_with_roots`] so secondary roots and
+/// isolated instance dirs are swept as well.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn delete_session_on_disk(
     user_home: &Path,
     agent: AgentKind,
     session_id: &str,
 ) -> Result<usize> {
+    delete_session_on_disk_with_roots(user_home, agent, session_id, &[], &[])
+}
+
+/// Extended deletion entry point: besides the host roots it also sweeps
+/// zero-copy secondary account roots (`account_roots`, host-default roots are
+/// skipped because the host pass already covers them) and isolated instance
+/// dirs (`instance_dirs`). Candidate roots are de-duplicated by normalized
+/// path, and every platform deleter refuses symlinked roots/subdirs/files so
+/// deletion can never escape through an out-of-bounds symlink.
+pub fn delete_session_on_disk_with_roots(
+    user_home: &Path,
+    agent: AgentKind,
+    session_id: &str,
+    account_roots: &[ZeroCopyAccountRoot],
+    instance_dirs: &[PathBuf],
+) -> Result<usize> {
     if !supports_session_resume(agent) {
         bail!("平台 {agent} 暂不支持历史会话删除");
     }
     let sid = validate_session_id(session_id)?;
+    let secondary_dirs: Vec<PathBuf> = account_roots
+        .iter()
+        .filter(|r| r.agent == agent && !r.is_host_default)
+        .map(|r| r.account_dir.clone())
+        .collect();
+    let dedup = |roots: Vec<PathBuf>| -> Vec<PathBuf> {
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut out = Vec::new();
+        for root in roots {
+            let norm = normalize_path_for_match(&root);
+            if seen.contains(&norm) {
+                continue;
+            }
+            seen.push(norm);
+            out.push(root);
+        }
+        out
+    };
+    let sum = |mut total: usize, step: Result<usize>| -> Result<usize> {
+        total += step?;
+        Ok(total)
+    };
     match agent {
-        AgentKind::Antigravity => delete_antigravity_session(user_home, &sid),
-        AgentKind::Claude => delete_claude_session(user_home, &sid),
-        AgentKind::Codex => delete_codex_session(user_home, &sid),
+        AgentKind::Antigravity => {
+            let mut candidates = vec![user_home.join(".gemini").join("antigravity-cli")];
+            for dir in &secondary_dirs {
+                candidates.push(dir.join(".gemini").join("antigravity-cli"));
+            }
+            for dir in instance_dirs {
+                candidates.push(dir.join(".gemini").join("antigravity-cli"));
+            }
+            let mut total = 0usize;
+            for app_dir in dedup(candidates) {
+                total = sum(total, delete_antigravity_session_in_app_dir(&app_dir, &sid))?;
+            }
+            Ok(total)
+        }
+        AgentKind::Claude => {
+            let mut candidates = vec![
+                user_home.join(".claude"),
+                user_home.join(".config").join("claude"),
+            ];
+            candidates.extend(secondary_dirs);
+            candidates.extend(instance_dirs.iter().cloned());
+            let mut total = 0usize;
+            for claude_dir in dedup(candidates) {
+                total = sum(total, delete_claude_session_in_dir(&claude_dir, &sid))?;
+            }
+            Ok(total)
+        }
+        AgentKind::Codex => {
+            let mut candidates = vec![user_home.join(".codex").join("sessions")];
+            for dir in &secondary_dirs {
+                candidates.push(dir.join("sessions"));
+            }
+            for dir in instance_dirs {
+                candidates.push(dir.join("sessions"));
+            }
+            let mut total = 0usize;
+            for sessions_dir in dedup(candidates) {
+                total = sum(total, delete_codex_session_in_sessions_dir(&sessions_dir, &sid))?;
+            }
+            Ok(total)
+        }
         AgentKind::Zcode => delete_zcode_session(user_home, &sid),
-        AgentKind::Kimi => delete_kimi_session(user_home, &sid),
-        AgentKind::Pi => delete_pi_session(user_home, &sid),
+        AgentKind::Kimi => {
+            let mut candidates = vec![user_home.join(".kimi-code"), user_home.join(".kimi")];
+            candidates.extend(secondary_dirs);
+            candidates.extend(instance_dirs.iter().cloned());
+            let mut total = 0usize;
+            for kimi_root in dedup(candidates) {
+                total = sum(total, delete_kimi_session_in_root(&kimi_root, &sid))?;
+            }
+            Ok(total)
+        }
+        AgentKind::Pi => {
+            let mut candidates = vec![user_home
+                .join(".pi")
+                .join("agent")
+                .join("sessions")];
+            for dir in &secondary_dirs {
+                candidates.push(dir.join("sessions"));
+            }
+            for dir in instance_dirs {
+                candidates.push(dir.join("sessions"));
+                candidates.push(dir.clone());
+            }
+            let mut total = 0usize;
+            for sessions_root in dedup(candidates) {
+                total = sum(total, delete_pi_session_at_sessions_root(&sessions_root, &sid))?;
+            }
+            Ok(total)
+        }
         _ => bail!("平台 {agent} 暂不支持历史会话删除"),
     }
 }
@@ -3492,6 +3941,7 @@ const AGY_LOG_MARKERS: &[&str] = &[
 struct AgyLogOwner {
     log_dir: PathBuf,
     ownership: AccountOwnership,
+    profile_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -3499,6 +3949,7 @@ struct AgyLogHit {
     mtime: SystemTime,
     file_name: String,
     ownership: AccountOwnership,
+    profile_id: Option<String>,
 }
 
 fn is_real_non_symlink_dir(path: &Path) -> bool {
@@ -3518,6 +3969,7 @@ fn antigravity_log_owners(user_home: &Path, lookup: &AccountLookupIndex) -> Vec<
             out.push(AgyLogOwner {
                 log_dir,
                 ownership: AccountOwnership::Unique(HOST_DEFAULT_PROFILE_NAME.to_string()),
+                profile_id: None,
             });
         }
     }
@@ -3532,6 +3984,7 @@ fn antigravity_log_owners(user_home: &Path, lookup: &AccountLookupIndex) -> Vec<
             out.push(AgyLogOwner {
                 log_dir,
                 ownership: iso.ownership.clone(),
+                profile_id: iso.profile_id_if_unique(),
             });
         }
     }
@@ -3635,6 +4088,7 @@ fn attribute_antigravity_sessions_from_logs(
                         mtime,
                         file_name: file_name.clone(),
                         ownership: owner.ownership.clone(),
+                        profile_id: owner.profile_id.clone(),
                     };
                     match best.get_mut(&sid) {
                         None => {
@@ -3650,9 +4104,11 @@ fn attribute_antigravity_sessions_from_logs(
                                     *current = incoming;
                                 }
                                 std::cmp::Ordering::Equal
-                                    if current.ownership != incoming.ownership =>
+                                    if current.ownership != incoming.ownership
+                                        || current.profile_id != incoming.profile_id =>
                                 {
                                     current.ownership = AccountOwnership::Ambiguous;
+                                    current.profile_id = None;
                                 }
                                 _ => {}
                             }
@@ -3669,6 +4125,7 @@ fn attribute_antigravity_sessions_from_logs(
         };
         if let AccountOwnership::Unique(name) = &hit.ownership {
             session.profile_name = Some(name.clone());
+            session.profile_id = hit.profile_id.clone();
         }
     }
 }
@@ -4585,6 +5042,132 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn delete_session_on_disk_with_roots_covers_secondary_instance_and_config_roots() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // Claude in ~/.config/claude.
+        let cfg_proj = home.join(".config/claude/projects/-tmp-w");
+        fs::create_dir_all(&cfg_proj).unwrap();
+        fs::write(
+            cfg_proj.join("cl-cfg.jsonl"),
+            "{\"sessionId\":\"cl-cfg\",\"cwd\":\"/tmp/w\"}\n",
+        )
+        .unwrap();
+        // Claude zero-copy secondary account root.
+        let sec = tmp.path().join("accounts/claude-sec");
+        fs::create_dir_all(sec.join("projects/-tmp-w")).unwrap();
+        fs::write(
+            sec.join("projects/-tmp-w/cl-sec.jsonl"),
+            "{\"sessionId\":\"cl-sec\",\"cwd\":\"/tmp/w\"}\n",
+        )
+        .unwrap();
+        // Claude isolated instance dir.
+        let inst = tmp.path().join("instances/cl-inst");
+        fs::create_dir_all(inst.join("projects/-tmp-w")).unwrap();
+        fs::write(
+            inst.join("projects/-tmp-w/cl-inst.jsonl"),
+            "{\"sessionId\":\"cl-inst\",\"cwd\":\"/tmp/w\"}\n",
+        )
+        .unwrap();
+        // Out-of-bounds symlink escape: secondary root whose projects dir is a
+        // symlink to an outside dir holding the target session file.
+        let outside_proj = tmp.path().join("outside-projects/-tmp-w");
+        fs::create_dir_all(&outside_proj).unwrap();
+        fs::write(
+            outside_proj.join("cl-esc.jsonl"),
+            "{\"sessionId\":\"cl-esc\",\"cwd\":\"/tmp/w\"}\n",
+        )
+        .unwrap();
+        let sec_esc = tmp.path().join("accounts/claude-sec-esc");
+        fs::create_dir_all(&sec_esc).unwrap();
+        std::os::unix::fs::symlink(
+            tmp.path().join("outside-projects"),
+            sec_esc.join("projects"),
+        )
+        .unwrap();
+
+        let roots = vec![
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: sec.clone(),
+                is_host_default: false,
+                profile_name: "Claude Sec".into(),
+                profile_id: Some("pid-sec".into()),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: sec_esc.clone(),
+                is_host_default: false,
+                profile_name: "Claude Sec Esc".into(),
+                profile_id: Some("pid-sec-esc".into()),
+            },
+        ];
+        let n = delete_session_on_disk_with_roots(
+            &home,
+            AgentKind::Claude,
+            "cl-cfg",
+            &roots,
+            &[inst.clone()],
+        )
+        .unwrap();
+        assert!(n >= 1, "~/.config/claude session must be deleted");
+        assert!(!cfg_proj.join("cl-cfg.jsonl").exists());
+
+        let n = delete_session_on_disk_with_roots(
+            &home,
+            AgentKind::Claude,
+            "cl-sec",
+            &roots,
+            &[inst.clone()],
+        )
+        .unwrap();
+        assert!(n >= 1, "secondary-root session must be deleted");
+        assert!(!sec.join("projects/-tmp-w/cl-sec.jsonl").exists());
+
+        let n = delete_session_on_disk_with_roots(
+            &home,
+            AgentKind::Claude,
+            "cl-inst",
+            &roots,
+            &[inst.clone()],
+        )
+        .unwrap();
+        assert!(n >= 1, "isolated instance session must be deleted");
+        assert!(!inst.join("projects/-tmp-w/cl-inst.jsonl").exists());
+
+        // Symlink escape refused: outside file survives, nothing removed.
+        let n = delete_session_on_disk_with_roots(&home, AgentKind::Claude, "cl-esc", &roots, &[])
+            .unwrap();
+        assert_eq!(n, 0, "symlinked projects root must be refused");
+        assert!(outside_proj.join("cl-esc.jsonl").exists());
+
+        // Kimi dual roots (~/.kimi-code + ~/.kimi) plus atomic index rewrite.
+        let km_main = home.join(".kimi-code/sessions/wd1/km-both");
+        let km_alt = home.join(".kimi/sessions/wd1/km-both");
+        fs::create_dir_all(&km_main).unwrap();
+        fs::write(km_main.join("state.json"), "{}").unwrap();
+        fs::create_dir_all(&km_alt).unwrap();
+        fs::write(km_alt.join("state.json"), "{}").unwrap();
+        let index = home.join(".kimi-code/session_index.jsonl");
+        fs::write(
+            &index,
+            "{\"sessionId\":\"km-both\",\"sessionDir\":\"x\"}\n{\"sessionId\":\"km-keep\",\"sessionDir\":\"y\"}\n",
+        )
+        .unwrap();
+        let n = delete_session_on_disk_with_roots(&home, AgentKind::Kimi, "km-both", &[], &[])
+            .unwrap();
+        assert!(n >= 3, "both kimi roots + index line must be removed, n={n}");
+        assert!(!km_main.exists());
+        assert!(!km_alt.exists());
+        let index_after = fs::read_to_string(&index).unwrap();
+        assert!(!index_after.contains("km-both"));
+        assert!(index_after.contains("km-keep"));
+    }
+
+    #[test]
     fn delete_pi_session_cascades_companion_dir_and_subagent_artifacts() {
         let tmp = tempdir().unwrap();
         let home = tmp.path().join("home");
@@ -4742,6 +5325,70 @@ mod tests {
         assert!(art.join(format!("{stem}-file")).is_symlink());
         assert!(outside.join("ext-dir/keep.txt").exists());
         assert!(outside.join("ext-file").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn delete_pi_session_never_substring_matches_and_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = home.join(".pi/agent/sessions/proj-a");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Bystander session that substring probes must never touch.
+        let keep = proj.join("2026-01-01_keep-1.jsonl");
+        fs::write(
+            &keep,
+            "{\"type\":\"session\",\"id\":\"keep-1\",\"cwd\":\"/tmp\"}\n",
+        )
+        .unwrap();
+        // Header-identified target under a non-standard file name.
+        let header_target = proj.join("random-name.jsonl");
+        fs::write(
+            &header_target,
+            "{\"type\":\"session\",\"id\":\"pi-target-1\",\"cwd\":\"/tmp\"}\n",
+        )
+        .unwrap();
+        // Headless target: no session header, stem tail carries the id.
+        let headless = proj.join("2026-01-02_pi-head-1.jsonl");
+        fs::write(&headless, "{\"type\":\"message\",\"message\":{}}\n").unwrap();
+        // Symlinked session file pointing outside: must be skipped entirely.
+        let outside_file = outside.join("real.jsonl");
+        fs::write(
+            &outside_file,
+            "{\"type\":\"session\",\"id\":\"pi-link-1\",\"cwd\":\"/tmp\"}\n",
+        )
+        .unwrap();
+        let link = proj.join("2026-01-03_pi-link-1.jsonl");
+        symlink(&outside_file, &link).unwrap();
+
+        // Substring / extension / date probes delete nothing.
+        for probe in ["jsonl", "2026", "keep"] {
+            let removed = delete_pi_session(&home, probe).unwrap();
+            assert_eq!(removed, 0, "probe {probe} must not delete anything");
+            assert!(keep.exists(), "bystander must survive probe {probe}");
+        }
+
+        // Precise header match deletes exactly the header target.
+        let removed = delete_pi_session(&home, "pi-target-1").unwrap();
+        assert_eq!(removed, 1);
+        assert!(!header_target.exists());
+        assert!(keep.exists());
+
+        // Headless stem-tail match deletes exactly the headless file.
+        let removed = delete_pi_session(&home, "pi-head-1").unwrap();
+        assert_eq!(removed, 1);
+        assert!(!headless.exists());
+
+        // Symlinked file is skipped: neither link nor target is removed.
+        let removed = delete_pi_session(&home, "pi-link-1").unwrap();
+        assert_eq!(removed, 0);
+        assert!(link.is_symlink());
+        assert!(outside_file.exists());
     }
 
     #[test]
@@ -6141,84 +6788,98 @@ mod tests {
                 account_dir: home.clone(),
                 is_host_default: true,
                 profile_name: "Agy Host Card".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Claude,
                 account_dir: home.join(".claude"),
                 is_host_default: true,
                 profile_name: "Claude Host Card".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Codex,
                 account_dir: home.join(".codex"),
                 is_host_default: true,
                 profile_name: "Codex Host Card".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Kimi,
                 account_dir: home.join(".kimi-code"),
                 is_host_default: true,
                 profile_name: "Kimi Host Card".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Antigravity,
                 account_dir: agy_iso.clone(),
                 is_host_default: false,
                 profile_name: "Agy Iso".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Claude,
                 account_dir: cl_iso.clone(),
                 is_host_default: false,
                 profile_name: "Claude Iso".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Codex,
                 account_dir: cx_iso.clone(),
                 is_host_default: false,
                 profile_name: "Codex Iso".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Kimi,
                 account_dir: km_iso.clone(),
                 is_host_default: false,
                 profile_name: "Kimi Iso".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Antigravity,
                 account_dir: agy_sec.clone(),
                 is_host_default: false,
                 profile_name: "Agy Symlink Sec".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Claude,
                 account_dir: cl_sec.clone(),
                 is_host_default: false,
                 profile_name: "Claude Symlink Sec".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Codex,
                 account_dir: cx_sec.clone(),
                 is_host_default: false,
                 profile_name: "Codex Symlink Sec".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Kimi,
                 account_dir: km_sec.clone(),
                 is_host_default: false,
                 profile_name: "Kimi Symlink Sec".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Claude,
                 account_dir: cl_ambig.clone(),
                 is_host_default: false,
                 profile_name: "Ambig A".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Claude,
                 account_dir: cl_ambig.clone(),
                 is_host_default: false,
                 profile_name: "Ambig B".into(),
+                profile_id: None,
             },
             // Non-zero-copy agents must be ignored even if passed in account_roots
             ZeroCopyAccountRoot {
@@ -6226,6 +6887,7 @@ mod tests {
                 account_dir: home.join(".pi"),
                 is_host_default: true,
                 profile_name: "Pi Bogus".into(),
+                profile_id: None,
             },
         ];
 
@@ -6292,6 +6954,78 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn discover_sessions_with_accounts_fills_profile_id_only_for_secondary_roots() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cl_host_proj = home.join(".claude/projects/-tmp-work");
+        fs::create_dir_all(&cl_host_proj).unwrap();
+        fs::write(
+            cl_host_proj.join("cl-host-pid.jsonl"),
+            r#"{"sessionId":"cl-host-pid","cwd":"/tmp/work","type":"user","message":{"content":"Host"}}"#,
+        )
+        .unwrap();
+        let cl_iso = tmp.path().join("accounts/claude-iso-pid");
+        fs::create_dir_all(cl_iso.join("projects/-tmp-work")).unwrap();
+        fs::write(
+            cl_iso.join("projects/-tmp-work/cl-iso-pid.jsonl"),
+            r#"{"sessionId":"cl-iso-pid","cwd":"/tmp/work","type":"user","message":{"content":"Iso"}}"#,
+        )
+        .unwrap();
+
+        let roots = vec![
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: home.join(".claude"),
+                is_host_default: true,
+                profile_name: "Claude Host Card".into(),
+                profile_id: Some("pid-host".into()),
+            },
+            ZeroCopyAccountRoot {
+                agent: AgentKind::Claude,
+                account_dir: cl_iso.clone(),
+                is_host_default: false,
+                profile_name: "Claude Iso Card".into(),
+                profile_id: Some("pid-iso".into()),
+            },
+        ];
+        let sessions = discover_sessions_with_accounts(&home, &roots, Some(AgentKind::Claude), 20);
+        let host = sessions
+            .iter()
+            .find(|s| s.session_id == "cl-host-pid")
+            .expect("host session discovered");
+        assert_eq!(host.profile_name.as_deref(), Some("宿主默认"));
+        assert_eq!(
+            host.profile_id, None,
+            "host discovery path carries no profile_id"
+        );
+        let iso = sessions
+            .iter()
+            .find(|s| s.session_id == "cl-iso-pid")
+            .expect("secondary session discovered");
+        assert_eq!(iso.profile_name.as_deref(), Some("Claude Iso Card"));
+        assert_eq!(iso.profile_id.as_deref(), Some("pid-iso"));
+
+        // A second root claiming the same dir with a different id makes the
+        // attribution ambiguous: both name and id must drop to None.
+        let mut ambig_roots = roots.clone();
+        ambig_roots.push(ZeroCopyAccountRoot {
+            agent: AgentKind::Claude,
+            account_dir: cl_iso.clone(),
+            is_host_default: false,
+            profile_name: "Claude Other Card".into(),
+            profile_id: Some("pid-other".into()),
+        });
+        let sessions =
+            discover_sessions_with_accounts(&home, &ambig_roots, Some(AgentKind::Claude), 20);
+        let iso = sessions
+            .iter()
+            .find(|s| s.session_id == "cl-iso-pid")
+            .expect("secondary session discovered");
+        assert_eq!(iso.profile_name, None);
+        assert_eq!(iso.profile_id, None);
+    }
+
+    #[test]
     fn discover_sessions_with_accounts_handles_kimi_dot_kimi_fallback_and_agy_symlink_summaries() {
         let tmp = tempdir().unwrap();
         let home = tmp.path().join("home");
@@ -6325,12 +7059,14 @@ mod tests {
                 account_dir: home.join(".kimi-code"),
                 is_host_default: true,
                 profile_name: "Kimi Host".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Kimi,
                 account_dir: km_iso.clone(),
                 is_host_default: false,
                 profile_name: "Kimi Iso".into(),
+                profile_id: None,
             },
         ];
         let res1 = discover_sessions_with_accounts(&home, &roots_primary_ptr, Some(AgentKind::Kimi), 20);
@@ -6344,6 +7080,7 @@ mod tests {
             account_dir: home.join(".kimi"),
             is_host_default: true,
             profile_name: "Kimi Host".into(),
+            profile_id: None,
         }];
         let res2 = discover_sessions_with_accounts(&home, &roots_fb_ptr, Some(AgentKind::Kimi), 20);
         assert_eq!(res2.len(), 1);
@@ -6383,6 +7120,7 @@ mod tests {
                 account_dir: agy_bad_iso,
                 is_host_default: false,
                 profile_name: "Bad Agy Iso".into(),
+                profile_id: None,
             }],
             Some(AgentKind::Antigravity),
             20,
@@ -6405,6 +7143,7 @@ mod tests {
             project_active: false,
             lifecycle: None,
             profile_name: profile.map(str::to_string),
+            profile_id: None,
         };
         let ts = "2026-12-03T10:00:00Z";
         let ts_old = "2026-12-03T09:00:00Z";
@@ -6526,6 +7265,7 @@ mod tests {
                 account_dir: cx_dir,
                 is_host_default: false,
                 profile_name: (*label).to_string(),
+                profile_id: None,
             });
 
             // Claude
@@ -6539,6 +7279,7 @@ mod tests {
                 account_dir: cl_dir,
                 is_host_default: false,
                 profile_name: (*label).to_string(),
+                profile_id: None,
             });
 
             // Antigravity (fallback db with identical mtime)
@@ -6552,6 +7293,7 @@ mod tests {
                 account_dir: agy_dir,
                 is_host_default: false,
                 profile_name: (*label).to_string(),
+                profile_id: None,
             });
 
             // Kimi (same updatedAt)
@@ -6565,6 +7307,7 @@ mod tests {
                 account_dir: km_dir,
                 is_host_default: false,
                 profile_name: (*label).to_string(),
+                profile_id: None,
             });
         }
 
@@ -6629,12 +7372,14 @@ mod tests {
             account_dir: km_iso_a,
             is_host_default: false,
             profile_name: "Sym A".into(),
+            profile_id: None,
         });
         sym_roots.push(ZeroCopyAccountRoot {
             agent: AgentKind::Kimi,
             account_dir: km_iso_b,
             is_host_default: false,
             profile_name: "Sym B".into(),
+            profile_id: None,
         });
         let sym_res = discover_sessions_with_accounts(&home, &sym_roots, Some(AgentKind::Kimi), 50);
         #[cfg(unix)]
@@ -6872,24 +7617,28 @@ mod tests {
                 account_dir: home.clone(),
                 is_host_default: true,
                 profile_name: "Agy Host Card".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Antigravity,
                 account_dir: agy1.clone(),
                 is_host_default: false,
                 profile_name: "Agy Account 1".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Antigravity,
                 account_dir: agy2.clone(),
                 is_host_default: false,
                 profile_name: "Agy Account 2".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Antigravity,
                 account_dir: symlink_account,
                 is_host_default: false,
                 profile_name: "Agy Symlink Log".into(),
+                profile_id: None,
             },
         ];
 
@@ -6959,60 +7708,70 @@ mod tests {
                 account_dir: home.clone(),
                 is_host_default: true,
                 profile_name: "Agy Host Card".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Antigravity,
                 account_dir: agy1.clone(),
                 is_host_default: false,
                 profile_name: "Agy Account 1".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Antigravity,
                 account_dir: agy2.clone(),
                 is_host_default: false,
                 profile_name: "Agy Account 2".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Claude,
                 account_dir: home.join(".claude"),
                 is_host_default: true,
                 profile_name: "Claude Host Card".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Claude,
                 account_dir: claude1.clone(),
                 is_host_default: false,
                 profile_name: "Claude Account 1".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Codex,
                 account_dir: home.join(".codex"),
                 is_host_default: true,
                 profile_name: "Codex Host Card".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Codex,
                 account_dir: codex1.clone(),
                 is_host_default: false,
                 profile_name: "Codex Account 1".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Kimi,
                 account_dir: home.join(".kimi-code"),
                 is_host_default: true,
                 profile_name: "Kimi Host Card".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Kimi,
                 account_dir: kimi1.clone(),
                 is_host_default: false,
                 profile_name: "Kimi Account 1".into(),
+                profile_id: None,
             },
             ZeroCopyAccountRoot {
                 agent: AgentKind::Kimi,
                 account_dir: kimi2.clone(),
                 is_host_default: false,
                 profile_name: "Kimi Account 2".into(),
+                profile_id: None,
             },
         ];
 
@@ -7401,6 +8160,119 @@ mod tests {
         assert_eq!(
             lookup_session_id_for_terminal_in_proc(&home, AgentKind::Claude, &term_cmd, &proc_root),
             Some(sid_cmd.into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lookup_cwd_fallback_respects_isolated_binding_and_occupied_exclusion() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        let iso = tmp.path().join("accounts/claude-iso");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(home.join(".claude/projects/-tmp-shared")).unwrap();
+        fs::create_dir_all(iso.join("projects")).unwrap();
+        fs::write(
+            home.join(".claude/projects/-tmp-shared/host-sid-1.jsonl"),
+            "{\"sessionId\":\"host-sid-1\",\"cwd\":\"/tmp/shared\"}\n",
+        )
+        .unwrap();
+
+        // Isolated terminal: CLAUDE_CONFIG_DIR points at the secondary dir.
+        write_fake_proc_entry_with_env(&proc_root, 8000, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            8001,
+            8000,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            8002,
+            8001,
+            "claude",
+            &["claude"],
+            &[("CLAUDE_CONFIG_DIR", &iso)],
+            &[],
+        );
+        let term_iso = fake_terminal_with_labels("t-iso", "/tmp/shared", Some(8000), Some(8001), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Claude, &term_iso, &proc_root),
+            None,
+            "isolated terminal must not fall back to host user_home"
+        );
+
+        // Host terminal carrying an explicit instance_dir label is isolated too.
+        write_fake_proc_entry_with_env(&proc_root, 8010, 1, "bash", &["bash"], &[], &[]);
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            8011,
+            8010,
+            "bash",
+            &["bash", "run-session.sh"],
+            &[],
+            &[],
+        );
+        write_fake_proc_entry_with_env(
+            &proc_root,
+            8012,
+            8011,
+            "claude",
+            &["claude"],
+            &[],
+            &[],
+        );
+        let iso_str = iso.display().to_string();
+        let term_labelled = fake_terminal_with_labels(
+            "t-labelled",
+            "/tmp/shared",
+            Some(8010),
+            Some(8011),
+            &[("agent_panel.instance_dir", iso_str.as_str())],
+        );
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(
+                &home,
+                AgentKind::Claude,
+                &term_labelled,
+                &proc_root
+            ),
+            None,
+            "instance_dir-labelled terminal must not fall back to host user_home"
+        );
+
+        // Plain host terminal: cwd fallback finds the host session...
+        let term_host =
+            fake_terminal_with_labels("t-host", "/tmp/shared", Some(8010), Some(8011), &[]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc(&home, AgentKind::Claude, &term_host, &proc_root),
+            Some("host-sid-1".into())
+        );
+        // ...unless that session id is already occupied by another terminal.
+        let occupied: HashSet<String> = HashSet::from(["host-sid-1".to_string()]);
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc_excluding(
+                &home,
+                AgentKind::Claude,
+                &term_host,
+                &proc_root,
+                &occupied,
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_session_id_for_terminal_in_proc_excluding(
+                &home,
+                AgentKind::Claude,
+                &term_host,
+                &proc_root,
+                &HashSet::new(),
+            ),
+            Some("host-sid-1".into())
         );
     }
 

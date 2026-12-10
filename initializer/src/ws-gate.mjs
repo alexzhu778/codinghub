@@ -49,9 +49,9 @@ const OP_PING = 0x9;
 const OP_PONG = 0xa;
 
 /** 单帧载荷上限：超过按解析错处理（fail-open），防 64 位长度撑爆内存。Ovis 现网帧远小于此。 */
-const MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
-/** HTTP 门禁 JSON 体判读上限（D6：1 MiB），超限不再判读、原样放行。 */
-const HTTP_BODY_LIMIT = 1024 * 1024;
+export const MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
+/** HTTP 门禁 JSON 体判读上限（D6：1 MiB），超限 Fail-Closed 返回 413（不再放行）。 */
+export const HTTP_BODY_LIMIT = 1024 * 1024;
 /** 超过该体积的请求体不再做逐块早期 JSON 判读（省 CPU，等读完或到上限统一判）。 */
 const HTTP_EARLY_PARSE_LIMIT = 64 * 1024;
 /** 在看判定的最近客户端帧窗口（D3：该连接 30 秒内有客户端帧）。 */
@@ -130,7 +130,25 @@ function writeTo(sock, buf) {
  * 创建代理层 WS 门禁（D6）。`log` 收告警/登记日志；`now` 注入时钟（测试用）；
  * `viewedWindowMs` 在看判定的最近帧窗口（默认 30 秒）。
  */
-export function createWsGate({ log = (msg) => console.warn(msg), now = () => Date.now(), viewedWindowMs = VIEWED_RECENT_MS, onLog = null } = {}) {
+export function createWsGate({
+  log = (msg) => console.warn(msg),
+  now = () => Date.now(),
+  viewedWindowMs = VIEWED_RECENT_MS,
+  onLog = null,
+  maxPayloadBytes,
+  maxPayload,
+  httpBodyLimit,
+  httpLimit,
+  bodyLimit,
+} = {}) {
+  const rawMaxPayload = maxPayloadBytes ?? maxPayload;
+  const effectiveMaxPayloadBytes = Number.isFinite(Number(rawMaxPayload)) && Number(rawMaxPayload) > 0
+    ? Number(rawMaxPayload)
+    : MAX_PAYLOAD_BYTES;
+  const rawHttpBodyLimit = httpBodyLimit ?? httpLimit ?? bodyLimit;
+  const effectiveHttpBodyLimit = Number.isFinite(Number(rawHttpBodyLimit)) && Number(rawHttpBodyLimit) > 0
+    ? Number(rawHttpBodyLimit)
+    : HTTP_BODY_LIMIT;
   const connections = new Set();
   /** paneId → { phase:'', until:null, epoch:0, lastTypedAt:0, rotating:false } */
   const panes = new Map();
@@ -182,6 +200,14 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
     if (ps.phase === 'locked' && !(ps.until != null && ps.until <= now())) return 'mail_delivering';
     if (ps.rotating === true) return WS_GATE_ROTATING_CODE;
     return '';
+  }
+
+  /** 当前是否存在任何有效锁窗格（邮局 locked 未过期或 rotating）；HTTP 畸形体 Fail-Closed 判定用。 */
+  function hasAnyLockedPane() {
+    for (const id of panes.keys()) {
+      if (isLockedPane(id)) return true;
+    }
+    return false;
   }
 
   /** 审计用阶段名：rotating 与 phase 正交，未被邮局 locked 覆盖时记 rotating。 */
@@ -326,14 +352,38 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
     let buf = Buffer.alloc(0);
     let msgFrames = null; // 当前分片消息的各帧（含原字节），FIN 到齐后统一裁决
     let msgOpcode = OP_TEXT;
+    let msgBytes = 0; // 当前分片消息累计载荷字节数（OP_CONT 累加，超上限丢弃并关连接）
+    let aborted = false;
 
     function flushRaw() {
       const parts = [];
       if (msgFrames) for (const f of msgFrames) parts.push(f.raw);
       if (buf && buf.length) parts.push(buf);
       msgFrames = null;
+      msgBytes = 0;
       buf = null;
       if (parts.length) writeTo(toSocket, Buffer.concat(parts));
+    }
+
+    /** 分片累计超上限：丢弃缓存、中止消息并关闭连接两端 socket（防分片无限累加 OOM；不走 fail-open 回注）。 */
+    function abortOversizedMessage(reason) {
+      aborted = true;
+      msgFrames = null;
+      msgBytes = 0;
+      buf = Buffer.alloc(0);
+      conn.failed = true;
+      safeLog(`[ws-gate] 连接 #${conn.id} 分片消息超上限，丢弃并关闭连接: ${reason}`);
+      const seen = new Set();
+      for (const sock of [conn.clientSocket, conn.upstreamSocket, toSocket]) {
+        if (!sock || seen.has(sock)) continue;
+        seen.add(sock);
+        try {
+          if (typeof sock.destroy === 'function') sock.destroy();
+          else if (typeof sock.end === 'function') sock.end();
+        } catch {
+          /* 关闭失败交由 socket error/close 处理 */
+        }
+      }
     }
 
     function forwardFrames(frames) {
@@ -343,6 +393,7 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
     function completeMessage() {
       const frames = msgFrames;
       msgFrames = null;
+      msgBytes = 0;
       if (!frames || !frames.length) return;
       if (!fromClient) {
         // 上游→客户端：不拦截，原字节转发
@@ -387,11 +438,26 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
           return;
         }
         msgOpcode = f.opcode;
+        msgBytes = f.payload ? f.payload.length : 0;
+        if (msgBytes > effectiveMaxPayloadBytes) {
+          abortOversizedMessage(`单帧载荷 ${msgBytes} 超上限 ${effectiveMaxPayloadBytes}`);
+          return;
+        }
         msgFrames = [f];
       } else if (f.opcode === OP_CONT) {
         if (!msgFrames) {
-          // 游离续帧：边界仍完整，按单帧原样转发，不视为解析错
+          // 游离续帧：边界仍完整，按单帧原样转发，不视为解析错（单帧超上限同样关连接）
+          const strayBytes = f.payload ? f.payload.length : 0;
+          if (strayBytes > effectiveMaxPayloadBytes) {
+            abortOversizedMessage(`游离续帧载荷 ${strayBytes} 超上限 ${effectiveMaxPayloadBytes}`);
+            return;
+          }
           forwardFrames([f]);
+          return;
+        }
+        msgBytes += f.payload ? f.payload.length : 0;
+        if (msgBytes > effectiveMaxPayloadBytes) {
+          abortOversizedMessage(`分片累计载荷 ${msgBytes} 超上限 ${effectiveMaxPayloadBytes}`);
           return;
         }
         msgFrames.push(f);
@@ -450,6 +516,7 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
     }
 
     function feed(chunk) {
+      if (aborted) return; // 已因分片超上限关连接：后续字节直接丢弃，不再透传
       if (conn.failed) {
         writeTo(toSocket, chunk); // 已 fail-open：原始透传
         return;
@@ -487,6 +554,7 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
       failed: false,
       closed: false,
       clientSocket,
+      upstreamSocket: upSocket,
     };
     connections.add(conn);
     const c2u = makeRelay(conn, upSocket, true);
@@ -603,8 +671,12 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
   }
 
   /**
-   * D6 HTTP 门禁：仅对 GUARDED_POST_PATHS 内的 POST 生效。判读 JSON 体（上限 1 MiB）取 pane_id，
-   * locked → {engaged:true, locked:true}；其余一律 {locked:false}（proxyHttp 按原字节回注续传）。
+   * D6 HTTP 门禁：仅对 GUARDED_POST_PATHS 内的 POST 生效。判读 JSON 体（上限 httpBodyLimit，
+   * 默认 1 MiB）取 pane_id，locked → {engaged:true, locked:true}（423）；其余 {locked:false}
+   * （proxyHttp 按原字节回注续传）。Fail-Closed：请求体超过上限 → 413 payload_too_large；
+   * 截断/残缺 JSON（异常终止、声明长度未满、以 {/[ 起始的残体或含 pane_id 片段）解析失败且
+   * 存在任何活跃锁窗格 → 423 mail_delivering；完整送达的纯文本非 JSON 维持既有透传（无锁时
+   * 透传交上游回 400），超限体一律 413 Fail-Closed，不透传至上游。
    * 永不 reject；对范围外请求 {engaged:false}（调用方按旧管道原样转发）。
    */
   function httpGuard(req) {
@@ -616,22 +688,25 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
       const chunks = [];
       let total = 0;
       let ended = false;
+      let abnormalEnd = false;
       let settled = false;
+      let oversized = false;
       const settle = () => {
         if (settled) return;
         settled = true;
         try {
-          req.pause();
+          req.pause?.();
         } catch {
           /* ignore */
         }
-        req.removeListener('data', onData);
-        req.removeListener('end', onEnd);
-        req.removeListener('error', onError);
-        req.removeListener('aborted', onAbort);
+        try { req.removeListener?.('data', onData); } catch { /* ignore */ }
+        try { req.removeListener?.('end', onEnd); } catch { /* ignore */ }
+        try { req.removeListener?.('error', onError); } catch { /* ignore */ }
+        try { req.removeListener?.('aborted', onAbort); } catch { /* ignore */ }
         const prefix = chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
         let pane_id = null;
         let locked = false;
+        let parseFailed = false;
         try {
           const j = JSON.parse(prefix.toString('utf8'));
           if (j && typeof j === 'object' && !Array.isArray(j) && typeof j.pane_id === 'string' && j.pane_id) {
@@ -639,7 +714,43 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
             locked = isLockedPane(pane_id);
           }
         } catch {
-          // 非 JSON / 截断体 → 不拦截，原样转发
+          parseFailed = true;
+        }
+        // 头部 pane_id 定位（超限时 prefix 被截断，整体 JSON 必解析失败，故直接从头部文本提取）。
+        let headPaneId = null;
+        try {
+          const m = /"pane_id"\s*:\s*"([^"]+)"/.exec(prefix.subarray(0, 64 * 1024).toString('utf8'));
+          if (m) headPaneId = m[1];
+        } catch {
+          /* ignore */
+        }
+        if (oversized) {
+          // 超过 httpBodyLimit：Fail-Closed 413 payload_too_large，不透传至上游。
+          resolve({
+            engaged: true,
+            locked: true,
+            status: 413,
+            code: 'payload_too_large',
+            error: '请求体超过 1 MiB 限制',
+            pane_id: locked ? pane_id : (headPaneId !== null && isLockedPane(headPaneId) ? headPaneId : null),
+            prefix: Buffer.from(prefix.subarray(0, effectiveHttpBodyLimit)),
+            rest: req,
+          });
+          return;
+        }
+        if (parseFailed && hasAnyLockedPane()) {
+          const headText = prefix.toString('utf8');
+          const declared = Number(req.headers?.['content-length'] ?? req.headers?.['Content-Length']);
+          const truncated = abnormalEnd
+            || (Number.isFinite(declared) && declared > total)
+            || /^\s*[[{]/.test(headText)
+            || headText.includes('"pane_id"');
+          if (truncated) {
+            // 截断 / 残缺 JSON 且存在活跃锁窗格：无法定位目标窗格，Fail-Closed 423。
+            resolve({ engaged: true, locked: true, status: 423, pane_id: null, code: 'mail_delivering', prefix, rest: null });
+            return;
+          }
+          // 完整送达的纯文本非 JSON：维持既有透传语义（阶段 079 T12/T16），交上游处置。
         }
         const code = locked ? lockReasonCode(pane_id) : null;
         // I-132：HTTP 等效输入被 423 拦下时逐次记一行（不含正文）。
@@ -657,12 +768,15 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
         }
       };
       const onData = (chunk) => {
-        chunks.push(chunk);
-        total += chunk.length;
-        if (total >= HTTP_BODY_LIMIT) {
-          settle(); // 超上限：放弃判读，原样放行
+        if (settled) return;
+        const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += bufChunk.length;
+        if (total > effectiveHttpBodyLimit) {
+          oversized = true;
+          settle();
           return;
         }
+        chunks.push(bufChunk);
         if (total <= HTTP_EARLY_PARSE_LIMIT) earlyParse();
       };
       const onEnd = () => {
@@ -671,10 +785,12 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
       };
       const onError = () => {
         ended = true;
+        abnormalEnd = true;
         settle();
       };
       const onAbort = () => {
         ended = true;
+        abnormalEnd = true;
         settle();
       };
       req.on('data', onData);
@@ -684,5 +800,5 @@ export function createWsGate({ log = (msg) => console.warn(msg), now = () => Dat
     });
   }
 
-  return { wrapUpgrade, httpGuard, setPhase, setRotating, isViewed, sawTypedInput, snapshot, isLockedPane, lockReasonCode };
+  return { wrapUpgrade, httpGuard, setPhase, setRotating, isViewed, sawTypedInput, snapshot, isLockedPane, lockReasonCode, hasAnyLockedPane };
 }

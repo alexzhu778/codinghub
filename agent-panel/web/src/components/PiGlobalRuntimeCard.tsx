@@ -19,6 +19,7 @@ export interface PiGlobalRuntimeCardProps {
 
 /** token 数 → 600K / 1M / 原样数字（与 ProfilesPage formatCompactTokens 同规则） */
 function formatCompactTokens(tokens: number): string {
+  if (tokens <= 0) return String(tokens);
   if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
   if (tokens % 1_000 === 0) return `${tokens / 1_000}K`;
   return String(tokens);

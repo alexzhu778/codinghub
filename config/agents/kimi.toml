@@ -220,6 +220,6 @@ newSessionCommand = "/new"
 postNewCommandTemplate = ""
 newIdSource = "screen_regex"
 newIdScreenRegex = 'Started a new session \(([^)\s]+)\)'
-allowedEfforts = ["low", "medium", "high"]
+allowedEfforts = ["low", "medium", "high", "max"]
 # 阶段 093 S2：/new 后无法从屏幕或会话记录稳定读出档位，仅读数且不匹配时回退。
 effortObservable = false

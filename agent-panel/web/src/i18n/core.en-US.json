@@ -336,5 +336,17 @@
   "默认配置切换自动备份记录": "Auto-backup records from default-config switches",
   "）。如需开启访问令牌，可在启动时传入": "). To enable an access token, pass",
   "↻ 检测": "↻ Scan",
-  "刷新本机 Agent 安装状态": "Refresh local Agent CLI install status"
+  "刷新本机 Agent 安装状态": "Refresh local Agent CLI install status",
+  "终端只读锁定：会话新生阻塞（rotating_blocked）": "Terminal read-only lock: session rotation blocked (rotating_blocked)",
+  "终端只读锁定：会话新生进行中（rotating）": "Terminal read-only lock: session rotation in progress (rotating)",
+  "终端只读锁定：当前处于 PTY 保护锁（{reason}）": "Terminal read-only lock: PTY protection lock active ({reason})",
+  "为防止并发注入冲突，已拦截键盘输入、快捷按键、指令发送与中断信号，仅保留实时画面观察。": "Keyboard input, quick keys, command sending, and interrupt signals are blocked to prevent concurrent injection conflicts; live view only.",
+  "终端已锁定（只读观察中，暂不可发送指令）": "Terminal is locked (read-only view; sending commands disabled)",
+  "终端当前已锁定": "Terminal is currently locked",
+  "该终端正在会话新生或处于 PTY 保护锁，如需强行终止请再次确认。": "This terminal is undergoing session rotation or holds a PTY lock. Please confirm again to force kill.",
+  "强行终止受锁实例进程？": "Force kill locked instance process?",
+  "警告：实例「{name}」当前处于会话新生或 PTY 保护锁状态。强行终止可能打断正在进行的会话交接或消息投递并留下半成品状态，确认要强制终止吗？": "Warning: Instance \"{name}\" is currently rotating or under a PTY lock. Force killing may interrupt active session handoff or mail delivery and leave partial state. Continue?",
+  "强行终止": "Force Kill",
+  "新建 / 绑定账号": "New / Bind Account",
+  "绑定账号": "Bind Account"
 }

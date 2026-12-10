@@ -861,5 +861,12 @@
   "尚未在 ~/.omp/agent/ 检测到已录 API，请在 omp CLI 中录入后点击「刷新」同步。": "尚未在 ~/.omp/agent/ 检测到已录 API，请在 omp CLI 中录入后点击「刷新」同步。",
   "OMP 使用宿主 ~/.omp/agent/ 中已录入的全部 API，多厂商同时生效；本分组为只读同步，卡片区不提供任何配置或切换动作。": "OMP 使用宿主 ~/.omp/agent/ 中已录入的全部 API，多厂商同时生效；本分组为只读同步，卡片区不提供任何配置或切换动作。",
   "鉴权来源：宿主 ~/.omp/agent/（免 DB Profile）": "鉴权来源：宿主 ~/.omp/agent/（免 DB Profile）",
-  "OMP 直接使用宿主 ~/.omp/agent/ 中已录入的全部 API（多厂商同时生效），无需绑定单个 DB Profile；确认实例名称与工作目录后直接点「启动实例」即可。": "OMP 直接使用宿主 ~/.omp/agent/ 中已录入的全部 API（多厂商同时生效），无需绑定单个 DB Profile；确认实例名称与工作目录后直接点「启动实例」即可。"
+  "OMP 直接使用宿主 ~/.omp/agent/ 中已录入的全部 API（多厂商同时生效），无需绑定单个 DB Profile；确认实例名称与工作目录后直接点「启动实例」即可。": "OMP 直接使用宿主 ~/.omp/agent/ 中已录入的全部 API（多厂商同时生效），无需绑定单个 DB Profile；确认实例名称与工作目录后直接点「启动实例」即可。",
+  "端点 URL 已变更，请先输入新端点的 API Key 再测试连接（不会自动复用旧档案密钥）": "端点 URL 已变更，请先输入新端点的 API Key 再测试连接（不会自动复用旧档案密钥）",
+  "端点 URL 已变更，请先输入新端点的 API Key 再拉取模型（不会自动复用旧档案密钥）": "端点 URL 已变更，请先输入新端点的 API Key 再拉取模型（不会自动复用旧档案密钥）",
+  "保存后将清除已存 API Key": "保存后将清除已存 API Key",
+  "清除已存 API Key": "清除已存 API Key",
+  "{label}需为 1%-99% 的百分比或正整数 tokens": "{label}需为 1%-99% 的百分比或正整数 tokens",
+  "触发上限超过 {ctx} 窗口（换算 reserveTokens 将归零，请确认模型实际窗口）": "触发上限超过 {ctx} 窗口（换算 reserveTokens 将归零，请确认模型实际窗口）",
+  "按 {ctx} 窗口换算 ≈ reserveTokens: {remain}（触发上限 {window}）": "按 {ctx} 窗口换算 ≈ reserveTokens: {remain}（触发上限 {window}）"
 }

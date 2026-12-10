@@ -2,7 +2,10 @@ use crate::account_dirs;
 use crate::api::AppState;
 use crate::db::ProfileRow;
 use crate::models::{AgentKind, AuthKind, QuotaSnapshot, QuotaWindow, SecretPayload};
-use crate::oauth::{extract_codex_identity, refresh_kimi_token_with_client, KIMI_OAUTH_TOKEN_ENDPOINT};
+use crate::oauth::{
+    extract_codex_identity, read_response_text_limited, refresh_kimi_token_with_client,
+    sanitize_vendor_error_text_with_secrets, ERROR_RESPONSE_MAX_BYTES, KIMI_OAUTH_TOKEN_ENDPOINT,
+};
 use crate::providers::codex::{CodexProvider, AUTH_FILE_KEY as CODEX_AUTH_KEY};
 use crate::providers::copilot::{
     CopilotProvider, CONFIG_FILE_KEY as COPILOT_CONFIG_KEY, OAUTH_FILE_KEY as COPILOT_OAUTH_KEY,
@@ -299,7 +302,18 @@ fn zero_copy_live_file(
     let rel = match agent {
         AgentKind::Codex => "auth.json",
         AgentKind::Grok => GROK_AUTH_KEY,
-        AgentKind::Kimi => KIMI_CODE_CREDENTIALS_KEY,
+        AgentKind::Kimi => {
+            // Prefer the v2 managed credentials file when present, then
+            // fall back to the legacy flat credentials file in the same
+            // bound directory.
+            if dir.join(KIMI_CODE_CREDENTIALS_KEY).is_file() {
+                KIMI_CODE_CREDENTIALS_KEY
+            } else if dir.join(KIMI_CREDENTIALS_KEY).is_file() {
+                KIMI_CREDENTIALS_KEY
+            } else {
+                KIMI_CODE_CREDENTIALS_KEY
+            }
+        }
         _ => return None,
     };
     Some(dir.join(rel))
@@ -311,6 +325,187 @@ fn zero_copy_live_json(agent: AgentKind, payload: &SecretPayload, user_home: &Pa
     let path = zero_copy_live_file(agent, payload, user_home)?;
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// D-017 zero-copy Kimi: credentials in the bound directory, preferring
+/// the v2 managed file at `credentials/kimi-code.json` and falling back
+/// to the legacy flat `credentials.json` in the same bound directory.
+/// Returns the parsed value plus the path it was read from so refresh
+/// write-back lands in the same file.
+fn zero_copy_kimi_credentials(
+    payload: &SecretPayload,
+    user_home: &Path,
+) -> Option<(Value, PathBuf)> {
+    let dir = zero_copy_target_dir(AgentKind::Kimi, payload, user_home)?;
+    for relative in [KIMI_CODE_CREDENTIALS_KEY, KIMI_CREDENTIALS_KEY] {
+        let path = dir.join(relative);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+            return Some((value, path));
+        }
+        // Corrupt candidate: keep looking at the fallback file instead
+        // of silently treating the bound directory as credential-free.
+    }
+    None
+}
+
+fn read_trimmed_nonempty_text_file(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// D-017 zero-copy Kimi: `device_id` from the bound directory when the
+/// sub-account directory carries its own identity file.
+fn zero_copy_kimi_device_id(payload: &SecretPayload, user_home: &Path) -> Option<String> {
+    let dir = zero_copy_target_dir(AgentKind::Kimi, payload, user_home)?;
+    read_trimmed_nonempty_text_file(&dir.join(KIMI_DEVICE_ID_KEY))
+}
+
+/// D-017 zero-copy Kimi: managed `base_url` from the bound directory's
+/// own `config.toml` when present.
+fn zero_copy_kimi_base_url(payload: &SecretPayload, user_home: &Path) -> Option<String> {
+    let dir = zero_copy_target_dir(AgentKind::Kimi, payload, user_home)?;
+    let toml_text = std::fs::read_to_string(dir.join(KIMI_CONFIG_KEY)).ok()?;
+    kimi_managed_base_url_from_config(&toml_text)
+}
+
+fn paths_equal_for_live_scan(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    let normalize = |path: &Path| {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    if normalize(left) == normalize(right) {
+        return true;
+    }
+    left.to_string_lossy().trim_end_matches('/')
+        == right.to_string_lossy().trim_end_matches('/')
+}
+
+fn cmdline_belongs_to_agent(words: &[String], agent: AgentKind) -> bool {
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let first_token = first.split_whitespace().next().unwrap_or(first.as_str());
+    let base = first_token.rsplit('/').next().unwrap_or(first_token);
+    match agent {
+        AgentKind::Codex => {
+            base == "codex" || base.starts_with("codex-") || first_token.ends_with("/codex")
+        }
+        AgentKind::Grok => {
+            base == "grok" || base.starts_with("grok-") || first_token.ends_with("/grok")
+        }
+        _ => false,
+    }
+}
+
+/// Linux-only live scan: a native Codex/Grok CLI process is alive for
+/// `target_dir` when some `/proc/<pid>` (under the injectable
+/// `proc_root`, so offline tests can use a fake tree) runs the
+/// corresponding CLI binary and its `environ` binds
+/// `CODEX_HOME=<target_dir>` / `GROK_HOME=<target_dir>`. Permission
+/// errors and vanished processes are safely ignored.
+pub(crate) fn has_live_native_cli_process(
+    proc_root: &Path,
+    agent: AgentKind,
+    target_dir: &Path,
+) -> bool {
+    let env_key = match agent {
+        AgentKind::Codex => "CODEX_HOME",
+        AgentKind::Grok => "GROK_HOME",
+        _ => return false,
+    };
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(cmdline) = std::fs::read(proc_dir.join("cmdline")) else {
+            continue;
+        };
+        let words: Vec<String> = cmdline
+            .split(|&byte| byte == 0)
+            .filter(|word| !word.is_empty())
+            .map(|word| String::from_utf8_lossy(word).into_owned())
+            .collect();
+        if !cmdline_belongs_to_agent(&words, agent) {
+            continue;
+        }
+        let Ok(environ) = std::fs::read(proc_dir.join("environ")) else {
+            continue;
+        };
+        let prefix = format!("{env_key}=");
+        let bound = environ.split(|&byte| byte == 0).any(|item| {
+            let Ok(text) = std::str::from_utf8(item) else {
+                return false;
+            };
+            let Some(value) = text.strip_prefix(&prefix) else {
+                return false;
+            };
+            !value.trim().is_empty() && paths_equal_for_live_scan(Path::new(value), target_dir)
+        });
+        if bound {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn has_live_codex_cli_process(proc_root: &Path, target_dir: &Path) -> bool {
+    has_live_native_cli_process(proc_root, AgentKind::Codex, target_dir)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn has_live_grok_cli_process(proc_root: &Path, target_dir: &Path) -> bool {
+    has_live_native_cli_process(proc_root, AgentKind::Grok, target_dir)
+}
+
+/// Panel custody skip judgement: true when a live native CLI owns the
+/// bound directory, so the panel must not race its OAuth refresh-token
+/// rotation.
+pub(crate) fn should_skip_panel_oauth_refresh(
+    proc_root: &Path,
+    agent: AgentKind,
+    target_dir: &Path,
+) -> bool {
+    has_live_native_cli_process(proc_root, agent, target_dir)
+}
+
+fn live_native_cli_skip_message(agent: AgentKind, target_dir: &Path) -> String {
+    format!(
+        "检测到存活的原生 {agent} CLI 进程正在使用目录 {}，已跳过面板代刷 OAuth Refresh Token 以避免 RT 并发竞争吊销；保留磁盘现态，请等待原生 CLI 自行续期",
+        target_dir.display()
+    )
+}
+
+/// When a live native CLI owns `target_dir`, preserve the on-disk
+/// state: forced refreshes fail with an explicit skip message, while
+/// opportunistic refreshes return `Ok(true)` (skip) without touching
+/// any credential.
+fn panel_refresh_skip_for_live_native(
+    proc_root: &Path,
+    agent: AgentKind,
+    target_dir: &Path,
+    force_refresh: bool,
+) -> Result<bool> {
+    if should_skip_panel_oauth_refresh(proc_root, agent, target_dir) {
+        if force_refresh {
+            bail!("{}", live_native_cli_skip_message(agent, target_dir));
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Kimi Code managed credentials 三元组提取（access_token / refresh_token /
@@ -421,11 +616,13 @@ async fn ensure_fresh_kimi_at(
     // 哨兵（解析为宿主默认目录）：host_default 卡与 isolated 卡同等磁盘权威
     // ——续期判断/刷新全部针对盘上活文件，轮换 RT 永不落 SQLite；仅完全未
     // 携带 `PANEL_ACCOUNT_DIR` 的存量旧快照卡才走下方 legacy 回采分支。
-    if let Some(dir) = zero_copy_target_dir(AgentKind::Kimi, payload, &state.config.user_home) {
-        let creds_path = dir.join(KIMI_CODE_CREDENTIALS_KEY);
-        let Some(mut val) = std::fs::read(&creds_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    if zero_copy_target_dir(AgentKind::Kimi, payload, &state.config.user_home).is_some() {
+        // Bound-directory identity wins over any stale snapshot copy:
+        // a zero-copy sub-account carries its own `device_id` file.
+        let effective_device_id =
+            zero_copy_kimi_device_id(payload, &state.config.user_home).or_else(|| device_id.clone());
+        let Some((mut val, creds_path)) =
+            zero_copy_kimi_credentials(payload, &state.config.user_home)
         else {
             if force_refresh {
                 bail!("该账号未存储长期 Refresh Token，无法自动续期");
@@ -452,7 +649,7 @@ async fn ensure_fresh_kimi_at(
             state.oauth.http_client(),
             token_endpoint,
             &rt,
-            device_id.as_deref(),
+            effective_device_id.as_deref(),
         )
         .await?;
         kimi_apply_refresh(&mut val, &refreshed, &rt);
@@ -537,9 +734,29 @@ async fn ensure_fresh_kimi_at(
 
     // Active default card: mirror the rotated credentials into the host file
     // so the live Kimi CLI (and isolated shells) keep a valid token on disk.
+    // Before mirroring, re-harvest the host file: a native CLI rotation
+    // that landed while the panel refresh was in flight is strictly
+    // newer, and the stale panel result must never overwrite it.
     if row.summary.is_active_default {
+        let (changed_after, hint_after) =
+            sync_kimi_live_oauth(payload, &state.config.user_home, false)?;
+        let mirror_json = payload
+            .files
+            .get(creds_key)
+            .cloned()
+            .unwrap_or_else(|| updated_json.clone());
+        if changed_after {
+            let encrypted_after = state.crypto.encrypt_json(payload)?;
+            let now_after = Utc::now().to_rfc3339();
+            state.db.update_payload(
+                &row.summary.id,
+                encrypted_after.as_bytes(),
+                hint_after.as_deref(),
+                &now_after,
+            )?;
+        }
         let target = KimiProvider::resolve_live_dir(&state.config.user_home).join(creds_key);
-        crate::backup::atomic_write_file(&target, updated_json.as_bytes(), true)?;
+        crate::backup::atomic_write_file(&target, mirror_json.as_bytes(), true)?;
     }
 
     Ok(true)
@@ -856,6 +1073,20 @@ fn sync_kimi_live_oauth(
     Ok((true, hint))
 }
 
+fn persist_synced_payload(
+    state: &AppState,
+    row: &ProfileRow,
+    payload: &SecretPayload,
+    hint: Option<String>,
+) -> Result<()> {
+    let encrypted = state.crypto.encrypt_json(payload)?;
+    let now = Utc::now().to_rfc3339();
+    state
+        .db
+        .update_payload(&row.summary.id, encrypted.as_bytes(), hint.as_deref(), &now)?;
+    Ok(())
+}
+
 /// 把 Grok refresh 结果写回 auth.json（嵌套 auth.x.ai 注册表项或平铺对象）。
 fn grok_apply_refresh(
     val: &mut Value,
@@ -896,7 +1127,19 @@ async fn ensure_fresh_grok(
 ) -> Result<bool> {
     // D-017 零拷贝卡：账号目录磁盘直读最新活凭据，刷新仅原子回写盘上文件，
     // 轮换 RT 不进 SQLite。
-    if zero_copy_target_dir(AgentKind::Grok, payload, &state.config.user_home).is_some() {
+    if let Some(target_dir) =
+        zero_copy_target_dir(AgentKind::Grok, payload, &state.config.user_home)
+    {
+        // A live native Grok CLI using this directory owns refresh-token
+        // rotation; panel custody would race it into a revocation.
+        if panel_refresh_skip_for_live_native(
+            Path::new("/proc"),
+            AgentKind::Grok,
+            &target_dir,
+            force_refresh,
+        )? {
+            return Ok(false);
+        }
         let Some(mut val) = zero_copy_live_json(AgentKind::Grok, payload, &state.config.user_home)
         else {
             if force_refresh {
@@ -963,6 +1206,29 @@ async fn ensure_fresh_grok(
             crate::backup::atomic_write_file(&path, updated_json.as_bytes(), true)?;
         }
         return Ok(true);
+    }
+
+    // Legacy snapshot card: for the active default, harvest any native
+    // CLI rotation from the host file before judging refresh, and skip
+    // panel custody entirely while a live native CLI owns the host dir.
+    if row.summary.is_active_default {
+        let host_dir = state.config.user_home.join(".grok");
+        let live_owned = should_skip_panel_oauth_refresh(
+            Path::new("/proc"),
+            AgentKind::Grok,
+            &host_dir,
+        );
+        let (changed, hint) =
+            sync_grok_live_oauth(payload, &state.config.user_home, false)?;
+        if changed {
+            persist_synced_payload(state, row, payload, hint)?;
+        }
+        if live_owned {
+            if force_refresh {
+                bail!("{}", live_native_cli_skip_message(AgentKind::Grok, &host_dir));
+            }
+            return Ok(false);
+        }
     }
 
     let Some(auth_raw) = payload.files.get(GROK_AUTH_KEY).cloned() else {
@@ -1045,6 +1311,16 @@ async fn ensure_fresh_grok(
         .db
         .update_payload(&row.summary.id, encrypted.as_bytes(), hint.as_deref(), &now)?;
 
+    // After-refresh harvest: a native rotation newer than the panel
+    // result wins the vault record back from the host file.
+    if row.summary.is_active_default {
+        let (changed_after, hint_after) =
+            sync_grok_live_oauth(payload, &state.config.user_home, false)?;
+        if changed_after {
+            persist_synced_payload(state, row, payload, hint_after)?;
+        }
+    }
+
     Ok(true)
 }
 
@@ -1089,7 +1365,17 @@ async fn ensure_fresh_codex(
 ) -> Result<bool> {
     // D-017 零拷贝卡：账号目录磁盘直读最新活凭据，刷新仅原子回写盘上文件，
     // 轮换 RT 不进 SQLite。
-    if zero_copy_target_dir(AgentKind::Codex, payload, &state.config.user_home).is_some() {
+    if let Some(target_dir) =
+        zero_copy_target_dir(AgentKind::Codex, payload, &state.config.user_home)
+    {
+        if panel_refresh_skip_for_live_native(
+            Path::new("/proc"),
+            AgentKind::Codex,
+            &target_dir,
+            force_refresh,
+        )? {
+            return Ok(false);
+        }
         let Some(mut val) = zero_copy_live_json(AgentKind::Codex, payload, &state.config.user_home)
         else {
             if force_refresh {
@@ -1153,6 +1439,29 @@ async fn ensure_fresh_codex(
             crate::backup::atomic_write_file(&path, updated_json.as_bytes(), true)?;
         }
         return Ok(true);
+    }
+
+    // Legacy snapshot card: for the active default, harvest any native
+    // CLI rotation from the host file before judging refresh, and skip
+    // panel custody entirely while a live native CLI owns the host dir.
+    if row.summary.is_active_default {
+        let host_dir = state.config.user_home.join(".codex");
+        let live_owned = should_skip_panel_oauth_refresh(
+            Path::new("/proc"),
+            AgentKind::Codex,
+            &host_dir,
+        );
+        let (changed, hint) =
+            sync_codex_live_oauth(payload, &state.config.user_home, false)?;
+        if changed {
+            persist_synced_payload(state, row, payload, hint)?;
+        }
+        if live_owned {
+            if force_refresh {
+                bail!("{}", live_native_cli_skip_message(AgentKind::Codex, &host_dir));
+            }
+            return Ok(false);
+        }
     }
 
     let Some(auth_raw) = payload.files.get(CODEX_AUTH_KEY).cloned() else {
@@ -1233,6 +1542,16 @@ async fn ensure_fresh_codex(
     state
         .db
         .update_payload(&row.summary.id, encrypted.as_bytes(), hint.as_deref(), &now)?;
+
+    // After-refresh harvest: a native rotation newer than the panel
+    // result wins the vault record back from the host file.
+    if row.summary.is_active_default {
+        let (changed_after, hint_after) =
+            sync_codex_live_oauth(payload, &state.config.user_home, false)?;
+        if changed_after {
+            persist_synced_payload(state, row, payload, hint_after)?;
+        }
+    }
 
     Ok(true)
 }
@@ -1437,7 +1756,10 @@ async fn fetch_bigmodel_vendor_quota(
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Coding Plan 配额请求失败: {e}")),
+                error: Some(format!(
+                    "Coding Plan 配额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), api_key)
+                )),
                 updated_at,
             });
         }
@@ -1460,7 +1782,10 @@ async fn fetch_bigmodel_vendor_quota(
                     account_email: None,
                     windows: Vec::new(),
                     is_forbidden: false,
-                    error: Some(format!("Coding Plan 配额请求失败: {e}")),
+                    error: Some(format!(
+                    "Coding Plan 配额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), api_key)
+                )),
                     updated_at,
                 });
             }
@@ -1468,20 +1793,25 @@ async fn fetch_bigmodel_vendor_quota(
     }
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_vendor_error_text(&body, api_key);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: None,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("Coding Plan 配额查询失败 ({status}): {body}")),
+            error: Some(format!(
+                "Coding Plan 配额查询失败 ({status}): {safe_body}"
+            )),
             updated_at,
         });
     }
 
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
             return Ok(QuotaSnapshot {
@@ -1490,7 +1820,10 @@ async fn fetch_bigmodel_vendor_quota(
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Coding Plan 配额响应解析失败: {e}")),
+                error: Some(format!(
+                    "Coding Plan 配额响应解析失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), api_key)
+                )),
                 updated_at,
             });
         }
@@ -1521,27 +1854,33 @@ async fn fetch_deepseek_vendor_quota(
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("DeepSeek 余额请求失败: {e}")),
+                error: Some(format!(
+                    "DeepSeek 余额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), api_key)
+                )),
                 updated_at,
             });
         }
     };
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_vendor_error_text(&body, api_key);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: None,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("DeepSeek 余额查询失败 ({status}): {body}")),
+            error: Some(format!("DeepSeek 余额查询失败 ({status}): {safe_body}")),
             updated_at,
         });
     }
 
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
             return Ok(QuotaSnapshot {
@@ -1550,7 +1889,10 @@ async fn fetch_deepseek_vendor_quota(
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("DeepSeek 余额响应解析失败: {e}")),
+                error: Some(format!(
+                    "DeepSeek 余额响应解析失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), api_key)
+                )),
                 updated_at,
             });
         }
@@ -1580,27 +1922,33 @@ async fn fetch_moonshot_vendor_quota(
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Moonshot 余额请求失败: {e}")),
+                error: Some(format!(
+                    "Moonshot 余额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), api_key)
+                )),
                 updated_at,
             });
         }
     };
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_vendor_error_text(&body, api_key);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: None,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("Moonshot 余额查询失败 ({status}): {body}")),
+            error: Some(format!("Moonshot 余额查询失败 ({status}): {safe_body}")),
             updated_at,
         });
     }
 
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
             return Ok(QuotaSnapshot {
@@ -1609,7 +1957,10 @@ async fn fetch_moonshot_vendor_quota(
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Moonshot 余额响应解析失败: {e}")),
+                error: Some(format!(
+                    "Moonshot 余额响应解析失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), api_key)
+                )),
                 updated_at,
             });
         }
@@ -1654,27 +2005,35 @@ async fn fetch_kimi_coding_vendor_quota_at(
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Kimi Coding 配额请求失败: {e}")),
+                error: Some(format!(
+                    "Kimi Coding 配额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), api_key)
+                )),
                 updated_at,
             });
         }
     };
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_vendor_error_text(&body, api_key);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: None,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("Kimi Coding 配额查询失败 ({status}): {body}")),
+            error: Some(format!(
+                "Kimi Coding 配额查询失败 ({status}): {safe_body}"
+            )),
             updated_at,
         });
     }
 
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
             return Ok(QuotaSnapshot {
@@ -1683,7 +2042,10 @@ async fn fetch_kimi_coding_vendor_quota_at(
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Kimi Coding 配额响应解析失败: {e}")),
+                error: Some(format!(
+                    "Kimi Coding 配额响应解析失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), api_key)
+                )),
                 updated_at,
             });
         }
@@ -1693,24 +2055,7 @@ async fn fetch_kimi_coding_vendor_quota_at(
 }
 
 fn sanitize_vendor_error_text(raw: &str, api_key: &str) -> String {
-    let trimmed_key = api_key.trim();
-    let redacted = if !api_key.is_empty() && !trimmed_key.is_empty() && api_key != trimmed_key {
-        raw.replace(api_key, "[REDACTED]")
-            .replace(trimmed_key, "[REDACTED]")
-    } else if !trimmed_key.is_empty() {
-        raw.replace(trimmed_key, "[REDACTED]")
-    } else {
-        raw.to_string()
-    };
-    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim();
-    const MAX_LEN: usize = 240;
-    if trimmed.chars().count() <= MAX_LEN {
-        trimmed.to_string()
-    } else {
-        let truncated: String = trimmed.chars().take(MAX_LEN).collect();
-        format!("{truncated}...")
-    }
+    sanitize_vendor_error_text_with_secrets(raw, &[api_key])
 }
 
 /// OpenCode Go coding subscription usage (`https://opencode.ai/docs/go.md`):
@@ -1754,7 +2099,7 @@ async fn fetch_opencode_go_vendor_quota_at(
     };
 
     let status = resp.status();
-    let raw_body = match resp.text().await {
+    let raw_body = match read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES).await {
         Ok(t) => t,
         Err(e) => {
             let safe_err = sanitize_vendor_error_text(&e.to_string(), api_key);
@@ -1944,9 +2289,8 @@ async fn fetch_kimi_quota(
 
     // D-017 零拷贝卡：账号目录磁盘直读 `credentials/kimi-code.json` 为唯一
     // 权威源（access_token/refresh_token/expires_at），零依赖 SQLite 陈旧副本。
-    let creds: Value = match zero_copy_live_json(AgentKind::Kimi, payload, &state.config.user_home)
-    {
-        Some(live) => live,
+    let creds: Value = match zero_copy_kimi_credentials(payload, &state.config.user_home) {
+        Some((live, _path)) => live,
         None => {
             let Some(creds_key) = pick_kimi_credentials_key(payload) else {
                 return Ok(unsupported(updated_at));
@@ -1963,10 +2307,13 @@ async fn fetch_kimi_quota(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let base_url = payload
-        .files
-        .get(KIMI_CONFIG_KEY)
-        .and_then(|raw| kimi_managed_base_url_from_config(raw))
+    let base_url = zero_copy_kimi_base_url(payload, &state.config.user_home)
+        .or_else(|| {
+            payload
+                .files
+                .get(KIMI_CONFIG_KEY)
+                .and_then(|raw| kimi_managed_base_url_from_config(raw))
+        })
         .unwrap_or_else(|| KIMI_USAGE_DEFAULT_BASE_URL.to_string());
     let usage_url = format!(
         "{}/usages",
@@ -2002,7 +2349,10 @@ async fn fetch_kimi_quota(
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Kimi 配额请求失败: {e}")),
+                error: Some(format!(
+                    "Kimi 配额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &access_token)
+                )),
                 updated_at,
             });
         }
@@ -2017,7 +2367,10 @@ async fn fetch_kimi_quota(
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Kimi token 已失效且自动刷新失败: {e}")),
+                error: Some(format!(
+                    "Kimi token 已失效且自动刷新失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &access_token)
+                )),
                 updated_at,
             });
         }
@@ -2064,7 +2417,10 @@ async fn fetch_kimi_quota(
                     account_email: email,
                     windows: Vec::new(),
                     is_forbidden: false,
-                    error: Some(format!("Kimi 配额请求失败: {e}")),
+                    error: Some(format!(
+                        "Kimi 配额请求失败: {}",
+                        sanitize_vendor_error_text(&e.to_string(), &access_token)
+                    )),
                     updated_at,
                 });
             }
@@ -2072,20 +2428,23 @@ async fn fetch_kimi_quota(
     }
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_vendor_error_text(&body, &access_token);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: email,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("Kimi 配额查询失败 ({status}): {body}")),
+            error: Some(format!("Kimi 配额查询失败 ({status}): {safe_body}")),
             updated_at,
         });
     }
 
-    let usage_json: Value = match resp.json().await {
+    let usage_json: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
             return Ok(QuotaSnapshot {
@@ -2094,7 +2453,10 @@ async fn fetch_kimi_quota(
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Kimi 配额响应解析失败: {e}")),
+                error: Some(format!(
+                    "Kimi 配额响应解析失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &access_token)
+                )),
                 updated_at,
             });
         }
@@ -2398,7 +2760,10 @@ async fn fetch_profile_quota_inner(
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Token 自动续期失败: {e}")),
+                error: Some(format!(
+                    "Token 自动续期失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), "")
+                )),
                 updated_at,
             });
         }
@@ -2706,27 +3071,33 @@ async fn fetch_codex_quota(
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Codex 配额请求失败: {e}")),
+                error: Some(format!(
+                    "Codex 配额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), access_token)
+                )),
                 updated_at,
             });
         }
     };
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_vendor_error_text(&body, access_token);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: email,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("Codex 配额查询失败 ({status}): {body}")),
+            error: Some(format!("Codex 配额查询失败 ({status}): {safe_body}")),
             updated_at,
         });
     }
 
-    let usage_json: Value = match resp.json().await {
+    let usage_json: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
             return Ok(QuotaSnapshot {
@@ -2735,7 +3106,10 @@ async fn fetch_codex_quota(
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Codex 配额响应解析失败: {e}")),
+                error: Some(format!(
+                    "Codex 配额响应解析失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), access_token)
+                )),
                 updated_at,
             });
         }
@@ -3031,27 +3405,35 @@ async fn fetch_copilot_quota(
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Copilot 配额请求失败: {e}")),
+                error: Some(format!(
+                    "Copilot 配额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &token)
+                )),
                 updated_at,
             });
         }
     };
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_vendor_error_text(&body, &token);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: email,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("Copilot 配额查询失败 ({status}): {body}")),
+            error: Some(format!(
+                "Copilot 配额查询失败 ({status}): {safe_body}"
+            )),
             updated_at,
         });
     }
 
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
             return Ok(QuotaSnapshot {
@@ -3060,7 +3442,10 @@ async fn fetch_copilot_quota(
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("Copilot 配额响应解析失败: {e}")),
+                error: Some(format!(
+                    "Copilot 配额响应解析失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &token)
+                )),
                 updated_at,
             });
         }
@@ -3152,35 +3537,59 @@ async fn fetch_grok_quota(
 
     match billing_resp {
         Ok(r) if r.status().is_success() => {
-            billing_json = r.json::<Value>().await.ok();
+            let text = read_response_text_limited(r, ERROR_RESPONSE_MAX_BYTES)
+                .await
+                .unwrap_or_default();
+            billing_json = serde_json::from_str(&text).ok();
         }
         Ok(r) => {
             let st = r.status();
-            let body = r.text().await.unwrap_or_default();
+            let body = read_response_text_limited(r, ERROR_RESPONSE_MAX_BYTES)
+                .await
+                .unwrap_or_default();
+            let safe_body = sanitize_vendor_error_text(&body, &access_token);
             first_err = Some((
                 st.as_u16() == 403,
-                format!("Grok 配额查询失败 ({st}): {body}"),
+                format!("Grok 配额查询失败 ({st}): {safe_body}"),
             ));
         }
         Err(e) => {
-            first_err = Some((false, format!("Grok 配额请求失败: {e}")));
+            first_err = Some((
+                false,
+                format!(
+                    "Grok 配额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &access_token)
+                ),
+            ));
         }
     }
 
     match user_resp {
         Ok(r) if r.status().is_success() => {
-            user_json = r.json::<Value>().await.ok();
+            let text = read_response_text_limited(r, ERROR_RESPONSE_MAX_BYTES)
+                .await
+                .unwrap_or_default();
+            user_json = serde_json::from_str(&text).ok();
         }
         Ok(r) if first_err.is_none() => {
             let st = r.status();
-            let body = r.text().await.unwrap_or_default();
+            let body = read_response_text_limited(r, ERROR_RESPONSE_MAX_BYTES)
+                .await
+                .unwrap_or_default();
+            let safe_body = sanitize_vendor_error_text(&body, &access_token);
             first_err = Some((
                 st.as_u16() == 403,
-                format!("Grok 用户信息查询失败 ({st}): {body}"),
+                format!("Grok 用户信息查询失败 ({st}): {safe_body}"),
             ));
         }
         Err(e) if first_err.is_none() => {
-            first_err = Some((false, format!("Grok 用户信息请求失败: {e}")));
+            first_err = Some((
+                false,
+                format!(
+                    "Grok 用户信息请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &access_token)
+                ),
+            ));
         }
         _ => {}
     }
@@ -3282,6 +3691,7 @@ async fn fetch_zcode_quota(
         } else {
             BIGMODEL_QUOTA_URL
         };
+        let token_for_error = token.clone();
         let auth_hdr = if use_bearer {
             format!("Bearer {token}")
         } else {
@@ -3295,7 +3705,11 @@ async fn fetch_zcode_quota(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(quota_json) = resp.json::<Value>().await {
+                let response_text =
+                    read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+                        .await
+                        .unwrap_or_default();
+                if let Ok(quota_json) = serde_json::from_str::<Value>(&response_text) {
                     let snap = parse_bigmodel_coding_plan_quota(
                         &quota_json,
                         &provider,
@@ -3312,11 +3726,18 @@ async fn fetch_zcode_quota(
             }
             Ok(resp) => {
                 let st = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                coding_plan_err = Some(format!("Coding Plan 配额查询失败 ({st}): {body}"));
+                let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+                    .await
+                    .unwrap_or_default();
+                let safe_body = sanitize_vendor_error_text(&body, &token_for_error);
+                coding_plan_err =
+                    Some(format!("Coding Plan 配额查询失败 ({st}): {safe_body}"));
             }
             Err(e) => {
-                coding_plan_err = Some(format!("Coding Plan 配额请求失败: {e}"));
+                coding_plan_err = Some(format!(
+                    "Coding Plan 配额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &token_for_error)
+                ));
             }
         }
     }
@@ -3381,27 +3802,33 @@ async fn fetch_zcode_quota(
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("ZCode 配额请求失败: {e}")),
+                error: Some(format!(
+                    "ZCode 配额请求失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &jwt)
+                )),
                 updated_at,
             });
         }
     };
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_vendor_error_text(&body, &jwt);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: email,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("ZCode 配额查询失败 ({status}): {body}")),
+            error: Some(format!("ZCode 配额查询失败 ({status}): {safe_body}")),
             updated_at,
         });
     }
 
-    let balance_json: Value = match resp.json().await {
+    let balance_json: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
             return Ok(QuotaSnapshot {
@@ -3410,7 +3837,10 @@ async fn fetch_zcode_quota(
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("ZCode 配额响应解析失败: {e}")),
+                error: Some(format!(
+                    "ZCode 配额响应解析失败: {}",
+                    sanitize_vendor_error_text(&e.to_string(), &jwt)
+                )),
                 updated_at,
             });
         }
@@ -7711,5 +8141,308 @@ mod tests {
             find_linked_opencode_go_api_key(&state, "some-live-card").expect("linked Go key");
         assert_eq!(key, "key-03");
         assert_eq!(source_name, "go-03-active-opencode-name");
+    }
+
+    #[test]
+    fn live_native_cli_detection_with_fake_proc_root() {
+        use std::fs;
+        use tempfile::tempdir;
+
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let codex_dir = tmp.path().join("account-codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_proc = proc_root.join("4242");
+        fs::create_dir_all(&codex_proc).unwrap();
+        fs::write(codex_proc.join("cmdline"), "/usr/local/bin/codex\u{0}").unwrap();
+        fs::write(
+            codex_proc.join("environ"),
+            format!("CODEX_HOME={}\u{0}PATH=/usr/bin\u{0}", codex_dir.display()),
+        )
+        .unwrap();
+        assert!(has_live_codex_cli_process(&proc_root, &codex_dir));
+        assert!(should_skip_panel_oauth_refresh(
+            &proc_root,
+            AgentKind::Codex,
+            &codex_dir
+        ));
+        assert!(!has_live_grok_cli_process(&proc_root, &codex_dir));
+
+        // Same binary bound to a different home: no skip for this dir.
+        let other_dir = tmp.path().join("other-codex-home");
+        fs::write(
+            codex_proc.join("environ"),
+            format!("CODEX_HOME={}\u{0}", other_dir.display()),
+        )
+        .unwrap();
+        assert!(!has_live_codex_cli_process(&proc_root, &codex_dir));
+
+        // Grok twin: grok binary + GROK_HOME binding.
+        let grok_dir = tmp.path().join("account-grok");
+        fs::create_dir_all(&grok_dir).unwrap();
+        let grok_proc = proc_root.join("4343");
+        fs::create_dir_all(&grok_proc).unwrap();
+        fs::write(grok_proc.join("cmdline"), "grok\u{0}").unwrap();
+        fs::write(
+            grok_proc.join("environ"),
+            format!("GROK_HOME={}\u{0}", grok_dir.display()),
+        )
+        .unwrap();
+        assert!(has_live_grok_cli_process(&proc_root, &grok_dir));
+        assert!(!should_skip_panel_oauth_refresh(
+            &proc_root,
+            AgentKind::Codex,
+            &grok_dir
+        ));
+
+        // Missing proc tree: safely false.
+        assert!(!has_live_codex_cli_process(
+            &tmp.path().join("no-such-proc"),
+            &codex_dir
+        ));
+    }
+
+    #[tokio::test]
+    async fn kimi_zero_copy_quota_reads_fallback_credentials_and_bound_config() {
+        use std::collections::HashMap;
+        use std::fs;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_task = hit.clone();
+        tokio::spawn(async move {
+            let (mut stream, _) = mock.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer zc-fallback-acc"),
+                "req: {req}"
+            );
+            hit_task.store(true, Ordering::SeqCst);
+            let body = json!({
+                "usages": {
+                    "limit_5h": {"used_ratio": 0.25, "reset_time": "2026-11-29T12:00:00Z"}
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let tmp = tempdir().unwrap();
+        let (state, mut row) = kimi_quota_test_state(&tmp);
+        let account_dir = tmp.path().join("account-kimi-fallback");
+        fs::create_dir_all(&account_dir).unwrap();
+        // Fallback flat credentials file (no credentials/kimi-code.json).
+        fs::write(
+            account_dir.join("credentials.json"),
+            json!({
+                "access_token": "zc-fallback-acc",
+                "refresh_token": "zc-fallback-rt",
+                "expires_at": Utc::now().timestamp() + 3600
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(account_dir.join("device_id"), "device-bound-1\n").unwrap();
+        fs::write(
+            account_dir.join("config.toml"),
+            format!(
+                "[providers.\"managed:kimi-code\"]\ntype = \"kimi\"\nbase_url = \"http://{addr}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let payload = SecretPayload {
+            files: HashMap::new(),
+            extra_env: HashMap::from([(
+                "PANEL_ACCOUNT_DIR".to_string(),
+                account_dir.display().to_string(),
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(
+            zero_copy_kimi_device_id(&payload, &state.config.user_home).as_deref(),
+            Some("device-bound-1")
+        );
+        row.encrypted_payload = state.crypto.encrypt_json(&payload).unwrap().into_bytes();
+        state.db.insert_profile(&row).unwrap();
+
+        let snap = fetch_profile_quota(&state, &row).await.unwrap();
+        assert!(hit.load(Ordering::SeqCst), "usages endpoint must be hit");
+        assert!(snap.supported);
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].remaining_percent, 75);
+    }
+
+    #[tokio::test]
+    async fn kimi_zero_copy_refresh_uses_bound_device_id_and_fallback_credentials() {
+        use std::collections::HashMap;
+        use std::fs;
+        use std::sync::{Arc, Mutex};
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let observed = Arc::new(Mutex::new(String::new()));
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        {
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                let (mut stream, _) = mock.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                *observed.lock().unwrap() = req;
+                let body = json!({
+                    "access_token": "fallback-acc-new",
+                    "refresh_token": "fallback-rt-new",
+                    "expires_in": 7200
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+
+        let tmp = tempdir().unwrap();
+        let (state, mut row) = kimi_quota_test_state(&tmp);
+        let account_dir = tmp.path().join("account-kimi-refresh");
+        fs::create_dir_all(&account_dir).unwrap();
+        fs::write(
+            account_dir.join("credentials.json"),
+            json!({
+                "access_token": "fallback-acc-old",
+                "refresh_token": "fallback-rt-old",
+                "expires_at": Utc::now().timestamp() - 10
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(account_dir.join("device_id"), "device-bound-123\n").unwrap();
+
+        let mut payload = SecretPayload {
+            files: HashMap::from([
+                (
+                    KIMI_DEVICE_ID_KEY.to_string(),
+                    "device-stale-999\n".to_string(),
+                ),
+                (
+                    KIMI_CODE_CREDENTIALS_KEY.to_string(),
+                    json!({
+                        "access_token": "db-acc",
+                        "refresh_token": "db-rt-stale",
+                        "expires_at": Utc::now().timestamp() - 9999
+                    })
+                    .to_string(),
+                ),
+            ]),
+            extra_env: HashMap::from([(
+                "PANEL_ACCOUNT_DIR".to_string(),
+                account_dir.display().to_string(),
+            )]),
+            ..Default::default()
+        };
+        let cipher_before = state.crypto.encrypt_json(&payload).unwrap().into_bytes();
+        row.encrypted_payload = cipher_before.clone();
+        state.db.insert_profile(&row).unwrap();
+
+        let refreshed = ensure_fresh_kimi_at(
+            &state,
+            &row,
+            &mut payload,
+            false,
+            &format!("http://{addr}/api/oauth/token"),
+        )
+        .await
+        .unwrap();
+        assert!(refreshed);
+
+        let req = observed.lock().unwrap().clone();
+        let req_lower = req.to_ascii_lowercase();
+        assert!(
+            req_lower.contains("x-msh-device-id: device-bound-123"),
+            "bound device_id must win: {req}"
+        );
+        assert!(!req.contains("device-stale-999"), "stale snapshot device: {req}");
+        let (_, form) = req.split_once("\r\n\r\n").expect("request body separator");
+        assert!(form.contains("refresh_token=fallback-rt-old"), "form: {form}");
+        assert!(!form.contains("db-rt-stale"), "form: {form}");
+
+        let disk = fs::read_to_string(account_dir.join("credentials.json")).unwrap();
+        assert!(disk.contains("fallback-rt-new"), "disk: {disk}");
+        assert!(
+            !account_dir.join("credentials/kimi-code.json").exists(),
+            "fallback file stays the write-back target"
+        );
+        let db_row = state.db.get_profile(&row.summary.id).unwrap().unwrap();
+        assert_eq!(db_row.encrypted_payload, cipher_before);
+    }
+
+    #[test]
+    fn sanitize_vendor_error_text_quota_redacts_multibyte_long_body() {
+        let secret = ["sk-", "quota-secret-value-9988776655"].concat();
+        let raw = format!(
+            "Bearer {secret} api_key={secret} Cookie: session={secret} {} {secret}",
+            "错误信息".repeat(120)
+        );
+        let sanitized = sanitize_vendor_error_text(&raw, &secret);
+        assert!(!sanitized.contains(&secret), "{sanitized}");
+        assert!(sanitized.chars().count() <= 240);
+        assert!(!sanitized.contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn kimi_coding_vendor_error_body_is_limited_and_sanitized() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let secret = "kimi-coding-secret-998877";
+        let distinct = ["sk-", "distinct-token-112233"].concat();
+        let distinct_for_mock = distinct.clone();
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = mock.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap_or(0);
+            let body = format!(
+                "Bearer {secret} {distinct_for_mock} {}",
+                "错".repeat(400)
+            );
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let snap = fetch_kimi_coding_vendor_quota_at(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/coding/v1/usages"),
+            secret,
+            "t".into(),
+        )
+        .await
+        .unwrap();
+        let err = snap.error.expect("500 snapshot error");
+        assert!(!err.contains(secret), "{err}");
+        assert!(!err.contains(&distinct), "{err}");
+        assert!(err.chars().count() <= 290, "chars={} err={err}", err.chars().count());
     }
 }

@@ -4833,11 +4833,29 @@ function buildOpencodeConfigContent({ role, rolePromptFile, agentName, policy = 
         readExtDir[`${dir}/**`] = 'allow';
       }
       readPerm.external_directory = readExtDir;
-      const writeExtDir = { ...readExtDir };
       const worktreeDir = String(policy.worktreeAbsDir || '');
-      if (worktreeDir && worktreeDir !== '/' && !(forbiddenSet.size > 0 && forbiddenSet.has(basename(worktreeDir)))) {
+      const hasValidWorktree = Boolean(
+        worktreeDir
+        && worktreeDir !== '/'
+        && !(forbiddenSet.size > 0 && forbiddenSet.has(basename(worktreeDir))),
+      );
+      let writeExtDir;
+      if (hasValidWorktree) {
+        writeExtDir = { '*': 'deny' };
+        for (const rawDir of policy.allowedReadAbsDirs) {
+          const dir = String(rawDir || '');
+          if (!dir || dir === '/') continue;
+          const base = basename(dir);
+          if (forbiddenSet.size > 0 && forbiddenSet.has(base)) continue;
+          // P2-9：写任务有独立 worktree 时，剥离主仓 repo 与只读 ref，杜绝误写主树或只读参考
+          if (base === 'repo' || base === 'ref') continue;
+          writeExtDir[dir] = 'allow';
+          writeExtDir[`${dir}/**`] = 'allow';
+        }
         writeExtDir[worktreeDir] = 'allow';
         writeExtDir[`${worktreeDir}/**`] = 'allow';
+      } else {
+        writeExtDir = { ...readExtDir };
       }
       writePerm.external_directory = writeExtDir;
     }

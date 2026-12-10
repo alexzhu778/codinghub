@@ -242,9 +242,11 @@ export interface ImportLiveRequest {
 export interface UpdateProfileRequest {
   name?: string;
   apiKey?: string;
+  clearApiKey?: boolean;
   baseUrl?: string;
   model?: string;
   extraEnv?: Record<string, string>;
+  extraEnvPatch?: Record<string, string | null>;
   providerOptions?: Record<string, string>;
   tags?: string[];
   notes?: string;
@@ -425,6 +427,7 @@ export interface DiscoveredSession {
   runningInstanceAddress?: string | null;
   projectActive?: boolean;
   lifecycle?: 'rotating' | 'rotating_blocked' | string | null;
+  profileId?: string | null;
   profileName?: string | null;
 }
 

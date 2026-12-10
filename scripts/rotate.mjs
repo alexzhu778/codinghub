@@ -3405,7 +3405,8 @@ function newSessionOnDisk(newEngine, newId, g, deps) {
   if (newEngine === 'agy') {
     const home = (g?.fgPid != null ? readProcEnvVar(g.fgPid, 'HOME') : null) || expandTilde('~');
     const convDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
-    return existsSync(join(convDir, `${newId}.db`)) || existsSync(join(convDir, 'brain', String(newId)));
+    const brainDir = join(home, '.gemini', 'antigravity-cli', 'brain', String(newId));
+    return existsSync(join(convDir, `${newId}.db`)) || existsSync(brainDir);
   }
   return nativeFileExistsFn(newEngine, newId);
 }
@@ -3432,7 +3433,19 @@ export function evaluateOldSessionCleanupGates({ state, lock, latestMeta, g, old
   if (g?.error || g?.state !== 'live') return { ok: false, reason: `终端不在线（${g?.error || g?.state || '未知'}）` };
   if (!isTargetEngineRunning(g, getEngineSpec(newEngine))) return { ok: false, reason: `新引擎 ${newEngine ?? '?'} 未在前台运行` };
   const nativeProcessAliveFn = deps.nativeProcessAlive ?? nativeProcessAlive;
-  if (nativeProcessAliveFn(oldEngine, oldId)) return { ok: false, reason: `老原生进程仍存活（${oldEngine} ${String(oldId).slice(0, 12)}…），严禁删除` };
+  const isoOpts = {};
+  const agyHome = g?.labels?.['codinghub.agy_home'] || (g?.fgPid != null ? readProcEnvVar(g.fgPid, 'HOME') : null);
+  const claudeConfigDir = g?.fgPid != null ? readProcEnvVar(g.fgPid, 'CLAUDE_CONFIG_DIR') : null;
+  const codexHome = g?.fgPid != null ? readProcEnvVar(g.fgPid, 'CODEX_HOME') : null;
+  const kimiHome = g?.fgPid != null ? readProcEnvVar(g.fgPid, 'KIMI_CODE_HOME') : null;
+  if (agyHome) isoOpts.agyHome = agyHome;
+  if (claudeConfigDir) isoOpts.claudeConfigDir = claudeConfigDir;
+  if (codexHome) isoOpts.codexHome = codexHome;
+  if (kimiHome) isoOpts.kimiHome = kimiHome;
+  const alive = Object.keys(isoOpts).length > 0
+    ? nativeProcessAliveFn(oldEngine, oldId, isoOpts)
+    : nativeProcessAliveFn(oldEngine, oldId);
+  if (alive) return { ok: false, reason: `老原生进程仍存活（${oldEngine} ${String(oldId).slice(0, 12)}…），严禁删除` };
   // ⑤ LATEST 归档快照存在且非空
   const snapName = String(latestMeta?.handoff_snapshot ?? '');
   if (!snapName || /[\\/]/.test(snapName) || snapName.includes('..')) {
@@ -3852,6 +3865,7 @@ async function cmdAdopt({ root, roster, member, caller, deps, onLog }) {
   const crossEngine = Boolean(meNow?.engine && engine !== meNow.engine);
   // I-216：adopt 若锁里带显式目标引擎，同样按「换指定 Agent」收尾刷新 codinghub.agy_home。
   const explicitAgentChoice = Boolean(lock.target && typeof lock.target === 'object' && lock.target.engine);
+  const iso1 = resolveInstanceScript(g?.labels, g?.fgArgv, g?.argv);
   finalizeCapturedSession({
     root,
     role,
@@ -3860,7 +3874,7 @@ async function cmdAdopt({ root, roster, member, caller, deps, onLog }) {
     launchEngine: engine,
     crossEngine,
     explicitAgentChoice,
-    iso1: null,
+    iso1,
     extraArgs: [],
     handoffDir: ensureHandoffDirs(root, role),
     oldId8: sessionId8(lock.oldNativeId),

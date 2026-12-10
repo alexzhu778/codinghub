@@ -1090,7 +1090,7 @@ impl CodexProvider {
                         if catalog_changed {
                             let out = serde_json::to_vec_pretty(&catalog)
                                 .context("failed to serialize Codex model catalog")?;
-                            atomic_write_file(&catalog_path, &out, false)?;
+                            atomic_write_file(&catalog_path, &out, true)?;
                         }
                     }
                 }
@@ -1100,7 +1100,7 @@ impl CodexProvider {
         if !changed && !had_file {
             return Ok(false);
         }
-        atomic_write_file(config_path, doc.to_string().as_bytes(), false)?;
+        atomic_write_file(config_path, doc.to_string().as_bytes(), true)?;
         Ok(changed)
     }
 
@@ -1165,7 +1165,7 @@ impl CodexProvider {
         let mut model_catalog_path: Option<PathBuf> = None;
         if let Some(bytes) = Self::build_codex_model_catalog_json(payload) {
             let catalog_path = codex_dir.join(MODEL_CATALOG_FILE_NAME);
-            atomic_write_file(&catalog_path, &bytes, false)?;
+            atomic_write_file(&catalog_path, &bytes, true)?;
             touched.push(catalog_path.clone());
             model_catalog_path = Some(catalog_path);
         }
@@ -1174,7 +1174,7 @@ impl CodexProvider {
             payload,
             model_catalog_path.as_deref(),
         )?;
-        atomic_write_file(&config_path, merged_toml.as_bytes(), false)?;
+        atomic_write_file(&config_path, merged_toml.as_bytes(), true)?;
         // I-087：写完目标目录 config.toml 后，精准结束同 `CODEX_HOME` 的旧 managed-daemon
         cleanup_stale_codex_managed_daemons(codex_dir, default_codex_home);
         touched.push(config_path);
@@ -1207,7 +1207,7 @@ impl CodexProvider {
         let mut model_catalog_path: Option<PathBuf> = None;
         if let Some(bytes) = Self::build_codex_model_catalog_json(payload) {
             let catalog_path = instance_dir.join(MODEL_CATALOG_FILE_NAME);
-            atomic_write_file(&catalog_path, &bytes, false)?;
+            atomic_write_file(&catalog_path, &bytes, true)?;
             model_catalog_path = Some(catalog_path);
         }
         let merged_toml = Self::merge_config_toml_with_catalog(
@@ -1215,7 +1215,7 @@ impl CodexProvider {
             payload,
             model_catalog_path.as_deref(),
         )?;
-        atomic_write_file(&instance_dir.join("config.toml"), merged_toml.as_bytes(), false)?;
+        atomic_write_file(&instance_dir.join("config.toml"), merged_toml.as_bytes(), true)?;
         // I-087：写完隔离目录 config.toml 后，精准结束同 `CODEX_HOME`（= instance_dir）
         // 的旧 managed-daemon（未设 CODEX_HOME 的进程归默认目录比对，绝不误杀宿主机默认 daemon）
         cleanup_stale_codex_managed_daemons(instance_dir, &user_home.join(".codex"));
@@ -4338,5 +4338,58 @@ wire_api = "chat"
             fs::read_to_string(host_codex.join("sessions").join("rollout-1.jsonl")).unwrap(),
             "{}\n"
         );
+    }
+
+    #[test]
+    fn codex_config_toml_mode_0600_via_apply_and_runtime_channels() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let payload = SecretPayload {
+            api_key: Some("sk-openai-mode-6000".into()),
+            base_url: Some("https://openai-relay.example.com/v1".into()),
+            model: Some("gpt-5-codex".into()),
+            ..Default::default()
+        };
+        CodexProvider.apply_to_default(&home, &payload).unwrap();
+        let config_path = home.join(".codex/config.toml");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(home.join(".codex/auth.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        // Runtime-settings channel rewrites the same file at 0600.
+        let settings = ProfileRuntimeSettings {
+            default_model: Some("gpt-5-codex-mini".into()),
+            ..Default::default()
+        };
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        CodexProvider
+            .apply_runtime_settings_only(&home, &settings, &ctx)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

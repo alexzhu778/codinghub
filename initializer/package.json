@@ -1,6 +1,6 @@
 {
   "name": "codinghub",
-  "version": "4.9.1",
+  "version": "4.9.2",
   "private": true,
   "type": "module",
   "description": "CodingHub 统一 AI 工作台与多 Agent 协作工具箱（Ovis 工作台 + 项目配置面板 + 内置 Agent 面板）",

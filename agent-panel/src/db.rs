@@ -100,7 +100,8 @@ impl Db {
                 reason TEXT NOT NULL,
                 backup_dir TEXT NOT NULL,
                 files_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                restore_base_dir TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_backups_agent_created ON backups(agent, created_at DESC);
@@ -163,6 +164,18 @@ impl Db {
         if !existing_cols.iter().any(|c| c == "cached_models_json") {
             conn.execute("ALTER TABLE profiles ADD COLUMN cached_models_json TEXT", [])
                 .context("failed to migrate profiles.cached_models_json")?;
+        }
+
+        let backup_existing_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(backups)")?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            cols
+        };
+        if !backup_existing_cols.iter().any(|c| c == "restore_base_dir") {
+            conn.execute("ALTER TABLE backups ADD COLUMN restore_base_dir TEXT", [])
+                .context("failed to migrate backups.restore_base_dir")?;
         }
 
         Ok(())
@@ -494,8 +507,8 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
         let files_json = serde_json::to_string(&backup.files)?;
         conn.execute(
-            "INSERT INTO backups (id, agent, reason, backup_dir, files_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO backups (id, agent, reason, backup_dir, files_json, created_at, restore_base_dir)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 backup.id,
                 backup.agent.as_str(),
@@ -503,6 +516,7 @@ impl Db {
                 backup.backup_dir,
                 files_json,
                 backup.created_at,
+                backup.restore_base_dir,
             ],
         )?;
         Ok(())
@@ -511,7 +525,7 @@ impl Db {
     pub fn list_backups(&self) -> Result<Vec<BackupRecord>> {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
         let mut stmt = conn.prepare(
-            "SELECT id, agent, reason, backup_dir, files_json, created_at
+            "SELECT id, agent, reason, backup_dir, files_json, created_at, restore_base_dir
              FROM backups ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], map_backup_row)?;
@@ -525,7 +539,7 @@ impl Db {
     pub fn get_backup(&self, id: &str) -> Result<Option<BackupRecord>> {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
         let mut stmt = conn.prepare(
-            "SELECT id, agent, reason, backup_dir, files_json, created_at
+            "SELECT id, agent, reason, backup_dir, files_json, created_at, restore_base_dir
              FROM backups WHERE id = ?1",
         )?;
         stmt.query_row(params![id], map_backup_row)
@@ -865,6 +879,7 @@ fn map_backup_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupRecord> {
         backup_dir: row.get(3)?,
         files,
         created_at: row.get(5)?,
+        restore_base_dir: row.get(6)?,
     })
 }
 
@@ -1595,6 +1610,77 @@ mod tests {
         assert_eq!(
             db.get_profile_cached_models("legacy-cached").unwrap(),
             Some(models)
+        );
+    }
+
+    #[test]
+    fn backup_restore_base_dir_roundtrip_and_legacy_migration() {
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("legacy-backups.db");
+        let now = Utc::now().to_rfc3339();
+
+        // Legacy backups table without restore_base_dir + one old row.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE backups (
+                    id TEXT PRIMARY KEY,
+                    agent TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    backup_dir TEXT NOT NULL,
+                    files_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO backups (id, agent, reason, backup_dir, files_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "legacy-backup",
+                    "claude",
+                    "activate:old",
+                    "/data/backups/claude/old",
+                    r#"["settings.json"]"#,
+                    now
+                ],
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&db_path).unwrap();
+        let legacy = db.get_backup("legacy-backup").unwrap().expect("legacy row");
+        assert!(legacy.restore_base_dir.is_none());
+
+        let with_root = BackupRecord {
+            id: "new-backup".into(),
+            agent: AgentKind::Claude,
+            reason: "activate:new".into(),
+            backup_dir: "/data/backups/claude/new".into(),
+            files: vec!["settings.json".into()],
+            created_at: now.clone(),
+            restore_base_dir: Some("/data/accounts/claude/account-api".into()),
+        };
+        db.insert_backup(&with_root).unwrap();
+        let fetched = db.get_backup("new-backup").unwrap().expect("new row");
+        assert_eq!(
+            fetched.restore_base_dir.as_deref(),
+            Some("/data/accounts/claude/account-api")
+        );
+        assert_eq!(fetched.files, vec!["settings.json".to_string()]);
+
+        let listed = db.list_backups().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|b| b.id == "legacy-backup" && b.restore_base_dir.is_none()));
+        assert!(listed
+            .iter()
+            .any(|b| b.id == "new-backup" && b.restore_base_dir.as_deref() == Some("/data/accounts/claude/account-api")));
+
+        // Reopening an already-migrated database stays idempotent.
+        let reopened = Db::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.get_backup("new-backup").unwrap().unwrap().restore_base_dir.as_deref(),
+            Some("/data/accounts/claude/account-api")
         );
     }
 }

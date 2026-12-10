@@ -3,8 +3,11 @@
 // 本模块只依赖 Node 内建模块，不导入传输层或投递层；到期信件经调用方注入的
 // deliverFn 入邮局，本模块不关心投递通道细节。
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import {
+  chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { homedir, userInfo } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 /** 创建带 code 与 exitCode 的错误：校验错误统一 INVALID_PARAMS/2，不存在统一 NOT_FOUND/1。 */
@@ -47,7 +50,137 @@ function readStore(projectRoot) {
   }
 }
 
+// ---------- 测试态写根护栏（与既有测试态写护卫完全同口径，仅依赖 Node 内建模块） ----------
+// 本模块静态导入只允许 Node 内建模块，故在此内联实现同一口径：非测试态
+// （CODINGHUB_TEST !== '1'）立即返回、零磁盘 I/O；测试态拒写真实宿主注册表
+// 登记项目根内的任意路径，真实注册表恒为宿主 ~/.config/codinghub/projects.json，
+// 绝不受 CODINGHUB_PROJECTS_FILE 覆盖，CODINGHUB_TEST_REAL_REGISTRY 仅追加注入。
+function schedulesIsTestMode(env = process.env) {
+  return String(env?.CODINGHUB_TEST ?? '').trim() === '1';
+}
+
+function schedulesSafeRealpath(targetPath) {
+  const resolved = resolve(String(targetPath ?? ''));
+  try {
+    return realpathSync(resolved);
+  } catch { /* 目标尚不存在：继续逐级上溯 */ }
+  const missing = [];
+  let current = resolved;
+  for (;;) {
+    const parent = dirname(current);
+    if (parent === current) return resolved;
+    missing.push(basename(current));
+    current = parent;
+    try {
+      const real = realpathSync(current);
+      return join(real, ...missing.reverse());
+    } catch { /* 继续上溯 */ }
+  }
+}
+
+function schedulesRealRegistryPaths(env = process.env) {
+  const candidates = [];
+  try {
+    const hostHome = userInfo()?.homedir;
+    if (typeof hostHome === 'string' && hostHome.trim()) {
+      candidates.push(join(hostHome, '.config', 'codinghub', 'projects.json'));
+    }
+  } catch { /* 取不到宿主 home：退回 homedir() */ }
+  try {
+    const home = homedir();
+    if (typeof home === 'string' && home.trim()) {
+      candidates.push(join(home, '.config', 'codinghub', 'projects.json'));
+    }
+  } catch { /* ignore */ }
+  const injected = typeof env?.CODINGHUB_TEST_REAL_REGISTRY === 'string'
+    ? env.CODINGHUB_TEST_REAL_REGISTRY.trim()
+    : '';
+  if (injected) candidates.push(injected);
+
+  const out = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const abs = schedulesSafeRealpath(candidate);
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    out.push(abs);
+  }
+  return out;
+}
+
+function schedulesRealRegisteredRoots(env = process.env) {
+  const out = [];
+  const seen = new Set();
+  for (const registryPath of schedulesRealRegistryPaths(env)) {
+    try {
+      if (!existsSync(registryPath)) continue;
+      const parsed = JSON.parse(readFileSync(registryPath, 'utf8'));
+      const list = Array.isArray(parsed?.projects) ? parsed.projects : [];
+      for (const entry of list) {
+        const dirRaw = typeof entry?.dir === 'string' ? entry.dir.trim() : '';
+        if (!dirRaw || !isAbsolute(dirRaw)) continue;
+        const abs = schedulesSafeRealpath(dirRaw);
+        if (seen.has(abs)) continue;
+        seen.add(abs);
+        out.push(abs);
+      }
+    } catch { /* 缺失/损坏 JSON 静默忽略 */ }
+  }
+  return out;
+}
+
+function schedulesRealRegisteredRoot(targetPath, env = process.env) {
+  if (typeof targetPath !== 'string' || targetPath.trim() === '') return null;
+  const targetAbs = schedulesSafeRealpath(targetPath);
+  for (const projDir of schedulesRealRegisteredRoots(env)) {
+    if (targetAbs === projDir || targetAbs.startsWith(projDir + sep)) return projDir;
+  }
+  return null;
+}
+
+/** 测试态拒写真实已登记项目（含其内部任意路径）；非测试态/空路径零行为、零磁盘 I/O。 */
+export function assertWritableRoot(rootOrPath, op = 'write', env = process.env) {
+  if (!schedulesIsTestMode(env)) return;
+  const raw = typeof rootOrPath === 'string' ? rootOrPath.trim() : '';
+  if (!raw) return;
+  const target = schedulesSafeRealpath(raw);
+  const matched = schedulesRealRegisteredRoot(target, env);
+  if (matched) {
+    throw new Error(`[CODINGHUB_TEST_GUARD] 测试态（CODINGHUB_TEST=1）禁止写入真实已登记项目（${op}）: ${target} ∈ ${matched}`);
+  }
+}
+
+// ---------- 进程内按项目根串行锁（异步临界段互斥） ----------
+// 键为 resolve(projectRoot)。同步读写函数本身无 await 交错点、天然串行；异步
+// 路径（包括下方 Async 变体及 runScheduleNow / tickProjectSchedules 的读写段）
+// 一律经此锁串行，耗时投递 await 期间不持锁，投递后重新持锁重读最新盘面合并。
+const projectStoreLocks = new Map();
+
+export async function withProjectStoreLock(projectRoot, fn) {
+  if (typeof fn !== 'function') throw invalidParams('withProjectStoreLock 需要函数参数');
+  const key = resolve(String(projectRoot));
+  const previous = projectStoreLocks.get(key) ?? Promise.resolve();
+  let releaseLock = null;
+  const held = new Promise((resolveRelease) => { releaseLock = resolveRelease; });
+  const tail = previous.then(() => held, () => held);
+  projectStoreLocks.set(key, tail);
+  try {
+    await previous.catch(() => {});
+    return await fn();
+  } finally {
+    releaseLock();
+    if (projectStoreLocks.get(key) === tail) projectStoreLocks.delete(key);
+  }
+}
+
+function cloneScheduleTask(task) {
+  if (!task || typeof task !== 'object') return task;
+  return JSON.parse(JSON.stringify(task));
+}
+
 function writeStore(projectRoot, tasks) {
+  assertWritableRoot(projectRoot, 'schedules.writeStore');
   const file = schedulesFilePath(projectRoot);
   const dir = dirname(file);
   mkdirSync(dir, { recursive: true });
@@ -462,36 +595,101 @@ export function formatScheduleMailBody(task) {
   return `[from: scheduler] [SCHEDULE ${task.id} · ${task.name}] ${task.message}`;
 }
 
+// Async 变体：在同一进程内串行锁下执行与同步版完全相同的读写段，供异步调用方
+// 与 runScheduleNow / tickProjectSchedules 的投递后合并段统一互斥；同步版签名不变。
+export async function upsertScheduleAsync(projectRoot, input, options = {}) {
+  return withProjectStoreLock(projectRoot, async () => upsertSchedule(projectRoot, input, options));
+}
+
+export async function deleteScheduleAsync(projectRoot, id) {
+  return withProjectStoreLock(projectRoot, async () => deleteSchedule(projectRoot, id));
+}
+
+export async function toggleScheduleAsync(projectRoot, id, enabled, options = {}) {
+  return withProjectStoreLock(projectRoot, async () => toggleSchedule(projectRoot, id, enabled, options));
+}
+
+export async function listSchedulesAsync(projectRoot) {
+  return withProjectStoreLock(projectRoot, async () => listSchedules(projectRoot));
+}
+
 export async function runScheduleNow(projectRoot, id, { deliverFn, nowMs = Date.now() } = {}) {
   const rootAbs = resolve(String(projectRoot));
   const targetId = normalizeId(id);
   if (!targetId) throw invalidParams('id 必须是非空字符串');
   const now = Number(nowMs);
   const effectiveNow = Number.isFinite(now) ? now : Date.now();
-  const { tasks } = readStore(rootAbs);
-  const task = tasks.find((item) => item.id === targetId);
-  if (!task) throw notFound(`未找到计划任务：${targetId}`);
-  if (typeof deliverFn !== 'function') throw invalidParams('deliverFn 必须是函数');
   const isoNow = new Date(effectiveNow).toISOString();
+
+  // 投递前短暂持锁读取任务快照；耗时外部投递必须在锁外 await，避免长持锁
+  // 阻塞并发 CRUD。投递函数收到的是快照克隆，盘面以投递后合并为准。
+  const snapshotTask = await withProjectStoreLock(rootAbs, async () => {
+    const { tasks } = readStore(rootAbs);
+    const task = tasks.find((item) => item.id === targetId);
+    if (!task) throw notFound(`未找到计划任务：${targetId}`);
+    return cloneScheduleTask(task);
+  });
+  if (typeof deliverFn !== 'function') throw invalidParams('deliverFn 必须是函数');
+
+  let res = null;
+  let deliveryError = null;
   try {
-    const res = await deliverFn({ projectRoot: rootAbs, task, signed: formatScheduleMailBody(task) });
-    task.lastStatus = 'ok';
-    task.lastMailId = res?.mailId ?? res?.id ?? null;
-    task.lastError = null;
+    res = await deliverFn({
+      projectRoot: rootAbs,
+      task: cloneScheduleTask(snapshotTask),
+      signed: formatScheduleMailBody(snapshotTask),
+    });
   } catch (error) {
-    task.lastStatus = 'error';
-    task.lastError = error?.message ?? String(error);
-    if (shouldDisableOnDeliveryError(error)) {
-      task.lastMailId = null;
-      task.enabled = false;
-      task.nextRunAt = null;
-    }
+    deliveryError = error;
   }
-  task.runCount = runCountOf(task) + 1;
-  task.lastRunAt = isoNow;
-  task.updatedAt = isoNow;
-  writeStore(rootAbs, tasks);
-  return { ok: task.lastStatus === 'ok', task, mailId: task.lastMailId ?? null, error: task.lastError ?? null };
+  const disableOnError = deliveryError !== null && shouldDisableOnDeliveryError(deliveryError);
+  const errorMessage = deliveryError === null ? null : (deliveryError?.message ?? String(deliveryError));
+
+  // 投递后再次持锁、重新读取盘上最新数组，仅把运行态字段精准合并回最新任务：
+  // 并发删除的任务绝不复活；并发改过的标题/触发/正文/启用态等配置一律保留最新值，
+  // 仅撤席自动停用（enabled/nextRunAt）这一运行态例外覆盖最新启用态。
+  let mergedTask = null;
+  await withProjectStoreLock(rootAbs, async () => {
+    const { tasks } = readStore(rootAbs);
+    const latest = tasks.find((item) => item.id === targetId);
+    if (!latest) {
+      mergedTask = {
+        ...cloneScheduleTask(snapshotTask),
+        lastStatus: deliveryError === null ? 'ok' : 'error',
+        lastError: errorMessage,
+        lastMailId: deliveryError === null
+          ? (res?.mailId ?? res?.id ?? null)
+          : (disableOnError ? null : (snapshotTask.lastMailId ?? null)),
+        runCount: runCountOf(snapshotTask) + 1,
+        lastRunAt: isoNow,
+        updatedAt: isoNow,
+        ...(disableOnError ? { enabled: false, nextRunAt: null } : {}),
+      };
+      return;
+    }
+    latest.lastStatus = deliveryError === null ? 'ok' : 'error';
+    latest.lastError = errorMessage;
+    if (deliveryError === null) {
+      latest.lastMailId = res?.mailId ?? res?.id ?? null;
+    } else if (disableOnError) {
+      latest.lastMailId = null;
+    }
+    latest.runCount = runCountOf(latest) + 1;
+    latest.lastRunAt = isoNow;
+    latest.updatedAt = isoNow;
+    if (disableOnError) {
+      latest.enabled = false;
+      latest.nextRunAt = null;
+    }
+    writeStore(rootAbs, tasks);
+    mergedTask = latest;
+  });
+  return {
+    ok: mergedTask.lastStatus === 'ok',
+    task: mergedTask,
+    mailId: mergedTask.lastMailId ?? null,
+    error: mergedTask.lastError ?? null,
+  };
 }
 
 const activeTicks = new Set();
@@ -506,53 +704,97 @@ export async function tickProjectSchedules(projectRoot, { deliverFn, nowMs = Dat
     const now = Number(nowMs);
     const effectiveNow = Number.isFinite(now) ? now : Date.now();
     const isoNow = new Date(effectiveNow).toISOString();
-    const { tasks } = readStore(rootAbs);
+
+    // 投递前短暂持锁读取到期任务快照；每条任务的耗时投递都在锁外进行，
+    // 投递后逐条重新持锁重读最新盘面、仅合并运行态字段并原子写盘，杜绝整表
+    // 旧快照覆盖期间的并发新增/编辑/启停/删除。
+    const dueSnapshots = await withProjectStoreLock(rootAbs, async () => {
+      const { tasks } = readStore(rootAbs);
+      const due = [];
+      for (const task of tasks) {
+        if (task.enabled !== true || !task.nextRunAt) continue;
+        const dueMs = Date.parse(task.nextRunAt);
+        if (!Number.isFinite(dueMs) || dueMs > effectiveNow) continue;
+        due.push(cloneScheduleTask(task));
+      }
+      return due;
+    });
+
     const triggered = [];
     const errors = [];
-    let changed = false;
-    for (const task of tasks) {
-      if (task.enabled !== true || !task.nextRunAt) continue;
-      const dueMs = Date.parse(task.nextRunAt);
-      if (!Number.isFinite(dueMs) || dueMs > effectiveNow) continue;
-      changed = true;
+    for (const dueSnapshot of dueSnapshots) {
+      // 每条投递前再次短暂持锁重读该任务：前序投递的 await 期间若该任务已被
+      // 并发停用/改期/删除，则以最新盘面为准跳过本轮，绝不投递已失效任务。
+      const snapshotTask = await withProjectStoreLock(rootAbs, async () => {
+        const { tasks } = readStore(rootAbs);
+        const latest = tasks.find((item) => item.id === dueSnapshot.id);
+        if (!latest || latest.enabled !== true || !latest.nextRunAt) return null;
+        const dueMs = Date.parse(latest.nextRunAt);
+        if (!Number.isFinite(dueMs) || dueMs > effectiveNow) return null;
+        return cloneScheduleTask(latest);
+      });
+      if (snapshotTask === null) continue;
       let res = null;
       let errorMessage = null;
       let deliveryError = null;
       try {
-        res = await deliverFn({ projectRoot: rootAbs, task, signed: formatScheduleMailBody(task) });
+        res = await deliverFn({
+          projectRoot: rootAbs,
+          task: cloneScheduleTask(snapshotTask),
+          signed: formatScheduleMailBody(snapshotTask),
+        });
       } catch (error) {
         deliveryError = error;
         errorMessage = error?.message ?? String(error);
       }
-      task.lastRunAt = isoNow;
-      task.updatedAt = isoNow;
-      task.runCount = runCountOf(task) + 1;
-      if (errorMessage === null) {
-        task.lastStatus = 'ok';
-        task.lastMailId = res?.mailId ?? res?.id ?? null;
-        task.lastError = null;
-        triggered.push(task.id);
-      } else {
-        task.lastStatus = 'error';
-        task.lastError = errorMessage;
-        if (shouldDisableOnDeliveryError(deliveryError)) {
-          task.lastMailId = null;
+      const disableOnError = deliveryError !== null && shouldDisableOnDeliveryError(deliveryError);
+      const snapshotKind = snapshotTask.trigger?.kind;
+
+      await withProjectStoreLock(rootAbs, async () => {
+        const { tasks } = readStore(rootAbs);
+        const latest = tasks.find((item) => item.id === snapshotTask.id);
+        if (!latest) return; // 投递期间被并发删除：绝不复活
+        const latestKind = latest.trigger?.kind;
+        latest.lastRunAt = isoNow;
+        latest.updatedAt = isoNow;
+        latest.runCount = runCountOf(latest) + 1;
+        if (errorMessage === null) {
+          latest.lastStatus = 'ok';
+          latest.lastMailId = res?.mailId ?? res?.id ?? null;
+          latest.lastError = null;
+        } else {
+          latest.lastStatus = 'error';
+          latest.lastError = errorMessage;
+          if (disableOnError) {
+            latest.lastMailId = null;
+          }
         }
-        errors.push({ id: task.id, taskId: task.id, error: errorMessage, message: errorMessage });
-      }
-      const kind = task.trigger?.kind;
-      if (deliveryError && shouldDisableOnDeliveryError(deliveryError)) {
-        task.enabled = false;
-        task.nextRunAt = null;
-      } else if (kind === 'once_at' || kind === 'once_delay') {
-        task.enabled = false;
-        task.nextRunAt = null;
-        task.completedAt = isoNow;
-      } else if (kind === 'daily' || kind === 'weekly' || kind === 'monthly') {
-        task.nextRunAt = computeNextRunAt(task.trigger, effectiveNow);
+        if (disableOnError) {
+          latest.enabled = false;
+          latest.nextRunAt = null;
+        } else if ((snapshotKind === 'once_at' || snapshotKind === 'once_delay') && latestKind === snapshotKind) {
+          latest.enabled = false;
+          latest.nextRunAt = null;
+          latest.completedAt = isoNow;
+        } else if (latestKind === 'daily' || latestKind === 'weekly' || latestKind === 'monthly') {
+          if (latest.enabled === true) {
+            latest.nextRunAt = computeNextRunAt(latest.trigger, effectiveNow);
+          }
+        }
+        writeStore(rootAbs, tasks);
+      });
+
+      if (errorMessage === null) {
+        triggered.push(snapshotTask.id);
+      } else {
+        errors.push({
+          id: snapshotTask.id,
+          taskId: snapshotTask.id,
+          error: errorMessage,
+          message: errorMessage,
+        });
       }
     }
-    if (changed) writeStore(rootAbs, tasks);
     return { triggered, errors, skippedBusy: false };
   } finally {
     activeTicks.delete(rootAbs);

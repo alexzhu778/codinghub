@@ -378,6 +378,6 @@ supportsInPlaceNew = true
 newSessionCommand = "/new"
 postNewCommandTemplate = ""
 newIdSource = "rollout_or_status"
-allowedEfforts = ["low", "medium", "high", "xhigh"]
+allowedEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 # 阶段 093 S2：codex 屏幕状态条与 rollout turn_context 均稳定可观测档位（读不出档位即判失败回退）。
 effortObservable = true

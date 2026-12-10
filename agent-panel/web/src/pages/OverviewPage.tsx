@@ -14,7 +14,7 @@ import {
   TerminalSquare,
   XCircle,
 } from 'lucide-react';
-import { api, ApiError } from '../api/client';
+import { api, ApiError, registerCacheClearListener } from '../api/client';
 import { useT } from '../i18n';
 import { AGENT_ORDER, AGENTS } from '../constants/agents';
 import type {
@@ -108,6 +108,14 @@ const RUNTIME_SETTINGS_AGENTS: ReadonlySet<AgentKind> = new Set([
 let cachedOverview: OverviewResponse | null = null;
 let cachedProfiles: ProfileSummary[] | null = null;
 
+/** B7-07：令牌清除或 401 时清空模块级缓存，防跨身份残留展示 */
+export function clearOverviewCache(): void {
+  cachedOverview = null;
+  cachedProfiles = null;
+}
+
+registerCacheClearListener(clearOverviewCache);
+
 export function OverviewPage({
   onNavigateProfiles,
   onLaunchInstance,
@@ -150,6 +158,7 @@ export function OverviewPage({
     useState<OmpProvidersResponse | null>(null);
   const [ompProvidersLoading, setOmpProvidersLoading] = useState(false);
   const [ompProvidersError, setOmpProvidersError] = useState<string | null>(null);
+  const overviewReqIdRef = useRef(0);
 
   /** I-074（052）：静默刷新 Pi 全局运行配置摘要（失败置 null 零 toast）
    * 088（S2-B/D4）：OMP 退出配置体系，不再拉取 omp 全局配置。 */
@@ -169,6 +178,7 @@ export function OverviewPage({
   // 路 B：系统总览独立到货（refresh=true 穿透后端 30s 缓存），统计区/CLI 矩阵未到时
   // 渲染层已有「—」轻占位，不挡整页。
   const loadOverview = useCallback((forceRefresh = false) => {
+    const reqId = ++overviewReqIdRef.current;
     if (forceRefresh) {
       // 手动刷新：点亮顶栏旋转图标（路 A 到货后统一收尾 setLoading(false)）
       setLoading(true);
@@ -177,6 +187,7 @@ export function OverviewPage({
     api
       .listProfiles()
       .then((profileList) => {
+        if (reqId !== overviewReqIdRef.current) return;
         // 049（T177/D-016）：ZCode 收口——前端全站隐藏 zcode 档案（存量数据后端仍返回）
         const visibleProfiles = profileList.filter((p) => p.agent !== 'zcode');
         cachedProfiles = visibleProfiles;
@@ -184,6 +195,7 @@ export function OverviewPage({
         setLoading(false);
       })
       .catch((err) => {
+        if (reqId !== overviewReqIdRef.current) return;
         const msg =
           err instanceof ApiError ? err.message : t('无法获取鉴权档案列表');
         toast.error(t('加载档案失败'), msg);
@@ -193,12 +205,14 @@ export function OverviewPage({
     api
       .getOverview({ refresh: forceRefresh })
       .then((data) => {
+        if (reqId !== overviewReqIdRef.current) return;
         cachedOverview = data;
         setOverview(data);
         onHealthSync(data.herdr.connected, data.version);
         onOverviewSync?.(data.clis);
       })
       .catch((err) => {
+        if (reqId !== overviewReqIdRef.current) return;
         const msg =
           err instanceof ApiError ? err.message : t('无法获取系统总览数据');
         toast.error(t('加载总览失败'), msg);
@@ -712,14 +726,20 @@ export function OverviewPage({
             {/* 052/I-074：原分组标题右侧「⚙️ 全局运行配置」文字钮已由 Pi/OMP API 分组
                网格第一张常驻卡取代（卡片标题保留 ⚙️ 字面锚点，免双入口冗余） */}
             {showOAuthAction &&
-            (meta.supportsWebOAuth || meta.supportsOAuthImport) ? (
+            (meta.supportsZeroCopyAccountDir === true ||
+              meta.supportsWebOAuth ||
+              meta.supportsOAuthImport) ? (
               <button
                 type="button"
                 onClick={() => setOAuthModalAgent(kind)}
                 className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-violet-600 transition-colors hover:bg-violet-500/10 dark:text-violet-300"
               >
                 <Globe className="h-3 w-3" />
-                {meta.supportsWebOAuth ? t('OAuth 登录') : t('导入 OAuth')}
+                {meta.supportsZeroCopyAccountDir
+                  ? t('新建 / 绑定账号')
+                  : meta.supportsWebOAuth
+                    ? t('OAuth 登录')
+                    : t('导入 OAuth')}
               </button>
             ) : null}
             <button
@@ -1443,14 +1463,20 @@ export function OverviewPage({
 
                     {/* Quick Actions */}
                     <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
-                      {meta.supportsWebOAuth || meta.supportsOAuthImport ? (
+                      {meta.supportsZeroCopyAccountDir === true ||
+                      meta.supportsWebOAuth ||
+                      meta.supportsOAuthImport ? (
                         <button
                           type="button"
                           onClick={() => setOAuthModalAgent(kind)}
                           className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-1.5 text-xs font-medium text-violet-700 transition-colors hover:bg-violet-500/20 dark:text-violet-300"
                         >
                           <Globe className="h-3.5 w-3.5" />
-                          {meta.supportsWebOAuth ? t('OAuth 登录') : t('导入凭据')}
+                          {meta.supportsZeroCopyAccountDir
+                            ? t('新建 / 绑定账号')
+                            : meta.supportsWebOAuth
+                              ? t('OAuth 登录')
+                              : t('导入凭据')}
                         </button>
                       ) : null}
                       <button
@@ -1527,13 +1553,19 @@ export function OverviewPage({
                           {t('未安装')}
                         </span>
                         <div className="flex items-center gap-1.5">
-                          {meta.supportsWebOAuth || meta.supportsOAuthImport ? (
+                          {meta.supportsZeroCopyAccountDir === true ||
+                          meta.supportsWebOAuth ||
+                          meta.supportsOAuthImport ? (
                             <button
                               type="button"
                               onClick={() => setOAuthModalAgent(kind)}
                               className="rounded-md border border-violet-500/30 bg-violet-500/10 px-2 py-1 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
                             >
-                              {meta.supportsWebOAuth ? 'OAuth' : t('导入')}
+                              {meta.supportsZeroCopyAccountDir
+                                ? t('绑定账号')
+                                : meta.supportsWebOAuth
+                                  ? 'OAuth'
+                                  : t('导入')}
                             </button>
                           ) : null}
                           <button

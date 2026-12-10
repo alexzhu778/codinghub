@@ -49,11 +49,8 @@ function unquoteYamlScalar(raw) {
     if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
       const inner = s.slice(1, -1);
       if (s.startsWith('"')) {
-        return inner
-          .replace(/\\n/g, '\n')
-          .replace(/\\t/g, '\t')
-          .replace(/\\"/g, '"')
-          .replace(/\\\\/g, '\\');
+        const ESCAPE_MAP = { '\\': '\\', n: '\n', t: '\t', '"': '"' };
+        return inner.replace(/\\([\\nt"])/g, (_, ch) => ESCAPE_MAP[ch]);
       }
       return inner.replace(/''/g, "'");
     }

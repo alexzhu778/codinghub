@@ -132,6 +132,7 @@ function optionalStringArray(value, field) {
 const RESOLVER_ENV_KEYS = Object.freeze([
   'CODINGHUB_PROJECTS_FILE',
   'MULTI_CLI_PROJECTS_FILE',
+  'CODINGHUB_SUBCLI_TMUX_SOCKET',
   'CODINGHUB_TMUX_SOCKET',
   'CODINGHUB_SUBCLI_PROC_ROOT',
 ]);
@@ -176,11 +177,12 @@ function registryProjectsFromContext(ctx) {
   return null;
 }
 
-function resolveForCaller(ctx, { explicitProjectRoot = null, terminals = [] } = {}) {
+function resolveForCaller(ctx, { explicitProjectRoot = null, terminals = [], terminalsUnavailable = false } = {}) {
   return resolveProjectAndCaller({
     caller: resolverCaller(ctx?.caller),
     explicitProjectRoot: explicitProjectRoot || null,
     terminals: Array.isArray(terminals) ? terminals : [],
+    terminalsUnavailable: Boolean(terminalsUnavailable),
     registryProjects: registryProjectsFromContext(ctx),
     procRoot: ctx?.procRoot ?? null,
     env: resolverEnv(ctx?.env),
@@ -233,13 +235,17 @@ async function fetchTerminalList(ctx, { all = false } = {}) {
   throw coreUnavailable(`无法从 herdr-core 获取终端列表：${lastError?.message ?? '未连接'}`);
 }
 
-/** 尽力拉取终端列表：仅用于项目/席位解析与降级展示，任何失败都返回空数组。 */
-async function safeTerminalList(ctx, { all = true } = {}) {
+/** 拉取终端列表并显式区分「未配置 herdrClient」与「已配置但拉取失败（unavailable: true）」。 */
+async function safeTerminalListStatus(ctx, { all = true } = {}) {
+  const client = ctx?.herdrClient;
+  if (!client || typeof client.listTerminals !== 'function') {
+    return { terminals: [], unavailable: false };
+  }
   try {
     const result = await fetchTerminalList(ctx, { all });
-    return result.terminals;
+    return { terminals: result.terminals, unavailable: false };
   } catch {
-    return [];
+    return { terminals: [], unavailable: true };
   }
 }
 
@@ -373,10 +379,10 @@ async function assertNotInSubcliRpc(ctx, methodName) {
   }
 }
 
-/** 解析目标项目；失败统一映射为 PROJECT_NOT_FOUND（exit 3）。 */
+/** 解析目标项目；失败统一映射为 PROJECT_NOT_FOUND / CORE_UNAVAILABLE（exit 3）。 */
 async function resolveProjectOrThrow(ctx, explicitProjectRoot = null) {
-  const terminals = await safeTerminalList(ctx, { all: true });
-  const resolved = resolveForCaller(ctx, { explicitProjectRoot, terminals });
+  const { terminals, unavailable } = await safeTerminalListStatus(ctx, { all: true });
+  const resolved = resolveForCaller(ctx, { explicitProjectRoot, terminals, terminalsUnavailable: unavailable });
   if (!resolved || resolved.error) {
     throw new CoreRpcError(
       resolved?.error ?? 'PROJECT_NOT_FOUND',
@@ -622,10 +628,11 @@ async function handleHcGet(ctx, params) {
 }
 
 async function handleProjectResolve(ctx, params) {
-  const terminals = await safeTerminalList(ctx, { all: true });
+  const { terminals, unavailable } = await safeTerminalListStatus(ctx, { all: true });
   const resolved = resolveForCaller(ctx, {
     explicitProjectRoot: params.projectRoot ?? null,
     terminals,
+    terminalsUnavailable: unavailable,
   });
   if (!resolved || resolved.error) {
     throw new CoreRpcError(
@@ -650,10 +657,11 @@ async function handleProjectResolve(ctx, params) {
 }
 
 async function handleWhoList(ctx, params) {
-  const terminals = await safeTerminalList(ctx, { all: true });
+  const { terminals, unavailable } = await safeTerminalListStatus(ctx, { all: true });
   const resolved = resolveForCaller(ctx, {
     explicitProjectRoot: params.projectRoot ?? null,
     terminals,
+    terminalsUnavailable: unavailable,
   });
   if (!resolved || resolved.error) {
     throw new CoreRpcError(
@@ -854,10 +862,11 @@ async function handleLedgerRead(ctx, params) {
 
 /** seat-env --all 允许无项目根；其余 op 必须命中项目。 */
 async function resolveOpsTarget(ctx, params) {
-  const terminals = await safeTerminalList(ctx, { all: true });
+  const { terminals, unavailable } = await safeTerminalListStatus(ctx, { all: true });
   const resolved = resolveForCaller(ctx, {
     explicitProjectRoot: params.projectRoot ?? null,
     terminals,
+    terminalsUnavailable: unavailable,
   });
   if (resolved && !resolved.error) {
     const caller = isPlainObject(resolved.caller) ? resolved.caller : {};
@@ -866,6 +875,8 @@ async function resolveOpsTarget(ctx, params) {
       caller: {
         inHc: Boolean(caller.inHc),
         hcTerm: toText(caller.hcTerm) || null,
+        role: toText(caller.role) || null,
+        position: toText(caller.position) || null,
       },
     };
   }
@@ -876,7 +887,7 @@ async function resolveOpsTarget(ctx, params) {
     const hcTerm = toText(rawCaller.hcTermId) || null;
     return {
       projectRoot: null,
-      caller: { inHc: Boolean(hcTerm), hcTerm },
+      caller: { inHc: Boolean(hcTerm), hcTerm, role: null, position: null },
     };
   }
 
@@ -891,6 +902,12 @@ async function resolveOpsTarget(ctx, params) {
 async function handleOpsExec(ctx, params) {
   await assertNotInSubcliRpc(ctx, 'ops.exec');
   const target = await resolveOpsTarget(ctx, params);
+  if (
+    params.op === 'subcli'
+    && (target.caller?.position === 'verifier' || target.caller?.role === 'verifier')
+  ) {
+    throw new CoreRpcError('FORBIDDEN_VERIFIER_SUBCLI', 'verifier 角色禁止调用 subcli', 4);
+  }
   return runGlobalScriptOp({
     op: params.op,
     args: params.args,

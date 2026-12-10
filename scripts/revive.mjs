@@ -300,19 +300,24 @@ export function needsHeal(obs, root = null) {
   return false;
 }
 
-/** 原子目录锁（防 watchdog tick 与手动 revive.mjs 并发双拉同一成员）。 */
-export function acquireReviveLock(root, role, staleMs = 90_000) {
-  if (!root || !role) return { acquired: true, release: () => {} };
+/** 原子目录锁（防 watchdog tick 与手动 revive.mjs 并发双拉同一成员；B3-06：staleMs 覆盖慢复活全预算并支持长复活续期）。 */
+export function acquireReviveLock(root, role, staleMs = 180_000) {
+  if (!root || !role) return { acquired: true, renew: () => {}, release: () => {} };
   const statusDir = existsSync(join(root, 'work', 'status'))
     ? join(root, 'work', 'status')
     : join(root, 'work', 'runtime');
   mkdirSync(statusDir, { recursive: true });
   const lockDir = join(statusDir, `.revive-${role}.lock`);
   const ownerFile = join(lockDir, 'owner.json');
+  const writeOwnerAtomic = () => {
+    const tmp = join(lockDir, `.owner.json.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    writeFileSync(tmp, JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
+    renameSync(tmp, ownerFile);
+  };
   const tryCreate = () => {
     try {
       mkdirSync(lockDir);
-      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+      writeOwnerAtomic();
       return true;
     } catch (e) {
       if (e?.code !== 'EEXIST') return false;
@@ -333,6 +338,12 @@ export function acquireReviveLock(root, role, staleMs = 90_000) {
   }
   return {
     acquired: true,
+    renew: () => {
+      try {
+        const cur = JSON.parse(readFileSync(ownerFile, 'utf8'));
+        if (Number(cur?.pid) === process.pid) writeOwnerAtomic();
+      } catch { /* ignore */ }
+    },
     release: () => {
       try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* ignore */ }
     },
@@ -515,7 +526,7 @@ export function healMember(o, ctx) {
   const assertLifecycle = (term) => {
     if (keepLifecycle && term) setHcLifecycle(term, lifecycleBefore);
   };
-  const lock = skipLock ? { acquired: true, release: () => {} } : acquireReviveLock(root, o.role);
+  const lock = skipLock ? { acquired: true, renew: () => {}, release: () => {} } : acquireReviveLock(root, o.role);
   if (!lock.acquired) {
     return { ok: false, reason: 'locked', detail: `另一进程（pid=${lock.holderPid ?? '?'}）正在复活 ${o.role}，跳过并发重拉` };
   }
@@ -615,6 +626,7 @@ export function healMember(o, ctx) {
     ompHome = agyHomeProbe || homeProbe || undefined;
   }
   const captureOmpGuard = () => {
+    lock.renew?.();
     if (!ompGuardEnabled || ompSnapshot) return;
     try {
       const capture = typeof ctx?.deps?.captureOmpConfigSnapshot === 'function'

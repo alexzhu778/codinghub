@@ -488,6 +488,15 @@ pub async fn list_backups(State(state): State<AppState>) -> Result<Json<Vec<Back
     Ok(Json(backups))
 }
 
+// Legacy `backup::restore_backup` entrypoint (data_dir inferred from the
+// backup dir) retained for compatibility with existing callers/tests; the
+// HTTP handler below always goes through `restore_backup_in` with the
+// explicit data dir so account-api backups restore to their recorded root.
+#[allow(dead_code)]
+fn restore_backup_legacy_shim(backup: &BackupRecord, user_home: &FsPath) -> anyhow::Result<()> {
+    backup::restore_backup(backup, user_home)
+}
+
 pub async fn restore_backup(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -499,7 +508,10 @@ pub async fn restore_backup(
 
     let backup_clone = backup.clone();
     let user_home = state.config.user_home.clone();
-    tokio::task::spawn_blocking(move || backup::restore_backup(&backup_clone, &user_home))
+    let data_dir = state.config.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        backup::restore_backup_in(&backup_clone, &user_home, Some(&data_dir))
+    })
         .await
         .map_err(|e| ApiError::internal(format!("restore task failed: {e}")))??;
 
@@ -860,13 +872,19 @@ pub fn build_rotate_capabilities_response_with_data_dir(
             }
             None => Vec::new(),
         };
-        // I-135: stop injecting obsolete/invalid Antigravity model names into rotate-capabilities.
+        // B5-09: the runtime-settings default model wins over the legacy
+        // summary model; Antigravity additionally validates the candidate
+        // against its model cache (I-135) and drops the default effort
+        // together with an invalid candidate.
+        let runtime_default_model = rt_settings
+            .as_ref()
+            .and_then(|settings| settings.default_model.as_deref())
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        let model_candidate = runtime_default_model
+            .or_else(|| summary.model.as_deref().map(str::trim).filter(|m| !m.is_empty()));
         let effective_default_model = if agent == AgentKind::Antigravity {
-            summary
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
+            model_candidate
                 .filter(|m| {
                     crate::api::profiles::is_agy_model_valid_in_cache(
                         data_dir,
@@ -877,11 +895,11 @@ pub fn build_rotate_capabilities_response_with_data_dir(
                 })
                 .map(str::to_string)
         } else {
-            summary.model.clone()
+            model_candidate.map(str::to_string)
         };
         let effective_default_effort = if agent == AgentKind::Antigravity
             && effective_default_model.is_none()
-            && summary.model.as_deref().is_some_and(|m| !m.trim().is_empty())
+            && model_candidate.is_some()
         {
             None
         } else {
@@ -1016,9 +1034,19 @@ fn build_pi_rotate_capability(
             Some(default) => {
                 // Reuse the annotated copy of the fallback card so its
                 // `pi_provider_id` is already resolved (qualification needs it).
-                match summaries.iter().find(|p| p.id == default.id).cloned() {
-                    Some(annotated) => cards.push(annotated),
-                    None => cards.push(default),
+                let annotated = summaries
+                    .iter()
+                    .find(|p| p.id == default.id)
+                    .cloned()
+                    .unwrap_or(default);
+                // B5-09: a non-live (unmounted) active-default card must not
+                // mask valid host OAuth metadata — when OAuth providers
+                // exist, the host-OAuth entry wins over the stale card.
+                let fallback_is_live = annotated.pi_live_enabled == Some(true);
+                if !fallback_is_live && !oauth_providers.is_empty() {
+                    oauth_host_only = true;
+                } else {
+                    cards.push(annotated);
                 }
             }
             None => {
@@ -2882,6 +2910,143 @@ mod tests {
         row.summary.model = Some("glm-5.3-flash".into());
         row.encrypted_payload = state.crypto.encrypt_json(&payload).unwrap().into_bytes();
         state.db.insert_profile(&row).unwrap();
+    }
+
+    #[test]
+    fn rotate_capabilities_default_model_prefers_runtime_settings_then_summary() {
+        let tmp = tempdir().unwrap();
+        let state = rotate_test_state(&tmp);
+
+        // Claude: runtime default_model must win over summary.model.
+        let mut claude_row = rotate_profile_row("claude-rt", AgentKind::Claude);
+        claude_row.summary.model = Some("summary-model".into());
+        claude_row.summary.runtime_settings = Some(ProfileRuntimeSettings {
+            default_model: Some("runtime-model".into()),
+            default_thinking_level: Some("high".into()),
+            ..Default::default()
+        });
+        state.db.insert_profile(&claude_row).unwrap();
+        state
+            .db
+            .update_runtime_settings(
+                "claude-rt",
+                claude_row.summary.runtime_settings.as_ref(),
+                TEST_STAMP,
+            )
+            .unwrap();
+        state
+            .db
+            .set_active_default(AgentKind::Claude, "claude-rt", TEST_STAMP)
+            .unwrap();
+
+        // Codex: no runtime default -> falls back to summary.model.
+        let mut codex_row = rotate_profile_row("codex-sum", AgentKind::Codex);
+        codex_row.summary.model = Some("codex-summary-model".into());
+        state.db.insert_profile(&codex_row).unwrap();
+        state
+            .db
+            .set_active_default(AgentKind::Codex, "codex-sum", TEST_STAMP)
+            .unwrap();
+
+        // Antigravity: runtime candidate invalid against the cached model
+        // list -> model and default effort both drop.
+        let mut agy_row = rotate_profile_row("agy-rt", AgentKind::Antigravity);
+        agy_row.summary.model = Some("agy-summary-model".into());
+        agy_row.summary.cached_models = Some(vec![RuntimeModelOption {
+            id: "agy-cached-model".into(),
+            ..Default::default()
+        }]);
+        agy_row.summary.runtime_settings = Some(ProfileRuntimeSettings {
+            default_model: Some("agy-bogus-model".into()),
+            default_thinking_level: Some("high".into()),
+            ..Default::default()
+        });
+        state.db.insert_profile(&agy_row).unwrap();
+        state
+            .db
+            .set_profile_cached_models("agy-rt", agy_row.summary.cached_models.as_deref())
+            .unwrap();
+        state
+            .db
+            .update_runtime_settings(
+                "agy-rt",
+                agy_row.summary.runtime_settings.as_ref(),
+                TEST_STAMP,
+            )
+            .unwrap();
+        state
+            .db
+            .set_active_default(AgentKind::Antigravity, "agy-rt", TEST_STAMP)
+            .unwrap();
+
+        let only_three = |agent: AgentKind| {
+            matches!(
+                agent,
+                AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity
+            )
+        };
+        let response = build_rotate_capabilities_response(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            &only_three,
+        )
+        .unwrap();
+        let find = |agent: AgentKind| {
+            response
+                .agents
+                .iter()
+                .find(|a| a.agent == agent)
+                .unwrap_or_else(|| panic!("{agent:?} capability must be present"))
+        };
+        let claude = find(AgentKind::Claude);
+        assert_eq!(claude.default_model.as_deref(), Some("runtime-model"));
+        assert_eq!(claude.default_effort.as_deref(), Some("high"));
+        let codex = find(AgentKind::Codex);
+        assert_eq!(codex.default_model.as_deref(), Some("codex-summary-model"));
+        let agy = find(AgentKind::Antigravity);
+        assert_eq!(agy.default_model, None, "invalid agy runtime model must drop");
+        assert_eq!(agy.default_effort, None, "agy effort drops with invalid model");
+    }
+
+    #[test]
+    fn pi_nonlive_active_default_does_not_mask_host_oauth_metadata() {
+        let tmp = tempdir().unwrap();
+        let state = rotate_test_state(&tmp);
+        // Active-default Pi API card whose key is NOT mounted in host
+        // auth.json (only an OAuth provider is present there).
+        make_i164_zai_card(&state);
+        state
+            .db
+            .set_active_default(AgentKind::Pi, "pi-zai-i164", TEST_STAMP)
+            .unwrap();
+        write_pi_host_auth(
+            &state,
+            r#"{"openai-codex": {"type":"oauth","access":"acc-b509"}}"#,
+        );
+        write_pi_host_models(
+            &state,
+            r#"{"providers":{"openai-codex":{"models":[{"id":"gpt-5-codex","name":"GPT-5 Codex"}]}}}"#,
+        );
+
+        let all = |_: AgentKind| true;
+        let response = build_rotate_capabilities_response_with_data_dir(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            Some(&state.config.data_dir),
+            &all,
+        )
+        .unwrap();
+        let pi = response
+            .agents
+            .iter()
+            .find(|a| a.agent == AgentKind::Pi)
+            .expect("Pi entry must be present via host OAuth");
+        assert_eq!(pi.profile_id.as_deref(), Some("pi-host-oauth"));
+        assert_eq!(pi.auth_kind, "oauth");
+        let ids: Vec<&str> = pi.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["openai-codex/gpt-5-codex"]);
     }
 
     /// 场景 1：零 API 卡 + 无 active default 时，仅 OAuth 供应商以宿主机

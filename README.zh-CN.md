@@ -4,7 +4,7 @@
 
 **Linux 原生多 AI Agent 工程指挥台 · 为你的每一个编码账号提供零拷贝控制面。**
 
-![Release](https://img.shields.io/badge/Release-v4.9.1-blue)
+![Release](https://img.shields.io/badge/Release-v4.9.2-blue)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20Native-2ea44f)
 ![Docker](https://img.shields.io/badge/Docker-Planned-orange)
 ![Stack](https://img.shields.io/badge/Stack-Node%2022%2B%20%26%20Rust-informational)
@@ -208,12 +208,12 @@ echo 'fs.inotify.max_user_instances=512' | sudo tee /etc/sysctl.d/99-codinghub-i
 sudo sysctl --system
 ```
 
-1. **获取离线包**：在 [Releases](https://github.com/alexzhu778/codinghub/releases) 下载对应架构的包，例如 `codinghub-v4.9.1-linux-x86_64.tar.gz`。
+1. **获取离线包**：在 [Releases](https://github.com/alexzhu778/codinghub/releases) 下载对应架构的包，例如 `codinghub-v4.9.2-linux-x86_64.tar.gz`。
 2. **解压并安装**（一条命令，无需 sudo）：
 
    ```bash
-   tar -xzf codinghub-v4.9.1-linux-x86_64.tar.gz
-   cd codinghub-v4.9.1-linux-x86_64
+   tar -xzf codinghub-v4.9.2-linux-x86_64.tar.gz
+   cd codinghub-v4.9.2-linux-x86_64
    ./install.sh --no-apt --start
    ```
 
@@ -296,7 +296,8 @@ CodingHub 站在开源巨人的肩膀上——集成什么、受谁启发，一�
 
 CodingHub 只专注 **Linux 原生版 + 规划中的 Docker 版**——路线图上没有 macOS / Windows 构建。
 
-- ✅ **v4.9.1（当前版本）**——`subcli` 单源能力策略（`config/subcli-policy.toml` 五目录只读白名单与按职位×角色分级联网）与工作台 `tmp/` 隔离、`pi` 可选只读联网扩展 `pi-web-access` 优雅降级、Worktree 独立动态端口（`CODINGHUB_WORKTREE_PORT`）/`.worktreeinclude` 安全拷贝/`worktree_setup`·`worktree_teardown` 钩子与 `:7320` 面板巡检及一键安全 GC、离线 `codinghub -v/--version`，以及计划任务/邮局离线收件人防孤儿治理。
+- ✅ **v4.9.2（当前版本）**——`agent-panel` 全栈安全加固（后端隔离/鉴权/锁保护 + 前端 PTY 只读锁定横幅、受锁强杀确认、`extraEnvPatch`/`clearApiKey`、端点变更密钥防外泄）、邮局/看门狗/自愈原子锁写盘、事件循环非阻塞协调与定时任务防丢更新，以及 CLI 双语 `--`/`--lang` 参数解析加固。
+- ✅ **v4.9.1**——`subcli` 单源能力策略（`config/subcli-policy.toml` 五目录只读白名单与按职位×角色分级联网）与工作台 `tmp/` 隔离、`pi` 可选只读联网扩展 `pi-web-access` 优雅降级、Worktree 独立动态端口（`CODINGHUB_WORKTREE_PORT`）/`.worktreeinclude` 安全拷贝/`worktree_setup`·`worktree_teardown` 钩子与 `:7320` 面板巡检及一键安全 GC、离线 `codinghub -v/--version`，以及计划任务/邮局离线收件人防孤儿治理。
 - ✅ **v4.9.0**——L1/L2/L3 统一内核与全局 `codinghub` CLI（新项目零 `scripts/` 副本并支持 `--prune-scripts` 清退）、事件驱动邮局秒推与零 `hc` 子进程快照直读、极简三席 `codinghub mcp` 原生协议服务、`codinghub subcli rollback` 合并检查点一键无损回滚、`codinghub schedule` 计划任务定时发信与配置面板双语 UI、Linux 多 Agent `inotify` 预警与调优指引，以及协议版本握手与单源引擎能力直读。
 - ✅ **v4.8.0**——防撞车邮局与 6 家官方硬通道、`subcli` 隔离 Git 工作树与多 CLI 异步工人池、S/M 大一统单骨架动态席位编排（1 leader + 0–3 supervisor + 0–1 verifier）、首机首次登录强制改密、在职席位账户环境持久化与整机重启无感自愈、10 份声明式 TOML 引擎配置与平台净度门禁。
 - ✅ **v4.7.0**——统一防撞车邮局与 6 家官方硬通道（原路线图 Mail Switcher 已落地）、`/new` 跨引擎会话新生、`subcli` 隔离 Git 工作树、10 份声明式 TOML 引擎配置、五平台零拷贝账号目录、全三面板中英实时语言联动、双语可视化主页与手机紧凑顶栏。

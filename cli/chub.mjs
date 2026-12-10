@@ -190,9 +190,22 @@ export function extractGlobalLangFlag(argv, opts = {}) {
   let flagLang = null;
   let rawLang = null;
   let error = null;
+  // P2-cli：选项元数感知 + 透传子命令（subcli / hc）边界保护，绝不误吞选项值或透传子命令后的 --lang
+  const KNOWN_VALUE_FLAGS = new Set([
+    ...SEND_VALUE_FLAGS,
+    '--timeout-ms', '--message', '--title', '--to', '--cwd', '--repo',
+    '--model', '--effort', '--engine', '--subcli', '--parent', '--task',
+    '--file', '--format', '--limit', '--reason', '--output', '--out',
+  ]);
+  const PASSTHROUGH_HEADS = new Set(['subcli', 'hc']);
+  let seenHead = null;
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
     if (token === '--') {
+      stripped.push(...args.slice(i));
+      break;
+    }
+    if (seenHead && PASSTHROUGH_HEADS.has(seenHead)) {
       stripped.push(...args.slice(i));
       break;
     }
@@ -209,6 +222,12 @@ export function extractGlobalLangFlag(argv, opts = {}) {
     }
     if (!isLangFlag) {
       stripped.push(token);
+      if (typeof token === 'string' && KNOWN_VALUE_FLAGS.has(token) && i + 1 < args.length) {
+        stripped.push(args[i + 1]);
+        i += 1;
+      } else if (!seenHead && typeof token === 'string' && !token.startsWith('-')) {
+        seenHead = token;
+      }
       continue;
     }
     let rawValue = null;
@@ -591,6 +610,10 @@ function parseSendArgs(rest, lang = 'en') {
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
+    if (token === '--') {
+      pos.push(...rest.slice(i + 1));
+      break;
+    }
     if (SEND_BOOL_FLAGS.has(token)) {
       if (token === '--wait') opts.wait = true;
       else if (token === '--clear-draft') opts.clearDraft = true;
@@ -1549,6 +1572,10 @@ function parseCliArgsWithLang(args, lang = 'en') {
       params.role = value.trim();
       i = nextIdx;
       continue;
+    }
+    if (token === '--') {
+      positionals.push(...rest.slice(i + 1));
+      break;
     }
     if (token.startsWith('-')) {
       return { kind: 'error', exitCode: 2, message: tCli(effectiveLang, 'error.unknownOption', { token, command: cmdKey }) };

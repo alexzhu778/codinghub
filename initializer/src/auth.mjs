@@ -313,13 +313,20 @@ export function verifyCredentials(username, password, clientIp = '127.0.0.1', au
   };
 }
 
+function invalidPasswordTypeResult() {
+  return { ok: false, status: 400, code: 'invalid_password_type', error: '密码必须为字符串' };
+}
+
 /** 修改密码（网页端：须核验旧密码）。 */
 export function changePassword(currentPassword, newPassword, authPath = getAuthFilePath()) {
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+    return invalidPasswordTypeResult();
+  }
   const state = ensureAuthState(authPath);
-  if (!verifyPasswordHash(String(currentPassword || ''), state.passwordHash)) {
+  if (!verifyPasswordHash(currentPassword, state.passwordHash)) {
     return { ok: false, status: 401, error: '当前密码不正确' };
   }
-  const next = String(newPassword || '');
+  const next = newPassword;
   if (next.length < 6 || next.length > 128) {
     return { ok: false, status: 400, error: '新密码长度需在 6 到 128 位之间' };
   }
@@ -331,7 +338,8 @@ export function changePassword(currentPassword, newPassword, authPath = getAuthF
 
 /** SSH 端直接重置密码（用于忘密应急）。 */
 export function resetPasswordDirect(newPassword, authPath = getAuthFilePath()) {
-  const next = String(newPassword || '');
+  if (typeof newPassword !== 'string') return invalidPasswordTypeResult();
+  const next = newPassword;
   if (next.length < 6 || next.length > 128) {
     return { ok: false, error: '新密码长度需在 6 到 128 位之间' };
   }
@@ -349,7 +357,8 @@ export function resetPasswordDirect(newPassword, authPath = getAuthFilePath()) {
  * 密码不合规只返回 400 结果，绝不动盘（调用方据此允许用户重填）。
  */
 export function completeFirstDeviceBootstrapPassword(newPassword, authPath = getAuthFilePath()) {
-  const next = String(newPassword || '');
+  if (typeof newPassword !== 'string') return invalidPasswordTypeResult();
+  const next = newPassword;
   if (next.length < 6 || next.length > 128) {
     return { ok: false, status: 400, code: 'invalid_password', error: '新密码长度需在 6 到 128 位之间' };
   }

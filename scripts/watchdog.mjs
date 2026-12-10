@@ -18,7 +18,7 @@
 // 仅影响只读探测，体积警示与死锁判定的单测隔离用）。
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
@@ -161,11 +161,18 @@ function loadLedger() {
   let machine = {};
   try { machine = JSON.parse(/<!-- machine\n([\s\S]*?)\n-->/.exec(text)?.[1] ?? '{}'); } catch { /* 重置 */ }
   const events = text.split('\n').filter((l) => l.startsWith('| 2')).slice(0, 49); // 新在上(unshift)，保留最新 49 条
-  return { params, state, machine, events };
+  return { params, state, machine, events, _startedStopped: state === 'stopped' };
 }
 
 function saveLedger(L) {
   assertWritableRoot(LEDGER, 'watchdog.saveLedger');
+  // 在途 tick 防覆盖已停账本（C446 方案 B）：本轮启动时非 stopped、却在运行中被外部停用，跳过回写；
+  // _startedStopped 为 watchdog-start 重启已停项目的合法迁移放行（stopped -> normal）。
+  if (L.state !== 'stopped' && !L._startedStopped && existsSync(LEDGER)) {
+    try {
+      if (/^state:\s*stopped\b/m.test(readFileSync(LEDGER, 'utf8'))) return;
+    } catch { /* 盘上账本不可读则照常落盘 */ }
+  }
   const members = Object.entries(L.machine.members ?? {}).map(([k, v]) => `    "${k}": ${JSON.stringify(v)}`).join(',\n');
   // I-078：hcCoreDown 是机器级（非成员级）标记，须随账本持久化——供恢复首 tick 判定与 server.mjs::collectWatchdogAlerts 消警
   const hpOffset = Number.isInteger(L.machine.healthProbeOffset) && L.machine.healthProbeOffset >= 0
@@ -199,7 +206,14 @@ function saveLedger(L) {
     '',
   ].join('\n');
   mkdirSync(dirname(LEDGER), { recursive: true });
-  writeFileSync(LEDGER, body);
+  const tmp = join(dirname(LEDGER), `.watchdog.md.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  writeFileSync(tmp, body, 'utf8');
+  try {
+    renameSync(tmp, LEDGER);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+    throw e;
+  }
 }
 
 const sanitizeCell = (s) => String(s ?? '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '｜').trim();
@@ -1065,6 +1079,9 @@ function tryHeal(o, L2) {
   if ((st.healFailures || 0) >= MAX_HEAL_FAILURES && st.st === 'down') {
     return false;
   }
+  // B3-06：发起自愈前先原子落盘 healCount 意图计数，防中途被杀丢计数
+  st.healCount = (st.healCount || 0) + 1;
+  try { saveLedger(L2); } catch { /* 落盘失败不阻断自愈 */ }
   const res = healMember(o, {
     root,
     members,

@@ -8,7 +8,17 @@ import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { CORE_PROTOCOL_VERSION } from '../l2/capabilities.mjs';
+import { isProcPidAlive } from '../l2/resolver.mjs';
 import { CORE_METHODS, CoreRpcError } from './methods.mjs';
+
+const HIGH_PRIV_WRITE_METHODS = new Set([
+  'mail.send',
+  'ops.exec',
+  'schedule.upsert',
+  'schedule.delete',
+  'schedule.toggle',
+  'schedule.runNow',
+]);
 
 export { CORE_METHODS, CoreRpcError, CORE_PROTOCOL_VERSION };
 
@@ -235,7 +245,23 @@ export function createCoreRpcServer({
         ? definition.validate(params)
         : params;
       const effectiveParams = isPlainObject(validated) ? validated : params;
-      const result = await definition.handler(buildContext(request), effectiveParams);
+      const ctx = buildContext(request);
+      if (
+        HIGH_PRIV_WRITE_METHODS.has(methodName)
+        && (!ctx.procRoot || ctx.procRoot === '/proc')
+        && toText(envSource.CODINGHUB_TEST) !== '1'
+        && toText(process.env.CODINGHUB_TEST) !== '1'
+      ) {
+        const pid = ctx.caller?.pid;
+        if (!pid || !isProcPidAlive(pid, '/proc')) {
+          throw errorOf(
+            'CALLER_UNVERIFIED',
+            `高权写方法 ${methodName} 缺少合法存活 caller.pid，拒绝放行`,
+            4,
+          );
+        }
+      }
+      const result = await definition.handler(ctx, effectiveParams);
       return { v: CORE_PROTOCOL_VERSION, id, ok: true, result };
     } catch (error) {
       return { v: CORE_PROTOCOL_VERSION, id, ok: false, error: normalizeRpcError(error) };

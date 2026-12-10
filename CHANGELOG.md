@@ -2,6 +2,15 @@
 
 All notable changes to `CodingHub` (formerly `multi_cli`) are documented in this file.
 
+## [4.9.2] - 2026-12-10
+
+### Added & Fixed
+
+- **🌐 全局 `codinghub` CLI 四层双语化（`--lang` / `codinghub lang`）与 Pi 本机 OAuth 只读识别**：支持单次 `--lang`/`--language` 旗标与离线持久化 `codinghub lang`（四层优先级解析 + 内核 RPC 透传）；Pi 面板支持本机 OAuth 订阅供应商只读识别与全局配置模型合并。
+- **🛡️ `:7320` 网关门户与统一内核全链路安全加固**：修复项目配置面板 `renderSubcliSection` 必崩、DOM XSS `escJs` 转义、SVG `xmlns` 与 `opencode` 图标、门户邮局锁屏原因匹配与防误发 `ctrl+u`；收紧上游健康探针鉴权与角色防提权、`watch` 只读角色全局写/面板拦截、`readBody` 1 MiB 413 上限、Cookie-only 同源 CSRF 校验、`allowlist` 软链逃逸拦截、`ws-gate` 分片累计上限与 >1MiB 413/锁态残缺 JSON 423 Fail-Closed、密码非字符串拒绝、`roster.md` 单元格净化；Core UDS 接入 Linux `/proc` 身份强锁与终端不可用 Fail-Closed、服务端 `verifier` 禁调 `subcli` 与 MCP 负缓存修复；`subcli` 提交失败保现场与 `seedWorktree` 软链预算防逃逸。
+- **🔒 `agent-panel` Rust + React 全栈安全与稳定性加固**：独立 TCP 默认收紧为 `127.0.0.1` 并在非环回无 `--token` 时拒启动，移除通配 CORS 补同源校验与 SHA-256 常量时间比对；修复 Pi 会话精确删除、`account-api` 备份精确还原与全文件 `0600`、Copilot BYOK 隔离、敏感配置 `0600` 与损坏 JSON 拒覆盖、测活复用密钥同源守卫与 4 MiB 上限、终端锁门禁（`409`/`423` + `?force=true` 管理员强破锁逃生口）、三态 `extraEnvPatch` / `clearApiKey`、零拷贝 Kimi 磁盘直读与存活原生 Codex/Grok 跳过代刷防 RT 吊销、64 KiB 错误上限与 240 字符脱敏；前端同步落地锁态只读拦截与二次强确认破锁、三态环境补丁、运行时设置 4 项修复与零拷贝入口补齐。
+- **⚙️ 并发底座原子化、事件循环解耦与引擎档位微创修复**：`herdr-client` 活终端优先与重连重置 `seq`、`sessions.mjs` 过滤非 `live` 与动态净环境、`server.mjs` 异步非阻塞 `seat-env`、按成员维度消警、邮局全入串行链与撤回清横幅、看门狗 240s 超时阶梯；`core/l2` 纯异步领号去 `Atomics.wait`、`schedules.mjs` 串行锁跨 `await` 重读防丢更新；邮局/看门狗/复活锁全面原子写盘与 inode 复核；CLI `--`/`--lang` 参数解析加固、`opencode` `subcli-write` 剥离主仓 `repo`/`ref` 与 `taskfile` 单遍反转义；补齐 `claude`/`codex`/`kimi`/`pi` 引擎轮换思考档位与 `rotate.mjs` 3 处局部路径/隔离修复。
+
 ## [4.9.1] - 2026-12-10
 
 ### Added & Fixed
@@ -38,6 +47,22 @@ All notable changes to `CodingHub` (formerly `multi_cli`) are documented in this
 ## Unreleased（内部）
 
 ### Added & Fixed
+
+- **阶段 123 收口：并发底座稳态收口与 `v4.9.2` 正式发版准备（阶段 `123`，`v4.9.2`，`T526`–`T528`，`D-058` 第三批，`I-253`）**：
+  - **S1（`T526`）**：并发底座与事件循环解耦：活终端优先与重连重置序号、会话发现过滤非存活态并动态净化环境、面板异步非阻塞席位环境同步、按成员维度消警、计划任务串行锁跨异步重读防丢更新、核心纯异步领号去除阻塞等待、邮局撤回清横幅与看门狗超时阶梯（`I-253`）。
+  - **S2（`T527`）**：邮局、看门狗与复活锁全面原子写盘与 inode 复核，邮局全入串行链；全局 CLI 双分隔与双语参数解析加固、`opencode` 写任务剥离主仓与只读参考目录、`taskfile` 单遍反转义；`initializer/package.json` 升级至 `4.9.2` 并同步双语 README 至 `v4.9.2`（`I-253`）。
+  - **S3（`T528`）**：新增 `## [4.9.2] - 2026-12-10` 正式发版节与阶段 123 收口条，汇总阶段 119–123 核心能力与安全修复；收敛 9 份历史测试脚本至 `v4.9.2`（`test-stage067.mjs`、`test-stage068.mjs`、`test-stage114.mjs`、`test-stage115.mjs`、`test-stage118.mjs`、`test-stage119.mjs`、`test-stage120.mjs`、`test-stage121.mjs`、`test-stage122.mjs`），保持永久封箱零放松并逐套实跑全绿。
+
+- **阶段 122 收口：`agent-panel` 全栈安全加固与 `2.5` 项微创解封（阶段 `122`，`v4.9.16-internal`，`T523`–`T525`，`D-058` 第二批，`I-248`–`I-251`）**：
+  - **S1（`T523`）**：加固 Rust 面板与会话底座（`B5-01`–`B5-10`、`B6-01`–`B6-07`）：删除会话禁子串匹配且跳过软链、备份恢复根校验与 `0600` 落盘、Copilot BYOK 隔离绝不写 OAuth 或 GitHub 令牌环境、TCP 绑定与同源及常量时间比较、清单不安全字段拒绝、探测跨源复用密钥拒绝、终端锁态矩阵与强杀旁路、环境剥离三端统一、Node JSON 与 Pi 模型列表同步排空、默认模型按运行时设置优先、删除会话在终端不可用时 Fail-Closed、磁盘删除多根覆盖与工作目录回落尊重隔离绑定及占用排除、供应商配置 `0600` 与损坏 JSON 拒绝覆盖、错误文本脱敏并限定 64 KiB 与 240 字符，以及更新档案的环境补丁三态与清除密钥丢弃旧秘密（`I-248`、`I-249`）。
+  - **S2（`T524`）**：前端与微创解封（`B7-01`–`B7-07`、`I-250`、`I-251`）：终止接口支持强杀参数并在令牌清除或未授权时清缓存、终端抽屉与实例页识别会话新生及 PTY 保护锁并阻断输入快捷键与发送、中断仅二次强确认后才强杀、重启沿用实例全权限且历史会话匹配补齐档案标识、档案表单补环境补丁与清除密钥且改址不再透传旧档案回落标识、运行时设置删模型清思考等级并按上下文窗口换算保留量、触发下限与零值格式化及后缀词元兼容、总览零拷贝三处并入与三页竞态保护；解封四份引擎档位清单并同步引擎注册表，服务端新生触发校验档位且强杀错误重定向落盘，新生盘检改走正确脑目录、清理门禁透传隔离家目录选项、接管收尾改用实例脚本解析（`I-252` 封箱函数保持零差异）。
+  - **S3（`T525`）**：新增聚合门禁 `initializer/test-stage122.mjs`（`100755`，覆盖 AT1–AT6：Rust 检查与全量单测及 Release 编译零告警、前端构建与锁态强杀及表单与运行时行为核验、`2.5` 项解封实证与 `I-252` 封箱逐字节核验、永久封箱与交付净度及全量登记与变更日志只增核验，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'122'` 紧排 `'121'` 之前，`stage122: 35`）。
+
+- **阶段 121 收口：网关门户、核心鉴权、面板必崩与 `subcli` 防丢止血（阶段 `121`，`v4.9.15-internal`，`T520`–`T522`，`D-058` 第一批，`I-244`–`I-247`）**：
+  - **S1（`T520`）**：修复面板 `renderSubcliSection` 未定义符号必崩、`escJs` 转义不全的 XSS 与 `copyText` 按钮缺闭合引号、全部 SVG 图标补 `xmlns` 并新增 `opencode` 图标、门户邮局锁态不再抢救草稿；收紧上游鉴权透传（开放态任意 Cookie 不再绕过、`watch` 不提权）、`watch` 只读角色统一拦截写与管理接口、`readBody` 超限回 413、同源校验补无来源 Cookie 写请求门禁，并拒绝 `/api/save` 含换行的工作树钩子与非法成员状态。
+  - **S1 续（`T520`）**：加固允许根软链逃逸预检（含悬空软链与指向根本身）、WS 门禁分片累计超限关连接与 HTTP 体超限 413／残缺 JSON 锁态 423 的 Fail-Closed、密码接口非字符串参数拒绝、成员表渲染净化（`|` 与换行折叠）防破表注入（`I-244`、`I-245`、`I-246`），并补齐配置面板代理的 `watch` 深挖拒绝。
+  - **S2（`T521`）**：`subcli` 提交失败标 `failed` 且保留工作树现场、合并前脏工作树拒绝删树删分支、播种清单软链越界拦截与合法软链入预算；核心解析经 `/proc` 环境强锁 `subcli` 身份并按真实终端补齐席位、终端不可用拒绝回落宿主机身份、高权写方法校验存活调用方、内核直接拒绝 `verifier` 调用 `subcli`，MCP 席位解析瞬时失败不缓存空值且拒绝执行（`I-246` / `I-247`）。
+  - **S3（`T522`）**：新增聚合门禁 `initializer/test-stage121.mjs`（`100755`，覆盖 AT1–AT6：面板必崩与 XSS/SVG/邮局锁、网关鉴权与同源矩阵、`allowlist`／`ws-gate`／`auth`／`render` 加固、`subcli` 防丢与播种预算、核心 UDS 身份与 MCP 门禁、架构红线与交付净度及封箱核验，逐项 `[timing]` 且零 skip）、登记 `initializer/fullrun.mjs`（`'121'` 紧排 `'120'` 之前，`stage121: 25`）。
 
 - **阶段 120 收口：全局 `codinghub` CLI 与核心协作输出四层双语化（阶段 `120`，`v4.9.14-internal`，`T517`–`T519`，`I-240`）**：
   - **S1（`T517`）**：新建四层优先级双语词典 `cli/locales/en.json` 与 `cli/locales/zh.json`（键集合与 `{var}` 占位符集合完全对齐、零空值），全局 CLI 新增单次 `--lang` / `--language` 旗标与完全离线 `codinghub lang` 持久化子命令；生效语言按「本次旗标 → `CODINGHUB_LANG` → `cli.json` 持久化偏好 → 系统 POSIX Locale（回退英文）」四层解析，全部帮助、报错与结果文本按目标语言输出且零短名残留。

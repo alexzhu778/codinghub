@@ -1,6 +1,7 @@
 use crate::models::{AgentKind, CliStatus};
 use crate::net_access::{IpAllowlist, DEFAULT_ALLOWED_CIDRS};
 use anyhow::{Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -313,15 +314,48 @@ fn probe_version(bin: &Path) -> Option<String> {
         .spawn()
         .ok()?;
 
+    // Drain stdout and stderr concurrently: a child flooding either pipe
+    // would otherwise block on a full pipe buffer while we poll try_wait,
+    // deadlocking until the deadline. Stdout capture is capped (the version
+    // line is first) while draining continues; stderr is discarded.
+    let mut stdout_pipe = child.stdout.take()?;
+    let stdout_handle = std::thread::spawn(move || {
+        let mut captured: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < 65536 {
+                        let take = n.min(65536 - captured.len());
+                        captured.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        captured
+    });
+    let mut stderr_pipe = child.stderr.take()?;
+    let stderr_handle = std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stderr_pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+
     let deadline = Instant::now() + Duration::from_millis(PROBE_VERSION_TIMEOUT_MS);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let output = stdout_handle.join().unwrap_or_default();
+                let _ = stderr_handle.join();
                 if !status.success() {
                     return None;
                 }
-                let output = child.wait_with_output().ok()?;
-                let text = String::from_utf8_lossy(&output.stdout);
+                let text = String::from_utf8_lossy(&output);
                 let line = text.lines().next()?.trim();
                 if line.is_empty() {
                     return None;
@@ -332,11 +366,19 @@ fn probe_version(bin: &Path) -> Option<String> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return None;
+            }
         }
     }
 }
@@ -496,6 +538,32 @@ mod tests {
     #[test]
     fn probe_version_timeout_is_3500ms() {
         assert_eq!(PROBE_VERSION_TIMEOUT_MS, 3500);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_version_drains_flooded_pipes_without_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir().unwrap();
+        let script = tmp.path().join("fake-version");
+        // First stdout line is the version; both pipes then flood well past
+        // the 64KiB pipe buffer, which deadlocked the old wait-then-read
+        // implementation until the probe deadline.
+        fs::write(
+            &script,
+            "#!/bin/sh\n\
+             echo probe-test-version-1.0\n\
+             i=0\n\
+             while [ $i -lt 6000 ]; do echo \"stderr flood padding padding padding $i\" >&2; i=$((i+1)); done\n\
+             i=0\n\
+             while [ $i -lt 6000 ]; do echo \"stdout flood padding padding padding $i\"; i=$((i+1)); done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            probe_version(&script).as_deref(),
+            Some("probe-test-version-1.0")
+        );
     }
 
     #[test]

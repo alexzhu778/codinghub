@@ -9,6 +9,17 @@ import {
   SUBCLI_TABLE_SEP,
 } from '../../scripts/roster.mjs';
 
+/**
+ * 表格单元格 / 单行标量统一净化：折叠 \r\n 为空格、把 ASCII `|` 换成全角 `｜`
+ * （与 watchdog sanitizeCell 同规则，避免破表与注入新行；解析器按 `|` 切分时不增列），并去首尾空白。
+ * 合法数据（无换行、无 `|`、无首尾空白）逐字不变。
+ */
+export function sanitizeTableCell(value) {
+  return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '｜').trim();
+}
+
+export const sanitizeSingleLine = sanitizeTableCell;
+
 const DEFAULT_WRITE = {
   leader: ['ledger/', 'work/stages/*/contract.md', 'work/status/leader.md', 'work/coordination/*-{reply,query}.md', 'work/handoffs/leader/'],
   supervisor: ['work/stages/*/execution*.md', 'work/stages/*/submission*.md', 'work/status/<名字>.md', 'work/coordination/*-{request,response,notify}.md', 'work/handoffs/<名字>/'],
@@ -19,7 +30,7 @@ function formatWorktreeSeed(seedList) {
   if (!Array.isArray(seedList) || seedList.length === 0) return 'worktree_seed:';
   const items = seedList
     .filter((s) => s && (s.mode === 'link' || s.mode === 'copy') && s.path)
-    .map((s) => `${s.mode} ${String(s.path).trim()}`);
+    .map((s) => `${s.mode} ${sanitizeSingleLine(s.path)}`);
   return items.length > 0 ? `worktree_seed: ${items.join(' · ')}` : 'worktree_seed:';
 }
 
@@ -33,11 +44,11 @@ export function rosterMd(mode, members, roleDefs = [], opts = {}) {
     '| human | human | — | — | — | — | — | — | 决策者 |',
   ];
   for (const m of members) {
-    const name = m.name || m.role;
-    const position = m.position || m.role;
-    const note = legacyS ? 'S 模式唯一执行者' : m.note || '';
-    const st = m.status && String(m.status).trim() ? String(m.status).trim() : '🟢';
-    rows.push(`| ${name} | ${position} | ${m.engine} | ${m.hcTerm || '—'} | ${m.nativeId || '—'} | ${m.home || '—'} | ${m.space || '—'} | ${st} | ${note} |`);
+    const name = sanitizeTableCell(m.name || m.role);
+    const position = sanitizeTableCell(m.position || m.role);
+    const note = sanitizeTableCell(legacyS ? 'S 模式唯一执行者' : m.note || '');
+    const st = sanitizeTableCell(m.status && String(m.status).trim() ? String(m.status).trim() : '🟢');
+    rows.push(`| ${name} | ${position} | ${sanitizeTableCell(m.engine)} | ${sanitizeTableCell(m.hcTerm || '—')} | ${sanitizeTableCell(m.nativeId || '—')} | ${sanitizeTableCell(m.home || '—')} | ${sanitizeTableCell(m.space || '—')} | ${st} | ${note} |`);
   }
   let defs = '';
   if (!legacyS) {
@@ -52,10 +63,11 @@ export function rosterMd(mode, members, roleDefs = [], opts = {}) {
         const d = roleDefs.find((x) => x.role === mName)
           ?? (canonicalSeat ? roleDefs.find((x) => x.role === mPos) : null)
           ?? {};
-        const write = (d.write ?? DEFAULT_WRITE[mPos] ?? DEFAULT_WRITE[mName] ?? [])
-          .map((p) => p.replaceAll('<名字>', mName))
-          .join(' · ');
-        return `### ${mName}\n- model: ${d.model ?? ''}\n- write: ${write}\n`;
+        const safeName = sanitizeSingleLine(mName);
+        const write = sanitizeSingleLine((d.write ?? DEFAULT_WRITE[mPos] ?? DEFAULT_WRITE[mName] ?? [])
+          .map((p) => String(p).replaceAll('<名字>', safeName))
+          .join(' · '));
+        return `### ${safeName}\n- model: ${sanitizeSingleLine(d.model ?? '')}\n- write: ${write}\n`;
       })
       .join('\n');
     defs = `\n## 角色定义（写权限 / 模型档位；地址只在上方成员表，此处不放地址）\n\n${blocks}`;
@@ -71,18 +83,18 @@ export function rosterMd(mode, members, roleDefs = [], opts = {}) {
   const gcDays = Number.isInteger(Number(cfg.gcDays)) && Number(cfg.gcDays) > 0 ? Number(cfg.gcDays) : defCfg.gcDays;
   const seedLine = formatWorktreeSeed(cfg.worktreeSeed);
   const setupLine = typeof cfg.worktreeSetup === 'string' && cfg.worktreeSetup.trim()
-    ? `worktree_setup: ${cfg.worktreeSetup.trim()}\n`
+    ? `worktree_setup: ${sanitizeSingleLine(cfg.worktreeSetup)}\n`
     : '';
   const teardownLine = typeof cfg.worktreeTeardown === 'string' && cfg.worktreeTeardown.trim()
-    ? `worktree_teardown: ${cfg.worktreeTeardown.trim()}\n`
+    ? `worktree_teardown: ${sanitizeSingleLine(cfg.worktreeTeardown)}\n`
     : '';
 
   const subcliRows = [SUBCLI_TABLE_HEADER, SUBCLI_TABLE_SEP];
   for (const s of opts.subclis ?? []) {
     if (!s || !s.name) continue;
-    const st = s.status && String(s.status).trim() ? String(s.status).trim() : '🟢';
+    const st = sanitizeTableCell(s.status && String(s.status).trim() ? String(s.status).trim() : '🟢');
     subcliRows.push(
-      `| ${s.name} | ${s.parentName || ''} | ${s.parentTerm || '—'} | ${s.cli || ''} | ${s.model || ''} | ${s.effort || ''} | ${st} | ${s.note || ''} |`
+      `| ${sanitizeTableCell(s.name)} | ${sanitizeTableCell(s.parentName || '')} | ${sanitizeTableCell(s.parentTerm || '—')} | ${sanitizeTableCell(s.cli || '')} | ${sanitizeTableCell(s.model || '')} | ${sanitizeTableCell(s.effort || '')} | ${st} | ${sanitizeTableCell(s.note || '')} |`
     );
   }
   const subcliSec =

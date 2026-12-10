@@ -52,6 +52,35 @@ pub(crate) fn panel_data_dir_for_account_dir(
     effective_account_data_dir(user_home)
 }
 
+/// Read an existing file for a merge-and-rewrite write path: missing
+/// file yields `None`, any other read failure aborts the write.
+fn read_existing_file_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// Parse an existing JSON object for a merge-and-rewrite write path.
+/// Missing or purely-whitespace content initializes an empty object;
+/// any other non-empty content that fails to parse (or is not a JSON
+/// object) is an error so a corrupt existing file is never silently
+/// cleared and overwritten.
+fn parse_existing_json_object(existing: Option<&[u8]>, context: &str) -> Result<Value> {
+    let Some(bytes) = existing else {
+        return Ok(json!({}));
+    };
+    if bytes.is_empty() || bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(json!({}));
+    }
+    let value: Value = serde_json::from_slice(bytes).with_context(|| context.to_string())?;
+    if !value.is_object() {
+        bail!("{context}: root must be a JSON object");
+    }
+    Ok(value)
+}
+
 /// Per-model effort ladder written to
 /// `modelSettings.<model>.effortLevel` (D3 claude). `max` is deliberately
 /// excluded: it may only reach Claude through `env.CLAUDE_CODE_EFFORT_LEVEL`,
@@ -337,11 +366,10 @@ impl ClaudeProvider {
         payload: &SecretPayload,
         strip_old_auth: bool,
     ) -> Result<Vec<u8>> {
-        let mut root: Value = match existing {
-            Some(bytes) if !bytes.is_empty() => serde_json::from_slice(bytes)
-                .context("existing Claude settings.json is not valid JSON")?,
-            _ => json!({}),
-        };
+        let mut root: Value = parse_existing_json_object(
+            existing,
+            "existing Claude settings.json is not valid JSON",
+        )?;
 
         let obj = root
             .as_object_mut()
@@ -429,50 +457,42 @@ impl ClaudeProvider {
             .and_then(|snippet| snippet.get("oauthAccount").cloned());
         if let Some(oauth_account) = oauth_account {
             // Preserve host's trusted project dialogs and UI/terminal preferences from ~/.claude.json
-            let mut root = user_home
-                .join(".claude.json")
-                .exists()
-                .then(|| fs::read(user_home.join(".claude.json")).ok())
-                .flatten()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}));
+            let template_path = user_home.join(".claude.json");
+            let mut root = parse_existing_json_object(
+                read_existing_file_bytes(&template_path)?.as_deref(),
+                "existing .claude.json is not valid JSON",
+            )?;
             // 宿主模板绝不能把 userID 等身份指纹带进副号隔离目录；oauthAccount
             // 无需在此剥离——下面即用卡片自己的 snippet 覆盖宿主值。
             crate::account_dirs::sanitize_claude_json_value(&mut root, false);
-            if let Some(obj) = root.as_object_mut() {
-                obj.insert("oauthAccount".to_string(), oauth_account);
-                obj.insert("hasCompletedOnboarding".to_string(), Value::Bool(true));
-            }
+            let obj = root
+                .as_object_mut()
+                .context(".claude.json root must be a JSON object")?;
+            obj.insert("oauthAccount".to_string(), oauth_account);
+            obj.insert("hasCompletedOnboarding".to_string(), Value::Bool(true));
             let content = serde_json::to_vec_pretty(&root)?;
             atomic_write_file(&instance_dir.join(".claude.json"), &content, true)?;
         } else {
             let template = user_home.join(".claude.json");
             if template.is_file() {
-                let mut root = fs::read(&template)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .filter(Value::is_object);
-                if let Some(root) = root.as_mut() {
-                    // 无 snippet：连宿主 oauthAccount 一并剥离（I-094 副号绝不
-                    // 共享宿主登录态/身份指纹）。
-                    crate::account_dirs::sanitize_claude_json_value(root, true);
-                    if root.as_object().is_some_and(|o| !o.is_empty()) {
-                        let content = serde_json::to_vec_pretty(root)?;
-                        atomic_write_file(&instance_dir.join(".claude.json"), &content, true)?;
-                    }
+                let mut root = parse_existing_json_object(
+                    read_existing_file_bytes(&template)?.as_deref(),
+                    "existing .claude.json is not valid JSON",
+                )?;
+                // 无 snippet：连宿主 oauthAccount 一并剥离（I-094 副号绝不
+                // 共享宿主登录态/身份指纹）。
+                crate::account_dirs::sanitize_claude_json_value(&mut root, true);
+                if root.as_object().is_some_and(|o| !o.is_empty()) {
+                    let content = serde_json::to_vec_pretty(&root)?;
+                    atomic_write_file(&instance_dir.join(".claude.json"), &content, true)?;
                 }
             }
         }
 
         let base_settings_path = Self::resolve_live_settings_path(user_home);
-        let base_bytes = if base_settings_path.exists() {
-            fs::read(&base_settings_path).ok()
-        } else {
-            None
-        };
+        let base_bytes = read_existing_file_bytes(&base_settings_path)?;
         let merged = Self::merge_settings_json(base_bytes.as_deref(), payload, true)?;
-        atomic_write_file(&instance_dir.join("settings.json"), &merged, false)?;
+        atomic_write_file(&instance_dir.join("settings.json"), &merged, true)?;
         Ok(())
     }
 
@@ -621,19 +641,14 @@ impl ClaudeProvider {
         ctx: &RuntimeApplyContext,
     ) -> Result<bool> {
         let had_file = settings_path.exists();
-        let existing = fs::read(settings_path).ok();
-        let mut root: Value = match existing {
-            Some(bytes) if !bytes.is_empty() => {
-                serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}))
-            }
-            _ => json!({}),
-        };
-        if !root.is_object() {
-            root = json!({});
-        }
+        let existing = read_existing_file_bytes(settings_path)?;
+        let mut root: Value = parse_existing_json_object(
+            existing.as_deref(),
+            "existing Claude settings.json is not valid JSON",
+        )?;
         let obj = root
             .as_object_mut()
-            .expect("Claude settings.json root is a JSON object");
+            .context("Claude settings.json root must be a JSON object")?;
 
         // default_model: third-party API presets route through
         // `env.ANTHROPIC_MODEL`; official OAuth profiles use top-level `model`.
@@ -811,7 +826,7 @@ impl ClaudeProvider {
         }
         let bytes =
             serde_json::to_vec_pretty(&root).context("failed to serialize Claude settings.json")?;
-        atomic_write_file(settings_path, &bytes, false)?;
+        atomic_write_file(settings_path, &bytes, true)?;
         Ok(true)
     }
     /// 检查详情基础字段（baseUrl / model）。
@@ -911,21 +926,20 @@ impl ClaudeProvider {
         fs::create_dir_all(claude_dir)
             .with_context(|| format!("failed to create {}", claude_dir.display()))?;
 
+        let settings_path = claude_dir.join("settings.json");
+        let existing_bytes = read_existing_file_bytes(&settings_path)?;
+        // Merge before writing anything: a corrupt existing settings
+        // file aborts the whole write with the original bytes intact.
+        // Strip old auth env keys so switching between API key and OAuth snapshot is clean
+        let updated_settings = Self::merge_settings_json(existing_bytes.as_deref(), payload, true)?;
+
         if let Some(creds_raw) = payload.files.get(CREDENTIALS_KEY) {
             let creds_path = claude_dir.join(".credentials.json");
             write_snapshot_file(&creds_path, creds_raw, true)?;
             touched.push(creds_path);
         }
 
-        let settings_path = claude_dir.join("settings.json");
-        let existing_bytes = if settings_path.exists() {
-            Some(fs::read(&settings_path)?)
-        } else {
-            None
-        };
-        // Strip old auth env keys so switching between API key and OAuth snapshot is clean
-        let updated_settings = Self::merge_settings_json(existing_bytes.as_deref(), payload, true)?;
-        atomic_write_file(&settings_path, &updated_settings, false)?;
+        atomic_write_file(&settings_path, &updated_settings, true)?;
         touched.push(settings_path);
 
         Ok(touched)
@@ -1061,18 +1075,17 @@ impl AgentProvider for ClaudeProvider {
             if let Ok(snippet) = serde_json::from_str::<Value>(oauth_snippet_raw) {
                 if let Some(oauth_account) = snippet.get("oauthAccount") {
                     let claude_json_path = user_home.join(".claude.json");
-                    let mut root: Value = if claude_json_path.exists() {
-                        serde_json::from_slice(&fs::read(&claude_json_path)?)
-                            .unwrap_or_else(|_| json!({}))
-                    } else {
-                        json!({})
-                    };
-                    if let Some(obj) = root.as_object_mut() {
-                        obj.insert("oauthAccount".to_string(), oauth_account.clone());
-                        let bytes = serde_json::to_vec_pretty(&root)?;
-                        atomic_write_file(&claude_json_path, &bytes, true)?;
-                        touched.push(claude_json_path);
-                    }
+                    let mut root: Value = parse_existing_json_object(
+                        read_existing_file_bytes(&claude_json_path)?.as_deref(),
+                        "existing .claude.json is not valid JSON",
+                    )?;
+                    let obj = root
+                        .as_object_mut()
+                        .context(".claude.json root must be a JSON object")?;
+                    obj.insert("oauthAccount".to_string(), oauth_account.clone());
+                    let bytes = serde_json::to_vec_pretty(&root)?;
+                    atomic_write_file(&claude_json_path, &bytes, true)?;
+                    touched.push(claude_json_path);
                 }
             }
         }
@@ -3352,5 +3365,58 @@ mod tests {
             fs::read_to_string(host_claude.join("history.jsonl")).unwrap(),
             "host-history\n"
         );
+    }
+
+    #[test]
+    fn claude_settings_json_mode_0600_and_corrupt_existing_rejected_without_overwrite() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let payload = SecretPayload {
+            api_key: Some("sk-ant-mode-6000".into()),
+            base_url: Some("https://relay.example.com".into()),
+            model: Some("claude-opus-4".into()),
+            ..Default::default()
+        };
+        ClaudeProvider.apply_to_default(&home, &payload).unwrap();
+        let settings_path = home.join(".claude/settings.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Corrupt non-empty existing JSON: Err and byte-identical file.
+        fs::write(&settings_path, "{not json").unwrap();
+        let corrupt_before = fs::read(&settings_path).unwrap();
+        assert!(ClaudeProvider.apply_to_default(&home, &payload).is_err());
+        assert_eq!(fs::read(&settings_path).unwrap(), corrupt_before);
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: false,
+            provider_id: None,
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        assert!(ClaudeProvider
+            .apply_runtime_settings_only(&home, &ProfileRuntimeSettings::default(), &ctx)
+            .is_err());
+        assert_eq!(fs::read(&settings_path).unwrap(), corrupt_before);
+
+        // Purely-whitespace existing file initializes safely.
+        fs::write(&settings_path, "  \n\t ").unwrap();
+        ClaudeProvider.apply_to_default(&home, &payload).unwrap();
+        let updated: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(updated["env"]["ANTHROPIC_API_KEY"], "sk-ant-mode-6000");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

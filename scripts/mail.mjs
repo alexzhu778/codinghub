@@ -19,6 +19,7 @@ import {
   closeSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -195,6 +196,77 @@ function writeNewLetter(office, ts, fromSafe, buildRecord) {
  * targetTerm/targetEngine（080 F1 / C097，向后兼容可选）：发件方落盘时预定的窗格地址与引擎；
  * 投递方（tick 或同步入口）一律按落盘目标走，绝不回落到 roster 默认窗格。缺省 null = legacy 无目标信。
  */
+function atomicWriteFileSync(file, content, encoding = 'utf8') {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = join(dirname(file), `.${basename(file)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  writeFileSync(tmp, content, encoding);
+  try {
+    renameSync(tmp, file);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+function isLockPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+
+/**
+ * B2-mail：同收件人轻量文件锁（O_EXCL `wx` 原子创建 + 过期/死进程 inode 复核清理），
+ * 用于串行化并发 enqueueMail 去重与并发 readOwnMailbox 消费，杜绝竞态穿透。
+ */
+function withMailFileLock(lockFile, fn, { staleMs = 10_000, maxWaitMs = 2_000 } = {}) {
+  mkdirSync(dirname(lockFile), { recursive: true });
+  const deadline = Date.now() + maxWaitMs;
+  let acquired = false;
+  const payload = () => `${JSON.stringify({ pid: process.pid, ts: Date.now() })}\n`;
+  while (!acquired) {
+    try {
+      writeFileSync(lockFile, payload(), { flag: 'wx' });
+      acquired = true;
+      break;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') break;
+      try {
+        const stBefore = lstatSync(lockFile);
+        const rec = JSON.parse(readFileSync(lockFile, 'utf8'));
+        const pid = Number(rec?.pid);
+        const ts = Number(rec?.ts);
+        const stale = !Number.isFinite(ts) || (Date.now() - ts > staleMs) || !isLockPidAlive(pid);
+        if (stale) {
+          const stCheck = lstatSync(lockFile);
+          if (stCheck.ino === stBefore.ino && stCheck.mtimeMs === stBefore.mtimeMs) {
+            const staleTmp = `${lockFile}.stale-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            try {
+              renameSync(lockFile, staleTmp);
+              try { unlinkSync(staleTmp); } catch { /* ignore */ }
+            } catch { /* 已被竞态方清理 */ }
+          }
+          continue;
+        }
+      } catch {
+        // 锁文件刚被释放或半写，下一轮重试
+      }
+      if (Date.now() >= deadline) break;
+      // 短暂退避（纯同步、无 Atomics.wait，兼容主线程与单测）
+      const waitUntil = Date.now() + 5;
+      while (Date.now() < waitUntil) { /* spin */ }
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        const cur = JSON.parse(readFileSync(lockFile, 'utf8'));
+        if (Number(cur?.pid) === process.pid) unlinkSync(lockFile);
+      } catch { /* ignore */ }
+    }
+  }
+}
+
 export function enqueueMail(root, { from, to, type = null, system = false, signed, now = Date.now(), targetTerm = null, targetEngine = null, sessionScoped = false, boundNativeId = null, urgent = false }) {
   assertWritableRoot(root, 'mail.enqueueMail');
   if (!to || typeof to !== 'string') throw new Error('enqueueMail: 缺少收件人 to');
@@ -207,6 +279,8 @@ export function enqueueMail(root, { from, to, type = null, system = false, signe
   const wantUrgent = Boolean(urgent);
   const wantBoundNativeId = (boundNativeId && String(boundNativeId).trim() && String(boundNativeId).trim() !== '—') ? String(boundNativeId).trim() : null;
   const sha = sha256Hex(signed);
+  const enqueueLockFile = join(office.dir, '.enqueue.lock');
+  return withMailFileLock(enqueueLockFile, () => {
   // 去重扫描（只看 queue/：delivered/dead 已终结，允许同文重发新信）；目标/结构化标记不同不得命中。
   for (const f of readdirSyncSafe(office.queue)) {
     if (!f.endsWith('.json') || f.startsWith('.')) continue;
@@ -268,6 +342,7 @@ export function enqueueMail(root, { from, to, type = null, system = false, signe
     try { supersedeQueuedAlerts(root, to, type, id, { now: ts }); } catch { /* 替换失败不阻塞新告警入队 */ }
   }
   return { id, deduped: false };
+  });
 }
 
 function readdirSyncSafe(dir) {
@@ -330,17 +405,19 @@ export function transitionMail(root, role, id, patch = {}, toDir = null) {
     try { record = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
     const target = office[toDir ?? dirName] ?? office[dirName];
     if (terminalTransitionRefused(office, dirName, target, patch?.state)) return null;
-    if (target !== office[dirName]) {
-      try { renameSync(file, join(target, `${id}.json`)); } catch (e) { throw new Error(`transitionMail: ${id} ${dirName} → ${toDir} 失败：${e.message}`); }
-    }
     const merged = { ...record, ...patch, id: record.id, v: 1 };
+    const dest = join(target, `${id}.json`);
     const tmp = join(target, `.${id}.json.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    mkdirSync(target, { recursive: true });
     writeFileSync(tmp, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
     try {
-      renameSync(tmp, join(target, `${id}.json`));
+      renameSync(tmp, dest);
     } catch (e) {
       try { unlinkSync(tmp); } catch { /* ignore */ }
-      throw e;
+      throw new Error(`transitionMail: ${id} ${dirName} → ${toDir ?? dirName} 失败：${e.message}`);
+    }
+    if (target !== office[dirName]) {
+      try { unlinkSync(file); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
     }
     return merged;
   }
@@ -926,7 +1003,7 @@ function appendWatchdogAlarm(root, detail) {
   if (idx >= 0) {
     const lineEnd = text.indexOf('\n', idx);
     const at = lineEnd >= 0 ? lineEnd + 1 : text.length;
-    writeFileSync(file, `${text.slice(0, at)}${row}\n${text.slice(at)}`, 'utf8');
+    atomicWriteFileSync(file, `${text.slice(0, at)}${row}\n${text.slice(at)}`, 'utf8');
   } else {
     const body = [
       '# watchdog 账本（程序独占写——agent 勿手编；human 可读）',
@@ -937,7 +1014,7 @@ function appendWatchdogAlarm(root, detail) {
       row,
       '',
     ].join('\n');
-    writeFileSync(file, body, 'utf8');
+    atomicWriteFileSync(file, body, 'utf8');
   }
 }
 
@@ -1292,6 +1369,9 @@ export function readOwnMailbox(root, role, {
   kick = kickMail,
 } = {}) {
   assertWritableRoot(root, 'mail.readOwnMailbox');
+  const office = mailPaths(root, role);
+  const readLockFile = join(office.dir, '.read.lock');
+  return withMailFileLock(readLockFile, () => {
   const errDetail = (e) => String((e?.message && String(e.message)) || e?.code || e).slice(0, 200);
   const letters = listQueue(root, role);
   if (letters.length === 0) {
@@ -1369,6 +1449,7 @@ export function readOwnMailbox(root, role, {
   // 读信即续挂（D-048 / S6）：只有真的读到了信才需要重新挂守望。
   if (delivered.length > 0) appendWatchRearm(root, role, out);
   return { ok: true, role, count: letters.length, delivered, remaining, concurrent: concurrentIds, kicked };
+  });
 }
 
 /** 宿主机 human 判定（与 send.mjs resolveFromRole 同源规则：无 HC_TERMINAL_ID 且 /proc 祖先链不命中任何 hc 终端）。 */

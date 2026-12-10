@@ -861,5 +861,12 @@
   "尚未在 ~/.omp/agent/ 检测到已录 API，请在 omp CLI 中录入后点击「刷新」同步。": "No recorded API detected under ~/.omp/agent/ yet — add one in the omp CLI, then click \"Refresh\" to sync.",
   "OMP 使用宿主 ~/.omp/agent/ 中已录入的全部 API，多厂商同时生效；本分组为只读同步，卡片区不提供任何配置或切换动作。": "OMP uses every API recorded in the host ~/.omp/agent/, with multiple providers active at once; this group is read-only and offers no configuration or switching actions.",
   "鉴权来源：宿主 ~/.omp/agent/（免 DB Profile）": "Auth source: host ~/.omp/agent/ (no DB profile required)",
-  "OMP 直接使用宿主 ~/.omp/agent/ 中已录入的全部 API（多厂商同时生效），无需绑定单个 DB Profile；确认实例名称与工作目录后直接点「启动实例」即可。": "OMP directly uses every API recorded in the host ~/.omp/agent/ (multiple providers active at once) and needs no single DB profile; after confirming the instance name and working directory, just click \"Launch instance\"."
+  "OMP 直接使用宿主 ~/.omp/agent/ 中已录入的全部 API（多厂商同时生效），无需绑定单个 DB Profile；确认实例名称与工作目录后直接点「启动实例」即可。": "OMP directly uses every API recorded in the host ~/.omp/agent/ (multiple providers active at once) and needs no single DB profile; after confirming the instance name and working directory, just click \"Launch instance\".",
+  "端点 URL 已变更，请先输入新端点的 API Key 再测试连接（不会自动复用旧档案密钥）": "Endpoint URL has changed. Please enter the API Key for the new endpoint before testing (stored key will not be reused automatically).",
+  "端点 URL 已变更，请先输入新端点的 API Key 再拉取模型（不会自动复用旧档案密钥）": "Endpoint URL has changed. Please enter the API Key for the new endpoint before fetching models (stored key will not be reused automatically).",
+  "保存后将清除已存 API Key": "Stored API Key will be cleared on save",
+  "清除已存 API Key": "Clear stored API Key",
+  "{label}需为 1%-99% 的百分比或正整数 tokens": "{label} must be a 1%-99% percentage or positive integer tokens",
+  "触发上限超过 {ctx} 窗口（换算 reserveTokens 将归零，请确认模型实际窗口）": "Trigger limit exceeds {ctx} context window (converted reserveTokens will be 0; verify actual model context window)",
+  "按 {ctx} 窗口换算 ≈ reserveTokens: {remain}（触发上限 {window}）": "Converted by {ctx} window ≈ reserveTokens: {remain} (trigger limit {window})"
 }

@@ -19,11 +19,9 @@ use axum::{
 };
 use rust_embed::RustEmbed;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
-use tower_http::{
-    cors::{Any, CorsLayer},
-    trace::TraceLayer,
-};
+use tower_http::trace::TraceLayer;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
@@ -42,41 +40,51 @@ pub struct AppState {
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    pub code: Option<String>,
+    pub reason: Option<String>,
 }
 
 impl ApiError {
-    pub fn bad_request(msg: impl Into<String>) -> Self {
+    fn bare(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
-            message: msg.into(),
+            status,
+            message: message.into(),
+            code: None,
+            reason: None,
         }
+    }
+
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self::bare(StatusCode::BAD_REQUEST, msg)
     }
 
     pub fn not_found(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: msg.into(),
-        }
+        Self::bare(StatusCode::NOT_FOUND, msg)
     }
 
     pub fn conflict(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            message: msg.into(),
-        }
+        Self::bare(StatusCode::CONFLICT, msg)
     }
 
     pub fn service_unavailable(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: msg.into(),
-        }
+        Self::bare(StatusCode::SERVICE_UNAVAILABLE, msg)
     }
 
     pub fn internal(msg: impl Into<String>) -> Self {
+        Self::bare(StatusCode::INTERNAL_SERVER_ERROR, msg)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn terminal_locked(
+        status: StatusCode,
+        msg: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
         Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
+            status,
             message: msg.into(),
+            code: Some("terminal_locked".to_string()),
+            reason: Some(reason.into()),
         }
     }
 }
@@ -100,7 +108,22 @@ impl From<anyhow::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "error".to_string(),
+            serde_json::Value::String(self.message),
+        );
+        if let Some(code) = self.code {
+            body.insert("code".to_string(), serde_json::Value::String(code));
+        }
+        if let Some(reason) = self.reason {
+            body.insert("reason".to_string(), serde_json::Value::String(reason));
+        }
+        (
+            self.status,
+            Json(serde_json::Value::Object(body)),
+        )
+            .into_response()
     }
 }
 
@@ -252,27 +275,16 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/instances/{target}", delete(instances::delete_instance));
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
-        .allow_headers(Any);
-
     Router::new()
         .nest("/api/v1", api_routes)
         .fallback(serve_spa)
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
-        .layer(cors)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             ip_allowlist_middleware,
         ))
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(origin_middleware))
         .with_state(state)
 }
 
@@ -295,15 +307,153 @@ async fn ip_allowlist_middleware(
     next.run(req).await
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let digest_a = Sha256::digest(a.as_bytes());
+    let digest_b = Sha256::digest(b.as_bytes());
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for i in 0..digest_a.len() {
+        diff |= digest_a[i] ^ digest_b[i];
     }
     diff == 0
+}
+
+/// Parse an `Origin` value into `(host, explicit_port, scheme_default_port)`.
+/// `explicit_port` is `None` when the Origin omits the port (the common
+/// browser form for standard 80/443 origins); `scheme_default_port` is the
+/// scheme's known default (`80`/`443`), if any.
+fn parse_origin_authority(origin: &str) -> Option<(String, Option<u16>, Option<u16>)> {
+    let url = url::Url::parse(origin.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    // `Url::host_str` keeps brackets on IPv6 literals (`[::1]`) while the
+    // Host-header parser strips them; normalize both sides to bare form.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .map(str::to_string)
+        .unwrap_or(host);
+    Some((host, url.port(), url.port_or_known_default()))
+}
+
+/// Parse a `Host` header value into `(host, port)`; `port` is `None` when
+/// the header omits it (browsers omit default ports behind a reverse proxy).
+fn parse_host_authority(host: &str) -> Option<(String, Option<u16>)> {
+    let raw = host.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inner = &rest[..end];
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p.parse::<u16>().ok()?)
+        } else {
+            return None;
+        };
+        return Some((inner.to_ascii_lowercase(), port));
+    }
+    if raw.matches(':').count() == 1 {
+        let (inner, port_raw) = raw.split_once(':')?;
+        if inner.is_empty() {
+            return None;
+        }
+        let port = port_raw.parse::<u16>().ok()?;
+        Some((inner.to_ascii_lowercase(), Some(port)))
+    } else {
+        Some((raw.to_ascii_lowercase(), None))
+    }
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let (Some((o_host, o_explicit_port, o_default_port)), Some((h_host, h_port))) = (
+        parse_origin_authority(origin),
+        parse_host_authority(host),
+    ) else {
+        return false;
+    };
+    o_host == h_host && (o_explicit_port == h_port || o_default_port == h_port)
+}
+
+fn origin_check_required(
+    method: &Method,
+    path: &str,
+    origin: Option<&str>,
+    upgrade: Option<&str>,
+) -> bool {
+    let Some(_origin) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    let is_ws_upgrade = upgrade
+        .map(|u| {
+            u.to_ascii_lowercase()
+                .split(',')
+                .any(|t| t.trim() == "websocket")
+        })
+        .unwrap_or(false);
+    if is_ws_upgrade {
+        return true;
+    }
+    *method == Method::GET
+        && path.starts_with("/api/v1/instances/")
+        && path.ends_with("/ws")
+}
+
+fn origin_request_allowed(
+    method: &Method,
+    path: &str,
+    origin: Option<&str>,
+    host: Option<&str>,
+    upgrade: Option<&str>,
+) -> bool {
+    if !origin_check_required(method, path, origin, upgrade) {
+        return true;
+    }
+    match (origin, host) {
+        (Some(o), Some(h)) => origin_matches_host(o, h),
+        _ => false,
+    }
+}
+
+async fn origin_middleware(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()));
+    let upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if !origin_request_allowed(
+        &method,
+        &path,
+        origin.as_deref(),
+        host.as_deref(),
+        upgrade.as_deref(),
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Forbidden: cross-origin Origin is not allowed"
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn auth_middleware(
@@ -320,27 +470,25 @@ async fn auth_middleware(
         return next.run(req).await;
     }
 
-    let expected_bytes = expected.as_bytes();
-
     let auth_header_ok = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
-        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_bytes));
+        .is_some_and(|tok| constant_time_eq(tok, expected));
 
     let panel_header_ok = req
         .headers()
         .get("X-Panel-Token")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_bytes));
+        .is_some_and(|tok| constant_time_eq(tok, expected));
 
     let ws_query_token_ok = path.ends_with("/ws")
         && req.uri().query().is_some_and(|q| {
             url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| {
-                k == "token" && constant_time_eq(v.as_ref().trim().as_bytes(), expected_bytes)
+                k == "token" && constant_time_eq(v.as_ref().trim(), expected)
             })
         });
 
@@ -707,8 +855,9 @@ mod tests {
         .await;
         assert_eq!(code, 200);
 
-        // 7. Restore backup（D-021：激活备份覆盖 account-api 既有文件；全新副本
-        // 为零文件占位记录，宿主 settings.json 全程未被覆写）
+        // 7. Restore backup（B5-02：account-api 备份激活前种子精确回滚至
+        // <data>/accounts/claude/account-api，绝不散落至宿主 user_home；
+        // 宿主 settings.json 全程未被覆写）
         let (code, _) = http_req(
             addr,
             "POST",
@@ -720,9 +869,14 @@ mod tests {
         assert_eq!(code, 200);
         let restored = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
         assert!(restored.contains("sk-ant-old-0001"));
-        assert!(fs::read_to_string(&shared_api_settings)
-            .unwrap()
-            .contains("sk-ant-secret-9999"));
+        assert!(!restored.contains("sk-ant-secret-9999"));
+        assert!(!home.join("settings.json").exists());
+        // The pre-activation seeded replica (host permissions, third-party
+        // env stripped by the seed) is restored exactly into account-api.
+        let shared_after_restore = fs::read_to_string(&shared_api_settings).unwrap();
+        assert!(shared_after_restore.contains("permissions"));
+        assert!(!shared_after_restore.contains("sk-ant-old-0001"));
+        assert!(!shared_after_restore.contains("sk-ant-secret-9999"));
 
         mock_server.abort();
     }
@@ -1853,15 +2007,15 @@ mod tests {
 
     #[test]
     fn constant_time_eq_handles_boundaries() {
-        assert!(constant_time_eq(b"", b""));
-        assert!(constant_time_eq(b"ap_abc123", b"ap_abc123"));
-        assert!(!constant_time_eq(b"ap_abc123", b"ap_abc124"));
-        assert!(!constant_time_eq(b"ap_abc123", b"bp_abc123"));
-        assert!(!constant_time_eq(b"ap_abc123", b"ap_abc12"));
-        assert!(!constant_time_eq(b"", b"a"));
-        assert!(!constant_time_eq(b"a", b""));
-        assert!(constant_time_eq(&[0u8, 255, 128], &[0u8, 255, 128]));
-        assert!(!constant_time_eq(&[0u8, 255, 128], &[0u8, 254, 128]));
+        assert!(constant_time_eq("", ""));
+        assert!(constant_time_eq("ap_abc123", "ap_abc123"));
+        assert!(!constant_time_eq("ap_abc123", "ap_abc124"));
+        assert!(!constant_time_eq("ap_abc123", "bp_abc123"));
+        assert!(!constant_time_eq("ap_abc123", "ap_abc12"));
+        assert!(!constant_time_eq("", "a"));
+        assert!(!constant_time_eq("a", ""));
+        assert!(constant_time_eq("tökén-üñïcode", "tökén-üñïcode"));
+        assert!(!constant_time_eq("tökén-üñïcode", "tökén-üñïcodf"));
     }
 
     #[tokio::test]
@@ -12893,5 +13047,309 @@ mod tests {
             before_sorted, after_sorted,
             "corrupt DB read must not create SQLite sidecar files"
         );
+    }
+
+    #[test]
+    fn constant_time_eq_handles_equal_unequal_and_empty() {
+        assert!(constant_time_eq("top-secret", "top-secret"));
+        assert!(constant_time_eq("", ""));
+        assert!(!constant_time_eq("top-secret", "top-secreu"));
+        assert!(!constant_time_eq("short", "shorter-token"));
+        assert!(!constant_time_eq("", "x"));
+    }
+
+    #[tokio::test]
+    async fn api_error_terminal_locked_serializes_code_and_reason() {
+        let err = ApiError::terminal_locked(
+            StatusCode::from_u16(423).unwrap(),
+            "terminal is locked",
+            "rotating",
+        );
+        assert_eq!(err.code.as_deref(), Some("terminal_locked"));
+        assert_eq!(err.reason.as_deref(), Some("rotating"));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::from_u16(423).unwrap());
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "terminal is locked");
+        assert_eq!(body["code"], "terminal_locked");
+        assert_eq!(body["reason"], "rotating");
+
+        // Plain errors keep the legacy single-key wire shape.
+        let plain = ApiError::bad_request("bad input").into_response();
+        let bytes = axum::body::to_bytes(plain.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "bad input");
+        assert!(body.get("code").is_none());
+        assert!(body.get("reason").is_none());
+    }
+
+    #[test]
+    fn origin_policy_blocks_cross_origin_writes_and_ws_upgrades() {
+        // Cross-origin write -> blocked.
+        assert!(!origin_request_allowed(
+            &Method::POST,
+            "/api/v1/profiles",
+            Some("http://evil.example:9999"),
+            Some("127.0.0.1:7890"),
+            None,
+        ));
+        assert!(!origin_request_allowed(
+            &Method::DELETE,
+            "/api/v1/profiles/abc",
+            Some("https://evil.example"),
+            Some("panel.local:7890"),
+            None,
+        ));
+        // Same-origin write -> allowed (exact, differing only by case).
+        assert!(origin_request_allowed(
+            &Method::POST,
+            "/api/v1/profiles",
+            Some("http://127.0.0.1:7890"),
+            Some("127.0.0.1:7890"),
+            None,
+        ));
+        assert!(origin_request_allowed(
+            &Method::PUT,
+            "/api/v1/profiles/abc",
+            Some("http://PANEL.local:7890"),
+            Some("panel.LOCAL:7890"),
+            None,
+        ));
+        // No Origin header (unix-socket / local CLI) -> allowed.
+        assert!(origin_request_allowed(
+            &Method::POST,
+            "/api/v1/profiles",
+            None,
+            Some("127.0.0.1:7890"),
+            None,
+        ));
+        // Plain GET with cross-origin Origin is not a write -> allowed.
+        assert!(origin_request_allowed(
+            &Method::GET,
+            "/api/v1/profiles",
+            Some("http://evil.example:9999"),
+            Some("127.0.0.1:7890"),
+            None,
+        ));
+        // WebSocket upgrade via header OR ws path -> blocked cross-origin,
+        // allowed same-origin.
+        assert!(!origin_request_allowed(
+            &Method::GET,
+            "/api/v1/instances/t1/ws",
+            Some("http://evil.example:9999"),
+            Some("127.0.0.1:7890"),
+            Some("websocket"),
+        ));
+        assert!(!origin_request_allowed(
+            &Method::GET,
+            "/api/v1/instances/t1/ws",
+            Some("http://evil.example:9999"),
+            Some("127.0.0.1:7890"),
+            None,
+        ));
+        assert!(origin_request_allowed(
+            &Method::GET,
+            "/api/v1/instances/t1/ws",
+            Some("http://127.0.0.1:7890"),
+            Some("127.0.0.1:7890"),
+            Some("websocket"),
+        ));
+    }
+
+    #[test]
+    fn origin_matches_host_treats_scheme_default_port_as_omitted() {
+        // Standard-port origins behind a reverse proxy: the browser sends
+        // Origin without a port and Host without a port -> same origin.
+        assert!(origin_matches_host(
+            "https://hub.example.com",
+            "hub.example.com"
+        ));
+        assert!(origin_matches_host(
+            "http://hub.example.com",
+            "hub.example.com"
+        ));
+        // Explicit default port on the Host side matches the implicit
+        // scheme default port of the Origin.
+        assert!(origin_matches_host(
+            "https://hub.example.com",
+            "hub.example.com:443"
+        ));
+        assert!(origin_matches_host(
+            "http://hub.example.com",
+            "hub.example.com:80"
+        ));
+        // Explicit non-default Origin port requires the same Host port;
+        // neither a bare Host nor the scheme default rescues a mismatch.
+        assert!(!origin_matches_host(
+            "http://hub.example.com:8080",
+            "hub.example.com"
+        ));
+        assert!(!origin_matches_host(
+            "http://hub.example.com:8080",
+            "hub.example.com:80"
+        ));
+        assert!(origin_matches_host(
+            "http://hub.example.com:8080",
+            "hub.example.com:8080"
+        ));
+        // Wrong default port / wrong host still reject.
+        assert!(!origin_matches_host(
+            "https://hub.example.com",
+            "hub.example.com:80"
+        ));
+        assert!(!origin_matches_host(
+            "http://hub.example.com",
+            "hub.example.com:443"
+        ));
+        assert!(!origin_matches_host(
+            "https://hub.example.com",
+            "other.example.com"
+        ));
+        // Scheme/host case is irrelevant; IPv6 literals compare by value.
+        assert!(origin_matches_host(
+            "HTTPS://HUB.EXAMPLE.COM",
+            "Hub.Example.Com"
+        ));
+        assert!(origin_matches_host("http://[::1]", "[::1]"));
+        assert!(origin_matches_host("http://[::1]", "[::1]:80"));
+        assert!(!origin_matches_host("http://[::1]:8080", "[::1]"));
+
+        // The write-request policy built on top inherits the same rule:
+        // bare-host reverse-proxy writes pass, explicit-port mismatches 403.
+        assert!(origin_request_allowed(
+            &Method::POST,
+            "/api/v1/profiles",
+            Some("https://hub.example.com"),
+            Some("hub.example.com"),
+            None,
+        ));
+        assert!(!origin_request_allowed(
+            &Method::POST,
+            "/api/v1/profiles",
+            Some("http://hub.example.com:8080"),
+            Some("hub.example.com"),
+            None,
+        ));
+    }
+
+    #[tokio::test]
+    async fn api_origin_middleware_blocks_cross_origin_writes_and_ws() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&home).unwrap();
+
+        let cfg = AppConfig::resolve(
+            Some(data),
+            Some(home.clone()),
+            "127.0.0.1".into(),
+            0,
+            Some("origin-secret".into()),
+            Vec::new(),
+        )
+        .unwrap();
+        cfg.ensure_dirs().unwrap();
+        let crypto = CryptoService::load_or_create(&cfg.data_dir).unwrap();
+        let db = Db::open(&cfg.db_path()).unwrap();
+        let herdr = HerdrClient::with_socket(home, tmp.path().join("missing.sock"));
+        let oauth = OAuthManager::new(db.clone(), crypto.clone());
+        let state = AppState {
+            config: cfg,
+            db,
+            crypto,
+            herdr,
+            oauth,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let auth = ("Authorization", "Bearer origin-secret");
+        let create_body = r#"{"agent":"claude","name":"Origin Test","apiKey":"sk-origin-test-1"}"#;
+
+        // Cross-origin POST with a valid token still rejects 403.
+        let (code, body) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            &[auth, ("Origin", "http://evil.example:9999")],
+            Some(create_body),
+        )
+        .await;
+        assert_eq!(code, 403, "cross-origin POST must be 403: {body}");
+
+        // Cross-origin rejection takes precedence over token authentication.
+        let (code, body) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            &[("Origin", "http://evil.example:9999")],
+            Some(create_body),
+        )
+        .await;
+        assert_eq!(code, 403, "cross-origin POST without token must be 403: {body}");
+
+        // Same-origin POST (Origin authority equals Host) proceeds.
+        let same_origin = format!("http://{addr}");
+        let (code, body) = http_req_with_headers(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            &[auth, ("Origin", &same_origin)],
+            Some(create_body),
+        )
+        .await;
+        assert_eq!(code, 201, "same-origin POST must proceed: {body}");
+
+        // No Origin header (local CLI / unix-socket style) proceeds.
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/v1/profiles",
+            Some("origin-secret"),
+            Some(r#"{"agent":"claude","name":"No Origin","apiKey":"sk-origin-test-2"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "no-Origin POST must proceed: {body}");
+
+        // Cross-origin WebSocket upgrade rejects 403 before upgrade.
+        let (code, body) = http_req_with_headers(
+            addr,
+            "GET",
+            "/api/v1/instances/t1/ws",
+            &[
+                auth,
+                ("Origin", "http://evil.example:9999"),
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(code, 403, "cross-origin ws upgrade must be 403: {body}");
+
+        // Plain cross-origin GET (read) is not blocked by the origin policy.
+        let (code, body) = http_req_with_headers(
+            addr,
+            "GET",
+            "/api/v1/profiles",
+            &[auth, ("Origin", "http://evil.example:9999")],
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "plain GET must proceed: {body}");
     }
 }

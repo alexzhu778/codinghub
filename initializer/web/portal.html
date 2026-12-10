@@ -1478,7 +1478,8 @@ function mountPtyLockOverlay(doc, win, paneEl, info, rescued) {
       paneEl.appendChild(ov);
     }
     const isRotate = info.reason === 'rotating';
-    const isMail = !isRotate && String(info.reason || '').startsWith('mail:'); // 079 S6：邮局投递锁定
+    const reason = String(info.reason || '');
+    const isMail = !isRotate && (reason === 'mail' || reason.startsWith('mail:')); // 079 S6：邮局投递锁定
     const metaParts = [info.project, info.role, info.engine, info.phase].filter(Boolean).join(' · ');
     const card = doc.createElement('div');
     card.className = 'ch-pty-card';
@@ -1769,7 +1770,10 @@ function syncOvisPaneLocks() {
     const term = (paneEl.getAttribute('data-layout-pane') || '').trim();
     const info = term ? lockedByTerm.get(term) : null;
     if (info) {
-      const rescued = rescueTerminalDraftToComposer(win, doc, paneEl, term);
+      const reason = String(info.reason || '');
+      const isMail = info.reason !== 'rotating' && (reason === 'mail' || reason.startsWith('mail:'));
+      let rescued = false;
+      if (!isMail) rescued = rescueTerminalDraftToComposer(win, doc, paneEl, term);
       try {
         if (doc.activeElement && paneEl.contains(doc.activeElement)) doc.activeElement.blur();
       } catch { /* ignore */ }

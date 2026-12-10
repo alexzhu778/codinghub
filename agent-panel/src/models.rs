@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
@@ -8,6 +8,7 @@ use std::str::FromStr;
 pub enum AgentKind {
     Claude,
     Codex,
+    #[serde(alias = "agy")]
     Antigravity,
     Gemini,
     Zcode,
@@ -582,6 +583,7 @@ pub struct CreateAntigravityAccountRequest {
     pub notes: Option<String>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProfileRequest {
@@ -590,6 +592,10 @@ pub struct UpdateProfileRequest {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub extra_env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub extra_env_patch: Option<BTreeMap<String, Option<String>>>,
+    #[serde(default)]
+    pub clear_api_key: Option<bool>,
     pub tags: Option<Vec<String>>,
     pub notes: Option<String>,
     pub provider_options: Option<HashMap<String, String>>,
@@ -679,6 +685,8 @@ pub struct BackupRecord {
     pub backup_dir: String,
     pub files: Vec<String>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_base_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -777,6 +785,11 @@ pub struct DiscoveredSession {
     /// 账号目录反查，宿主默认登录为 "宿主默认"，无法确定或非零拷贝平台为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_name: Option<String>,
+    /// 零拷贝副号归属账号卡 id：仅当历史会话被无歧义归属到某个零拷贝副号账号目录
+    /// 时填充（供前端删除/恢复时透传定位副号根目录）；宿主发现与无法确定归属时为
+    /// `None`（省略序列化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -1181,5 +1194,89 @@ mod tests {
         let default_back: ProfileRuntimeSettings = serde_json::from_value(default_json).unwrap();
         assert_eq!(default_back, ProfileRuntimeSettings::default());
         assert!(default_back.is_empty());
+    }
+
+    #[test]
+    fn antigravity_serde_alias_agy_deserializes() {
+        let parsed: AgentKind = serde_json::from_str(r#""agy""#).unwrap();
+        assert_eq!(parsed, AgentKind::Antigravity);
+        let canonical: AgentKind = serde_json::from_str(r#""antigravity""#).unwrap();
+        assert_eq!(canonical, AgentKind::Antigravity);
+        // Serialization keeps the canonical lowercase name.
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), r#""antigravity""#);
+    }
+
+    #[test]
+    fn update_profile_request_new_fields_are_backward_compatible() {
+        // Legacy payload without the new fields still deserializes.
+        let legacy: UpdateProfileRequest =
+            serde_json::from_str(r#"{"name":"n","extraEnv":{"FOO":"bar"}}"#).unwrap();
+        assert_eq!(
+            legacy.extra_env.as_ref().unwrap().get("FOO").map(String::as_str),
+            Some("bar")
+        );
+        assert!(legacy.extra_env_patch.is_none());
+        assert!(legacy.clear_api_key.is_none());
+
+        let patched: UpdateProfileRequest = serde_json::from_str(
+            r#"{"extraEnvPatch":{"KEEP":"v","DROP":null},"clearApiKey":true}"#,
+        )
+        .unwrap();
+        let patch = patched.extra_env_patch.expect("patch present");
+        assert_eq!(patch.get("KEEP"), Some(&Some("v".to_string())));
+        assert_eq!(patch.get("DROP"), Some(&None));
+        assert_eq!(patched.clear_api_key, Some(true));
+    }
+
+    #[test]
+    fn backup_record_restore_base_dir_legacy_and_new_json() {
+        let legacy = r#"{
+            "id": "b-legacy",
+            "agent": "claude",
+            "reason": "activate",
+            "backupDir": "/data/backups/claude/ts",
+            "files": ["settings.json"],
+            "createdAt": "2026-01-01T00:00:00Z"
+        }"#;
+        let old: BackupRecord = serde_json::from_str(legacy).unwrap();
+        assert!(old.restore_base_dir.is_none());
+        let old_json = serde_json::to_value(&old).unwrap();
+        assert!(old_json.get("restoreBaseDir").is_none());
+
+        let mut newer = old.clone();
+        newer.restore_base_dir = Some("/data/accounts/claude/account-api".to_string());
+        let new_json = serde_json::to_value(&newer).unwrap();
+        assert_eq!(new_json["restoreBaseDir"], "/data/accounts/claude/account-api");
+        let back: BackupRecord = serde_json::from_value(new_json).unwrap();
+        assert_eq!(
+            back.restore_base_dir.as_deref(),
+            Some("/data/accounts/claude/account-api")
+        );
+    }
+
+    #[test]
+    fn discovered_session_profile_id_serde_roundtrip_and_legacy_absence() {
+        let legacy = r#"{
+            "agent": "claude",
+            "sessionId": "s-1",
+            "title": "t",
+            "cwd": "/tmp",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "projectActive": false
+        }"#;
+        let old: DiscoveredSession = serde_json::from_str(legacy).unwrap();
+        assert!(old.profile_id.is_none());
+        let old_json = serde_json::to_value(&old).unwrap();
+        assert!(
+            old_json.get("profileId").is_none(),
+            "None profile_id must be omitted on the wire"
+        );
+
+        let mut newer = old;
+        newer.profile_id = Some("profile-iso-1".to_string());
+        let new_json = serde_json::to_value(&newer).unwrap();
+        assert_eq!(new_json["profileId"], "profile-iso-1");
+        let back: DiscoveredSession = serde_json::from_value(new_json).unwrap();
+        assert_eq!(back.profile_id.as_deref(), Some("profile-iso-1"));
     }
 }

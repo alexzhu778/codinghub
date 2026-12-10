@@ -280,6 +280,8 @@ pub fn load_manifest(data_dir: &Path, agent: AgentKind) -> Result<AccountManifes
             .with_context(|| format!("failed to read manifest {}", path.display()))?;
         let manifest: AccountManifest = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse manifest {}", path.display()))?;
+        validate_manifest(&manifest)
+            .with_context(|| format!("invalid manifest {}", path.display()))?;
         Ok(manifest)
     } else {
         builtin_manifest(agent).with_context(|| {
@@ -299,6 +301,89 @@ pub fn ensure_manifest_seeded(data_dir: &Path, agent: AgentKind) -> Result<()> {
     save_manifest(data_dir, agent, &manifest)
 }
 
+fn validate_pure_relative_path(value: &str, field: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("manifest field {field} must be a non-empty relative path");
+    }
+    if value.contains('\\') {
+        bail!("manifest field {field} {:?} must use forward slashes only", value);
+    }
+    for segment in value.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            bail!(
+                "manifest field {field} {:?} must be a pure relative path without empty, '.' or '..' segments",
+                value
+            );
+        }
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        bail!("manifest field {field} {:?} must be a relative path", value);
+    }
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) => {
+                saw_normal = true;
+            }
+            _ => {
+                bail!(
+                    "manifest field {field} {:?} must contain only normal path components",
+                    value
+                );
+            }
+        }
+    }
+    if !saw_normal {
+        bail!("manifest field {field} {:?} must contain a normal path component", value);
+    }
+    Ok(())
+}
+
+fn validate_env_var_name(value: &str, field: &str) -> Result<()> {
+    let mut chars = value.chars();
+    let valid = match chars.next() {
+        Some(first) => {
+            (first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        None => false,
+    };
+    if !valid {
+        bail!(
+            "manifest field {field} {:?} must be a valid environment variable name",
+            value
+        );
+    }
+    Ok(())
+}
+
+fn validate_cli_binary(value: &str) -> Result<()> {
+    let valid = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'));
+    if !valid {
+        bail!("manifest cliBinary {:?} must be a plain binary name", value);
+    }
+    Ok(())
+}
+
+fn validate_manifest(manifest: &AccountManifest) -> Result<()> {
+    validate_pure_relative_path(&manifest.host_dir_rel, "hostDirRel")?;
+    for rel in &manifest.fallback_host_dir_rels {
+        validate_pure_relative_path(rel, "fallbackHostDirRels")?;
+    }
+    validate_env_var_name(&manifest.env_var, "envVar")?;
+    validate_env_var_name(&manifest.bypass_env_var, "bypassEnvVar")?;
+    validate_cli_binary(&manifest.cli_binary)?;
+    Ok(())
+}
+
 fn validate_entry_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."
@@ -313,6 +398,7 @@ fn validate_entry_name(name: &str) -> Result<()> {
 
 /// 校验并原子落盘热更新清单，写盘即刻生效。
 pub fn save_manifest(data_dir: &Path, agent: AgentKind, manifest: &AccountManifest) -> Result<()> {
+    validate_manifest(manifest)?;
     if manifest.agent != agent.as_str() {
         bail!(
             "manifest agent {:?} does not match target agent {:?}",
@@ -636,7 +722,7 @@ fn seed_claude_settings(
         }
         // 062 S3：statusLine 非破坏性挂载/包装（仅作用于副号种子文件）。
         if let Some(hook_path) = claude_statusline_hook_path(user_home) {
-            let hook = hook_path.display().to_string();
+            let hook = shell_quote_hook_path(&hook_path.display().to_string());
             let existing = obj
                 .get("statusLine")
                 .and_then(|sl| sl.get("command"))
@@ -683,6 +769,21 @@ fn claude_statusline_hook_path(user_home: &Path) -> Option<PathBuf> {
     }
     let path = user_home.join(".local/share/codinghub/scripts/claude-statusline-hook.sh");
     path.is_file().then_some(path)
+}
+
+/// POSIX 单引号转义 hook 路径：纯安全字符集保持原样（不破坏既有单测与
+/// 无特殊字符路径的既有行为）；含空白/特殊字符时以 `'\''` 转义内嵌单引号
+/// 后整体包单引号，防止 shell 拆分或注入。
+fn shell_quote_hook_path(path: &str) -> String {
+    let safe = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+    if safe {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
 }
 
 /// 干净单一路径判定：不含空白/换行与 shell 元字符（`; | & $ \` ' " < > ( ) { }`）
@@ -1579,6 +1680,67 @@ mod tests {
     }
 
     #[test]
+    fn save_and_load_manifest_reject_unsafe_fields() {
+        let tmp = tempdir().unwrap();
+        let mutate_cases: Vec<Box<dyn Fn(&mut AccountManifest)>> = vec![
+            Box::new(|m: &mut AccountManifest| m.host_dir_rel = "../escape".to_string()),
+            Box::new(|m: &mut AccountManifest| m.host_dir_rel = "/etc".to_string()),
+            Box::new(|m: &mut AccountManifest| m.host_dir_rel = "".to_string()),
+            Box::new(|m: &mut AccountManifest| m.host_dir_rel = "./.claude".to_string()),
+            Box::new(|m: &mut AccountManifest| {
+                m.fallback_host_dir_rels = vec!["../escape".to_string()]
+            }),
+            Box::new(|m: &mut AccountManifest| {
+                m.fallback_host_dir_rels = vec!["/etc".to_string()]
+            }),
+            Box::new(|m: &mut AccountManifest| m.env_var = "".to_string()),
+            Box::new(|m: &mut AccountManifest| m.env_var = "1BAD".to_string()),
+            Box::new(|m: &mut AccountManifest| m.env_var = "BAD-NAME".to_string()),
+            Box::new(|m: &mut AccountManifest| m.bypass_env_var = "".to_string()),
+            Box::new(|m: &mut AccountManifest| m.bypass_env_var = "BAD NAME".to_string()),
+            Box::new(|m: &mut AccountManifest| m.cli_binary = "".to_string()),
+            Box::new(|m: &mut AccountManifest| m.cli_binary = "/usr/bin/claude".to_string()),
+            Box::new(|m: &mut AccountManifest| m.cli_binary = "../claude".to_string()),
+            Box::new(|m: &mut AccountManifest| m.cli_binary = ".".to_string()),
+            Box::new(|m: &mut AccountManifest| m.cli_binary = "..".to_string()),
+            Box::new(|m: &mut AccountManifest| m.cli_binary = "claude;rm".to_string()),
+            Box::new(|m: &mut AccountManifest| m.cli_binary = "my claude".to_string()),
+        ];
+        for mutate in &mutate_cases {
+            let mut m = builtin_manifest(AgentKind::Claude).unwrap();
+            mutate(&mut m);
+            assert!(
+                save_manifest(tmp.path(), AgentKind::Claude, &m).is_err(),
+                "save must reject mutated manifest hostDirRel={:?} env={:?} bypass={:?} cli={:?}",
+                m.host_dir_rel,
+                m.env_var,
+                m.bypass_env_var,
+                m.cli_binary
+            );
+            // Persist directly to disk (bypassing save) and prove load rejects too.
+            let manifest_dir = tmp.path().join("load-reject").join("account-manifests");
+            fs::create_dir_all(&manifest_dir).unwrap();
+            fs::write(
+                manifest_dir.join("claude.json"),
+                serde_json::to_string_pretty(&m).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                load_manifest(
+                    &tmp.path().join("load-reject"),
+                    AgentKind::Claude
+                )
+                .is_err(),
+                "load must reject mutated manifest hostDirRel={:?} env={:?} bypass={:?} cli={:?}",
+                m.host_dir_rel,
+                m.env_var,
+                m.bypass_env_var,
+                m.cli_binary
+            );
+        }
+    }
+
+    #[test]
     fn save_manifest_rejects_core_auth_in_shared() {
         let tmp = tempdir().unwrap();
         for agent in [
@@ -1955,6 +2117,51 @@ mod tests {
         let seeded = seed(r#"{"theme":"dark"}"#);
         assert!(seeded.get("statusLine").is_none());
         assert_eq!(seeded["theme"], "dark");
+    }
+
+    #[test]
+    fn claude_seed_quotes_hook_path_with_space_and_single_quote() {
+        // Plain safe paths stay verbatim (existing behavior/tests unchanged).
+        assert_eq!(
+            shell_quote_hook_path("/opt/hooks/claude-statusline-hook.sh"),
+            "/opt/hooks/claude-statusline-hook.sh"
+        );
+        assert_eq!(
+            shell_quote_hook_path("/my hooks/it's-hook.sh"),
+            "'/my hooks/it'\\''s-hook.sh'"
+        );
+
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("ho's home");
+        let hook_default = home.join(".local/share/codinghub/scripts/claude-statusline-hook.sh");
+        fs::create_dir_all(hook_default.parent().unwrap()).unwrap();
+        fs::write(&hook_default, "#!/bin/sh\n").unwrap();
+        let host = tmp.path().join("host-settings.json");
+        let account = tmp.path().join("account-settings.json");
+        let raw_hook = hook_default.display().to_string();
+        let quoted_hook = format!("'{}'", raw_hook.replace('\'', "'\\''"));
+
+        // No existing statusLine: command is the safely quoted hook alone.
+        fs::write(&host, r#"{"theme":"dark"}"#).unwrap();
+        seed_claude_settings(&host, &account, &home).unwrap();
+        let seeded: Value =
+            serde_json::from_str(&fs::read_to_string(&account).unwrap()).unwrap();
+        assert_eq!(seeded["statusLine"]["command"], quoted_hook);
+
+        // Plain single-path command: quoted hook wraps via --chain.
+        fs::write(
+            &host,
+            r#"{"statusLine":{"type":"command","command":"/opt/herdr/bin/statusline-tee.sh"}}"#,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&account);
+        seed_claude_settings(&host, &account, &home).unwrap();
+        let seeded: Value =
+            serde_json::from_str(&fs::read_to_string(&account).unwrap()).unwrap();
+        assert_eq!(
+            seeded["statusLine"]["command"],
+            format!("{quoted_hook} --chain /opt/herdr/bin/statusline-tee.sh")
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ import {
   Copy,
   CornerDownLeft,
   Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   OctagonX,
@@ -55,6 +56,44 @@ const QUICK_KEYS: QuickKeyDef[] = [
   { label: 'Ctrl+C', vtBytes: '\x03', fallbackKey: 'ctrl+c' },
 ];
 
+const PTY_LOCK_DEFAULT_TTL_MS = 10 * 60_000;
+
+export interface InstanceLockState {
+  kind: 'rotating' | 'rotating_blocked' | 'pty_lock';
+  reason: string;
+  message?: string;
+}
+
+/** 判定终端是否处于只读锁定态（会话新生 rotating/rotating_blocked 或未过期的 codinghub.pty_lock 标签） */
+export function getInstanceLockState(
+  instance: InstanceView | null | undefined,
+  nowMs: number = Date.now(),
+): InstanceLockState | null {
+  if (!instance) return null;
+  if (instance.lifecycle === 'rotating' || instance.lifecycle === 'rotating_blocked') {
+    return {
+      kind: instance.lifecycle,
+      reason: instance.lifecycle,
+    };
+  }
+  const rawLock = instance.labels?.['codinghub.pty_lock'];
+  if (typeof rawLock === 'string' && rawLock.trim()) {
+    const at = Number(instance.labels?.['codinghub.pty_lock_at']);
+    const lockedAt = Number.isFinite(at) && at > 0 ? at : null;
+    const ttl = Number(instance.labels?.['codinghub.pty_lock_ttl']);
+    const ttlMs = Number.isFinite(ttl) && ttl > 0 ? ttl : PTY_LOCK_DEFAULT_TTL_MS;
+    if (lockedAt === null || nowMs - lockedAt <= ttlMs) {
+      const msg = instance.labels?.['codinghub.pty_lock_msg'];
+      return {
+        kind: 'pty_lock',
+        reason: rawLock.trim(),
+        message: typeof msg === 'string' && msg.trim() ? msg.trim() : undefined,
+      };
+    }
+  }
+  return null;
+}
+
 export function TerminalDrawer({
   instance,
   onClose,
@@ -64,6 +103,11 @@ export function TerminalDrawer({
   const toast = useToast();
   const toastRef = useRef(toast);
   toastRef.current = toast;
+
+  const lockState = getInstanceLockState(instance);
+  const isLocked = Boolean(lockState);
+  const isLockedRef = useRef(isLocked);
+  isLockedRef.current = isLocked;
 
   const [isWide, setIsWide] = useState(false);
   const [connState, setConnState] = useState<WsConnState>('connecting');
@@ -136,6 +180,7 @@ export function TerminalDrawer({
     wsRef.current = ws;
 
     const dataDisposable = term.onData((data) => {
+      if (isLockedRef.current) return;
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'input', data }));
       }
@@ -311,6 +356,7 @@ export function TerminalDrawer({
 
   const handleSendText = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLocked) return;
     const text = commandInput.trim();
     if (!text) return;
 
@@ -337,6 +383,7 @@ export function TerminalDrawer({
   };
 
   const handleSendQuickKey = async (def: QuickKeyDef) => {
+    if (isLocked) return;
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'input', data: def.vtBytes }));
@@ -357,6 +404,7 @@ export function TerminalDrawer({
   };
 
   const handleInterrupt = async () => {
+    if (isLocked) return;
     setSending(true);
     try {
       await api.interruptInstance(target);
@@ -477,6 +525,31 @@ export function TerminalDrawer({
           </div>
         </div>
 
+        {/* Read-Only Lock Banner (B7-01) */}
+        {lockState ? (
+          <div
+            role="status"
+            data-testid="terminal-lock-banner"
+            className="flex items-start gap-2.5 border-b border-amber-500/35 bg-amber-500/12 px-5 py-2.5 text-xs text-amber-800 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200"
+          >
+            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold">
+                {lockState.kind === 'rotating_blocked'
+                  ? t('终端只读锁定：会话新生阻塞（rotating_blocked）')
+                  : lockState.kind === 'rotating'
+                    ? t('终端只读锁定：会话新生进行中（rotating）')
+                    : t('终端只读锁定：当前处于 PTY 保护锁（{reason}）', { reason: lockState.reason })}
+              </div>
+              <p className="mt-0.5 text-[11px] opacity-90">
+                {lockState.message
+                  ? lockState.message
+                  : t('为防止并发注入冲突，已拦截键盘输入、快捷按键、指令发送与中断信号，仅保留实时画面观察。')}
+              </p>
+            </div>
+          </div>
+        ) : null}
+
         {/* xterm.js Interactive Viewport */}
         <div
           onClick={() => termRef.current?.focus()}
@@ -495,7 +568,7 @@ export function TerminalDrawer({
               <button
                 key={keyDef.label}
                 type="button"
-                disabled={sending}
+                disabled={sending || isLocked}
                 onClick={() => handleSendQuickKey(keyDef)}
                 className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
               >
@@ -513,7 +586,7 @@ export function TerminalDrawer({
 
           <button
             type="button"
-            disabled={sending}
+            disabled={sending || isLocked}
             onClick={handleInterrupt}
             className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
           >
@@ -529,13 +602,17 @@ export function TerminalDrawer({
               type="text"
               value={commandInput}
               onChange={(e) => setCommandInput(e.target.value)}
-              placeholder={t('可选：输入单行文本指令并回车发送...')}
-              disabled={sending}
-              className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-sm text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              placeholder={
+                isLocked
+                  ? t('终端已锁定（只读观察中，暂不可发送指令）')
+                  : t('可选：输入单行文本指令并回车发送...')
+              }
+              disabled={sending || isLocked}
+              className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-sm text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
             <button
               type="submit"
-              disabled={sending || !commandInput.trim()}
+              disabled={sending || isLocked || !commandInput.trim()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-500 disabled:opacity-50"
             >
               {sending ? (

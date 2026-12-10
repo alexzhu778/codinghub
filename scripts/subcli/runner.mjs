@@ -454,15 +454,21 @@ function finalizeWriteWorktree(meta) {
       diffStat: meta.diffStat || '',
       changedFiles: Array.isArray(meta.changedFiles) ? meta.changedFiles : [],
       outOfScopeFiles: Array.isArray(meta.outOfScopeFiles) ? meta.outOfScopeFiles : [],
+      commitOk: true,
+      commitError: null,
     };
   }
-  commitWorktree({
+  const commitRes = commitWorktree({
     worktreeDir: meta.worktree,
     jobId: meta.job,
     subcliName: meta.subcli,
     title: meta.title || meta.job,
     seededPaths: Array.isArray(meta.seededPaths) ? meta.seededPaths : [],
   });
+  const commitOk = Boolean(commitRes?.ok);
+  const commitError = commitOk
+    ? null
+    : (commitRes?.detail || commitRes?.reason || 'commitWorktree 失败');
   const ds = diffStat({ worktreeDir: meta.worktree, baseSha: meta.baseSha });
   const cf = changedFiles({ worktreeDir: meta.worktree, baseSha: meta.baseSha });
   const filesList = cf.ok ? cf.files : [];
@@ -471,6 +477,8 @@ function finalizeWriteWorktree(meta) {
     diffStat: ds.ok ? ds.stat : '',
     changedFiles: filesList,
     outOfScopeFiles: oos,
+    commitOk,
+    commitError,
   };
 }
 
@@ -964,7 +972,14 @@ export async function runJobPane(projectRoot, jobId, {
       return readJobMeta(paths.dir);
     }
 
-    const wtInfo = finalizeWriteWorktree(meta);
+    const { commitOk, commitError, ...wtInfo } = finalizeWriteWorktree(meta);
+    if (commitOk === false) {
+      const commitWarn = `worktree 提交失败（现场 worktree 与分支已完整保留，严禁删除）：${commitError || 'commit_failed'}`;
+      appendPaneLog(paths.paneLog, `ERROR: ${commitWarn}`);
+      finalStatus = 'failed';
+      finalReason = 'commit_failed';
+      errorMessage = errorMessage ? `${errorMessage}；${commitWarn}` : commitWarn;
+    }
     try {
       if (existsSync(paths.verifyLog)) {
         verifyLogText = readFileSync(paths.verifyLog, 'utf8');
@@ -1020,8 +1035,14 @@ export async function runJobPane(projectRoot, jobId, {
         return curMeta;
       }
       let wtInfo = {};
+      let commitErrNote = '';
       try {
-        wtInfo = finalizeWriteWorktree(curMeta);
+        const res = finalizeWriteWorktree(curMeta);
+        if (res.commitOk === false) {
+          commitErrNote = `；worktree 提交失败（现场已保留）：${res.commitError || 'commit_failed'}`;
+        }
+        const { commitOk: _ok, commitError: _err, ...rest } = res;
+        wtInfo = rest;
       } catch {
         wtInfo = {};
       }
@@ -1030,7 +1051,7 @@ export async function runJobPane(projectRoot, jobId, {
         ...curMeta,
         status: 'failed',
         reason: 'runner_error',
-        errorMessage: err?.message || String(err),
+        errorMessage: `${err?.message || String(err)}${commitErrNote}`,
         endedAt,
         ...wtInfo,
       };
@@ -1042,7 +1063,7 @@ export async function runJobPane(projectRoot, jobId, {
       return deliverOrHandoffLocked(rootAbs, paths.dir, {
         status: 'failed',
         reason: 'runner_error',
-        errorMessage: err?.message || String(err),
+        errorMessage: `${err?.message || String(err)}${commitErrNote}`,
         endedAt,
         resumeMessage: null,
         ...wtInfo,
@@ -1105,8 +1126,14 @@ export function reapSubcliJobs(projectRoot, {
       if (cur.runnerPid && isPidAlive(cur.runnerPid)) return null;
 
       let wtInfo = {};
+      let reapCommitNote = '';
       try {
-        wtInfo = finalizeWriteWorktree(cur);
+        const res = finalizeWriteWorktree(cur);
+        if (res.commitOk === false) {
+          reapCommitNote = `；worktree 提交失败（现场已保留）：${res.commitError || 'commit_failed'}`;
+        }
+        const { commitOk: _ok, commitError: _err, ...rest } = res;
+        wtInfo = rest;
       } catch {
         wtInfo = {};
       }
@@ -1126,7 +1153,7 @@ export function reapSubcliJobs(projectRoot, {
         runnerPid: null,
         childPid: null,
         endedAt,
-        errorMessage: cur.errorMessage || 'runner 进程已退出且状态未结算',
+        errorMessage: `${cur.errorMessage || 'runner 进程已退出且状态未结算'}${reapCommitNote}`,
         ...wtInfo,
       };
 

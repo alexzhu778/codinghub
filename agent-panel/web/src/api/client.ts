@@ -70,9 +70,27 @@ export class ApiError extends Error {
 }
 
 let unauthorizedHandler: (() => void) | null = null;
+const cacheClearListeners = new Set<() => void>();
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
+}
+
+export function registerCacheClearListener(listener: () => void): () => void {
+  cacheClearListeners.add(listener);
+  return () => {
+    cacheClearListeners.delete(listener);
+  };
+}
+
+export function clearApiCaches(): void {
+  for (const listener of cacheClearListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  }
 }
 
 export function getStoredToken(): string {
@@ -94,6 +112,7 @@ export function setStoredToken(token: string): void {
       localStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
     } else {
       localStorage.removeItem(TOKEN_STORAGE_KEY);
+      clearApiCaches();
     }
   } catch {
     // ignore storage errors
@@ -128,6 +147,7 @@ async function request<T>(path: string, init: RequestOptions = {}): Promise<T> {
   });
 
   if (res.status === 401 && !skipUnauthorizedHandler) {
+    clearApiCaches();
     unauthorizedHandler?.();
   }
 
@@ -605,9 +625,13 @@ export const api = {
     );
   },
 
-  killInstance(target: string): Promise<{ ok: boolean }> {
+  killInstance(
+    target: string,
+    options?: { force?: boolean },
+  ): Promise<{ ok: boolean }> {
+    const qs = options?.force ? '?force=true' : '';
     return request<{ ok: boolean }>(
-      `/api/v1/instances/${encodeURIComponent(target)}/kill`,
+      `/api/v1/instances/${encodeURIComponent(target)}/kill${qs}`,
       { method: 'POST' },
     );
   },

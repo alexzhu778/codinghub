@@ -399,11 +399,18 @@ impl AgentProvider for CopilotProvider {
         fs::create_dir_all(&copilot_dir)
             .with_context(|| format!("failed to create {}", copilot_dir.display()))?;
 
+        let byok_isolated = Self::byok_provider_id(payload).is_some()
+            && !payload.files.contains_key(OAUTH_FILE_KEY);
+        let synthesized_oauth_key = if byok_isolated {
+            None
+        } else {
+            payload.api_key.as_deref().filter(|s| !s.trim().is_empty())
+        };
         if let Some(oauth_raw) = payload.files.get(OAUTH_FILE_KEY) {
             let oauth_path = copilot_dir.join(OAUTH_FILE_KEY);
             write_snapshot_file(&oauth_path, oauth_raw, true)?;
             touched.push(oauth_path);
-        } else if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        } else if let Some(api_key) = synthesized_oauth_key {
             let oauth_path = copilot_dir.join(OAUTH_FILE_KEY);
             let bytes = serde_json::to_vec_pretty(&json!({
                 "github_token": api_key.trim(),
@@ -456,9 +463,16 @@ impl AgentProvider for CopilotProvider {
         fs::create_dir_all(&copilot_dir)
             .with_context(|| format!("failed to create {}", copilot_dir.display()))?;
 
+        let byok_isolated = Self::byok_provider_id(payload).is_some()
+            && !payload.files.contains_key(OAUTH_FILE_KEY);
+        let synthesized_oauth_key = if byok_isolated {
+            None
+        } else {
+            payload.api_key.as_deref().filter(|s| !s.trim().is_empty())
+        };
         if let Some(oauth_raw) = payload.files.get(OAUTH_FILE_KEY) {
             write_snapshot_file(&copilot_dir.join(OAUTH_FILE_KEY), oauth_raw, true)?;
-        } else if let Some(api_key) = payload.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        } else if let Some(api_key) = synthesized_oauth_key {
             let bytes = serde_json::to_vec_pretty(&json!({
                 "github_token": api_key.trim(),
                 "token_type": "bearer",
@@ -499,14 +513,20 @@ impl AgentProvider for CopilotProvider {
                 env.insert((*key).to_string(), String::new());
             }
         }
-        if let Some(tok) = Self::resolve_token(payload) {
-            env.insert("GITHUB_TOKEN".to_string(), tok.clone());
-            env.insert("GH_TOKEN".to_string(), tok);
+        if !byok_isolated {
+            if let Some(tok) = Self::resolve_token(payload) {
+                env.insert("GITHUB_TOKEN".to_string(), tok.clone());
+                env.insert("GH_TOKEN".to_string(), tok);
+            }
         }
         for (k, v) in &payload.extra_env {
-            if !k.trim().is_empty() {
-                env.insert(k.clone(), v.clone());
+            if k.trim().is_empty() {
+                continue;
             }
+            if byok_isolated && (k == "GITHUB_TOKEN" || k == "GH_TOKEN") {
+                continue;
+            }
+            env.insert(k.clone(), v.clone());
         }
         Ok(env)
     }
@@ -796,10 +816,13 @@ mod tests {
         for key in LEGACY_PROVIDER_ENV_KEYS {
             assert_eq!(env.get(*key).map(String::as_str), Some(""), "{key} must be cleared");
         }
-        assert_eq!(
-            env.get("GITHUB_TOKEN").map(String::as_str),
-            Some("zai-copilot-key-42")
-        );
+        // BYOK isolation: the BYOK api_key lives only in providers.json;
+        // it must never be synthesized into oauth_token.json or injected
+        // as GITHUB_TOKEN/GH_TOKEN.
+        assert!(!env.contains_key("GITHUB_TOKEN"));
+        assert!(!env.contains_key("GH_TOKEN"));
+        assert!(!inst_dir.join("copilot").join(OAUTH_FILE_KEY).exists());
+        assert!(!copilot_dir.join(OAUTH_FILE_KEY).exists());
 
         // Re-apply with a narrowed model list removes the deselected model.
         let mut narrowed_options = HashMap::new();
@@ -852,5 +875,100 @@ mod tests {
         // Fallback single model entry from payload.model.
         assert_eq!(providers["models"][0]["id"], "deepseek-flash");
         assert_eq!(providers["models"][0]["provider"], "deepseek-com");
+        // Derived BYOK is isolated too: no synthesized oauth file.
+        assert!(!home.join(".copilot").join(OAUTH_FILE_KEY).exists());
+    }
+
+    #[test]
+    fn copilot_byok_isolated_never_writes_oauth_or_github_token_env() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join(".copilot")).unwrap();
+
+        let mut provider_options = HashMap::new();
+        provider_options.insert("copilotProviderId".into(), "isolated-byok".into());
+        let mut extra_env = HashMap::new();
+        extra_env.insert("GITHUB_TOKEN".to_string(), "must-not-leak".to_string());
+        extra_env.insert("GH_TOKEN".to_string(), "must-not-leak".to_string());
+        let payload = SecretPayload {
+            api_key: Some("byok-secret-key-1".into()),
+            base_url: Some("https://relay.example.com/v1".into()),
+            model: Some("relay-model".into()),
+            provider_options,
+            extra_env,
+            ..Default::default()
+        };
+
+        let provider = CopilotProvider;
+        provider.apply_to_default(&home, &payload).unwrap();
+        let copilot_dir = home.join(".copilot");
+        let providers: Value =
+            serde_json::from_str(&fs::read_to_string(copilot_dir.join(PROVIDERS_FILE_KEY)).unwrap())
+                .unwrap();
+        assert_eq!(providers["providers"][0]["apiKey"], "byok-secret-key-1");
+        assert!(!copilot_dir.join(OAUTH_FILE_KEY).exists());
+
+        let inst_dir = tmp.path().join("inst-byok-isolated");
+        let env = provider.prepare_isolated_dir(&inst_dir, &home, &payload).unwrap();
+        let inst_copilot = inst_dir.join("copilot");
+        assert!(inst_copilot.join(PROVIDERS_FILE_KEY).exists());
+        assert!(!inst_copilot.join(OAUTH_FILE_KEY).exists());
+        assert!(!env.contains_key("GITHUB_TOKEN"));
+        assert!(!env.contains_key("GH_TOKEN"));
+
+        // Non-BYOK api_key-only payload keeps the original behavior:
+        // synthesized oauth_token.json + GITHUB_TOKEN/GH_TOKEN env.
+        let plain_home = tmp.path().join("plain-home");
+        let plain_payload = SecretPayload {
+            api_key: Some("plain-github-token-9".into()),
+            ..Default::default()
+        };
+        provider.apply_to_default(&plain_home, &plain_payload).unwrap();
+        assert!(plain_home.join(".copilot").join(OAUTH_FILE_KEY).exists());
+        let plain_inst = tmp.path().join("inst-plain");
+        let plain_env = provider
+            .prepare_isolated_dir(&plain_inst, &plain_home, &plain_payload)
+            .unwrap();
+        assert_eq!(
+            plain_env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("plain-github-token-9")
+        );
+        assert_eq!(
+            plain_env.get("GH_TOKEN").map(String::as_str),
+            Some("plain-github-token-9")
+        );
+
+        // BYOK payload carrying an explicit OAUTH file keeps original behavior.
+        let mut files = HashMap::new();
+        files.insert(
+            OAUTH_FILE_KEY.to_string(),
+            json!({
+                "github_token": "oauth-token-kept-5",
+                "login": "octocat",
+                "token_type": "bearer"
+            })
+            .to_string(),
+        );
+        let mut opts = HashMap::new();
+        opts.insert("copilotProviderId".into(), "with-oauth".into());
+        let oauth_home = tmp.path().join("oauth-home");
+        let oauth_payload = SecretPayload {
+            api_key: Some("byok-key-with-oauth".into()),
+            base_url: Some("https://relay.example.com/v1".into()),
+            files,
+            provider_options: opts,
+            ..Default::default()
+        };
+        provider.apply_to_default(&oauth_home, &oauth_payload).unwrap();
+        assert!(oauth_home.join(".copilot").join(OAUTH_FILE_KEY).exists());
+        let oauth_inst = tmp.path().join("inst-oauth-byok");
+        let oauth_env = provider
+            .prepare_isolated_dir(&oauth_inst, &oauth_home, &oauth_payload)
+            .unwrap();
+        assert!(oauth_inst.join("copilot").join(OAUTH_FILE_KEY).exists());
+        assert_eq!(
+            oauth_env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("oauth-token-kept-5")
+        );
     }
 }

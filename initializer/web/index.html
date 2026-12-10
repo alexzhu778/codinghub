@@ -1009,7 +1009,7 @@ const filteredSessions = () => sessIn($('#dir')?.value || '');
 const filteredO = () => sessIn($('#odir')?.value || '');
 const log = (m, err) => { const d = document.createElement('div'); if (err) d.className = 'errline'; d.textContent = `${new Date().toTimeString().slice(0, 8)} ${m}`; $('#log').prepend(d); };
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
-const escJs = (s) => String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+const escJs = (s) => String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /** 安全写入 <span class="err"> 错误提示（textContent 赋值，零 innerHTML；阶段 069 · S1）。 */
 function setErrSpan(el, text) {
@@ -2883,15 +2883,15 @@ function renderSubcliSection() {
       const meta = document.createElement('div');
       meta.className = 'wt-meta';
       const seatLabel = [item.subcli, item.parentName ? `(${item.parentName})` : ''].filter(Boolean).join('');
-      if (seatLabel) meta.appendChild(mkSchedMetaChip('subcli', seatLabel, false));
-      if (item.branch) meta.appendChild(mkSchedMetaChip(t('分支'), item.branch, true));
+      if (seatLabel) meta.appendChild(makeSchedChip('subcli', seatLabel, false));
+      if (item.branch) meta.appendChild(makeSchedChip(t('分支'), item.branch, true));
       if (Number.isInteger(item.worktreePort) && item.worktreePort > 0) {
-        meta.appendChild(mkSchedMetaChip(t('端口'), `:${item.worktreePort}`, true));
+        meta.appendChild(makeSchedChip(t('端口'), `:${item.worktreePort}`, true));
       }
-      meta.appendChild(mkSchedMetaChip(t('体积'), item.worktreeExists ? formatBytesShort(item.worktreeBytes) : t('已清理'), false));
+      meta.appendChild(makeSchedChip(t('体积'), item.worktreeExists ? formatBytesShort(item.worktreeBytes) : t('已清理'), false));
       const changedCount = Array.isArray(item.changedFiles) ? item.changedFiles.length : 0;
       if (changedCount > 0) {
-        meta.appendChild(mkSchedMetaChip(t('改动文件'), t('{n} 个文件', { n: changedCount }), false));
+        meta.appendChild(makeSchedChip(t('改动文件'), t('{n} 个文件', { n: changedCount }), false));
       }
       card.appendChild(meta);
 
@@ -2957,8 +2957,8 @@ function renderSubcliSection() {
 
       const meta = document.createElement('div');
       meta.className = 'wt-meta';
-      meta.appendChild(mkSchedMetaChip(t('体积'), formatBytesShort(orph.bytes), false));
-      if (orph.mtime) meta.appendChild(mkSchedMetaChip(t('修改时间'), formatSchedIso(orph.mtime), false));
+      meta.appendChild(makeSchedChip(t('体积'), formatBytesShort(orph.bytes), false));
+      if (orph.mtime) meta.appendChild(makeSchedChip(t('修改时间'), formatLocalDateTime(orph.mtime), false));
       card.appendChild(meta);
 
       listEl.appendChild(card);
@@ -3066,7 +3066,7 @@ function renderWdProjects() {
           const liveTxt = m.live === true ? t('● 在线') : (m.live === false ? t('○ 离线') : t('· 未探测'));
           const nid = m.nativeId && m.nativeId !== '?' && m.nativeId !== '—' ? m.nativeId : '—';
           const copyNidBtn = nid !== '—'
-            ? `<button type="button" class="copy-btn" onclick="copyText('${escJs(nid)}','${escJs(t('原生会话ID'))})" title="${esc(t('复制完整原生会话ID'))}">${t('复制')}</button>`
+            ? `<button type="button" class="copy-btn" onclick="copyText('${escJs(nid)}','${escJs(t('原生会话ID'))}')" title="${esc(t('复制完整原生会话ID'))}">${t('复制')}</button>`
             : '';
           const storageChip = m.storageLabel
             ? `<span class="id-chip" title="${esc(t('measureSessionStorage 实测的当前会话存储体积'))}"><span class="k">${t('存储:')}</span> ${esc(m.storageLabel)}</span>`

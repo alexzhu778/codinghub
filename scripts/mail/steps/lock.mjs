@@ -1,5 +1,5 @@
 // 邮局步骤层：投递锁（.deliver.lock TTL/续期）与 PTY 阶段标签/锁（阶段 092 S1a 原样迁出）。
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   DELIVER_LOCK_FILENAME, DELIVER_LOCK_TTL_MS, LOCK_RENEW_MS, MAIL_PHASE_LABEL, MAIL_UNTIL_LABEL,
@@ -48,9 +48,22 @@ export async function acquireDeliverLock(ctx, role) {
     return { ok: true, at: ctx.now(), stole: false };
   } catch (e) {
     if (e?.code !== 'EEXIST') return { ok: false, error: String(e?.message ?? e) };
+    let stBefore;
+    try { stBefore = lstatSync(file); } catch { return { ok: false, error: 'lock_steal_raced' }; }
     const rec = readDeliverLock(ctx.root, role);
     if (deliverLockFresh(rec, ctx.now())) return { ok: false, error: 'lock_busy' };
-    try { unlinkSync(file); } catch { return { ok: false, error: 'lock_steal_raced' }; }
+    let stCheck;
+    try { stCheck = lstatSync(file); } catch { return { ok: false, error: 'lock_steal_raced' }; }
+    if (stCheck.ino !== stBefore.ino || stCheck.mtimeMs !== stBefore.mtimeMs) {
+      return { ok: false, error: 'lock_steal_raced' };
+    }
+    const staleTmp = join(dirname(file), `${DELIVER_LOCK_FILENAME}.stale-${process.pid}-${ctx.now()}-${Math.random().toString(16).slice(2)}`);
+    try {
+      renameSync(file, staleTmp);
+    } catch {
+      return { ok: false, error: 'lock_steal_raced' };
+    }
+    try { unlinkSync(staleTmp); } catch { /* ignore */ }
     try {
       write();
       return { ok: true, at: ctx.now(), stole: true };
@@ -91,10 +104,18 @@ async function renewLocks(ctx, role, lockState, term, ptyLockParams) {
   if (!lockState) return;
   if (ctx.now() - lockState.lastRenew < LOCK_RENEW_MS) return;
   assertWritableRoot(ctx.root, 'mail.deliverLock');
+  const lockFile = deliverLockPath(ctx.root, role);
+  const cur = readDeliverLock(ctx.root, role);
+  if (!cur || cur.pid !== process.pid) return;
   lockState.lastRenew = ctx.now();
+  const tmpFile = join(dirname(lockFile), `${DELIVER_LOCK_FILENAME}.tmp-${process.pid}-${ctx.now()}-${Math.random().toString(16).slice(2)}`);
   try {
-    writeFileSync(deliverLockPath(ctx.root, role), `${JSON.stringify({ pid: process.pid, owner: 'courier', at: ctx.now() })}\n`, 'utf8');
-  } catch { /* 续期失败不阻断（TTL 120s 仍有余量） */ }
+    writeFileSync(tmpFile, `${JSON.stringify({ pid: process.pid, owner: 'courier', at: ctx.now() })}\n`, 'utf8');
+    renameSync(tmpFile, lockFile);
+  } catch {
+    try { unlinkSync(tmpFile); } catch { /* ignore */ }
+    /* 续期失败不阻断（TTL 120s 仍有余量） */
+  }
   if (term && ptyLockParams) {
     try { await acquirePtyLockAsync(ctx, term, ptyLockParams); } catch { /* 同上 */ }
   }

@@ -55,12 +55,15 @@ function resolvePosixLocale(env) {
   for (const key of ['LC_ALL', 'LC_MESSAGES', 'LANG', 'LANGUAGE']) {
     const raw = typeof env[key] === 'string' ? env[key].trim() : '';
     if (!raw) continue;
-    const first = key === 'LANGUAGE'
-      ? (raw.split(':').map((x) => x.trim()).find(Boolean) || '')
-      : raw;
-    if (!first) continue;
-    if (/^zh(?:[-_.]|$)/i.test(first)) return 'zh';
-    return 'en';
+    if (key === 'LANGUAGE') {
+      for (const part of raw.split(':')) {
+        const lang = normalizeCliLang(part);
+        if (lang) return lang;
+      }
+      continue;
+    }
+    const lang = normalizeCliLang(raw);
+    if (lang) return lang;
   }
   return null;
 }

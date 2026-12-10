@@ -87,11 +87,12 @@ function normalizeRemoteIp(addr) {
 
 /** 校验同源 Origin / Sec-Fetch-Site（防跨站 CSRF 与跨站 WebSocket 劫持）。 */
 export function checkSameOrigin(req) {
-  const sfs = req.headers['sec-fetch-site'];
+  const headers = req.headers || {};
+  const sfs = headers['sec-fetch-site'];
   if (sfs && sfs !== 'same-origin' && sfs !== 'none') {
     return { ok: false, reason: `拒绝跨站请求 (Sec-Fetch-Site: ${sfs})` };
   }
-  const origin = req.headers.origin;
+  const origin = headers.origin;
   if (origin) {
     let originHost = '';
     try {
@@ -99,9 +100,23 @@ export function checkSameOrigin(req) {
     } catch {
       return { ok: false, reason: `非法 Origin 头: ${origin}` };
     }
-    const reqHost = String(req.headers.host || '').trim();
+    const reqHost = String(headers.host || '').trim();
     if (reqHost && originHost.toLowerCase() !== reqHost.toLowerCase()) {
       return { ok: false, reason: `拒绝跨源请求 (Origin ${originHost} !== Host ${reqHost})` };
+    }
+  }
+  // 无来源 Cookie 写请求防 CSRF：仅对写请求（非 GET/HEAD/OPTIONS；method 缺失的直调按写请求处理）
+  // 且携带非空 Cookie、无 Authorization 时生效；同时满足 !origin 与 sfs !== 'same-origin' 才拒绝。
+  // 浏览器自带 Sec-Fetch-Site: same-origin 的合法请求、Bearer 机器客户端、无 Cookie 的
+  // /_internal/* 本机调用均不误杀；缺 Origin 与 Sec-Fetch-Site、或 sfs === 'none' 的无来源
+  // Cookie 写请求一律拒绝。
+  const method = String(req.method || '').toUpperCase();
+  const isSafeMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+  if (!isSafeMethod) {
+    const hasCookie = typeof headers.cookie === 'string' && headers.cookie.trim() !== '';
+    const hasAuthorization = typeof headers.authorization === 'string' && headers.authorization.trim() !== '';
+    if (hasCookie && !hasAuthorization && !origin && sfs !== 'same-origin') {
+      return { ok: false, reason: '拒绝无来源的 Cookie 写请求（缺少 Origin 与 Sec-Fetch-Site: same-origin）' };
     }
   }
   return { ok: true };
@@ -346,8 +361,10 @@ export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127
 
     if (req.headers?.cookie || req.headers?.authorization) {
       const up = await queryUpstreamHealth(req);
-      if (up?.auth?.authenticated === true) {
-        return { required: true, authenticated: true, via: 'ovis_upstream', role: 'drive' };
+      // 上游未启鉴权（via === 'open' 或 required === false）时绝不放行，避免任意 Cookie 免密绕过；
+      // 仅上游明确已鉴权才透传，且仅上游明确返回 'drive' 才授 'drive'，其余一律 'watch'。
+      if (up?.auth?.authenticated === true && up?.auth?.required !== false && up?.auth?.via !== 'open') {
+        return { required: true, authenticated: true, via: 'ovis_upstream', role: up.auth.role === 'drive' ? 'drive' : 'watch' };
       }
     }
 
@@ -417,10 +434,16 @@ export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127
     }
     gate.httpGuard(req).then(
       (guard) => {
+        if (guard && guard.engaged && (guard.status === 413 || guard.code === 'payload_too_large')) {
+          if (guard.rest) guard.rest.resume(); // 排空剩余请求体残流
+          res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, code: 'payload_too_large', error: guard.error || '请求体超过 1 MiB 限制' }));
+          return;
+        }
         if (guard && guard.engaged && guard.locked) {
           if (guard.rest) guard.rest.resume(); // 丢弃剩余请求体
           res.writeHead(423, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, code: 'mail_delivering' }));
+          res.end(JSON.stringify({ ok: false, code: guard.code || 'mail_delivering' }));
           return;
         }
         sendProxied(guard);

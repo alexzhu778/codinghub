@@ -390,14 +390,18 @@ export function ProfileFormModal({
   const [name, setName] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [apiKeyDirty, setApiKeyDirty] = useState(false);
+  const [clearApiKey, setClearApiKey] = useState(false);
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [revealingKey, setRevealingKey] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [baseUrl, setBaseUrl] = useState('');
+  const [initialBaseUrl, setInitialBaseUrl] = useState('');
+  const [initialModelsUrlOverride, setInitialModelsUrlOverride] = useState('');
   const [model, setModel] = useState('');
   const [tagsInput, setTagsInput] = useState('');
   const [notes, setNotes] = useState('');
   const [envPairs, setEnvPairs] = useState<EnvPair[]>([]);
+  const [initialExtraEnvKeys, setInitialExtraEnvKeys] = useState<string[]>([]);
   const [providerOptions, setProviderOptions] = useState<Record<string, string>>(
     {},
   );
@@ -447,14 +451,18 @@ export function ProfileFormModal({
       setName(isClone ? `${sourceProfile.name}-copy` : sourceProfile.name);
       setApiKey('');
       setApiKeyDirty(false);
+      setClearApiKey(false);
       setRevealedKey(null);
       setRevealingKey(false);
       setShowKey(false);
       setBaseUrl(sourceProfile.baseUrl ?? '');
+      setInitialBaseUrl(sourceProfile.baseUrl ?? '');
+      setInitialModelsUrlOverride('');
       setModel(sourceProfile.model ?? '');
       setTagsInput(sourceProfile.tags.join(', '));
       setNotes(sourceProfile.notes ?? '');
       setEnvPairs([]);
+      setInitialExtraEnvKeys([]);
       setProviderOptions({});
       setActivePresetId('');
       setDetail(null);
@@ -470,6 +478,11 @@ export function ProfileFormModal({
           // 投影改写，列表行 sourceProfile.model 是旧值）回显主模型槽位
           const projectedModel = res.model ?? '';
           setModel(projectedModel);
+          setInitialBaseUrl((res.baseUrl ?? sourceProfile.baseUrl ?? '').trim());
+          setInitialModelsUrlOverride(
+            (res.providerOptions?.modelsUrlOverride ?? '').trim(),
+          );
+          setInitialExtraEnvKeys(res.extraEnvKeys);
           if (res.extraEnvKeys.length > 0) {
             setEnvPairs(res.extraEnvKeys.map((k) => ({ key: k, value: '' })));
           }
@@ -520,14 +533,18 @@ export function ProfileFormModal({
     setName('');
     setApiKey('');
     setApiKeyDirty(false);
+    setClearApiKey(false);
     setRevealedKey(null);
     setRevealingKey(false);
     setShowKey(false);
     setBaseUrl('');
+    setInitialBaseUrl('');
+    setInitialModelsUrlOverride('');
     setModel('');
     setTagsInput('');
     setNotes('');
     setEnvPairs([]);
+    setInitialExtraEnvKeys([]);
     setProviderOptions({});
     setActivePresetId('');
     setDetail(null);
@@ -919,10 +936,45 @@ export function ProfileFormModal({
   };
 
   const effectiveApiKeyForProbe =
-    isEdit && !apiKeyDirty ? undefined : apiKey.trim() || undefined;
+    isEdit && (!apiKeyDirty || clearApiKey) ? undefined : apiKey.trim() || undefined;
 
   const isShowingMaskedPlaceholder =
-    isEdit && Boolean(detail?.hasApiKey) && !apiKeyDirty && revealedKey === null;
+    isEdit &&
+    Boolean(detail?.hasApiKey) &&
+    !apiKeyDirty &&
+    !clearApiKey &&
+    revealedKey === null;
+
+  /**
+   * B7-03（防密钥定向探测外泄）：仅当表单未修改 API Key、未勾选清除密钥，且 baseUrl 与
+   * modelsUrlOverride 与原档案完全一致时，才允许向后端透传 fallbackProfileId 复用已存密钥。
+   */
+  const resolveProbeProfileId = (
+    trimmedUrl: string,
+    currentModelsUrlOverride: string | undefined,
+  ): { profileId?: string; blockedByUrlChange: boolean } => {
+    const candidateId =
+      editingProfile?.id ??
+      (cloneFrom && !apiKey.trim() && agent === cloneFrom.agent
+        ? cloneFrom.id
+        : undefined);
+    if (!candidateId || clearApiKey) {
+      return { profileId: undefined, blockedByUrlChange: false };
+    }
+    const baseUnchanged = trimmedUrl === initialBaseUrl.trim();
+    const overrideUnchanged =
+      (currentModelsUrlOverride?.trim() ?? '') === initialModelsUrlOverride.trim();
+    if (isEdit && apiKeyDirty) {
+      return { profileId: undefined, blockedByUrlChange: false };
+    }
+    if (!baseUnchanged || !overrideUnchanged) {
+      return {
+        profileId: undefined,
+        blockedByUrlChange: !effectiveApiKeyForProbe,
+      };
+    }
+    return { profileId: candidateId, blockedByUrlChange: false };
+  };
 
   const handleToggleShowKey = async () => {
     if (showKey) {
@@ -963,11 +1015,14 @@ export function ProfileFormModal({
       cleanedOptions.modelsUrlOverride?.trim() ||
       resolvedActivePreset?.modelsUrlOverride?.trim() ||
       undefined;
-    const fallbackProfileId =
-      editingProfile?.id ??
-      (cloneFrom && !apiKey.trim() && agent === cloneFrom.agent
-        ? cloneFrom.id
-        : undefined);
+    const { profileId: fallbackProfileId, blockedByUrlChange } =
+      resolveProbeProfileId(trimmedUrl, cleanedOptions.modelsUrlOverride?.trim());
+    if (blockedByUrlChange) {
+      toast.warning(
+        t('端点 URL 已变更，请先输入新端点的 API Key 再测试连接（不会自动复用旧档案密钥）'),
+      );
+      return;
+    }
 
     setTestingEndpoint(true);
     setTestResult(null);
@@ -1015,11 +1070,14 @@ export function ProfileFormModal({
       cleanedOptions.modelsUrlOverride?.trim() ||
       resolvedActivePreset?.modelsUrlOverride?.trim() ||
       undefined;
-    const fallbackProfileId =
-      editingProfile?.id ??
-      (cloneFrom && !apiKey.trim() && agent === cloneFrom.agent
-        ? cloneFrom.id
-        : undefined);
+    const { profileId: fallbackProfileId, blockedByUrlChange } =
+      resolveProbeProfileId(trimmedUrl, cleanedOptions.modelsUrlOverride?.trim());
+    if (blockedByUrlChange) {
+      toast.warning(
+        t('端点 URL 已变更，请先输入新端点的 API Key 再拉取模型（不会自动复用旧档案密钥）'),
+      );
+      return;
+    }
 
     setFetchingModels(true);
     try {
@@ -1103,18 +1161,37 @@ export function ProfileFormModal({
     try {
       let saved: ProfileSummary;
       if (isEdit && editingProfile) {
+        let extraEnvPatch: Record<string, string | null> | undefined;
+        if (!isLiveSnapshot) {
+          const patch: Record<string, string | null> = {};
+          const currentKeys = new Set(
+            envPairs.map((pair) => pair.key.trim()).filter(Boolean),
+          );
+          for (const origKey of initialExtraEnvKeys) {
+            if (!currentKeys.has(origKey)) {
+              patch[origKey] = null;
+            }
+          }
+          for (const pair of envPairs) {
+            const k = pair.key.trim();
+            if (k && pair.value !== '') {
+              patch[k] = pair.value;
+            }
+          }
+          if (Object.keys(patch).length > 0) {
+            extraEnvPatch = patch;
+          }
+        }
         saved = await api.updateProfile(editingProfile.id, {
           name: name.trim(),
           apiKey:
-            !isLiveSnapshot && apiKeyDirty && apiKey.trim()
+            !isLiveSnapshot && !clearApiKey && apiKeyDirty && apiKey.trim()
               ? apiKey.trim()
               : undefined,
+          clearApiKey: !isLiveSnapshot && clearApiKey ? true : undefined,
           baseUrl: !isLiveSnapshot ? baseUrl.trim() : undefined,
           model: !isLiveSnapshot ? model.trim() : undefined,
-          extraEnv:
-            !isLiveSnapshot && Object.keys(extraEnvRecord).length > 0
-              ? extraEnvRecord
-              : undefined,
+          extraEnvPatch,
           providerOptions: !isLiveSnapshot ? cleanedOptions : undefined,
           tags,
           notes: notes.trim(),
@@ -1441,6 +1518,7 @@ export function ProfileFormModal({
                     }}
                     onChange={(e) => {
                       const next = e.target.value;
+                      if (clearApiKey) setClearApiKey(false);
                       if (isShowingMaskedPlaceholder) {
                         const stripped = next
                           .replaceAll('•', '')
@@ -1452,16 +1530,19 @@ export function ProfileFormModal({
                         setApiKey(next);
                       }
                     }}
+                    disabled={clearApiKey}
                     placeholder={
-                      isEdit
-                        ? t('输入新密钥以替换（留空不改）')
-                        : resolvedActivePreset?.apiKeyPlaceholder ?? 'sk-...'
+                      clearApiKey
+                        ? t('保存后将清除已存 API Key')
+                        : isEdit
+                          ? t('输入新密钥以替换（留空不改）')
+                          : resolvedActivePreset?.apiKeyPlaceholder ?? 'sk-...'
                     }
-                    className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-3 pr-10 font-mono text-sm text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-3 pr-10 font-mono text-sm text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                   <button
                     type="button"
-                    disabled={revealingKey}
+                    disabled={revealingKey || clearApiKey}
                     onClick={handleToggleShowKey}
                     className="absolute right-2.5 top-2 rounded p-0.5 text-slate-400 hover:text-slate-600 disabled:opacity-50 dark:hover:text-slate-200"
                     title={showKey ? t('隐藏密钥') : t('显示密钥')}
@@ -1475,6 +1556,25 @@ export function ProfileFormModal({
                     )}
                   </button>
                 </div>
+                {isEdit && detail?.hasApiKey ? (
+                  <label className="mt-1.5 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-rose-600 select-none dark:text-rose-400">
+                    <input
+                      type="checkbox"
+                      checked={clearApiKey}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setClearApiKey(checked);
+                        if (checked) {
+                          setApiKey('');
+                          setApiKeyDirty(false);
+                          setShowKey(false);
+                        }
+                      }}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                    />
+                    <span>{t('清除已存 API Key')}</span>
+                  </label>
+                ) : null}
               </div>
             ) : null}
           </div>

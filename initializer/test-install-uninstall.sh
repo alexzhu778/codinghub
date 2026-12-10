@@ -717,8 +717,21 @@ const srvProc = spawn(
 );
 
 function httpReq(path, { method = 'GET', headers = {}, body = null, port = srvPort } = {}) {
+  const reqHeaders = { ...headers };
+  const _upperMethod = String(method).toUpperCase();
+  const _hasHeader = (name) => Object.keys(reqHeaders).some((k) => k.toLowerCase() === name);
+  if (
+    _upperMethod !== 'GET' &&
+    _upperMethod !== 'HEAD' &&
+    _upperMethod !== 'OPTIONS' &&
+    _hasHeader('cookie') &&
+    !_hasHeader('origin') &&
+    !_hasHeader('sec-fetch-site')
+  ) {
+    reqHeaders.Origin = `http://127.0.0.1:${port}`;
+  }
   return new Promise((resolve, reject) => {
-    const req = http.request({ hostname: '127.0.0.1', port, path, method, headers }, (res) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path, method, headers: reqHeaders }, (res) => {
       let data = '';
       res.setEncoding('utf8');
       res.on('data', (c) => (data += c));

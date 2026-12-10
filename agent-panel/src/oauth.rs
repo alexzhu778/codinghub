@@ -12,7 +12,7 @@ use crate::providers::opencode::{strip_json_comments, CONFIG_FILE_KEY as OPENCOD
 use crate::providers::pi::{extract_hint_from_auth_bytes, AUTH_FILE_KEY as PI_AUTH_KEY};
 use crate::providers::zcode::{ZcodeProvider, CREDENTIALS_KEY as ZCODE_CREDENTIALS_KEY};
 use crate::providers::{inspect_jwt, mask_secret};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
     Engine,
@@ -56,6 +56,300 @@ pub const GROK_TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
 pub const GROK_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 
 const FINISHED_RETENTION_SECS: i64 = 600;
+
+/// Shared ceiling for vendor error/response bodies read by the panel
+/// (64 KiB), plus the character ceiling applied to sanitized vendor
+/// error text before it is stored or returned.
+pub(crate) const ERROR_RESPONSE_MAX_BYTES: usize = 64 * 1024;
+const SANITIZED_ERROR_MAX_CHARS: usize = 240;
+const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Stream-read a response body up to `max_bytes` bytes and stop there,
+/// returning lossy UTF-8 text trimmed back to a character boundary so
+/// the result never exceeds the byte ceiling. Replaces unbounded
+/// `resp.text().await` reads of vendor error bodies.
+pub(crate) async fn read_response_text_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, reqwest::Error> {
+    let mut buffer: Vec<u8> = Vec::new();
+    while buffer.len() < max_bytes {
+        let Some(chunk) = resp.chunk().await? else {
+            break;
+        };
+        let remaining = max_bytes - buffer.len();
+        let take = chunk.len().min(remaining);
+        buffer.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    Ok(truncate_bytes_to_limited_text(&buffer, max_bytes))
+}
+
+fn truncate_bytes_to_limited_text(bytes: &[u8], max_bytes: usize) -> String {
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    // Lossy decoding a slice that ends mid-character expands the tail
+    // into a replacement character, so the length check must run on
+    // the decoded text even when the byte slice itself is within cap.
+    let mut text = String::from_utf8_lossy(slice).into_owned();
+    if text.len() > max_bytes {
+        let mut cut = max_bytes;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
+    text
+}
+
+/// Sanitize a vendor error string against one known secret value.
+pub(crate) fn sanitize_vendor_error_text(raw: &str, secret: &str) -> String {
+    sanitize_vendor_error_text_with_secrets(raw, &[secret])
+}
+
+/// Sanitize a vendor error string: strip exact secret values plus any
+/// generic Bearer token, `sk-` key, credential assignment
+/// (`api_key=` / `access_token:` / `Cookie:` / ...), or JWT-shaped
+/// token fragment; fold control characters and whitespace to single
+/// spaces; truncate to 240 Unicode characters without splitting a
+/// multi-byte character.
+pub(crate) fn sanitize_vendor_error_text_with_secrets(raw: &str, secrets: &[&str]) -> String {
+    let mut text = raw.to_string();
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            text = text.replace(trimmed, REDACTED_PLACEHOLDER);
+        }
+        if !secret.is_empty() && *secret != trimmed {
+            text = text.replace(secret, REDACTED_PLACEHOLDER);
+        }
+    }
+    let mut text: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    text = redact_bearer_tokens(&text);
+    text = redact_sk_prefixed_tokens(&text);
+    for key in [
+        "set-cookie",
+        "client_secret",
+        "access_token",
+        "refresh_token",
+        "authorization",
+        "x-api-key",
+        "api_key",
+        "api-key",
+        "apikey",
+        "id_token",
+        "password",
+        "passwd",
+        "cookie",
+        "secret",
+        "token",
+        "auth",
+    ] {
+        text = redact_value_after_key(&text, key);
+    }
+    text = redact_jwt_like_tokens(&text);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(SANITIZED_ERROR_MAX_CHARS).collect()
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
+    let haystack_bytes = haystack.as_bytes();
+    let needle_bytes = needle_lower.as_bytes();
+    if needle_bytes.is_empty() || from > haystack_bytes.len() {
+        return None;
+    }
+    if haystack_bytes.len() - from < needle_bytes.len() {
+        return None;
+    }
+    let last_start = haystack_bytes.len() - needle_bytes.len();
+    (from..=last_start).find(|&start| {
+        haystack_bytes[start..start + needle_bytes.len()]
+            .iter()
+            .zip(needle_bytes.iter())
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+    })
+}
+
+fn has_word_boundary_before(bytes: &[u8], position: usize) -> bool {
+    if position == 0 || position > bytes.len() {
+        return true;
+    }
+    let previous = bytes[position - 1];
+    !(previous.is_ascii_alphanumeric() || previous == b'_' || previous == b'-')
+}
+
+fn is_error_value_delimiter(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b';' | b'}' | b']' | b')'
+    )
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(position) = find_ascii_case_insensitive(input, "bearer", cursor) {
+        let word_end = position + "bearer".len();
+        if !has_word_boundary_before(bytes, position) {
+            result.push_str(&input[cursor..word_end]);
+            cursor = word_end;
+            continue;
+        }
+        let mut index = word_end;
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b':' | b'"' | b'\'') {
+            index += 1;
+        }
+        let value_start = index;
+        while index < bytes.len() && !is_error_value_delimiter(bytes[index]) {
+            index += 1;
+        }
+        if index == value_start {
+            result.push_str(&input[cursor..word_end]);
+            cursor = word_end;
+            continue;
+        }
+        result.push_str(&input[cursor..value_start]);
+        result.push_str(REDACTED_PLACEHOLDER);
+        cursor = index;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+fn redact_sk_prefixed_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(position) = find_ascii_case_insensitive(input, "sk-", cursor) {
+        if !has_word_boundary_before(bytes, position) {
+            let next = (position + 3).min(bytes.len());
+            result.push_str(&input[cursor..next]);
+            cursor = next;
+            continue;
+        }
+        let mut index = position + 3;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_alphanumeric()
+                || matches!(bytes[index], b'-' | b'_' | b'.' | b'~'))
+        {
+            index += 1;
+        }
+        if index == position + 3 {
+            let next = (position + 3).min(bytes.len());
+            result.push_str(&input[cursor..next]);
+            cursor = next;
+            continue;
+        }
+        result.push_str(&input[cursor..position]);
+        result.push_str(REDACTED_PLACEHOLDER);
+        cursor = index;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+fn redact_value_after_key(input: &str, key: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(position) = find_ascii_case_insensitive(input, key, cursor) {
+        let key_end = position + key.len();
+        if !has_word_boundary_before(bytes, position) {
+            result.push_str(&input[cursor..key_end]);
+            cursor = key_end;
+            continue;
+        }
+        let mut index = key_end;
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'"' | b'\'') {
+            index += 1;
+        }
+        if index >= bytes.len() || !matches!(bytes[index], b':' | b'=') {
+            result.push_str(&input[cursor..key_end]);
+            cursor = key_end;
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'"' | b'\'') {
+            index += 1;
+        }
+        let value_start = index;
+        while index < bytes.len() && !is_error_value_delimiter(bytes[index]) {
+            index += 1;
+        }
+        if index == value_start {
+            result.push_str(&input[cursor..key_end]);
+            cursor = key_end;
+            continue;
+        }
+        result.push_str(&input[cursor..value_start]);
+        result.push_str(REDACTED_PLACEHOLDER);
+        cursor = index;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+fn looks_like_jwt_core(core: &str) -> bool {
+    if core.len() < 20 {
+        return false;
+    }
+    let mut segments = core.split('.');
+    let mut count = 0usize;
+    for segment in &mut segments {
+        count += 1;
+        if segment.len() < 8
+            || !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn redact_jwt_like_tokens(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|token| {
+            let prefix_len = token
+                .char_indices()
+                .take_while(|(_, ch)| matches!(ch, '"' | '\'' | '(' | '[' | '{'))
+                .map(|(index, ch)| index + ch.len_utf8())
+                .last()
+                .unwrap_or(0);
+            let suffix_start = token
+                .char_indices()
+                .rev()
+                .take_while(|(_, ch)| matches!(ch, '"' | '\'' | '.' | ',' | ';' | ')' | ']' | '}'))
+                .map(|(index, _)| index)
+                .last()
+                .unwrap_or(token.len());
+            if suffix_start <= prefix_len {
+                return token.to_string();
+            }
+            let core = &token[prefix_len..suffix_start];
+            // A trailing dot was trimmed as punctuation above; a JWT core
+            // therefore keeps its internal dots and still qualifies.
+            if looks_like_jwt_core(core) {
+                format!(
+                    "{}{}{}",
+                    &token[..prefix_len],
+                    REDACTED_PLACEHOLDER,
+                    &token[suffix_start..]
+                )
+            } else {
+                token.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 #[derive(Debug, Clone)]
 enum SessionState {
@@ -530,7 +824,8 @@ impl OAuthManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(session) = guard.get_mut(session_id) {
-            session.status = SessionState::Failed(error.to_string());
+            session.status =
+                SessionState::Failed(sanitize_vendor_error_text(error, ""));
             session.cancel_tx = None;
         }
     }
@@ -653,12 +948,20 @@ pub async fn refresh_codex_token_with_client(
         .context("Codex refresh_token 刷新请求失败")?;
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("Codex refresh_token 刷新失败 ({status}): {body}");
+        let safe_body = sanitize_vendor_error_text(&body, trimmed_rt);
+        bail!("Codex refresh_token 刷新失败 ({status}): {safe_body}");
     }
 
-    let mut val: Value = resp.json().await.context("Codex 刷新响应解析失败")?;
+    let mut val: Value = serde_json::from_str(&body).map_err(|err| {
+        anyhow!(
+            "Codex 刷新响应解析失败: {}",
+            sanitize_vendor_error_text(&err.to_string(), trimmed_rt)
+        )
+    })?;
 
     let has_access = val
         .get("access_token")
@@ -719,12 +1022,26 @@ pub async fn refresh_kimi_token_with_client(
         .context("Kimi refresh_token 刷新请求失败")?;
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("Kimi refresh_token 刷新失败 ({status}): {body}");
+        let safe_body = sanitize_vendor_error_text_with_secrets(
+            &body,
+            &[trimmed_rt, device_id.unwrap_or("")],
+        );
+        bail!("Kimi refresh_token 刷新失败 ({status}): {safe_body}");
     }
 
-    let mut val: Value = resp.json().await.context("Kimi 刷新响应解析失败")?;
+    let mut val: Value = serde_json::from_str(&body).map_err(|err| {
+        anyhow!(
+            "Kimi 刷新响应解析失败: {}",
+            sanitize_vendor_error_text_with_secrets(
+                &err.to_string(),
+                &[trimmed_rt, device_id.unwrap_or("")]
+            )
+        )
+    })?;
 
     let has_access = val
         .get("access_token")
@@ -770,14 +1087,20 @@ async fn request_copilot_device_code_with_client(
         .context("请求 GitHub Copilot 设备码失败")?;
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("GitHub Copilot 设备码接口返回失败 ({status}): {body}");
+        let safe_body = sanitize_vendor_error_text(&body, "");
+        bail!("GitHub Copilot 设备码接口返回失败 ({status}): {safe_body}");
     }
 
-    resp.json::<CopilotDeviceCodeResponse>()
-        .await
-        .context("GitHub Copilot 设备码响应解析失败")
+    serde_json::from_str::<CopilotDeviceCodeResponse>(&body).map_err(|err| {
+        anyhow!(
+            "GitHub Copilot 设备码响应解析失败: {}",
+            sanitize_vendor_error_text(&err.to_string(), "")
+        )
+    })
 }
 
 async fn poll_copilot_device_token_with_client(
@@ -798,15 +1121,22 @@ async fn poll_copilot_device_token_with_client(
         .context("轮询 GitHub Copilot Token 失败")?;
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("GitHub Copilot Token 接口返回失败 ({status}): {body}");
+        let safe_body =
+            sanitize_vendor_error_text_with_secrets(&body, &[device_code, ""]);
+        bail!("GitHub Copilot Token 接口返回失败 ({status}): {safe_body}");
     }
 
-    let parsed: CopilotAccessTokenResponse = resp
-        .json()
-        .await
-        .context("GitHub Copilot Token 响应解析失败")?;
+    let parsed: CopilotAccessTokenResponse =
+        serde_json::from_str(&body).map_err(|err| {
+            anyhow!(
+                "GitHub Copilot Token 响应解析失败: {}",
+                sanitize_vendor_error_text_with_secrets(&err.to_string(), &[device_code, ""])
+            )
+        })?;
 
     if let Some(token) = parsed
         .access_token
@@ -827,8 +1157,9 @@ async fn poll_copilot_device_token_with_client(
         )),
         Some(other) => {
             let desc = parsed.error_description.unwrap_or_default();
-            Ok(CopilotPollResult::Fatal(format!(
-                "GitHub Copilot 授权失败 ({other}): {desc}"
+            Ok(CopilotPollResult::Fatal(sanitize_vendor_error_text_with_secrets(
+                &format!("GitHub Copilot 授权失败 ({other}): {desc}"),
+                &[device_code, ""],
             )))
         }
     }
@@ -854,12 +1185,20 @@ async fn build_copilot_oauth_payload_with_client(
         .context("请求 GitHub 用户信息失败")?;
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("GitHub Token 校验失败 ({status}): {body}");
+        let safe_body = sanitize_vendor_error_text(&body, trimmed);
+        bail!("GitHub Token 校验失败 ({status}): {safe_body}");
     }
 
-    let user: GitHubUserProfile = resp.json().await.context("GitHub 用户信息解析失败")?;
+    let user: GitHubUserProfile = serde_json::from_str(&body).map_err(|err| {
+        anyhow!(
+            "GitHub 用户信息解析失败: {}",
+            sanitize_vendor_error_text(&err.to_string(), trimmed)
+        )
+    })?;
 
     let oauth_json = json!({
         "github_token": trimmed,
@@ -901,12 +1240,20 @@ pub async fn refresh_grok_token_with_client(
         .context("Grok refresh_token 刷新请求失败")?;
 
     let status = resp.status();
+    let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("Grok refresh_token 刷新失败 ({status}): {body}");
+        let safe_body = sanitize_vendor_error_text(&body, trimmed_rt);
+        bail!("Grok refresh_token 刷新失败 ({status}): {safe_body}");
     }
 
-    let mut val: Value = resp.json().await.context("Grok 刷新响应解析失败")?;
+    let mut val: Value = serde_json::from_str(&body).map_err(|err| {
+        anyhow!(
+            "Grok 刷新响应解析失败: {}",
+            sanitize_vendor_error_text(&err.to_string(), trimmed_rt)
+        )
+    })?;
 
     let has_access = val
         .get("access_token")
@@ -1614,5 +1961,102 @@ mod tests {
         assert!(form.contains("client_id=17e5f671-d194-4dfb-9706-5516cb48c098"));
         assert!(form.contains("grant_type=refresh_token"));
         assert!(form.contains("refresh_token=kimi_old_ref"));
+    }
+
+    #[test]
+    fn sanitize_vendor_error_text_redacts_secrets_and_truncates_multibyte() {
+        let secret = ["sk-", "live-secret-value-1234567890"].concat();
+        let generic_bearer = "genericBearerTok998877";
+        let generic_sk = ["sk-", "genericDistinct998877"].concat();
+        let generic_access = "genericAccess998877";
+        let jwt_like = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123";
+        let raw = format!(
+            "Bearer {secret} Bearer {generic_bearer} {generic_sk} access_token={generic_access} api_key={secret} Cookie: session={secret} Authorization: Bearer {jwt_like} \u{1}\u{7}错误 {secret} {}",
+            "错".repeat(200)
+        );
+        let sanitized = sanitize_vendor_error_text(&raw, &secret);
+        for leaked in [
+            secret.as_str(),
+            generic_bearer,
+            generic_sk.as_str(),
+            generic_access,
+            jwt_like,
+        ] {
+            assert!(!sanitized.contains(leaked), "leaked fragment in: {sanitized}");
+        }
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\u{1}'));
+        assert!(sanitized.chars().count() <= 240);
+
+        let long = "错".repeat(500);
+        let truncated = sanitize_vendor_error_text(&long, "");
+        assert_eq!(truncated.chars().count(), 240);
+    }
+
+    #[tokio::test]
+    async fn read_response_text_limited_truncates_oversized_body_to_64kib() {
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = mock.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap_or(0);
+            let body = "错".repeat(30_000);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        let text = read_response_text_limited(resp, 64 * 1024).await.unwrap();
+        assert!(!text.is_empty());
+        assert!(text.len() <= 64 * 1024, "len={}", text.len());
+
+        // Byte cap landing mid-character never panics and stays in cap.
+        let source = "错".repeat(100);
+        let cut = truncate_bytes_to_limited_text(source.as_bytes(), 100);
+        assert!(cut.len() <= 100);
+        assert!(cut.chars().all(|ch| ch == '错'));
+    }
+
+    #[tokio::test]
+    async fn refresh_grok_token_error_body_is_sanitized_and_truncated() {
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = mock.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap_or(0);
+            let body = format!(
+                "Bearer grok-secret-token-998877 sk-abcdef-ghijkl {}",
+                "错".repeat(400)
+            );
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let err = refresh_grok_token_with_client(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/oauth2/token"),
+            "grok-rt-secret-123",
+        )
+        .await
+        .expect_err("500 must fail");
+        let msg = err.to_string();
+        assert!(!msg.contains("grok-secret-token-998877"), "{msg}");
+        assert!(!msg.contains("sk-abcdef-ghijkl"), "{msg}");
+        assert!(!msg.contains("grok-rt-secret-123"), "{msg}");
+        assert!(msg.chars().count() <= 293, "chars={} msg={msg}", msg.chars().count());
     }
 }

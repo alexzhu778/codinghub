@@ -39,7 +39,10 @@ import {
   ResumeSessionModal,
   type ResumeSessionModalTarget,
 } from '../components/modals/ResumeSessionModal';
-import { TerminalDrawer } from '../components/TerminalDrawer';
+import {
+  getInstanceLockState,
+  TerminalDrawer,
+} from '../components/TerminalDrawer';
 import { useToast } from '../components/Toast';
 
 interface InstancesPageProps {
@@ -73,6 +76,19 @@ function formatRunningTerminalLabel(
   }
   return n;
 }
+
+/** 从实例标签提取原 fullAccess 设置（不硬编码 true；缺失时交由后端按实例原态保持） */
+const resolveInstanceFullAccess = (
+  inst?: InstanceView | null,
+): boolean | undefined => {
+  const raw =
+    inst?.labels?.['codinghub.full_access'] ??
+    inst?.labels?.['agent_panel.full_access'] ??
+    inst?.labels?.['full_access'];
+  if (raw === 'true' || raw === '1') return true;
+  if (raw === 'false' || raw === '0') return false;
+  return undefined;
+};
 
 /** 会话新生（rotate）并发防撞：`rotating` / `rotating_blocked` 均视为锁定态 */
 const isLifecycleLocked = (lifecycle?: string | null): boolean =>
@@ -171,8 +187,11 @@ export function InstancesPage({
   const [confirmAction, setConfirmAction] = useState<{
     type: 'kill' | 'delete';
     instance: InstanceView;
+    forceKill?: boolean;
   } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const instancesReqIdRef = useRef(0);
+  const sessionsReqIdRef = useRef(0);
 
   // Tab 2: Discovered History Sessions state (loaded strictly on-demand)
   const [sessions, setSessions] = useState<DiscoveredSession[]>([]);
@@ -197,23 +216,30 @@ export function InstancesPage({
   const [restartingKey, setRestartingKey] = useState<string | null>(null);
 
   const loadInstances = useCallback(async () => {
+    const reqId = ++instancesReqIdRef.current;
     setLoading(true);
     try {
       const list = await api.listInstances(onlyManaged);
+      if (reqId !== instancesReqIdRef.current) return;
       setInstances(list);
     } catch (err) {
+      if (reqId !== instancesReqIdRef.current) return;
       const msg = err instanceof ApiError ? err.message : t('读取实例列表失败');
       toast.error(t('加载实例失败'), msg);
     } finally {
-      setLoading(false);
+      if (reqId === instancesReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [onlyManaged, toast]);
 
   const loadSessions = useCallback(
     async (agentFilter: AgentKind | 'all' = sessionAgentFilter) => {
+      const reqId = ++sessionsReqIdRef.current;
       setSessionsLoading(true);
       try {
         const list = await api.listSessions(agentFilter, 50);
+        if (reqId !== sessionsReqIdRef.current) return;
         setSessions(list);
         setSessionsLoaded(true);
         setSelectedSessionKeys((prev) => {
@@ -235,10 +261,13 @@ export function InstancesPage({
           return next;
         });
       } catch (err) {
+        if (reqId !== sessionsReqIdRef.current) return;
         const msg = err instanceof ApiError ? err.message : t('扫描历史会话失败');
         toast.error(t('加载历史会话失败'), msg);
       } finally {
-        setSessionsLoading(false);
+        if (reqId === sessionsReqIdRef.current) {
+          setSessionsLoading(false);
+        }
       }
     },
     [sessionAgentFilter, toast],
@@ -553,7 +582,10 @@ export function InstancesPage({
     setActionBusy(true);
     try {
       if (confirmAction.type === 'kill') {
-        await api.killInstance(target);
+        await api.killInstance(
+          target,
+          confirmAction.forceKill ? { force: true } : undefined,
+        );
         toast.warning(t('已终止实例进程'), confirmAction.instance.name);
       } else {
         await api.deleteInstance(target);
@@ -569,6 +601,23 @@ export function InstancesPage({
       setConfirmAction(null);
       await loadInstances();
     } catch (err) {
+      if (
+        confirmAction.type === 'kill' &&
+        !confirmAction.forceKill &&
+        err instanceof ApiError &&
+        (err.status === 409 || err.status === 423)
+      ) {
+        setConfirmAction({
+          type: 'kill',
+          instance: confirmAction.instance,
+          forceKill: true,
+        });
+        toast.warning(
+          t('终端当前已锁定'),
+          t('该终端正在会话新生或处于 PTY 保护锁，如需强行终止请再次确认。'),
+        );
+        return;
+      }
       const msg = err instanceof ApiError ? err.message : t('执行实例操作失败');
       toast.error(t('操作失败'), msg);
     } finally {
@@ -625,13 +674,14 @@ export function InstancesPage({
     label: string,
     sessionId?: string | null,
     keyOverride?: string,
+    fullAccess?: boolean,
   ) => {
     const busyKey = keyOverride || `inst:${target}`;
     setRestartingKey(busyKey);
     try {
       const restarted = await api.restartInstance(target, {
         sessionId: sessionId || undefined,
-        fullAccess: true,
+        ...(fullAccess !== undefined ? { fullAccess } : {}),
       });
       if (
         activeTerminal &&
@@ -670,6 +720,7 @@ export function InstancesPage({
         agent: s.agent,
         sessionId: s.sessionId,
         cwd: s.cwd,
+        profileId: s.profileId || undefined,
         fullAccess: true,
       });
       toast.success(
@@ -1152,6 +1203,7 @@ export function InstancesPage({
                             inst.name,
                             inst.sessionId,
                             `inst:${inst.address || inst.name}`,
+                            resolveInstanceFullAccess(inst),
                           )
                         }
                         className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-55 dark:border-emerald-400/30 dark:text-emerald-300"
@@ -1176,7 +1228,11 @@ export function InstancesPage({
                       <button
                         type="button"
                         onClick={() =>
-                          setConfirmAction({ type: 'kill', instance: inst })
+                          setConfirmAction({
+                            type: 'kill',
+                            instance: inst,
+                            forceKill: Boolean(getInstanceLockState(inst)),
+                          })
                         }
                         className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
                         title={t('终止进程')}
@@ -1561,27 +1617,50 @@ export function InstancesPage({
                             <button
                               type="button"
                               disabled={isLifecycleLocked(s.lifecycle)}
-                              onClick={() =>
+                              onClick={() => {
+                                const matchedInstance = instances.find(
+                                  (inst) =>
+                                    (s.runningInstanceAddress &&
+                                      inst.address === s.runningInstanceAddress) ||
+                                    (s.runningInstanceName &&
+                                      inst.name === s.runningInstanceName),
+                                );
                                 setResumeModalTarget({
                                   mode: 'switch',
-                                  instance: {
-                                    name:
-                                      s.runningInstanceName ||
-                                      s.runningInstanceAddress ||
-                                      s.sessionId,
-                                    address:
-                                      s.runningInstanceAddress ||
-                                      s.runningInstanceName ||
-                                      '',
-                                    agent: s.agent,
-                                    managedByPanel: false,
-                                    cwd: s.cwd,
-                                    status: 'running',
-                                    attachCommand: `hc attach ${s.runningInstanceName || s.runningInstanceAddress || ''}`,
-                                    sessionId: s.sessionId,
-                                  },
-                                })
-                              }
+                                  instance: matchedInstance
+                                    ? {
+                                        ...matchedInstance,
+                                        sessionId:
+                                          matchedInstance.sessionId || s.sessionId,
+                                        profileId:
+                                          matchedInstance.profileId ??
+                                          s.profileId ??
+                                          undefined,
+                                        profileName:
+                                          matchedInstance.profileName ??
+                                          s.profileName ??
+                                          undefined,
+                                      }
+                                    : {
+                                        name:
+                                          s.runningInstanceName ||
+                                          s.runningInstanceAddress ||
+                                          s.sessionId,
+                                        address:
+                                          s.runningInstanceAddress ||
+                                          s.runningInstanceName ||
+                                          '',
+                                        agent: s.agent,
+                                        profileId: s.profileId ?? undefined,
+                                        profileName: s.profileName ?? undefined,
+                                        managedByPanel: false,
+                                        cwd: s.cwd,
+                                        status: 'running',
+                                        attachCommand: `hc attach ${s.runningInstanceName || s.runningInstanceAddress || ''}`,
+                                        sessionId: s.sessionId,
+                                      },
+                                });
+                              }}
                               title={
                                 isLifecycleLocked(s.lifecycle)
                                   ? lifecycleLockTitle(s.lifecycle, '「原壳换号」')
@@ -1596,14 +1675,22 @@ export function InstancesPage({
                           <button
                             type="button"
                             disabled={restartingKey !== null || s.lifecycle === 'rotating'}
-                            onClick={() =>
-                              handleRestartRunningInstance(
+                            onClick={() => {
+                              const matchedInstance = instances.find(
+                                (inst) =>
+                                  (s.runningInstanceAddress &&
+                                    inst.address === s.runningInstanceAddress) ||
+                                  (s.runningInstanceName &&
+                                    inst.name === s.runningInstanceName),
+                              );
+                              void handleRestartRunningInstance(
                                 runningTarget,
                                 runningLabel || runningTarget,
                                 s.sessionId,
                                 `sess:${key}`,
-                              )
-                            }
+                                resolveInstanceFullAccess(matchedInstance),
+                              );
+                            }}
                             title={
                               s.lifecycle === 'rotating'
                                 ? lifecycleLockTitle(s.lifecycle, '「重启会话」')
@@ -1701,17 +1788,28 @@ export function InstancesPage({
       {/* Kill / Delete Confirm */}
       <ConfirmModal
         open={Boolean(confirmAction)}
+        danger={confirmAction?.type === 'delete' || Boolean(confirmAction?.forceKill)}
         title={
           confirmAction?.type === 'kill'
-            ? t('确认终止该实例进程？')
+            ? confirmAction.forceKill
+              ? t('强行终止受锁实例进程？')
+              : t('确认终止该实例进程？')
             : t('确认清理并移除该实例？')
         }
         description={
           confirmAction?.type === 'kill'
-            ? t('将向实例「{name}」发送终止信号，正在进行的任务将被中断。', { name: confirmAction.instance.name })
+            ? confirmAction.forceKill
+              ? t('警告：实例「{name}」当前处于会话新生或 PTY 保护锁状态。强行终止可能打断正在进行的会话交接或消息投递并留下半成品状态，确认要强制终止吗？', { name: confirmAction.instance.name })
+              : t('将向实例「{name}」发送终止信号，正在进行的任务将被中断。', { name: confirmAction.instance.name })
             : t('将从 herdr-core 移除终端「{name}」、清理面板绑定记录并删除该实例的隔离配置目录（不会影响宿主机会话历史）。', { name: confirmAction?.instance.name ?? '' })
         }
-        confirmLabel={confirmAction?.type === 'kill' ? t('终止实例') : t('清理移除')}
+        confirmLabel={
+          confirmAction?.type === 'kill'
+            ? confirmAction.forceKill
+              ? t('强行终止')
+              : t('终止实例')
+            : t('清理移除')
+        }
         loading={actionBusy}
         onConfirm={handleConfirmExecute}
         onCancel={() => setConfirmAction(null)}

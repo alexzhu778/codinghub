@@ -18,6 +18,7 @@ mod quota;
 mod sessions;
 mod subcli_pool;
 
+use anyhow::Context as _;
 use api::{build_router, AppState};
 use clap::Parser;
 use config::AppConfig;
@@ -37,7 +38,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
     about = "Pure Web control plane for multi-agent auth vault and herdr-core instances"
 )]
 struct Cli {
-    /// Host address to bind (also reads AGENT_PANEL_HOST, default 0.0.0.0)
+    /// Host address to bind (also reads AGENT_PANEL_HOST, default 127.0.0.1)
     #[arg(long)]
     host: Option<String>,
 
@@ -83,6 +84,36 @@ fn should_run_startup_tasks(cli_no_startup_tasks: bool, env_val: Option<&str>) -
     })
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let lower = bare.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    // 127.x.y.z loopback shorthand pieces that IpAddr parsing rejects.
+    let parts: Vec<&str> = lower.split('.').collect();
+    parts.len() == 4
+        && parts[0] == "127"
+        && parts.iter().all(|p| p.parse::<u8>().is_ok())
+}
+
+fn validate_tcp_bind_security(host: &str, has_token: bool) -> anyhow::Result<()> {
+    if has_token || is_loopback_host(host) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to bind non-loopback TCP host {host:?} without an access token; \
+         pass --token or set AGENT_PANEL_TOKEN, or bind 127.0.0.1 / use --unix-socket"
+    )
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
@@ -102,6 +133,13 @@ async fn main() -> anyhow::Result<()> {
     if !run_startup_tasks {
         println!("startup tasks: disabled (--no-startup-tasks)");
     }
+    let unix_socket = cli.unix_socket.or_else(|| {
+        std::env::var("AGENT_PANEL_UNIX_SOCKET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
     let host = cli
         .host
         .or_else(|| {
@@ -110,7 +148,7 @@ async fn main() -> anyhow::Result<()> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| "0.0.0.0".to_string());
+        .unwrap_or_else(|| "127.0.0.1".to_string());
 
     let mut config = AppConfig::resolve(
         cli.data_dir,
@@ -127,6 +165,9 @@ async fn main() -> anyhow::Result<()> {
             Ok("1" | "true" | "TRUE" | "yes" | "YES")
         );
     config.apply_no_auth(no_auth);
+    if unix_socket.is_none() {
+        validate_tcp_bind_security(&config.host, config.token.is_some())?;
+    }
 
     let crypto = CryptoService::load_or_create(&config.data_dir)?;
     let db = Db::open(&config.db_path())?;
@@ -185,14 +226,6 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_router(state);
 
-    let unix_socket = cli.unix_socket.or_else(|| {
-        std::env::var("AGENT_PANEL_UNIX_SOCKET")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    });
-
     if let Some(sock_path) = unix_socket {
         #[cfg(unix)]
         {
@@ -204,7 +237,13 @@ async fn main() -> anyhow::Result<()> {
                 let _ = std::fs::remove_file(&sock_path);
             }
             let unix_listener = tokio::net::UnixListener::bind(&sock_path)?;
-            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to set permissions 0600 on unix socket {}",
+                        sock_path.display()
+                    )
+                })?;
             println!(
                 "agent-panel listening on unix://{} (hub-managed, no TCP port)",
                 sock_path.display()
@@ -286,6 +325,37 @@ mod tests {
             assert!(
                 should_run_startup_tasks(false, Some(raw)),
                 "env={raw} must keep startup tasks enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_tcp_bind_security_loopback_without_token_passes() {
+        for host in ["127.0.0.1", "::1", "localhost", "[::1]", "LOCALHOST"] {
+            assert!(
+                validate_tcp_bind_security(host, false).is_ok(),
+                "loopback {host} must pass without token"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_tcp_bind_security_non_loopback_without_token_fails() {
+        for host in ["0.0.0.0", "::", "192.168.1.10", "example.com"] {
+            let err = validate_tcp_bind_security(host, false)
+                .expect_err("non-loopback without token must be rejected");
+            let msg = err.to_string();
+            assert!(msg.contains("--token"), "{host}: {msg}");
+            assert!(msg.contains("AGENT_PANEL_TOKEN"), "{host}: {msg}");
+        }
+    }
+
+    #[test]
+    fn validate_tcp_bind_security_non_loopback_with_token_passes() {
+        for host in ["0.0.0.0", "::", "192.168.1.10"] {
+            assert!(
+                validate_tcp_bind_security(host, true).is_ok(),
+                "non-loopback {host} with token must pass"
             );
         }
     }

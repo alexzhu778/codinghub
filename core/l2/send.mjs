@@ -6,8 +6,13 @@
 //
 // 错误约定：所有业务错误均带 .code 与整数 .exitCode，便于 L3 normalizeRpcError 直接识别。
 
+import {
+  closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync,
+  renameSync, statSync, unlinkSync, writeSync,
+} from 'node:fs';
+import { join } from 'node:path';
 import { parseRoster } from '../../scripts/roster.mjs';
-import { AGENT_TYPES_USAGE, allocateNextCoordId, buildProtocolMessage } from '../../scripts/protocol.mjs';
+import { AGENT_TYPES_USAGE, buildProtocolMessage } from '../../scripts/protocol.mjs';
 import { assertWritableRoot } from '../../scripts/test-guard.mjs';
 import { withIdempotency } from './idempotency.mjs';
 
@@ -84,6 +89,220 @@ function isTerminalLive(raw) {
   return false;
 }
 
+// ---------- 协调编号原子领号（纯异步锁重试，与既有同步实现语义等价） ----------
+// 并发进程通过 work/coordination/.coord-id.lock（O_EXCL）串行化：持锁期间读取
+// .coord-id.seq 与既有 C###-* 文件名、.coord-claims/C###.json 取最大号，+1 后
+// 原子回写序号（临时文件 + rename），并写所有权 claim 与可见占位，finally 释放锁。
+// 等待锁的退避睡眠走既有纯异步睡眠，绝不以同步等待阻塞事件循环。
+const COORD_LOCK_STALE_MS = 15_000;
+const COORD_LOCK_WAIT_MS = 15_000;
+
+function coordBackoffMs() {
+  return 2 + Math.floor(Math.random() * 9); // 2–10ms 抖动
+}
+
+function coordLockOwnerAlive(lockPath) {
+  try {
+    const info = JSON.parse(readFileSync(lockPath, 'utf8').trim() || '{}');
+    const pid = Number(info.pid);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (e) {
+      return e?.code === 'EPERM';
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 清理超时锁：仅当锁文件 mtime 超过 staleMs 且（锁主已死或已超时）才删除。
+ * 返回 true 表示锁已不存在/已清理，可立即重新抢锁。
+ */
+function removeStaleCoordLock(lockPath, staleMs) {
+  let before;
+  try {
+    before = statSync(lockPath);
+  } catch (e) {
+    return e?.code === 'ENOENT';
+  }
+  const age = Date.now() - before.mtimeMs;
+  if (age <= staleMs) return false;
+  const alive = coordLockOwnerAlive(lockPath);
+  if (!alive || age > staleMs) {
+    try {
+      const after = statSync(lockPath);
+      if (after.mtimeMs !== before.mtimeMs || after.ino !== before.ino) return true;
+      unlinkSync(lockPath);
+      return true;
+    } catch (e) {
+      return e?.code === 'ENOENT';
+    }
+  }
+  return false;
+}
+
+function readCoordSeq(dir) {
+  try {
+    const m = /^C?0*(\d+)$/i.exec(readFileSync(join(dir, '.coord-id.seq'), 'utf8').trim());
+    return m ? Number(m[1]) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function scanMaxCoordId(dir) {
+  let max = 0;
+  for (const name of readdirSync(dir)) {
+    const m = /^C(\d+)-/.exec(name);
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return max;
+}
+
+function coordClaimsDir(coordDir) {
+  return join(coordDir, '.coord-claims');
+}
+
+function scanMaxCoordClaim(coordDir) {
+  let max = 0;
+  let names;
+  try {
+    names = readdirSync(coordClaimsDir(coordDir));
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
+    const m = /^C(\d+)\.json$/i.exec(name);
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return max;
+}
+
+function writeCoordClaim(claimPath, claim) {
+  const fd = openSync(claimPath, 'wx', 0o644);
+  try {
+    writeSync(fd, JSON.stringify(claim));
+    fsyncSync(fd);
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function createCoordReservation(reservedPath) {
+  const fd = openSync(reservedPath, 'wx', 0o644);
+  try { fsyncSync(fd); } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function writeCoordSeqAtomic(dir, value) {
+  const seqPath = join(dir, '.coord-id.seq');
+  const tmpPath = join(dir, `.coord-id.seq.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
+  let fd;
+  try {
+    fd = openSync(tmpPath, 'wx', 0o644);
+    writeSync(fd, `${value}\n`);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmpPath, seqPath);
+  } catch (e) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+/**
+ * 原子领取下一个协调编号（如 C001 / C232 / C1009）的纯异步等价实现。
+ * 多进程并发安全：O_EXCL 锁 + 序号文件原子回写，绝不重号；锁等待仅以
+ * 纯异步退避睡眠重试，不阻塞事件循环。
+ */
+export async function allocateNextCoordIdAsync(root, opts = {}) {
+  if (!root) throw new Error('allocateNextCoordIdAsync 需要项目根目录');
+  assertWritableRoot(root, 'protocol.allocateNextCoordIdAsync');
+  const options = isPlainObject(opts) ? opts : {};
+  const coordDir = options.coordinationDir || join(root, 'work', 'coordination');
+  const staleMs = Number.isFinite(options.staleLockMs) ? options.staleLockMs : COORD_LOCK_STALE_MS;
+  const waitMs = Number.isFinite(options.lockWaitMs) ? options.lockWaitMs : COORD_LOCK_WAIT_MS;
+  const owner = options.owner == null ? null : (String(options.owner).trim() || null);
+  const sleepFn = typeof options.sleepImpl === 'function'
+    ? options.sleepImpl
+    : (typeof options.sleep === 'function' ? options.sleep : null);
+  mkdirSync(coordDir, { recursive: true });
+  const claimsDir = coordClaimsDir(coordDir);
+  mkdirSync(claimsDir, { recursive: true });
+
+  const lockPath = join(coordDir, '.coord-id.lock');
+  const deadline = Date.now() + waitMs;
+  let fd;
+  let lockIno;
+  // 纯异步睡眠的定时器不引用事件循环，等待期间以引用型心跳定时器保活，
+  // 抢到锁或超时后立即清除，不阻塞事件循环也不拖住进程退出。
+  const keepAlive = setInterval(() => {}, 250);
+  try {
+    for (;;) {
+      try {
+        fd = openSync(lockPath, 'wx', 0o644);
+        lockIno = fstatSync(fd).ino;
+        break;
+      } catch (e) {
+        if (e?.code !== 'EEXIST') throw e;
+        if (removeStaleCoordLock(lockPath, staleMs)) continue;
+        if (Date.now() >= deadline) {
+          throw new Error(`协调编号领取超时：锁文件 ${lockPath} 被占用超过 ${waitMs}ms`);
+        }
+        if (sleepFn) await sleepFn(coordBackoffMs());
+        else await defaultSleep(coordBackoffMs());
+      }
+    }
+  } finally {
+    clearInterval(keepAlive);
+  }
+
+  try {
+    writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+    fsyncSync(fd);
+    const base = Math.max(scanMaxCoordId(coordDir), readCoordSeq(coordDir), scanMaxCoordClaim(coordDir));
+    let next = base + 1;
+    let coordId;
+    for (let attempt = 0; ; attempt += 1) {
+      if (attempt >= 10_000) {
+        throw new Error(`协调编号分配失败：连续 ${attempt} 次冲突（${coordDir}）`);
+      }
+      coordId = `C${String(next).padStart(3, '0')}`;
+      const claimPath = join(claimsDir, `${coordId}.json`);
+      const reservedPath = join(coordDir, `${coordId}-.reserved`);
+      try {
+        writeCoordClaim(claimPath, { id: coordId, owner, pid: process.pid, createdAt: Date.now() });
+      } catch (e) {
+        if (e?.code === 'EEXIST') { next += 1; continue; }
+        throw e;
+      }
+      try {
+        createCoordReservation(reservedPath);
+      } catch (e) {
+        try { unlinkSync(claimPath); } catch { /* ignore */ }
+        if (e?.code === 'EEXIST') { next += 1; continue; }
+        throw e;
+      }
+      break;
+    }
+    writeCoordSeqAtomic(coordDir, next);
+    return coordId;
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+    try {
+      if (statSync(lockPath).ino === lockIno) unlinkSync(lockPath);
+    } catch { /* ignore */ }
+  }
+}
+
 /**
  * 原子领取协调编号（可幂等）。
  * 返回 { projectRoot, coordId, owner, replayed }。
@@ -93,7 +312,13 @@ export async function allocateCoordIdCore(projectRoot, options = {}) {
   const { owner = null, idempotencyKey = null } = source;
   const root = normalizeProjectRoot(projectRoot, 'allocateCoordIdCore');
   const key = toText(idempotencyKey);
-  const allocate = () => allocateNextCoordId(root, { owner });
+  const allocateOptions = { owner };
+  if (source.coordinationDir !== undefined) allocateOptions.coordinationDir = source.coordinationDir;
+  if (source.staleLockMs !== undefined) allocateOptions.staleLockMs = source.staleLockMs;
+  if (source.lockWaitMs !== undefined) allocateOptions.lockWaitMs = source.lockWaitMs;
+  if (typeof source.sleepImpl === 'function') allocateOptions.sleepImpl = source.sleepImpl;
+  else if (typeof source.sleep === 'function') allocateOptions.sleep = source.sleep;
+  const allocate = () => allocateNextCoordIdAsync(root, allocateOptions);
 
   let coordId;
   let replayed = false;
@@ -107,7 +332,7 @@ export async function allocateCoordIdCore(projectRoot, options = {}) {
       coordId = result.value;
       replayed = result.replayed;
     } else {
-      coordId = allocate();
+      coordId = await allocate();
     }
   } catch (error) {
     if (error && typeof error.code === 'string' && Number.isInteger(Number(error.exitCode))) {

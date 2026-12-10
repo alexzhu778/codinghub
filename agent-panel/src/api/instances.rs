@@ -23,7 +23,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path as FsPath, PathBuf};
 use std::str::FromStr;
@@ -183,8 +183,21 @@ fn panel_mail_inject_disabled() -> bool {
 }
 
 /// 统一 node 子进程 JSON 调用：邮局注入与续接模型/档位解析共用同一套短超时、
-/// 退出码与「最后一行非空 JSON」解析机制。
+/// 退出码与「最后一行非空 JSON」解析机制。stdout/stderr 在等待期间由两条
+/// 专用线程并发排空（子进程写满管道不会死锁），超时显式 `kill()` + `wait()`
+/// 回收，杜绝孤儿 node 进程。本函数本身是同步阻塞实现，异步调用方必须经
+/// `tokio::task::spawn_blocking` 调用（见 `resolve_panel_mail_inject`）。
 fn run_node_json_command(script_path: &FsPath, args: &[OsString], label: &str) -> Result<Value> {
+    run_node_json_command_with_timeout(script_path, args, label, PANEL_MAIL_INJECT_NODE_TIMEOUT_MS)
+}
+
+fn run_node_json_command_with_timeout(
+    script_path: &FsPath,
+    args: &[OsString],
+    label: &str,
+    timeout_ms: u64,
+) -> Result<Value> {
+    use std::io::Read;
     let mut command = std::process::Command::new("node");
     command
         .arg(script_path)
@@ -199,41 +212,63 @@ fn run_node_json_command(script_path: &FsPath, args: &[OsString], label: &str) -
         )
     })?;
 
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_millis(PANEL_MAIL_INJECT_NODE_TIMEOUT_MS);
-    loop {
+    let mut stdout_pipe = child.stdout.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
                     bail!(
                         "node {} {label} 超时（>{}ms）",
                         script_path.display(),
-                        PANEL_MAIL_INJECT_NODE_TIMEOUT_MS
+                        timeout_ms
                     );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(err) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
                 return Err(err.into());
             }
         }
-    }
+    };
 
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
         bail!(
             "node {} {label} 退出码 {:?}: {}",
             script_path.display(),
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            status.code(),
+            String::from_utf8_lossy(&stderr).trim()
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout
+    let stdout_text = String::from_utf8_lossy(&stdout);
+    let line = stdout_text
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())
@@ -300,7 +335,7 @@ fn panel_mail_inject_engine_id(config: &crate::config::AppConfig, agent: AgentKi
 /// 面板启动路径组装：生产态调用唯一真源脚本；`cfg(test)` 下默认跳过外部 node 子进程，
 /// 避免污染既有 launch/resume 单元测试的精确命令断言（显式测试走
 /// `resolve_panel_mail_inject_from_script` 或带测试前缀的席位名）。
-fn resolve_panel_mail_inject(
+async fn resolve_panel_mail_inject(
     config: &crate::config::AppConfig,
     agent: AgentKind,
     seat_name: &str,
@@ -314,10 +349,22 @@ fn resolve_panel_mail_inject(
     }
     let script_path = resolve_engines_mjs_path(config)?;
     let engine_id = panel_mail_inject_engine_id(config, agent);
-    match resolve_panel_mail_inject_from_script(&script_path, &engine_id, seat_name, cwd) {
-        Ok(inject) => Some(inject),
-        Err(err) => {
+    let seat_name = seat_name.to_string();
+    let cwd = cwd.to_path_buf();
+    // B5-08: the node subprocess run (spawn + drain + timeout kill) is
+    // blocking work — keep it off the tokio workers via spawn_blocking.
+    let joined = tokio::task::spawn_blocking(move || {
+        resolve_panel_mail_inject_from_script(&script_path, &engine_id, &seat_name, &cwd)
+    })
+    .await;
+    match joined {
+        Ok(Ok(inject)) => Some(inject),
+        Ok(Err(err)) => {
             eprintln!("[agent-panel] 邮局通道注入组装失败，跳过（面板启动继续）: {err:#}");
+            None
+        }
+        Err(err) => {
+            eprintln!("[agent-panel] 邮局通道注入组装任务失败，跳过（面板启动继续）: {err:#}");
             None
         }
     }
@@ -908,7 +955,7 @@ fn materialize_panel_mail_files(
     Ok(written)
 }
 
-fn apply_panel_mail_inject_to_launch(
+async fn apply_panel_mail_inject_to_launch(
     config: &crate::config::AppConfig,
     agent: AgentKind,
     seat_name: &str,
@@ -916,7 +963,7 @@ fn apply_panel_mail_inject_to_launch(
     argv: &mut Vec<String>,
     env_map: &mut HashMap<String, String>,
 ) {
-    let Some(inject) = resolve_panel_mail_inject(config, agent, seat_name, cwd) else {
+    let Some(inject) = resolve_panel_mail_inject(config, agent, seat_name, cwd).await else {
         return;
     };
     apply_panel_mail_inject(argv, env_map, &inject);
@@ -925,7 +972,7 @@ fn apply_panel_mail_inject_to_launch(
     }
 }
 
-fn apply_panel_mail_inject_to_launch_env_list(
+async fn apply_panel_mail_inject_to_launch_env_list(
     config: &crate::config::AppConfig,
     agent: AgentKind,
     seat_name: &str,
@@ -933,7 +980,7 @@ fn apply_panel_mail_inject_to_launch_env_list(
     argv: &mut Vec<String>,
     env_list: &mut Vec<(String, String)>,
 ) {
-    let Some(inject) = resolve_panel_mail_inject(config, agent, seat_name, cwd) else {
+    let Some(inject) = resolve_panel_mail_inject(config, agent, seat_name, cwd).await else {
         return;
     };
     apply_panel_mail_inject_with_env_list(argv, env_list, &inject);
@@ -946,6 +993,36 @@ fn apply_panel_mail_inject_to_launch_env_list(
 enum AgyRestartHomeMode {
     Isolated,
     Host,
+}
+
+/// B5-06: the host `DBUS_SESSION_BUS_ADDRESS` value is the concrete
+/// `unix:path=<XDG_RUNTIME_DIR>/bus`, injected only when the runtime dir is
+/// non-empty. An explicit `XDG_RUNTIME_DIR` entry in `pane_env` wins (an
+/// empty entry suppresses injection); otherwise the process environment is
+/// consulted.
+fn host_dbus_session_bus_value(pane_env: &[(String, String)]) -> Option<String> {
+    let xdg = match pane_env.iter().find(|(k, _)| k == "XDG_RUNTIME_DIR") {
+        Some((_, v)) => v.clone(),
+        None => std::env::var("XDG_RUNTIME_DIR").unwrap_or_default(),
+    };
+    let trimmed = xdg.trim();
+    (!trimmed.is_empty()).then(|| format!("unix:path={trimmed}/bus"))
+}
+
+/// Double-quote a shell assignment value: backslash-escapes the characters
+/// that stay special inside double quotes (`"`, `\`, `$`, backtick) so a
+/// value containing spaces or expansions can never break the command line.
+fn shell_double_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 /// I-231 / T442：`agy` 重启时按 `codinghub.agy_home`（或前台进程 HOME）恢复原账号。
@@ -1014,10 +1091,11 @@ fn apply_antigravity_restart_home_env(
                     "1".to_string(),
                 ));
             }
-            pane_env.push((
-                "DBUS_SESSION_BUS_ADDRESS".to_string(),
-                "unix:path=$XDG_RUNTIME_DIR/bus".to_string(),
-            ));
+            // B5-06: inject only when XDG_RUNTIME_DIR is non-empty; the
+            // value is emitted double-quoted by the shell-command builder.
+            if let Some(dbus_value) = host_dbus_session_bus_value(pane_env) {
+                pane_env.push(("DBUS_SESSION_BUS_ADDRESS".to_string(), dbus_value));
+            }
             // 与 AGY_HOST_ENV_PREFIX 一致：宿主原生席位必须剥掉 ssh 会话变量。
             for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
                 pane_env.push((key.to_string(), String::new()));
@@ -1094,17 +1172,29 @@ fn build_restart_shell_command_for_preserved_home(
             )
         }
         Some(AgyRestartHomeMode::Host) => {
-            let (strip_skip, raw_env) =
+            let (base_skip, base_raw) =
                 if crate::providers::antigravity::has_host_file_token(user_home) {
                     (HOST_FILE_TOKEN_STRIP_SKIP, HOST_FILE_TOKEN_RAW_ENV)
                 } else {
                     (HOST_STRIP_SKIP, HOST_RAW_ENV)
                 };
+            // B5-06: when no DBUS value was injected (empty XDG_RUNTIME_DIR),
+            // DBUS must be stripped like every other STRIP_ENV_KEYS entry
+            // instead of inheriting a stale parent value.
+            let dbus_injected = pane_env
+                .iter()
+                .any(|(k, v)| k == "DBUS_SESSION_BUS_ADDRESS" && !v.trim().is_empty());
+            let mut strip_skip: Vec<&str> = base_skip.to_vec();
+            let mut raw_env: Vec<&str> = base_raw.to_vec();
+            if !dbus_injected {
+                strip_skip.retain(|k| *k != "DBUS_SESSION_BUS_ADDRESS");
+                raw_env.retain(|k| *k != "DBUS_SESSION_BUS_ADDRESS");
+            }
             build_host_default_shell_cmd_with_env_inner(
                 user_home,
                 Some(user_home),
-                strip_skip,
-                raw_env,
+                &strip_skip,
+                &raw_env,
                 cwd,
                 pane_env,
                 resume_argv,
@@ -1160,6 +1250,23 @@ fn build_restart_shell_command_with_agy_home(
         pane_env,
         preserved_agy_home,
     )
+}
+
+/// The account home to persist in the `codinghub.agy_home` label for a
+/// launch/resume/switch: the resolved zero-copy account home when known,
+/// otherwise the `HOME` already present in the launch env map.
+fn agy_home_label_value(
+    agent: AgentKind,
+    host_default_target: &Option<(PathBuf, bool)>,
+    env_map: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    if agent != AgentKind::Antigravity {
+        return None;
+    }
+    if let Some((dir, _)) = host_default_target {
+        return Some(dir.clone());
+    }
+    env_map.get("HOME").map(PathBuf::from)
 }
 
 fn profile_host_default_target(
@@ -1427,6 +1534,18 @@ async fn handle_ws_terminal(
         }
     };
 
+    // B5-05: snapshot the terminal labels for the WS lock gate. Client
+    // KIND_DATA frames are dropped (never forwarded to the PTY) while the
+    // terminal is rotating/rotating_blocked or PTY-locked; the snapshot is
+    // refreshed at most once per second while the socket stays connected.
+    let mut lock_labels: BTreeMap<String, String> = state
+        .herdr
+        .get_terminal(&target)
+        .await
+        .map(|t| t.labels)
+        .unwrap_or_default();
+    let mut lock_checked_at = std::time::Instant::now();
+
     let channel = attach.channel;
     if socket
         .send(Message::Text(
@@ -1528,6 +1647,16 @@ async fn handle_ws_terminal(
             ws_msg = socket.recv() => {
                 match ws_msg {
                     Some(Ok(Message::Binary(data))) => {
+                        if lock_checked_at.elapsed() >= std::time::Duration::from_secs(1) {
+                            if let Ok(term) = state.herdr.get_terminal(&target).await {
+                                lock_labels = term.labels;
+                            }
+                            lock_checked_at = std::time::Instant::now();
+                        }
+                        if ws_client_data_blocked(&lock_labels) {
+                            // Locked: drop the frame, never forward to PTY.
+                            continue;
+                        }
                         if attach
                             .writer
                             .write_all(&encode_frame(channel, KIND_DATA, &data))
@@ -1541,6 +1670,17 @@ async fn handle_ws_terminal(
                     Some(Ok(Message::Text(text))) => {
                         let frame_to_send = parse_ws_text_command(&text);
                         if let Some((kind, payload)) = frame_to_send {
+                            if kind == KIND_DATA {
+                                if lock_checked_at.elapsed() >= std::time::Duration::from_secs(1) {
+                                    if let Ok(term) = state.herdr.get_terminal(&target).await {
+                                        lock_labels = term.labels;
+                                    }
+                                    lock_checked_at = std::time::Instant::now();
+                                }
+                                if ws_client_data_blocked(&lock_labels) {
+                                    continue;
+                                }
+                            }
                             if attach
                                 .writer
                                 .write_all(&encode_frame(channel, kind, &payload))
@@ -1642,6 +1782,167 @@ fn guard_lifecycle(
         "目标终端处于会话新生阻塞（rotating_blocked）状态，已拒止换号/恢复/删除等操作；仅「重启会话」允许放行拉活老进程，请由 human/leader 介入解除后再试"
     };
     Err(ApiError::conflict(msg))
+}
+
+/// Default PTY-lock TTL in milliseconds, mirroring `scripts/pty-lock.mjs`
+/// (`PTY_LOCK_DEFAULT_TTL_MS`, 10 minutes) for labels that carry no explicit
+/// `codinghub.pty_lock_ttl`.
+const PTY_LOCK_DEFAULT_TTL_MS: i64 = 10 * 60_000;
+
+fn parse_epoch_ms(raw: i64) -> i64 {
+    // Values >= 10^11 are millisecond epochs; smaller ones are second epochs.
+    if raw >= 100_000_000_000 {
+        raw
+    } else {
+        raw.saturating_mul(1000)
+    }
+}
+
+fn parse_lock_deadline_ms(raw: &str, now_ms: i64) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(iv) = trimmed.parse::<i64>() {
+        return Some(parse_epoch_ms(iv));
+    }
+    if let Ok(fv) = trimmed.parse::<f64>() {
+        if fv.is_finite() && fv > 0.0 {
+            return Some(parse_epoch_ms(fv as i64));
+        }
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis());
+    }
+    let _ = now_ms;
+    None
+}
+
+/// Whether the terminal's PTY lock is currently active, mirroring
+/// `parsePtyLockFromLabels` in `scripts/pty-lock.mjs`: a non-empty
+/// `codinghub.pty_lock` reason locks the terminal; when
+/// `codinghub.pty_lock_at` (ms epoch) is present the lock expires
+/// `codinghub.pty_lock_ttl` ms (default 10 min) after it. Deadline-shaped
+/// values (epoch seconds/ms, RFC3339, or a JSON object with an `until`/
+/// `expires_at`/... field) are also honoured as absolute deadlines.
+/// A non-empty reason with no parseable timestamp stays locked.
+fn pty_lock_active_at(labels: &BTreeMap<String, String>, now_ms: i64) -> bool {
+    let Some(raw) = labels
+        .get("codinghub.pty_lock")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    // Project format first: locked-at + TTL sibling labels.
+    if let Some(at_raw) = labels.get("codinghub.pty_lock_at") {
+        if let Ok(at) = at_raw.trim().parse::<i64>() {
+            let at_ms = parse_epoch_ms(at);
+            let ttl_ms = labels
+                .get("codinghub.pty_lock_ttl")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|v| *v > 0)
+                .map_or(PTY_LOCK_DEFAULT_TTL_MS, |v| {
+                    // TTL labels written by lock.mjs are milliseconds; a
+                    // small bare number is treated as seconds for safety.
+                    if v < 10_000 {
+                        v.saturating_mul(1000)
+                    } else {
+                        v
+                    }
+                });
+            return now_ms.saturating_sub(at_ms) <= ttl_ms;
+        }
+    }
+    // Deadline-shaped lock values.
+    if let Some(deadline) = parse_lock_deadline_ms(raw, now_ms) {
+        return deadline > now_ms;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        for key in ["until", "expires_at", "expiresAt", "expire_at", "deadline"] {
+            if let Some(field) = val.get(key) {
+                let as_text = match field {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
+                if let Some(text) = as_text {
+                    if let Some(deadline) = parse_lock_deadline_ms(&text, now_ms) {
+                        return deadline > now_ms;
+                    }
+                }
+            }
+        }
+        // JSON lock payload without a recognizable deadline: treat any
+        // `locked: false` marker as unlocked, otherwise stay locked.
+        if val.get("locked").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+    }
+    true
+}
+
+fn pty_lock_active(labels: &BTreeMap<String, String>) -> bool {
+    pty_lock_active_at(labels, Utc::now().timestamp_millis())
+}
+
+/// Unified lock gate for terminal operations (B5-05): a `codinghub.lifecycle`
+/// of `rotating`/`rotating_blocked` yields 409 with
+/// `reason: "rotating" | "rotating_blocked"`; an unexpired
+/// `codinghub.pty_lock` yields 423 with `reason: "pty_lock"` — both through
+/// `ApiError::terminal_locked` (`code: "terminal_locked"`).
+fn guard_terminal_labels_unlocked(labels: &BTreeMap<String, String>) -> Result<(), ApiError> {
+    if let Some(lifecycle) = extract_codinghub_lifecycle(labels) {
+        return Err(ApiError::terminal_locked(
+            StatusCode::CONFLICT,
+            format!(
+                "目标终端正处于会话新生（{lifecycle}）状态，已拒止发送/终止等操作；请等待新生完成或使用 kill?force=true 强制终止"
+            ),
+            lifecycle,
+        ));
+    }
+    if pty_lock_active(labels) {
+        return Err(ApiError::terminal_locked(
+            StatusCode::LOCKED,
+            "目标终端处于 PTY 锁定（pty_lock）状态，已拒止操作；请等待锁过期或使用 kill?force=true 强制终止",
+            "pty_lock",
+        ));
+    }
+    Ok(())
+}
+
+fn guard_terminal_unlocked(term: &HerdrTerminal) -> Result<(), ApiError> {
+    guard_terminal_labels_unlocked(&term.labels)
+}
+
+/// WS input gate (B5-05): client `KIND_DATA` frames are dropped while the
+/// terminal is locked — they must never reach the PTY during rotation or a
+/// PTY lock. Resize/focus frames are unaffected.
+fn ws_client_data_blocked(labels: &BTreeMap<String, String>) -> bool {
+    guard_terminal_labels_unlocked(labels).is_err()
+}
+
+/// Kill gate (B5-05): `force == true` is the admin escape hatch that bypasses
+/// the lock gate entirely; otherwise the unified terminal-lock guard applies.
+fn guard_kill_terminal(term: &HerdrTerminal, force: bool) -> Result<(), ApiError> {
+    if force {
+        Ok(())
+    } else {
+        guard_terminal_unlocked(term)
+    }
+}
+
+/// Fetch-then-guard used by the send/interrupt handlers: when the terminal
+/// lookup itself fails, the underlying herdr operation is allowed to surface
+/// the real error instead of being masked by the lock gate.
+async fn guard_terminal_unlocked_by_target(
+    state: &AppState,
+    target: &str,
+) -> Result<(), ApiError> {
+    match state.herdr.get_terminal(target).await {
+        Ok(term) => guard_terminal_unlocked(&term),
+        Err(_) => Ok(()),
+    }
 }
 
 /// I-076：单卡隔离换号/选鉴权恢复不可用硬禁表（与前端
@@ -1795,7 +2096,7 @@ async fn launch_omp_host_instance(
         &cwd_path,
         &mut argv,
         &mut host_env,
-    );
+    ).await;
     let cmd = build_host_default_shell_cmd_with_env(
         &state.config.user_home,
         &cwd_path,
@@ -2064,7 +2365,7 @@ pub async fn launch_instance(
         &cwd_path,
         &mut argv,
         &mut env_map,
-    );
+    ).await;
 
     let mut labels = BTreeMap::new();
     labels.insert("agent_panel.managed".to_string(), "true".to_string());
@@ -2083,6 +2384,10 @@ pub async fn launch_instance(
             instance_dir.display().to_string(),
         );
     }
+    // B5-06: agy launches always persist their account home label so a later
+    // restart can restore the exact same account.
+    let agy_home_value = agy_home_label_value(req.agent, &host_default_target, &env_map);
+    sync_antigravity_preserved_home_label(req.agent, agy_home_value.as_deref(), &mut labels);
 
     let term = match state
         .herdr
@@ -2212,6 +2517,7 @@ fn build_zero_copy_account_roots(state: &AppState) -> Vec<crate::sessions::ZeroC
                 account_dir,
                 is_host_default,
                 profile_name: summary.name,
+                profile_id: Some(summary.id.clone()),
             });
         } else if crate::api::system::is_builtin_host_profile_id(&summary.id) {
             let host_dir = if summary.agent == AgentKind::Antigravity {
@@ -2226,6 +2532,7 @@ fn build_zero_copy_account_roots(state: &AppState) -> Vec<crate::sessions::ZeroC
                 account_dir: host_dir,
                 is_host_default: true,
                 profile_name: summary.name,
+                profile_id: Some(summary.id.clone()),
             });
         }
     }
@@ -2348,6 +2655,17 @@ pub async fn list_sessions(
             let mut by_agent_sid: HashMap<(AgentKind, String), RunningSessionMatch> =
                 HashMap::new();
             let mut by_sid: HashMap<String, RunningSessionMatch> = HashMap::new();
+            // Session ids bound via labels on *other* live terminals: the
+            // cwd fallback in per-terminal lookup must exclude them (B6-06).
+            let label_sids: Vec<(String, String)> = live_terms
+                .iter()
+                .filter_map(|(term, _, _, _)| {
+                    term.labels
+                        .get("agent_panel.session_id")
+                        .and_then(|s| crate::sessions::validate_session_id(s).ok())
+                        .map(|sid| (term.address.clone(), sid))
+                })
+                .collect();
             for (term, ag_opt, display_name, inst_profile_name) in live_terms {
                 let lifecycle = extract_codinghub_lifecycle(&term.labels);
                 if let Some(ag) = ag_opt {
@@ -2364,8 +2682,18 @@ pub async fn list_sessions(
                             &account_roots_match,
                         ),
                     };
+                    let occupied: HashSet<String> = label_sids
+                        .iter()
+                        .filter(|(addr, _)| addr != &term.address)
+                        .map(|(_, sid)| sid.clone())
+                        .collect();
                     let sid_opt = resolve_terminal_session_id(&term, ag).or_else(|| {
-                        crate::sessions::lookup_session_id_for_terminal(&user_home_match, ag, &term)
+                        crate::sessions::lookup_session_id_for_terminal_excluding(
+                            &user_home_match,
+                            ag,
+                            &term,
+                            &occupied,
+                        )
                     });
                     if let Some(sid) = sid_opt {
                         record_running_match(
@@ -2459,7 +2787,18 @@ pub async fn delete_sessions(
         (AgentKind, String),
         (String, String, BTreeMap<String, String>),
     > = HashMap::new();
-    let terminals = state.herdr.list_terminals(true).await.unwrap_or_default();
+    // B5-10 fail-closed: when the live-terminal listing cannot be obtained
+    // we cannot prove a target session is not running, so refuse with 503
+    // instead of deleting blind.
+    let terminals = state
+        .herdr
+        .list_terminals(true)
+        .await
+        .map_err(|e| {
+            ApiError::service_unavailable(format!(
+                "无法查询活跃终端列表，已拒绝删除（Fail-Closed）: {e}"
+            ))
+        })?;
     if !terminals.is_empty() {
         let terminals = enrich_live_terminals(&state.herdr, terminals).await;
         let stored = state.db.list_instances().unwrap_or_default();
@@ -2475,8 +2814,19 @@ pub async fn delete_sessions(
         running_by_agent_sid = tokio::task::spawn_blocking(move || {
             let mut map: HashMap<(AgentKind, String), (String, String, BTreeMap<String, String>)> =
                 HashMap::new();
+            // Label-bound session ids of other terminals, excluded from the
+            // cwd fallback of each per-terminal lookup (B6-06).
+            let label_sids: Vec<(String, String)> = terminals
+                .iter()
+                .filter_map(|term| {
+                    term.labels
+                        .get("agent_panel.session_id")
+                        .and_then(|s| crate::sessions::validate_session_id(s).ok())
+                        .map(|sid| (term.address.clone(), sid))
+                })
+                .collect();
             for term in terminals {
-                if !term.state.eq_ignore_ascii_case("live") || is_idle_shell_terminal(&term) {
+                if !term.state.eq_ignore_ascii_case("live") {
                     continue;
                 }
                 let db_rec = term
@@ -2484,12 +2834,43 @@ pub async fn delete_sessions(
                     .as_ref()
                     .and_then(|n| by_name.get(n))
                     .or_else(|| by_addr.get(&term.address));
-                let Some(ag) = resolve_terminal_agent(&term, db_rec) else {
+                let label_sid = term
+                    .labels
+                    .get("agent_panel.session_id")
+                    .and_then(|s| crate::sessions::validate_session_id(s).ok());
+                let idle = is_idle_shell_terminal(&term);
+                if idle && label_sid.is_none() {
+                    continue;
+                }
+                // B5-10 fallback protection: a live terminal carrying an
+                // explicit `agent_panel.session_id` label protects that
+                // session even when agent resolution via argv/status fails.
+                let ag_opt = resolve_terminal_agent(&term, db_rec).or_else(|| {
+                    term.labels
+                        .get("agent_panel.agent")
+                        .and_then(|s| AgentKind::from_str(s).ok())
+                        .or_else(|| db_rec.map(|r| r.agent))
+                });
+                let Some(ag) = ag_opt else {
                     continue;
                 };
-                let sid_opt = resolve_terminal_session_id(&term, ag).or_else(|| {
-                    crate::sessions::lookup_session_id_for_terminal(&user_home_match, ag, &term)
-                });
+                let occupied: HashSet<String> = label_sids
+                    .iter()
+                    .filter(|(addr, _)| addr != &term.address)
+                    .map(|(_, sid)| sid.clone())
+                    .collect();
+                let sid_opt = if idle {
+                    label_sid.clone()
+                } else {
+                    resolve_terminal_session_id(&term, ag).or_else(|| {
+                        crate::sessions::lookup_session_id_for_terminal_excluding(
+                            &user_home_match,
+                            ag,
+                            &term,
+                            &occupied,
+                        )
+                    })
+                };
                 if let Some(sid) = sid_opt {
                     let display_name = term
                         .name
@@ -2532,6 +2913,26 @@ pub async fn delete_sessions(
     }
 
     let user_home = state.config.user_home.clone();
+    // B6-03: sweep zero-copy secondary roots and isolated instance dirs in
+    // addition to the host roots when deleting on disk.
+    let account_roots = build_zero_copy_account_roots(&state);
+    let mut instance_dirs: Vec<PathBuf> = state
+        .db
+        .list_instances()
+        .unwrap_or_default()
+        .iter()
+        .map(|rec| rec.profile_dir.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(state.config.instances_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                instance_dirs.push(path);
+            }
+        }
+    }
     let results = tokio::task::spawn_blocking(move || {
         let mut out = Vec::with_capacity(deduped.len());
         for (agent, sid) in deduped {
@@ -2546,7 +2947,13 @@ pub async fn delete_sessions(
                 });
                 continue;
             }
-            match crate::sessions::delete_session_on_disk(&user_home, agent, &sid) {
+            match crate::sessions::delete_session_on_disk_with_roots(
+                &user_home,
+                agent,
+                &sid,
+                &account_roots,
+                &instance_dirs,
+            ) {
                 Ok(removed_count) => out.push(DeleteSessionItemResult {
                     agent,
                     session_id: sid,
@@ -2676,7 +3083,7 @@ pub async fn resume_session(
             &cwd_path,
             &mut resume_argv,
             &mut pane_env,
-        );
+        ).await;
         let cmd = build_host_default_shell_cmd_for_agent(
             &state.config.user_home,
             req.agent,
@@ -2691,6 +3098,13 @@ pub async fn resume_session(
             req.agent.as_str().to_string(),
         );
         labels.insert("agent_panel.session_id".to_string(), session_id.clone());
+        // B5-06: host-default agy resumes pin `codinghub.agy_home` to the
+        // host home for later restarts.
+        sync_antigravity_preserved_home_label(
+            req.agent,
+            Some(&state.config.user_home),
+            &mut labels,
+        );
         let user_home = &state.config.user_home;
         if let Some(space) = find_herdr_space_for_cwd(&state.herdr, &cwd_path, user_home).await {
             labels.insert("herdr.space".to_string(), space);
@@ -2867,7 +3281,7 @@ pub async fn resume_session(
             &cwd_path,
             &mut resume_argv,
             &mut env_map,
-        );
+        ).await;
         resume_argv
     } else {
         inject_instance_marker(&mut env_map, &instance_dir);
@@ -2911,7 +3325,7 @@ pub async fn resume_session(
             &cwd_path,
             &mut resume_argv,
             &mut env_map,
-        );
+        ).await;
         let script_path = write_launch_script(&instance_dir, &cwd_path, &env_map, &resume_argv)?;
         build_shell_wrapper_argv(&script_path)
     };
@@ -2934,6 +3348,8 @@ pub async fn resume_session(
             instance_dir.display().to_string(),
         );
     }
+    let agy_home_value = agy_home_label_value(req.agent, &host_default_target, &env_map);
+    sync_antigravity_preserved_home_label(req.agent, agy_home_value.as_deref(), &mut labels);
     let user_home = &state.config.user_home;
     if let Some(space) = find_herdr_space_for_cwd(&state.herdr, &cwd_path, user_home).await {
         labels.insert("herdr.space".to_string(), space);
@@ -3188,6 +3604,16 @@ pub async fn switch_instance_profile(
         );
     }
 
+    // B5-06: mirror launch/resume — a host-default target profile switches
+    // with the host account env and runtime settings riding CLI flags (no
+    // isolated-dir settings apply, no instance marker), while isolated
+    // profiles keep the isolated-dir apply path. Both still materialize the
+    // launch script so in-shell reuse and terminal rebuild share one shape.
+    let host_default_target =
+        profile_host_default_target(agent, &payload, &state.config.user_home)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let is_host_default = matches!(host_default_target, Some((_, true)));
+
     let instance_dir = state.config.instances_dir().join(&instance_name);
     // S2 单源：ApiKey 卡先在内存 payload 副本上做运行配置视图投影（清掉的参数
     // 不会从旧 encrypted_payload 复活进隔离目录）。
@@ -3206,35 +3632,106 @@ pub async fn switch_instance_profile(
             );
         }
     }
-    let mut env_map =
+    let mut env_map = if is_host_default && agent == AgentKind::Antigravity {
+        let mut env = crate::providers::antigravity::build_account_env(&state.config.user_home, true);
+        for (k, v) in &payload.extra_env {
+            let kt = k.trim();
+            if !kt.is_empty() && kt != crate::providers::antigravity::AGY_ACCOUNT_HOME_ENV {
+                env.insert(kt.to_string(), v.clone());
+            }
+        }
+        env
+    } else {
         provider.prepare_isolated_dir_with_options(
             &instance_dir,
             &state.config.user_home,
             &payload,
             isolated_dir_options_for_profile(&row),
-        )?;
-    inject_instance_marker(&mut env_map, &instance_dir);
+        )?
+    };
     inject_pane_launch_env(&state.config, agent, &mut env_map);
-    // Layer this profile's own non-secret runtime settings on top of the
-    // freshly prepared isolated dir (pure-config channel: never touches
-    // credential files).
-    if let Some(settings) = runtime_settings {
-        let ctx = crate::api::profiles::runtime_apply_context(agent, &payload);
-        provider.apply_runtime_settings_to_isolated_dir(&instance_dir, &settings, &ctx)?;
-    }
-    let resume_argv = crate::sessions::wrap_pane_launch_argv_from_config(
-        &state.config,
-        agent,
-        crate::sessions::build_resume_argv_from_config(
+    let agy_home_value = agy_home_label_value(agent, &host_default_target, &env_map);
+
+    let script_path: PathBuf = if is_host_default {
+        let mut launch_extra_args = Vec::new();
+        if let Some(settings) = runtime_settings.as_ref() {
+            launch_extra_args = build_host_default_runtime_cli_flags(
+                &state,
+                agent,
+                &row.summary.id,
+                row.summary.cached_models.as_deref(),
+                settings,
+                &[],
+                &mut env_map,
+            );
+        }
+        let mut argv = crate::sessions::wrap_pane_launch_argv_from_config(
             &state.config,
             agent,
-            &session_id,
-            req.full_access,
-            &[],
+            crate::sessions::build_resume_argv_from_config(
+                &state.config,
+                agent,
+                &session_id,
+                req.full_access,
+                &launch_extra_args,
+            )
+            .map_err(|e| ApiError::bad_request(e.to_string()))?,
+        );
+        apply_panel_mail_inject_to_launch(
+            &state.config,
+            agent,
+            &instance_name,
+            &cwd_path,
+            &mut argv,
+            &mut env_map,
         )
-        .map_err(|e| ApiError::bad_request(e.to_string()))?,
-    );
-    let script_path = write_launch_script(&instance_dir, &cwd_path, &env_map, &resume_argv)?;
+        .await;
+        write_launch_script(&instance_dir, &cwd_path, &env_map, &argv)?
+    } else {
+        inject_instance_marker(&mut env_map, &instance_dir);
+        // Layer this profile's own non-secret runtime settings on top of the
+        // freshly prepared isolated dir (pure-config channel: never touches
+        // credential files).
+        if let Some(mut settings) = runtime_settings {
+            if agent == AgentKind::Antigravity {
+                if let Some(ref m) = settings.default_model {
+                    if !crate::api::profiles::is_agy_model_valid_in_cache(
+                        Some(&state.config.data_dir),
+                        &row.summary.id,
+                        row.summary.cached_models.as_deref(),
+                        m,
+                    ) {
+                        settings.default_model = None;
+                        settings.default_thinking_level = None;
+                    }
+                }
+            }
+            let ctx = crate::api::profiles::runtime_apply_context(agent, &payload);
+            provider.apply_runtime_settings_to_isolated_dir(&instance_dir, &settings, &ctx)?;
+        }
+        let mut argv = crate::sessions::wrap_pane_launch_argv_from_config(
+            &state.config,
+            agent,
+            crate::sessions::build_resume_argv_from_config(
+                &state.config,
+                agent,
+                &session_id,
+                req.full_access,
+                &[],
+            )
+            .map_err(|e| ApiError::bad_request(e.to_string()))?,
+        );
+        apply_panel_mail_inject_to_launch(
+            &state.config,
+            agent,
+            &instance_name,
+            &cwd_path,
+            &mut argv,
+            &mut env_map,
+        )
+        .await;
+        write_launch_script(&instance_dir, &cwd_path, &env_map, &argv)?
+    };
 
     let can_reuse_shell = term.state.eq_ignore_ascii_case("live") && is_shell_binary(&term.argv);
     if can_reuse_shell {
@@ -3270,7 +3767,16 @@ pub async fn switch_instance_profile(
         panel_labels.insert("agent_panel.session_id".to_string(), session_id.clone());
         panel_labels.insert(
             "agent_panel.instance_dir".to_string(),
-            instance_dir.display().to_string(),
+            if is_host_default {
+                String::new()
+            } else {
+                instance_dir.display().to_string()
+            },
+        );
+        sync_antigravity_preserved_home_label(
+            agent,
+            agy_home_value.as_deref(),
+            &mut panel_labels,
         );
         let labeled_term = state.herdr.set_labels(&target, panel_labels).await.ok();
 
@@ -3287,7 +3793,11 @@ pub async fn switch_instance_profile(
             profile_id: row.summary.id,
             profile_name: row.summary.name,
             cwd: cwd_path.display().to_string(),
-            profile_dir: instance_dir.display().to_string(),
+            profile_dir: if is_host_default {
+                String::new()
+            } else {
+                instance_dir.display().to_string()
+            },
             extra_args: Vec::new(),
             created_at,
         };
@@ -3317,14 +3827,24 @@ pub async fn switch_instance_profile(
         row.summary.name.clone(),
     );
     labels.insert("agent_panel.session_id".to_string(), session_id);
+    labels.insert(
+        "agent_panel.instance_dir".to_string(),
+        if is_host_default {
+            String::new()
+        } else {
+            instance_dir.display().to_string()
+        },
+    );
+    sync_antigravity_preserved_home_label(agent, agy_home_value.as_deref(), &mut labels);
 
     let _ = state.herdr.kill(&target).await;
     let _ = state.herdr.rm(&target).await;
 
+    let run_argv = build_shell_wrapper_argv(&script_path);
     let new_term = state
         .herdr
         .run_terminal(RunTerminalParams {
-            argv: build_shell_wrapper_argv(&script_path),
+            argv: run_argv,
             cwd: cwd_path.display().to_string(),
             name: Some(instance_name.clone()),
             env: env_to_btree(env_map),
@@ -3343,7 +3863,11 @@ pub async fn switch_instance_profile(
         profile_id: row.summary.id,
         profile_name: row.summary.name,
         cwd: cwd_path.display().to_string(),
-        profile_dir: instance_dir.display().to_string(),
+        profile_dir: if is_host_default {
+            String::new()
+        } else {
+            instance_dir.display().to_string()
+        },
         extra_args: Vec::new(),
         created_at,
     };
@@ -3539,7 +4063,7 @@ pub async fn restart_instance(
 
     // I-224：邮局注入只在此处（重启续接）消费 `restartArgv`，普通新建实例
     // `launch_instance` 绝不使用。与后续 argv/env/files 注入共用同一次脚本解析。
-    let mail_inject = resolve_panel_mail_inject(&state.config, agent, &seat_name, &cwd_path);
+    let mail_inject = resolve_panel_mail_inject(&state.config, agent, &seat_name, &cwd_path).await;
     let mut resume_argv = crate::sessions::build_resume_argv_from_config(
         &state.config,
         agent,
@@ -3560,6 +4084,15 @@ pub async fn restart_instance(
     let mut pane_env = crate::sessions::codex_pane_env_from_config(&state.config, agent);
     // I-188：重启始终回落到宿主默认恢复命令，Antigravity 显式剥 ssh 变量。
     append_antigravity_host_default_ssh_strip(agent, &mut pane_env);
+    // B5-06: a terminal bound to a zero-copy secondary card keeps that
+    // account's directory env vars (and bypass env) across the restart
+    // instead of falling back to the host default dirs.
+    for (key, value) in
+        resolve_restart_preserved_account_env(&state, agent, db_rec.as_ref(), &term)
+    {
+        pane_env.retain(|(existing, _)| existing != &key);
+        pane_env.push((key, value));
+    }
     // 092 S8 panel 路径：重启会话与启动/恢复同源接入邮局通道注入；原壳复用与
     // 重建两条分支共用同一条注入后的 cmd（含 argv / env / 落盘 files）。
     let cmd = build_restart_shell_command_with_agy_home(
@@ -3823,6 +4356,7 @@ pub async fn send_text(
     if body.text.is_empty() {
         return Err(ApiError::bad_request("发送文本不能为空"));
     }
+    guard_terminal_unlocked_by_target(&state, &target).await?;
     let res = state.herdr.send_text(&target, &body.text).await?;
     Ok(Json(json!({
         "ok": true,
@@ -3839,6 +4373,7 @@ pub async fn send_keys(
     if body.keys.is_empty() {
         return Err(ApiError::bad_request("keys 不能为空"));
     }
+    guard_terminal_unlocked_by_target(&state, &target).await?;
     state.herdr.send_keys(&target, body.keys).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -3847,6 +4382,7 @@ pub async fn interrupt(
     State(state): State<AppState>,
     Path(target): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    guard_terminal_unlocked_by_target(&state, &target).await?;
     let res = state.herdr.interrupt(&target).await?;
     Ok(Json(json!({
         "ok": true,
@@ -3854,11 +4390,28 @@ pub async fn interrupt(
     })))
 }
 
+/// `POST /api/v1/instances/{target}/kill` query: `?force=true` bypasses the
+/// terminal lock gate (B5-05) for emergency termination of a rotating or
+/// PTY-locked terminal. Defaults to `false`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillQuery {
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
 pub async fn kill(
     State(state): State<AppState>,
     Path(target): Path<String>,
+    Query(query): Query<KillQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let term_before = state.herdr.get_terminal(&target).await.ok();
+    // B5-05 lock gate: without `?force=true`, a rotating/rotating_blocked or
+    // PTY-locked terminal refuses termination with 409/423 +
+    // `code: "terminal_locked"`. `force=true` is the admin escape hatch.
+    if let Some(term) = term_before.as_ref() {
+        guard_kill_terminal(term, query.force == Some(true))?;
+    }
     let db_rec = state.db.get_instance(&target).ok().flatten().or_else(|| {
         term_before
             .as_ref()
@@ -4287,6 +4840,132 @@ fn read_home_from_proc_environ(proc_root: &FsPath, pid: u32) -> Option<PathBuf> 
     home_path_from_proc_environ_bytes(&raw)
 }
 
+fn proc_environ_value_from_bytes(raw: &[u8], key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    for entry in raw.split(|&b| b == 0) {
+        let Ok(text) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if let Some(val) = text.strip_prefix(&prefix) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_proc_environ_value(proc_root: &FsPath, pid: u32, key: &str) -> Option<String> {
+    let raw = std::fs::read(proc_root.join(pid.to_string()).join("environ")).ok()?;
+    proc_environ_value_from_bytes(&raw, key)
+}
+
+/// Host account dirs per zero-copy agent (normalized comparison roots).
+fn zero_copy_host_dirs(user_home: &FsPath, agent: AgentKind) -> Vec<PathBuf> {
+    match agent {
+        AgentKind::Antigravity => vec![user_home.to_path_buf()],
+        AgentKind::Claude => vec![user_home.join(".claude")],
+        AgentKind::Codex => vec![user_home.join(".codex")],
+        AgentKind::Kimi => vec![user_home.join(".kimi-code"), user_home.join(".kimi")],
+        AgentKind::Grok => vec![user_home.join(".grok")],
+        _ => Vec::new(),
+    }
+}
+
+/// B5-06: launch env for a bound zero-copy secondary account dir
+/// (`<AGENT>_DIR`/`HOME` + shim bypass, via the shared manifest builder).
+/// Returns empty for the host dir itself or non-zero-copy agents so host
+/// restarts keep their existing byte-identical command.
+fn zero_copy_restart_env(
+    agent: AgentKind,
+    account_dir: &FsPath,
+    user_home: &FsPath,
+) -> Vec<(String, String)> {
+    let norm = std::fs::canonicalize(account_dir)
+        .unwrap_or_else(|_| account_dir.to_path_buf());
+    let is_host = zero_copy_host_dirs(user_home, agent).iter().any(|host| {
+        let host_norm =
+            std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
+        norm == host_norm
+    });
+    if is_host {
+        return Vec::new();
+    }
+    crate::account_dirs::build_account_launch_env(
+        agent,
+        account_dir,
+        false,
+        FsPath::new(""),
+    )
+}
+
+/// Account-dir env key carrying the zero-copy binding into the live process.
+fn zero_copy_account_env_key(agent: AgentKind) -> Option<&'static str> {
+    match agent {
+        AgentKind::Claude => Some("CLAUDE_CONFIG_DIR"),
+        AgentKind::Codex => Some("CODEX_HOME"),
+        AgentKind::Kimi => Some("KIMI_CODE_HOME"),
+        AgentKind::Grok => Some("GROK_HOME"),
+        _ => None,
+    }
+}
+
+/// Live-process fallback: read the account dir env var from the terminal's
+/// foreground process; only a non-host value counts as a preserved binding.
+fn restart_account_dir_from_proc(
+    proc_root: &FsPath,
+    agent: AgentKind,
+    term: &HerdrTerminal,
+    user_home: &FsPath,
+) -> Option<PathBuf> {
+    let key = zero_copy_account_env_key(agent)?;
+    let pid = term.foreground_pid().or(term.pid)?;
+    let raw = read_proc_environ_value(proc_root, pid, key)?;
+    let dir = PathBuf::from(raw);
+    let norm = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let is_host = zero_copy_host_dirs(user_home, agent).iter().any(|host| {
+        let host_norm =
+            std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
+        norm == host_norm
+    });
+    (!is_host).then_some(dir)
+}
+
+/// B5-06 restart identity preservation: when the terminal is bound to a
+/// zero-copy secondary card, keep its account-dir env vars (and bypass env)
+/// instead of falling back to the host default dirs. Resolution order: the
+/// DB-bound profile's zero-copy pointer payload, then the live process env.
+fn resolve_restart_preserved_account_env(
+    state: &AppState,
+    agent: AgentKind,
+    db_rec: Option<&StoredInstanceRecord>,
+    term: &HerdrTerminal,
+) -> Vec<(String, String)> {
+    if agent == AgentKind::Antigravity {
+        return Vec::new();
+    }
+    if let Some(rec) = db_rec {
+        if let Ok(Some(row)) = state.db.get_profile(&rec.profile_id) {
+            if let Ok(payload) = decrypt_row_payload(state, &row) {
+                if let Ok(Some((dir, false))) =
+                    profile_host_default_target(agent, &payload, &state.config.user_home)
+                {
+                    let env = zero_copy_restart_env(agent, &dir, &state.config.user_home);
+                    if !env.is_empty() {
+                        return env;
+                    }
+                }
+            }
+        }
+    }
+    match restart_account_dir_from_proc(FsPath::new("/proc"), agent, term, &state.config.user_home)
+    {
+        Some(dir) => zero_copy_restart_env(agent, &dir, &state.config.user_home),
+        None => Vec::new(),
+    }
+}
+
 fn verify_profile_dir_matches_live_process(term: &HerdrTerminal, profile_dir: &str) -> bool {
     if !term.state.eq_ignore_ascii_case("live") {
         return true;
@@ -4639,14 +5318,10 @@ pub(crate) fn write_launch_script(
 
     let mut lines = Vec::with_capacity(env_map.len() + 4);
     lines.push("#!/usr/bin/env bash".to_string());
-    lines.push(
-        "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL \
-OPENAI_API_KEY GEMINI_API_KEY GEMINI_API_BASE_URL GOOGLE_GEMINI_BASE_URL \
-CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME ANTIGRAVITY_CONFIG_DIR \
-ZCODE_DATA_BASE_DIR ZCODE_HOME ZCODE_CREDENTIALS_FILE ZCODE_CREDENTIAL_SECRET_FILE \
-ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"
-            .to_string(),
-    );
+    // B5-06: the launch-script `unset` header and the host-default shell
+    // command's `env -u` list share the single STRIP_ENV_KEYS table so the
+    // two can never drift apart.
+    lines.push(format!("unset {}", STRIP_ENV_KEYS.join(" ")));
 
     let mut keys: Vec<&String> = env_map.keys().filter(|k| is_valid_env_key(k)).collect();
     keys.sort();
@@ -4699,17 +5374,23 @@ pub(crate) fn build_host_default_shell_cmd(
     build_host_default_shell_cmd_with_env(user_home, cwd, &[], argv)
 }
 
+/// Single source of truth for env keys stripped from inherited environments:
+/// used by `write_launch_script` (`unset …`) and by the host-default shell
+/// command builders (`env -u …`). Covers every agent's account-dir vars,
+/// API keys, shim bypasses and the agy file-token/disable-update switches.
 const STRIP_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_MODEL",
     "OPENAI_API_KEY",
+    "XAI_API_KEY",
     "GEMINI_API_KEY",
     "GEMINI_API_BASE_URL",
     "GOOGLE_GEMINI_BASE_URL",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
+    "GROK_HOME",
     "GEMINI_CLI_HOME",
     "ANTIGRAVITY_CONFIG_DIR",
     "ZCODE_DATA_BASE_DIR",
@@ -4829,9 +5510,11 @@ fn build_host_default_shell_cmd_with_env_inner(
         shell_quote(&home_override.unwrap_or(user_home).display().to_string())
     ));
     for (key, value) in assignments {
-        if raw_env_keys.contains(&key) {
-            // C304：`DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`
-            // 必须保留 `$XDG_RUNTIME_DIR` 的 bash 展开语义，不能用单引号包住。
+        if key == "DBUS_SESSION_BUS_ADDRESS" {
+            // B5-06: always double-quote the bus address so empty/spacey
+            // values can never produce an illegal shell statement.
+            parts.push(format!("{key}={}", shell_double_quote(value)));
+        } else if raw_env_keys.contains(&key) {
             parts.push(format!("{key}={value}"));
         } else {
             parts.push(format!("{key}={}", shell_quote(value)));
@@ -5382,9 +6065,10 @@ mod tests {
 
         let content = fs::read_to_string(&script_path).unwrap();
         let expected_cd = format!("cd '{}' || exit 1", cwd.display());
+        let expected_unset = format!("unset {}", STRIP_ENV_KEYS.join(" "));
         let expected_lines = vec![
             "#!/usr/bin/env bash",
-            "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL OPENAI_API_KEY GEMINI_API_KEY GEMINI_API_BASE_URL GOOGLE_GEMINI_BASE_URL CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME ANTIGRAVITY_CONFIG_DIR ZCODE_DATA_BASE_DIR ZCODE_HOME ZCODE_CREDENTIALS_FILE ZCODE_CREDENTIAL_SECRET_FILE ZCODE_PERSONAL_PROVIDER_CONFIG_FILE",
+            expected_unset.as_str(),
             "export ANTHROPIC_API_KEY='sk-ant-'\\''secret'\\'''",
             "unset DBUS_SESSION_BUS_ADDRESS",
             "export Z_OPT='val with space'",
@@ -5617,6 +6301,426 @@ mod tests {
         assert!(guard_lifecycle(&other, false).is_ok());
     }
 
+    fn terminal_with_labels(labels: BTreeMap<String, String>) -> HerdrTerminal {
+        HerdrTerminal {
+            address: "t-lock".into(),
+            name: None,
+            labels,
+            argv: vec!["claude".into()],
+            agent: None,
+            cwd: "/tmp".into(),
+            state: "live".into(),
+            status: None,
+            turn: None,
+            created_ms: None,
+            pid: Some(100),
+            foreground: None,
+        }
+    }
+
+    #[test]
+    fn guard_terminal_unlocked_matrix_and_kill_force_bypass() {
+        let now_ms = Utc::now().timestamp_millis();
+        let labels_of = |pairs: &[(&str, String)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect()
+        };
+
+        // rotating -> 409 terminal_locked / rotating
+        let rotating = terminal_with_labels(labels_of(&[(
+            "codinghub.lifecycle",
+            "rotating".into(),
+        )]));
+        let err = guard_terminal_unlocked(&rotating).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code.as_deref(), Some("terminal_locked"));
+        assert_eq!(err.reason.as_deref(), Some("rotating"));
+        // kill?force=true bypasses the gate entirely.
+        assert!(guard_kill_terminal(&rotating, true).is_ok());
+        assert!(guard_kill_terminal(&rotating, false).is_err());
+        assert!(ws_client_data_blocked(&rotating.labels));
+
+        // rotating_blocked -> 409 terminal_locked / rotating_blocked
+        let blocked = terminal_with_labels(labels_of(&[(
+            "codinghub.lifecycle",
+            "rotating_blocked".into(),
+        )]));
+        let err = guard_terminal_unlocked(&blocked).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.reason.as_deref(), Some("rotating_blocked"));
+        assert!(guard_kill_terminal(&blocked, true).is_ok());
+
+        // Fresh pty_lock (project format: at + ttl labels) -> 423 pty_lock
+        let locked = terminal_with_labels(labels_of(&[
+            ("codinghub.pty_lock", "mail:abc".into()),
+            ("codinghub.pty_lock_at", now_ms.to_string()),
+            ("codinghub.pty_lock_ttl", "120000".into()),
+        ]));
+        let err = guard_terminal_unlocked(&locked).unwrap_err();
+        assert_eq!(err.status, StatusCode::LOCKED);
+        assert_eq!(err.code.as_deref(), Some("terminal_locked"));
+        assert_eq!(err.reason.as_deref(), Some("pty_lock"));
+        assert!(guard_kill_terminal(&locked, true).is_ok());
+
+        // Expired pty_lock (at older than ttl) -> released
+        let expired = terminal_with_labels(labels_of(&[
+            ("codinghub.pty_lock", "mail:abc".into()),
+            ("codinghub.pty_lock_at", (now_ms - 200_000).to_string()),
+            ("codinghub.pty_lock_ttl", "120000".into()),
+        ]));
+        assert!(guard_terminal_unlocked(&expired).is_ok());
+        assert!(!ws_client_data_blocked(&expired.labels));
+
+        // Reason-only lock (no timestamp) stays locked, like pty-lock.mjs.
+        let reason_only = terminal_with_labels(labels_of(&[(
+            "codinghub.pty_lock",
+            "rotate".into(),
+        )]));
+        assert_eq!(
+            guard_terminal_unlocked(&reason_only).unwrap_err().status,
+            StatusCode::LOCKED
+        );
+
+        // Deadline-shaped values: epoch-seconds deadline + RFC3339 + JSON until.
+        let now_s = now_ms / 1000;
+        let future_deadline = terminal_with_labels(labels_of(&[(
+            "codinghub.pty_lock",
+            (now_s + 3600).to_string(),
+        )]));
+        assert!(pty_lock_active(&future_deadline.labels));
+        let past_deadline = terminal_with_labels(labels_of(&[(
+            "codinghub.pty_lock",
+            (now_s - 3600).to_string(),
+        )]));
+        assert!(!pty_lock_active(&past_deadline.labels));
+        let json_until = (now_ms + 60_000).to_string();
+        let json_lock = terminal_with_labels(labels_of(&[(
+            "codinghub.pty_lock",
+            format!("{{\"until\":{json_until}}}"),
+        )]));
+        assert!(pty_lock_active(&json_lock.labels));
+
+        // Unlocked terminal passes everything.
+        let clean = terminal_with_labels(BTreeMap::new());
+        assert!(guard_terminal_unlocked(&clean).is_ok());
+        assert!(!ws_client_data_blocked(&clean.labels));
+    }
+
+    #[test]
+    fn strip_env_keys_unify_launch_script_unset_and_host_strip() {
+        for key in [
+            "GROK_HOME",
+            "XAI_API_KEY",
+            "KIMI_CODE_HOME",
+            "PI_CODING_AGENT_DIR",
+            "OMP_AGENT_DIR",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+            "AGY_CLI_DISABLE_AUTO_UPDATE",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+        ] {
+            assert!(
+                STRIP_ENV_KEYS.contains(&key),
+                "STRIP_ENV_KEYS must cover {key}"
+            );
+        }
+
+        let tmp = tempdir().unwrap();
+        let inst_dir = tmp.path().join("inst-strip");
+        let cwd = tmp.path().join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        let script_path = write_launch_script(
+            &inst_dir,
+            &cwd,
+            &HashMap::new(),
+            &["claude".to_string()],
+        )
+        .unwrap();
+        let content = fs::read_to_string(&script_path).unwrap();
+        assert!(
+            content.contains(&format!("unset {}", STRIP_ENV_KEYS.join(" "))),
+            "launch script unset header must come from STRIP_ENV_KEYS:\n{content}"
+        );
+
+        let cmd = build_host_default_shell_cmd_with_env(
+            tmp.path(),
+            &cwd,
+            &[],
+            &["claude".to_string()],
+        );
+        for key in STRIP_ENV_KEYS {
+            assert!(
+                cmd.contains(&format!(" -u {key} ")),
+                "host shell cmd must strip {key}: {cmd}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_restart_host_dbus_requires_nonempty_xdg_and_is_double_quoted() {
+        assert_eq!(shell_double_quote("plain"), "\"plain\"");
+        assert_eq!(shell_double_quote("a b\"c$d"), "\"a b\\\"c\\$d\"");
+
+        let tmp = tempdir().unwrap();
+        let user_home = tmp.path().join("home");
+        let cwd = tmp.path().join("work dir");
+        fs::create_dir_all(&user_home).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        let argv = vec!["agy".to_string(), "--conversation".to_string(), "sid-1".into()];
+
+        // Empty XDG_RUNTIME_DIR: no DBUS assignment, parent value stripped.
+        let mut empty_env = vec![("XDG_RUNTIME_DIR".to_string(), String::new())];
+        let cmd = build_restart_shell_command_for_preserved_home(
+            &user_home,
+            AgentKind::Antigravity,
+            &cwd,
+            &argv,
+            &mut empty_env,
+            Some(&user_home),
+        );
+        assert!(
+            !cmd.contains("DBUS_SESSION_BUS_ADDRESS=\""),
+            "empty XDG must not inject DBUS: {cmd}"
+        );
+        assert!(
+            !cmd.contains("DBUS_SESSION_BUS_ADDRESS=unix:"),
+            "empty XDG must not inject DBUS: {cmd}"
+        );
+        assert!(
+            cmd.contains(" -u DBUS_SESSION_BUS_ADDRESS "),
+            "empty XDG must strip inherited DBUS: {cmd}"
+        );
+
+        // Spacey XDG_RUNTIME_DIR: injected double-quoted, still valid shell.
+        let mut spacey_env =
+            vec![("XDG_RUNTIME_DIR".to_string(), "/run/user/1000 x".to_string())];
+        let cmd = build_restart_shell_command_for_preserved_home(
+            &user_home,
+            AgentKind::Antigravity,
+            &cwd,
+            &argv,
+            &mut spacey_env,
+            Some(&user_home),
+        );
+        assert!(
+            cmd.contains("DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/1000 x/bus\""),
+            "spacey XDG must be double-quoted: {cmd}"
+        );
+        let parse = std::process::Command::new("/bin/bash")
+            .arg("-n")
+            .arg("-c")
+            .arg(&cmd)
+            .status()
+            .expect("bash syntax check");
+        assert!(parse.success(), "generated DBUS command must parse: {cmd}");
+    }
+
+    #[test]
+    fn agy_home_label_value_and_zero_copy_restart_env_construction() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let secondary = tmp.path().join("accounts/claude-sec");
+        let host_claude = home.join(".claude");
+        fs::create_dir_all(&secondary).unwrap();
+        fs::create_dir_all(&host_claude).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        // agy_home label: resolved target wins, then env HOME, non-agy none.
+        let env_map = HashMap::from([("HOME".to_string(), "/some/home".to_string())]);
+        assert_eq!(
+            agy_home_label_value(
+                AgentKind::Antigravity,
+                &Some((secondary.clone(), false)),
+                &env_map,
+            ),
+            Some(secondary.clone())
+        );
+        assert_eq!(
+            agy_home_label_value(AgentKind::Antigravity, &None, &env_map),
+            Some(PathBuf::from("/some/home"))
+        );
+        assert_eq!(
+            agy_home_label_value(AgentKind::Claude, &Some((secondary.clone(), false)), &env_map),
+            None
+        );
+
+        // Zero-copy restart env: secondary dir keeps dir+bypass vars...
+        let env = zero_copy_restart_env(AgentKind::Claude, &secondary, &home);
+        assert!(
+            env.contains(&(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                secondary.display().to_string()
+            )),
+            "{env:?}"
+        );
+        assert!(env.contains(&("CLAUDE_SHIM_BYPASS".to_string(), "1".to_string())));
+        assert!(env.contains(&(
+            "CLAUDE_CODE_DISABLE_AGENT_VIEW".to_string(),
+            "1".to_string()
+        )));
+
+        let codex_sec = tmp.path().join("accounts/codex-sec");
+        fs::create_dir_all(&codex_sec).unwrap();
+        let env = zero_copy_restart_env(AgentKind::Codex, &codex_sec, &home);
+        assert!(env.contains(&(
+            "CODEX_HOME".to_string(),
+            codex_sec.display().to_string()
+        )));
+        assert!(env.contains(&("CODEX_SHIM_BYPASS".to_string(), "1".to_string())));
+
+        let kimi_sec = tmp.path().join("accounts/kimi-sec");
+        fs::create_dir_all(&kimi_sec).unwrap();
+        let env = zero_copy_restart_env(AgentKind::Kimi, &kimi_sec, &home);
+        assert!(env.contains(&(
+            "KIMI_CODE_HOME".to_string(),
+            kimi_sec.display().to_string()
+        )));
+
+        let grok_sec = tmp.path().join("accounts/grok-sec");
+        fs::create_dir_all(&grok_sec).unwrap();
+        let env = zero_copy_restart_env(AgentKind::Grok, &grok_sec, &home);
+        assert!(env.contains(&(
+            "GROK_HOME".to_string(),
+            grok_sec.display().to_string()
+        )));
+
+        // ...while the host dir itself yields no preserved env at all.
+        assert!(zero_copy_restart_env(AgentKind::Claude, &host_claude, &home).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_account_dir_from_proc_reads_nonhost_env_only() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let home = tmp.path().join("home");
+        let iso = tmp.path().join("accounts/claude-iso");
+        fs::create_dir_all(&iso).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let pid_dir = proc_root.join("4242");
+        fs::create_dir_all(&pid_dir).unwrap();
+        let mut term = terminal_with_labels(BTreeMap::new());
+        term.pid = Some(4242);
+        term.foreground = Some(json!({"pid": 4242, "argv": ["claude"]}));
+
+        fs::write(
+            pid_dir.join("environ"),
+            format!(
+                "CLAUDE_CONFIG_DIR={}\0HOME={}\0",
+                iso.display(),
+                home.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            restart_account_dir_from_proc(&proc_root, AgentKind::Claude, &term, &home),
+            Some(iso.clone())
+        );
+
+        // Host value collapses to None (no preserved binding).
+        fs::write(
+            pid_dir.join("environ"),
+            format!("CLAUDE_CONFIG_DIR={}\0", home.join(".claude").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            restart_account_dir_from_proc(&proc_root, AgentKind::Claude, &term, &home),
+            None
+        );
+
+        // Bytes-level helper: first trimmed non-empty wins.
+        assert_eq!(
+            proc_environ_value_from_bytes(b"A=1\0CLAUDE_CONFIG_DIR=/x y\0", "CLAUDE_CONFIG_DIR")
+                .as_deref(),
+            Some("/x y")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_node_json_command_drains_large_output_without_deadlock() {
+        let tmp = tempdir().unwrap();
+        let script = tmp.path().join("fake-node.mjs");
+        std::fs::write(
+            &script,
+            "for (let i = 0; i < 4000; i++) process.stderr.write('junk-xxxxxxxxxxxxxxxxxxxx\\n');\n\
+             for (let i = 0; i < 4000; i++) process.stdout.write('noise-xxxxxxxxxxxxxxxxxx\\n');\n\
+             process.stdout.write(JSON.stringify({ ok: true, value: 42 }) + '\\n');\n",
+        )
+        .unwrap();
+        let value =
+            run_node_json_command_with_timeout(&script, &[], "test-drain", 10_000).unwrap();
+        assert_eq!(value["value"], 42);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_node_json_command_timeout_kills_child() {
+        let tmp = tempdir().unwrap();
+        let pid_file = tmp.path().join("node.pid");
+        let script = tmp.path().join("sleep-node.mjs");
+        std::fs::write(
+            &script,
+            format!(
+                "import {{ writeFileSync }} from 'node:fs';\n\
+                 writeFileSync('{}', String(process.pid));\n\
+                 setTimeout(() => {{}}, 30000);\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let err =
+            run_node_json_command_with_timeout(&script, &[], "test-timeout", 1_200).unwrap_err();
+        assert!(
+            err.to_string().contains("超时"),
+            "timeout error expected: {err:#}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(6),
+            "must return promptly, took {:?}",
+            started.elapsed()
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..20 {
+            if !FsPath::new(&format!("/proc/{pid}")).exists() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(gone, "timed-out node child {pid} must be reaped");
+    }
+
+    #[tokio::test]
+    async fn delete_sessions_fail_closed_503_when_herdr_unavailable() {
+        let tmp = tempdir().unwrap();
+        let state = omp_launch_test_state(tmp.path(), tmp.path().join("missing.sock"));
+        let err = delete_sessions(
+            State(state),
+            Json(DeleteSessionsRequest {
+                items: vec![DeleteSessionTarget {
+                    agent: AgentKind::Claude,
+                    session_id: "some-session".into(),
+                }],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[test]
     fn restart_inherited_labels_preserve_rotating_blocked_lifecycle() {
         let term_labels = BTreeMap::from([
@@ -5780,9 +6884,9 @@ mod tests {
         for key in ["ANTHROPIC_API_KEY", "CODEX_HOME", "XDG_CONFIG_HOME"] {
             assert!(cmd.contains(&format!("-u {key} ")));
         }
-        // 键总数 = 21 既有 + 10 新增 + 4 D-017 shim 逃生阀（四平台
-        // *_SHIM_BYPASS）+ 1 I-188 禁更新开关，杜绝重复或遗漏
-        assert_eq!(cmd.matches(" -u ").count(), 36);
+        // 键总数与统一 STRIP_ENV_KEYS 表一致（含 B5-06 新增的 GROK_HOME /
+        // XAI_API_KEY），杜绝重复或遗漏
+        assert_eq!(cmd.matches(" -u ").count(), STRIP_ENV_KEYS.len());
         // D-017：四平台 shim 逃生阀同步剥除（宿主默认壳绝不能带旧 bypass env）
         for key in [
             "CLAUDE_SHIM_BYPASS",
@@ -6082,7 +7186,7 @@ mod tests {
             "--custom-bypass".to_string(),
         )];
         let cmd = build_host_default_shell_cmd_with_env(tmp.path(), &cwd, &extra, &argv);
-        assert_eq!(cmd.matches(" -u ").count(), 36);
+        assert_eq!(cmd.matches(" -u ").count(), STRIP_ENV_KEYS.len());
         assert!(cmd.contains(&format!(
             "HOME={} CODINGHUB_PANE_FULL_ACCESS_FLAGS='--custom-bypass' 'codex-pane-launch.sh' 'codex' 'resume' 'sid-1'",
             shell_quote(&tmp.path().display().to_string())
@@ -6233,7 +7337,7 @@ mod tests {
         for assignment in [
             "AGY_SHIM_BYPASS=1",
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
-            "DBUS_SESSION_BUS_ADDRESS=disabled:",
+            "DBUS_SESSION_BUS_ADDRESS=\"disabled:\"",
             "AGY_CLI_DISABLE_AUTO_UPDATE=true",
         ] {
             assert!(cmd.contains(assignment), "missing {assignment}: {cmd}");
@@ -6323,7 +7427,8 @@ mod tests {
             "printf 'SSH_TTY=%s\\n' \"${SSH_TTY-UNSET}\"\n",
         );
         let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
-        let mut pane_env = Vec::new();
+        let mut pane_env =
+            vec![("XDG_RUNTIME_DIR".to_string(), "/run/user/1000".to_string())];
         let cmd = build_restart_shell_command_for_preserved_home(
             &user_home,
             AgentKind::Antigravity,
@@ -6341,11 +7446,11 @@ mod tests {
         );
         assert!(cmd.contains("AGY_SHIM_BYPASS=1"), "{cmd}");
         assert!(
-            cmd.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus"),
-            "host DBUS must keep $XDG_RUNTIME_DIR expansion: {cmd}"
+            cmd.contains("DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/1000/bus\""),
+            "host DBUS must be injected double-quoted when XDG_RUNTIME_DIR is set: {cmd}"
         );
         assert!(
-            !cmd.contains("DBUS_SESSION_BUS_ADDRESS='unix:path=$XDG_RUNTIME_DIR/bus'"),
+            !cmd.contains("DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/1000/bus'"),
             "host DBUS must not be single-quoted: {cmd}"
         );
         for key in [
@@ -6423,7 +7528,8 @@ mod tests {
         // 符号链接指向宿主 HOME 时仍须按 canonicalize 结果走宿主分支。
         let linked_home = tmp.path().join("home-link");
         std::os::unix::fs::symlink(&user_home, &linked_home).unwrap();
-        let mut linked_env = Vec::new();
+        let mut linked_env =
+            vec![("XDG_RUNTIME_DIR".to_string(), "/run/user/1000".to_string())];
         let linked_cmd = build_restart_shell_command_for_preserved_home(
             &user_home,
             AgentKind::Antigravity,
@@ -6433,7 +7539,7 @@ mod tests {
             Some(&linked_home),
         );
         assert!(
-            linked_cmd.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus"),
+            linked_cmd.contains("DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/1000/bus\""),
             "canonicalized host home must use host prefix: {linked_cmd}"
         );
         assert!(
@@ -6480,7 +7586,7 @@ mod tests {
         );
         assert!(!cmd.contains("AGY_SHIM_BYPASS=1"), "{cmd}");
         assert!(
-            !cmd.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus"),
+            !cmd.contains("DBUS_SESSION_BUS_ADDRESS=\"unix:path="),
             "{cmd}"
         );
 
@@ -6519,7 +7625,8 @@ mod tests {
         let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
 
         // 1) 无 antigravity-oauth-token：保持钥匙串默认态（剥除 AGY_CLI_FORCE_FILE_TOKEN_STORAGE）
-        let mut keyring_env = Vec::new();
+        let mut keyring_env =
+            vec![("XDG_RUNTIME_DIR".to_string(), "/run/user/1000".to_string())];
         let keyring_cmd = build_restart_shell_command_for_preserved_home(
             &user_home,
             AgentKind::Antigravity,
@@ -6547,7 +7654,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut file_env = Vec::new();
+        let mut file_env =
+            vec![("XDG_RUNTIME_DIR".to_string(), "/run/user/1000".to_string())];
         let file_cmd = build_restart_shell_command_for_preserved_home(
             &user_home,
             AgentKind::Antigravity,
@@ -6568,7 +7676,7 @@ mod tests {
             "host file-token mode must not strip AGY_CLI_FORCE_FILE_TOKEN_STORAGE: {file_cmd}"
         );
         assert!(
-            file_cmd.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus"),
+            file_cmd.contains("DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/1000/bus\""),
             "host file-token mode must keep host DBUS expansion: {file_cmd}"
         );
         assert!(

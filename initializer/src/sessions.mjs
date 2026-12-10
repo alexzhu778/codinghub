@@ -9,12 +9,25 @@ import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { engineFromHcAgent, matchCustomShellEngine, lookupNativeIdByEngine } from '../../scripts/engines.mjs';
 
-// G-010 纪律：spawn hc 一律净环境（本服务进程可能带脏 CLAUDE_CODE_*，不可透传）。
-const CLEAN_ENV = {
-  HOME: homedir(),
-  PATH: '/usr/local/bin:/usr/bin:/bin',
-  XDG_RUNTIME_DIR: `/run/user/${process.getuid()}`,
-};
+// G-010 纪律：spawn hc 一律净环境（本服务进程可能带脏 CLAUDE_CODE_* 等脏变量，绝不可透传）。
+// 每次调用动态读取当前合法环境：优先继承非空的 XDG_RUNTIME_DIR / HC_SOCKET / TMPDIR，
+// 缺失运行时目录时回退 `/run/user/${process.getuid()}`，并把用户本地 bin 纳入 PATH。
+export function buildCleanEnv() {
+  const homeDirectory = homedir();
+  const runtimeDirectory = String(process.env.XDG_RUNTIME_DIR ?? '').trim() || `/run/user/${process.getuid()}`;
+  const cleanEnvironment = {
+    HOME: homeDirectory,
+    PATH: `${homeDirectory}/.local/bin:/usr/local/bin:/usr/bin:/bin`,
+    XDG_RUNTIME_DIR: runtimeDirectory,
+  };
+  const socketPath = String(process.env.HC_SOCKET ?? '').trim();
+  if (socketPath) cleanEnvironment.HC_SOCKET = socketPath;
+  const temporaryDirectory = String(process.env.TMPDIR ?? '').trim();
+  if (temporaryDirectory) cleanEnvironment.TMPDIR = temporaryDirectory;
+  return cleanEnvironment;
+}
+
+export const CLEAN_ENV = buildCleanEnv();
 
 let snapshotProvider = null;
 const hcMetrics = { snapshotHits: 0, fallbackCalls: 0 };
@@ -144,10 +157,9 @@ export function hcRunAsync(args, timeoutMs = 15_000) {
   const bin = hcBin();
   if (!bin) return Promise.resolve({ error: '未找到 hc/herdr-core（设 HC_BIN 指定）' });
   return new Promise((resolve) => {
-    execFile(bin, args, { env: CLEAN_ENV, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+    execFile(bin, args, { env: buildCleanEnv(), encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
       if (err) {
-        if (stdout && stdout.trim()) return resolve({ out: stdout.trim(), status: err.code ?? 1 });
-        return resolve({ error: `hc ${args[0]} 失败: ${err.message}` });
+        return resolve({ error: `hc ${args[0]} 失败: ${err.message}`, out: (stdout || '').trim(), status: err.code ?? 1 });
       }
       resolve({ out: (stdout || '').trim(), status: 0 });
     });
@@ -188,7 +200,9 @@ export async function hcLsAsync({ timeoutMs = 15_000, getTimeoutMs = 5_000 } = {
   const rawList = await readRawListFromSnapshot();
   if (rawList !== null) {
     hcMetrics.snapshotHits += 1;
-    const mapped = rawList.map((raw) => mapRawTerminal(raw));
+    const mapped = rawList
+      .filter((raw) => raw?.state === 'live' || raw?.state === undefined || raw?.state === null || raw?.state === '')
+      .map((raw) => mapRawTerminal(raw));
     return { terminals: mapped.filter((t) => t.hcTerm && t.engine), error: null };
   }
   hcMetrics.fallbackCalls += 1;
@@ -200,7 +214,8 @@ export async function hcLsAsync({ timeoutMs = 15_000, getTimeoutMs = 5_000 } = {
   } catch {
     return { terminals: [], error: `hc ls 输出非 JSON: ${r.out.slice(0, 80)}` };
   }
-  const mapped = await mapWithConcurrency(list, 8, async (t) => {
+  const liveTerminals = list.filter((t) => t?.state === 'live' || t?.state === undefined || t?.state === null || t?.state === '');
+  const mapped = await mapWithConcurrency(liveTerminals, 8, async (t) => {
     const hcTerm = t.name ?? t.address;
     let engine = engineFromHcAgent(t.agent);
     if (!engine && t.state === 'live' && hcTerm) {

@@ -9,7 +9,7 @@ import { Sidebar, type NavTab } from './components/Sidebar';
 import { ToastProvider, useToast } from './components/Toast';
 import { InstancesPage } from './pages/InstancesPage';
 import { GitHubAccountsPage } from './pages/GitHubAccountsPage';
-import { OverviewPage } from './pages/OverviewPage';
+import { clearOverviewCache, OverviewPage } from './pages/OverviewPage';
 import { ProfilesPage } from './pages/ProfilesPage';
 import { SettingsPage } from './pages/SettingsPage';
 
@@ -73,6 +73,7 @@ function AppContent() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      clearOverviewCache();
       setTokenModalOpen(true);
     });
     return () => setUnauthorizedHandler(null);
@@ -222,7 +223,10 @@ function AppContent() {
               tokenRevision={tokenRevision}
               onOpenAuthModal={() => setTokenModalOpen(true)}
               onRefreshHealth={fetchHealth}
-              onTokenCleared={() => setTokenRevision((r) => r + 1)}
+              onTokenCleared={() => {
+                clearOverviewCache();
+                setTokenRevision((r) => r + 1);
+              }}
             />
           )}
         </div>
@@ -242,7 +246,10 @@ function AppContent() {
       <AuthTokenModal
         open={tokenModalOpen}
         onClose={() => setTokenModalOpen(false)}
-        onCleared={() => setTokenRevision((r) => r + 1)}
+        onCleared={() => {
+          clearOverviewCache();
+          setTokenRevision((r) => r + 1);
+        }}
         onSaved={() => {
           setTokenModalOpen(false);
           setTokenRevision((r) => r + 1);

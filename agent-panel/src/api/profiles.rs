@@ -1991,6 +1991,37 @@ pub async fn update_account_manifest(
     Ok(Json(json!({ "ok": true, "agent": agent.as_str() })))
 }
 
+/// Three-state `extra_env` patch (B7-02): `Some(value)` upserts the key,
+/// `None` deletes it, and keys absent from the patch keep their current
+/// values untouched.
+fn apply_extra_env_patch(
+    extra_env: &mut HashMap<String, String>,
+    patch: &std::collections::BTreeMap<String, Option<String>>,
+) {
+    for (key, value) in patch {
+        match value {
+            Some(v) => {
+                extra_env.insert(key.clone(), v.clone());
+            }
+            None => {
+                extra_env.remove(key);
+            }
+        }
+    }
+}
+
+/// `clearApiKey: Some(true)` drops the stored secret and its credential hint.
+fn apply_clear_api_key(
+    payload: &mut SecretPayload,
+    credential_hint: &mut Option<String>,
+    clear: Option<bool>,
+) {
+    if clear == Some(true) {
+        payload.api_key = None;
+        *credential_hint = None;
+    }
+}
+
 pub async fn update_profile(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2039,6 +2070,9 @@ pub async fn update_profile(
         }
     }
 
+    // B7-02: explicit key clearing wins over a simultaneously supplied key.
+    apply_clear_api_key(&mut payload, &mut row.summary.credential_hint, req.clear_api_key);
+
     if let Some(base_url) = req.base_url {
         let trimmed = base_url.trim().to_string();
         let val = (!trimmed.is_empty()).then_some(trimmed);
@@ -2053,7 +2087,11 @@ pub async fn update_profile(
         payload.model = val;
     }
 
-    if let Some(extra_env) = req.extra_env {
+    // B7-02: a three-state patch increments on the existing map; without a
+    // patch the legacy whole-map replacement (`extraEnv`) still applies.
+    if let Some(patch) = &req.extra_env_patch {
+        apply_extra_env_patch(&mut payload.extra_env, patch);
+    } else if let Some(extra_env) = req.extra_env {
         payload.extra_env = extra_env;
     }
 
@@ -5755,24 +5793,68 @@ fn pi_cli_list_models_sync() -> Vec<PiCliModelRow> {
         return Vec::new();
     }
     let binary = AgentKind::Pi.default_binary().to_string();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let output = std::process::Command::new(binary)
-            .arg("--list-models")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let _ = tx.send(output);
+    run_pi_cli_list_models_with_timeout(&binary, Duration::from_secs(5))
+}
+
+/// Spawn-and-hold implementation behind [`pi_cli_list_models_sync`]: stdout
+/// and stderr are drained on concurrent threads (a chatty child can never
+/// deadlock on a full pipe), and on deadline the child is explicitly
+/// `kill()`ed + `wait()`ed so no orphan `pi` process survives the probe.
+fn run_pi_cli_list_models_with_timeout(binary: &str, timeout: Duration) -> Vec<PiCliModelRow> {
+    use std::io::Read;
+    let mut child = match std::process::Command::new(binary)
+        .arg("--list-models")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return Vec::new(),
+    };
+    let mut stdout_pipe = child.stdout.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(Ok(output)) = rx.try_recv() {
-            return parse_pi_cli_model_rows(&String::from_utf8_lossy(&output.stdout));
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let stdout = stdout_thread.join().unwrap_or_default();
+                let _ = stderr_thread.join();
+                return parse_pi_cli_model_rows(&String::from_utf8_lossy(&stdout));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Vec::new();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Vec::new();
+            }
         }
-        if Instant::now() >= deadline {
-            return Vec::new();
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -6814,20 +6896,57 @@ async fn pi_cli_list_models(
     if agent == AgentKind::Omp {
         return omp_cli_list_models_with_bin(agent.default_binary(), user_home).await;
     }
-    let mut cmd = tokio::process::Command::new(agent.default_binary());
-    cmd.arg("--list-models")
+    // Hold the Child handle: drain stdout/stderr concurrently (spawned
+    // reader tasks owned by this future) and, on the 5s deadline, explicitly
+    // kill + wait so a hung `pi` never survives as an orphan. Dropping a
+    // `cmd.output()` future alone would detach the child instead.
+    let mut child = tokio::process::Command::new(agent.default_binary())
+        .arg("--list-models")
         .env("HOME", user_home)
-        .stdin(std::process::Stdio::null());
-    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("超时（5s）"))?
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| anyhow::anyhow!("执行失败: {e}"))?;
-    if !output.status.success() {
-        anyhow::bail!("退出码 {:?}", output.status.code());
+    let mut stdout_pipe = child.stdout.take();
+    let stdout_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(anyhow::anyhow!("执行失败: {e}"));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Err(anyhow::anyhow!("超时（5s）"));
+        }
+    };
+    if !status.success() {
+        anyhow::bail!("退出码 {:?}", status.code());
     }
-    Ok(parse_pi_cli_model_rows(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    let stdout = stdout_task.await.unwrap_or_default();
+    let _ = stderr_task.await;
+    Ok(parse_pi_cli_model_rows(&String::from_utf8_lossy(&stdout)))
 }
 
 /// Host-config model ids for Claude / OpenCode / Grok (merge candidates on
@@ -8680,10 +8799,7 @@ async fn refresh_profile_runtime_models_inner(
             });
         let candidates =
             build_models_probe_candidates(agent, &base_url, &payload.provider_options, None);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| ApiError::internal(format!("failed to build HTTP client: {e}")))?;
+        let client = build_probe_http_client(Duration::from_secs(10))?;
         for (endpoint_url, probe_kind) in candidates {
             let request = attach_probe_headers(
                 client.get(&endpoint_url),
@@ -8697,7 +8813,7 @@ async fn refresh_profile_runtime_models_inner(
             if !resp.status().is_success() {
                 continue;
             }
-            let body_bytes = resp.bytes().await.unwrap_or_default();
+            let body_bytes = read_probe_body_limited(resp).await?;
             let (_models, details) = extract_all_models_with_details(&body_bytes, true);
             if details.is_empty() {
                 continue;
@@ -9531,6 +9647,105 @@ struct ResolvedProbeInput {
     validated_base: String,
 }
 
+/// `(scheme, host, port)` origin triple for probe URL comparisons; the port
+/// falls back to the scheme's known default so `https://h` and
+/// `https://h:443` compare equal.
+fn probe_url_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let parsed = url::Url::parse(raw).ok()?;
+    Some((
+        parsed.scheme().to_ascii_lowercase(),
+        parsed.host_str()?.to_ascii_lowercase(),
+        parsed.port_or_known_default(),
+    ))
+}
+
+fn same_probe_origin(a: &str, b: &str) -> bool {
+    match (probe_url_origin(a), probe_url_origin(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+/// B5-04 same-origin guard for probes that reuse a stored profile key: the
+/// probe targets must share an origin with the profile's stored `base_url`
+/// or the platform's official default endpoint. Supplying a fresh key in
+/// the request bypasses the guard entirely.
+fn guard_reused_key_probe_origin(
+    reused_stored_key: bool,
+    targets: &[&str],
+    allowed: &[String],
+) -> Result<(), ApiError> {
+    if !reused_stored_key {
+        return Ok(());
+    }
+    for target in targets {
+        if !allowed.iter().any(|a| same_probe_origin(target, a)) {
+            return Err(ApiError::bad_request(
+                "复用已保存 API Key 时，探测目标 base_url/models_url_override 必须与该卡已存 base_url 或平台官方默认端点同源（scheme+host+port），已拒绝跨源探测",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Hard cap for probe response bodies (B5-04): streaming readers abort as
+/// soon as the accumulated body would exceed 4 MiB.
+const MAX_PROBE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn push_probe_body_chunk(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ApiError> {
+    if buf.len() + chunk.len() > MAX_PROBE_RESPONSE_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "探测响应体超过 4 MiB 上限（{MAX_PROBE_RESPONSE_BYTES} bytes），已中止读取"
+        )));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_probe_body_limited(mut resp: reqwest::Response) -> Result<Vec<u8>, ApiError> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ApiError::internal(format!("读取探测响应失败: {e}")))?
+    {
+        push_probe_body_chunk(&mut buf, &chunk)?;
+    }
+    Ok(buf)
+}
+
+/// Dedicated probe client (B5-04): redirects are followed only within the
+/// original request's origin (scheme+host+port); cross-host redirects stop
+/// instead of leaking the probe key to a third party.
+fn build_probe_http_client(timeout: Duration) -> Result<reqwest::Client, ApiError> {
+    fn origin_of(u: &url::Url) -> (String, String, Option<u16>) {
+        (
+            u.scheme().to_ascii_lowercase(),
+            u.host_str().unwrap_or_default().to_ascii_lowercase(),
+            u.port_or_known_default(),
+        )
+    }
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.stop();
+            }
+            match attempt.previous().first() {
+                None => attempt.follow(),
+                Some(first) => {
+                    if origin_of(attempt.url()) == origin_of(first) {
+                        attempt.follow()
+                    } else {
+                        attempt.stop()
+                    }
+                }
+            }
+        }))
+        .build()
+        .map_err(|e| ApiError::internal(format!("failed to build HTTP client: {e}")))
+}
+
 fn resolve_probe_input(
     state: &AppState,
     req: &TestEndpointRequest,
@@ -9596,6 +9811,48 @@ fn resolve_probe_input(
         .unwrap_or_else(|| default_base_url_for_agent(req.agent, &provider_options));
 
     let validated_base = validate_probe_base_url(raw_base_url)?;
+
+    // B5-04: when the resolved key is the profile's stored key (the request
+    // carried no fresh key), both probe targets must stay on an origin the
+    // stored key belongs to — its saved base_url or the official default.
+    let request_key_provided = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let reused_stored_key = !request_key_provided
+        && profile_payload
+            .as_ref()
+            .and_then(|p| p.api_key.as_deref())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    if reused_stored_key {
+        let models_override = req
+            .models_url_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(ov) = models_override {
+            validate_probe_base_url(ov)?;
+        }
+        let mut allowed: Vec<String> = vec![
+            default_base_url_for_agent(req.agent, &provider_options).to_string(),
+        ];
+        if let Some(stored) = profile_payload
+            .as_ref()
+            .and_then(|p| p.base_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            allowed.push(stored.to_string());
+        }
+        let mut targets: Vec<&str> = vec![validated_base.as_str()];
+        if let Some(ov) = models_override {
+            targets.push(ov);
+        }
+        guard_reused_key_probe_origin(true, &targets, &allowed)?;
+    }
+
     Ok(ResolvedProbeInput {
         api_key: resolved_api_key,
         provider_options,
@@ -9662,10 +9919,7 @@ pub async fn fetch_models(
         models_override,
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| ApiError::internal(format!("failed to build HTTP client: {e}")))?;
+    let client = build_probe_http_client(Duration::from_secs(10))?;
 
     let started = Instant::now();
     let mut last_status: Option<u16> = None;
@@ -9686,7 +9940,7 @@ pub async fn fetch_models(
         match request.send().await {
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                let body_bytes = resp.bytes().await.unwrap_or_default();
+                let body_bytes = read_probe_body_limited(resp).await?;
                 let latency_ms = started.elapsed().as_millis() as u64;
                 if (200..300).contains(&code) {
                     let (models, model_details) =
@@ -9769,10 +10023,7 @@ pub async fn test_endpoint(
         &resolved.provider_options,
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| ApiError::internal(format!("failed to build HTTP client: {e}")))?;
+    let client = build_probe_http_client(Duration::from_secs(8))?;
 
     let request = attach_probe_headers(
         client.get(&endpoint_url),
@@ -9807,7 +10058,7 @@ pub async fn test_endpoint(
 
     let status = resp.status();
     let code = status.as_u16();
-    let body_bytes = resp.bytes().await.unwrap_or_default();
+    let body_bytes = read_probe_body_limited(resp).await?;
     let latency_ms = started.elapsed().as_millis() as u64;
 
     let response = if status.is_success() {
@@ -9904,6 +10155,197 @@ mod tests {
         assert!(ensure_agent_installed_for_activate(AgentKind::Claude, false, false).is_ok());
         assert!(ensure_agent_installed_for_activate(AgentKind::Claude, true, true).is_ok());
         assert_eq!(std::fs::read_dir(&user_home).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn update_profile_extra_env_patch_is_three_state_and_clear_api_key_drops_secret() {
+        let mut payload = SecretPayload {
+            api_key: Some("sk-old".into()),
+            extra_env: HashMap::from([
+                ("KEEP".to_string(), "v1".to_string()),
+                ("DROP".to_string(), "x".to_string()),
+                ("OVER".to_string(), "old".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let patch: BTreeMap<String, Option<String>> = [
+            ("ADD", Some("n".to_string())),
+            ("OVER", Some("new".to_string())),
+            ("DROP", None),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        apply_extra_env_patch(&mut payload.extra_env, &patch);
+        assert_eq!(payload.extra_env.get("KEEP").map(String::as_str), Some("v1"));
+        assert_eq!(payload.extra_env.get("OVER").map(String::as_str), Some("new"));
+        assert_eq!(payload.extra_env.get("ADD").map(String::as_str), Some("n"));
+        assert!(!payload.extra_env.contains_key("DROP"));
+        assert_eq!(payload.extra_env.len(), 3);
+
+        let mut hint = Some("sk-***ld".to_string());
+        apply_clear_api_key(&mut payload, &mut hint, Some(true));
+        assert_eq!(payload.api_key, None);
+        assert_eq!(hint, None);
+
+        payload.api_key = Some("sk-keep".into());
+        hint = Some("hint".into());
+        apply_clear_api_key(&mut payload, &mut hint, Some(false));
+        assert_eq!(payload.api_key.as_deref(), Some("sk-keep"));
+        apply_clear_api_key(&mut payload, &mut hint, None);
+        assert_eq!(payload.api_key.as_deref(), Some("sk-keep"));
+        assert_eq!(hint.as_deref(), Some("hint"));
+    }
+
+    #[test]
+    fn probe_origin_and_body_limit_helpers_enforce_b5_04_bounds() {
+        // Origin comparison is scheme+host+port with default-port folding.
+        assert!(same_probe_origin(
+            "https://Example.COM:443/v1",
+            "https://example.com/v2"
+        ));
+        assert!(!same_probe_origin(
+            "https://example.com/v1",
+            "https://example.com:8443/v1"
+        ));
+        assert!(!same_probe_origin(
+            "http://example.com/v1",
+            "https://example.com/v1"
+        ));
+        assert!(!same_probe_origin("https://a.example.com", "https://b.example.com"));
+        assert!(!same_probe_origin("not a url", "https://example.com"));
+
+        // The dedicated probe client builds (custom same-origin redirect policy).
+        assert!(build_probe_http_client(Duration::from_secs(1)).is_ok());
+
+        // Body limit: exactly 4 MiB fits, one more byte aborts and the buffer
+        // keeps its pre-overflow contents.
+        let mut buf = Vec::new();
+        push_probe_body_chunk(&mut buf, &vec![0u8; MAX_PROBE_RESPONSE_BYTES]).unwrap();
+        assert_eq!(buf.len(), MAX_PROBE_RESPONSE_BYTES);
+        let err = push_probe_body_chunk(&mut buf, &[1u8]).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("4 MiB"));
+        assert_eq!(buf.len(), MAX_PROBE_RESPONSE_BYTES);
+
+        let mut empty = Vec::new();
+        assert!(push_probe_body_chunk(&mut empty, &vec![0u8; MAX_PROBE_RESPONSE_BYTES + 1]).is_err());
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn resolve_probe_input_reused_stored_key_rejects_cross_origin_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = d3_test_state(&tmp);
+        let payload = SecretPayload {
+            api_key: Some("sk-stored".into()),
+            base_url: Some("https://stored.example.com/v1".into()),
+            ..Default::default()
+        };
+        d3_insert_profile(
+            &state,
+            "probe-card",
+            AgentKind::Claude,
+            AuthKind::ApiKey,
+            &payload,
+        );
+        let mk_req = |base: Option<&str>, key: Option<&str>, ov: Option<&str>| {
+            TestEndpointRequest {
+                agent: AgentKind::Claude,
+                base_url: base.map(str::to_string),
+                api_key: key.map(str::to_string),
+                profile_id: Some("probe-card".into()),
+                provider_options: HashMap::new(),
+                models_url_override: ov.map(str::to_string),
+            }
+        };
+
+        // Cross-origin base_url with the reused stored key -> 400.
+        let err = match resolve_probe_input(
+            &state,
+            &mk_req(Some("https://evil.example.com/v1"), None, None),
+        ) {
+            Ok(_) => panic!("cross-origin base must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Cross-origin models override with the reused stored key -> 400.
+        let err = match resolve_probe_input(
+            &state,
+            &mk_req(
+                Some("https://stored.example.com/v1"),
+                None,
+                Some("https://evil.example.com/models"),
+            ),
+        ) {
+            Ok(_) => panic!("cross-origin models override must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Same-origin (stored base) and official-default probes pass.
+        assert!(
+            resolve_probe_input(
+                &state,
+                &mk_req(Some("https://stored.example.com/v2"), None, None),
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve_probe_input(
+                &state,
+                &mk_req(Some("https://api.anthropic.com/v1"), None, None),
+            )
+            .is_ok()
+        );
+        // No explicit base at all resolves to the stored base (same-origin by
+        // construction).
+        assert!(resolve_probe_input(&state, &mk_req(None, None, None)).is_ok());
+
+        // A fresh key in the request bypasses the guard entirely.
+        assert!(
+            resolve_probe_input(
+                &state,
+                &mk_req(
+                    Some("https://evil.example.com/v1"),
+                    Some("sk-fresh"),
+                    Some("https://evil.example.com/models"),
+                ),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn account_api_backup_targets_and_restore_base_dir_stay_inside_account_api() {
+        // B5-02 wiring: the shared-api activation backup for account-api must
+        // record `restore_base_dir == <data_dir>/accounts/<agent>/account-api`
+        // so restore lands back in the controlled account-api dir.
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let api_dir = data_dir.join("accounts/claude/account-api");
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::write(api_dir.join("settings.json"), b"{}").unwrap();
+
+        let targets = shared_api_replica_backup_targets(&AgentKind::Claude, &api_dir);
+        assert!(
+            targets.iter().all(|t| t.starts_with(&api_dir)),
+            "backup targets must live inside account-api: {targets:?}"
+        );
+        let record = crate::backup::create_backup(
+            &data_dir,
+            AgentKind::Claude,
+            "activate:test",
+            &targets,
+            &api_dir,
+        )
+        .unwrap();
+        assert_eq!(
+            record.restore_base_dir.as_deref(),
+            Some(api_dir.display().to_string().as_str())
+        );
+        assert!(record.files.contains(&"settings.json".to_string()));
     }
 
     #[test]
@@ -11881,6 +12323,77 @@ gpt-oss-120b-medium	GPT-OSS 120B (Medium)"#;
     // ==================== I-064：Pi 多厂商共存与本地权威链 ====================
 
     use std::fs;
+
+    #[cfg(unix)]
+    fn write_fake_pi_script(dir: &FsPath, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pi_cli_list_models_sync_drains_large_output_without_deadlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        // >200 KiB of stderr junk would fill the pipe buffer and deadlock a
+        // non-draining reader; the probe must still return the model rows.
+        let script = write_fake_pi_script(
+            tmp.path(),
+            "pi-fake",
+            "#!/bin/sh\n\
+             printf 'provider  model  context  max-out  thinking  images\\n'\n\
+             i=0\n\
+             while [ $i -lt 4000 ]; do printf 'junk-line-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' >&2; i=$((i+1)); done\n\
+             printf 'zai-coding-cn  glm-5.4  1M  -  no  no\\n'\n",
+        );
+        let rows = run_pi_cli_list_models_with_timeout(
+            script.to_str().unwrap(),
+            Duration::from_secs(10),
+        );
+        assert!(
+            rows.iter()
+                .any(|(p, o)| p.as_deref() == Some("zai-coding-cn") && o.id == "glm-5.4"),
+            "rows: {rows:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pi_cli_list_models_sync_timeout_kills_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pi.pid");
+        let script = write_fake_pi_script(
+            tmp.path(),
+            "pi-sleep",
+            &format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let started = Instant::now();
+        let rows =
+            run_pi_cli_list_models_with_timeout(script.to_str().unwrap(), Duration::from_millis(800));
+        assert!(rows.is_empty(), "timeout must yield no rows: {rows:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "probe must return promptly after the deadline, took {:?}",
+            started.elapsed()
+        );
+        // The child was kill()ed + wait()ed: its pid must be gone from /proc.
+        let pid_text = std::fs::read_to_string(&pid_file).unwrap();
+        let pid: u32 = pid_text.trim().parse().unwrap();
+        let mut gone = false;
+        for _ in 0..20 {
+            if !FsPath::new(&format!("/proc/{pid}")).exists() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(gone, "timed-out pi child {pid} must not survive as an orphan");
+    }
 
     /// `parse_pi_cli_model_rows`：6 列表头 `provider model context max-out
     /// thinking images`（告警行先行）、缩写单位（1M / 1.0M / 262.1K / 131.1K /

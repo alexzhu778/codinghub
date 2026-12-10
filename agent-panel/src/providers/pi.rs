@@ -55,6 +55,49 @@ pub fn pi_family_dir(user_home: &Path, agent: AgentKind) -> PathBuf {
     }
 }
 
+/// Read an existing file for a merge-and-rewrite write path: missing
+/// file yields `None`, any other read failure aborts the write.
+fn read_existing_file_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// Parse an existing JSON object for a merge-and-rewrite write path.
+/// Missing or purely-whitespace content initializes an empty object;
+/// any other non-empty content that fails to parse (or is not a JSON
+/// object) is an error so a corrupt existing file is never silently
+/// cleared and overwritten.
+fn parse_existing_json_object(existing: Option<&[u8]>, context: &str) -> Result<Value> {
+    let Some(bytes) = existing else {
+        return Ok(json!({}));
+    };
+    if bytes.is_empty() || bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(json!({}));
+    }
+    let value: Value = serde_json::from_slice(bytes).with_context(|| context.to_string())?;
+    if !value.is_object() {
+        bail!("{context}: root must be a JSON object");
+    }
+    Ok(value)
+}
+
+/// Parse a snapshot JSON object carried inside a payload. Whitespace
+/// snapshots merge nothing; corrupt or non-object snapshots abort the
+/// write instead of being silently dropped.
+fn parse_snapshot_json_object(bytes: &[u8], context: &str) -> Result<Value> {
+    if bytes.is_empty() || bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(json!({}));
+    }
+    let value: Value = serde_json::from_slice(bytes).with_context(|| context.to_string())?;
+    if !value.is_object() {
+        bail!("{context}: root must be a JSON object");
+    }
+    Ok(value)
+}
+
 /// Builtin catalog endpoint per native provider id. A profile whose baseUrl
 /// matches (or omits) this counts as "no custom baseUrl" for the
 /// multi-protocol models.json skip gate.
@@ -393,19 +436,16 @@ fn build_model_entry(cfg: &PiModelConfig, existing_models: &[Value]) -> Value {
 }
 
 pub fn merge_models_json(existing: Option<&[u8]>, payload: &SecretPayload) -> Result<Vec<u8>> {
-    let mut root: Value = match existing {
-        Some(bytes) if !bytes.is_empty() => serde_json::from_slice(bytes)
-            .context("existing models.json is not valid JSON")?,
-        _ => json!({}),
-    };
+    let mut root: Value =
+        parse_existing_json_object(existing, "existing models.json is not valid JSON")?;
 
     if let Some(snap_raw) = payload.files.get(MODELS_FILE_KEY) {
         let bytes = decode_snapshot_bytes(snap_raw)?;
-        if let Ok(snap_val) = serde_json::from_slice::<Value>(&bytes) {
-            if let (Some(dst), Some(src)) = (root.as_object_mut(), snap_val.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
+        let snap_val =
+            parse_snapshot_json_object(&bytes, "snapshot models.json is not valid JSON")?;
+        if let (Some(dst), Some(src)) = (root.as_object_mut(), snap_val.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
             }
         }
     }
@@ -584,21 +624,16 @@ pub fn merge_settings_json(existing: Option<&[u8]>, payload: &SecretPayload) -> 
         return Ok(None);
     }
 
-    let mut root: Value = match existing {
-        Some(bytes) if !bytes.is_empty() => serde_json::from_slice(bytes).unwrap_or_else(|_| json!({})),
-        _ => json!({}),
-    };
-    if !root.is_object() {
-        root = json!({});
-    }
+    let mut root: Value =
+        parse_existing_json_object(existing, "existing settings.json is not valid JSON")?;
 
     if let Some(snap_raw) = payload.files.get(SETTINGS_FILE_KEY) {
         let bytes = decode_snapshot_bytes(snap_raw)?;
-        if let Ok(snap_val) = serde_json::from_slice::<Value>(&bytes) {
-            if let (Some(dst), Some(src)) = (root.as_object_mut(), snap_val.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
+        let snap_val =
+            parse_snapshot_json_object(&bytes, "snapshot settings.json is not valid JSON")?;
+        if let (Some(dst), Some(src)) = (root.as_object_mut(), snap_val.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
             }
         }
     }
@@ -670,20 +705,16 @@ pub fn merge_settings_json(existing: Option<&[u8]>, payload: &SecretPayload) -> 
 }
 
 pub fn merge_auth_json(existing: Option<&[u8]>, payload: &SecretPayload) -> Result<Vec<u8>> {
-    let mut root: Value = match existing {
-        Some(bytes) if !bytes.is_empty() => {
-            serde_json::from_slice(bytes).context("existing auth.json is not valid JSON")?
-        }
-        _ => json!({}),
-    };
+    let mut root: Value =
+        parse_existing_json_object(existing, "existing auth.json is not valid JSON")?;
 
     if let Some(snap_raw) = payload.files.get(AUTH_FILE_KEY) {
         let bytes = decode_snapshot_bytes(snap_raw)?;
-        if let Ok(snap_val) = serde_json::from_slice::<Value>(&bytes) {
-            if let (Some(dst), Some(src)) = (root.as_object_mut(), snap_val.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
+        let snap_val =
+            parse_snapshot_json_object(&bytes, "snapshot auth.json is not valid JSON")?;
+        if let (Some(dst), Some(src)) = (root.as_object_mut(), snap_val.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
             }
         }
     }
@@ -731,14 +762,14 @@ pub fn apply_pi_provider_coexist_in(dir: &Path, payload: &SecretPayload) -> Resu
         .remove("piExclusiveProvider");
 
     let auth_path = dir.join("auth.json");
-    let existing_auth = fs::read(&auth_path).ok();
+    let existing_auth = read_existing_file_bytes(&auth_path)?;
     let merged_auth = merge_auth_json(existing_auth.as_deref(), &coexist_payload)?;
     if existing_auth.as_deref() != Some(merged_auth.as_slice()) {
         atomic_write_file(&auth_path, &merged_auth, true)?;
     }
 
     let models_path = dir.join("models.json");
-    let existing_models = fs::read(&models_path).ok();
+    let existing_models = read_existing_file_bytes(&models_path)?;
     let merged_models = merge_models_json(existing_models.as_deref(), &coexist_payload)?;
     let merged_is_fresh_empty = existing_models.is_none()
         && serde_json::from_slice::<Value>(&merged_models)
@@ -765,8 +796,12 @@ pub fn apply_pi_provider_coexist(user_home: &Path, payload: &SecretPayload) -> R
 /// never touched.
 pub fn remove_pi_provider_in(dir: &Path, provider_id: &str) -> Result<()> {
     let auth_path = dir.join("auth.json");
-    if let Ok(bytes) = fs::read(&auth_path) {
-        if let Ok(mut root) = serde_json::from_slice::<Value>(&bytes) {
+    if let Some(bytes) = read_existing_file_bytes(&auth_path)? {
+        if !(bytes.is_empty() || bytes.iter().all(|byte| byte.is_ascii_whitespace())) {
+            let mut root = parse_existing_json_object(
+                Some(&bytes),
+                "existing auth.json is not valid JSON",
+            )?;
             if root.as_object().is_some_and(|o| o.contains_key(provider_id)) {
                 if let Some(obj) = root.as_object_mut() {
                     obj.remove(provider_id);
@@ -779,8 +814,12 @@ pub fn remove_pi_provider_in(dir: &Path, provider_id: &str) -> Result<()> {
     }
 
     let models_path = dir.join("models.json");
-    if let Ok(bytes) = fs::read(&models_path) {
-        if let Ok(mut root) = serde_json::from_slice::<Value>(&bytes) {
+    if let Some(bytes) = read_existing_file_bytes(&models_path)? {
+        if !(bytes.is_empty() || bytes.iter().all(|byte| byte.is_ascii_whitespace())) {
+            let mut root = parse_existing_json_object(
+                Some(&bytes),
+                "existing models.json is not valid JSON",
+            )?;
             let providers = root
                 .get_mut("providers")
                 .and_then(Value::as_object_mut)
@@ -1044,7 +1083,7 @@ pub fn prune_pi_provider_from_settings_path_with(
     }
     let out = serde_json::to_vec_pretty(&Value::Object(obj))
         .context("failed to serialize settings.json")?;
-    atomic_write_file(settings_path, &out, false)?;
+    atomic_write_file(settings_path, &out, true)?;
     Ok(true)
 }
 
@@ -1624,19 +1663,14 @@ pub fn apply_runtime_settings_to_settings_path(
     ctx: &RuntimeApplyContext,
 ) -> Result<bool> {
     let had_file = settings_path.exists();
-    let existing = fs::read(settings_path).ok();
-    let mut root: Value = match existing {
-        Some(bytes) if !bytes.is_empty() => {
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}))
-        }
-        _ => json!({}),
-    };
-    if !root.is_object() {
-        root = json!({});
-    }
+    let existing = read_existing_file_bytes(settings_path)?;
+    let mut root: Value = parse_existing_json_object(
+        existing.as_deref(),
+        "existing settings.json is not valid JSON",
+    )?;
     let obj = root
         .as_object_mut()
-        .expect("settings.json root is a JSON object");
+        .context("settings.json root must be a JSON object")?;
 
     // defaultModel: only written when configured; never deleted (the auth
     // channel owns the fallback default). User-owned blocks such as
@@ -2008,7 +2042,7 @@ pub fn apply_runtime_settings_to_settings_path(
         return Ok(false);
     }
     let bytes = serde_json::to_vec_pretty(&root).context("failed to serialize settings.json")?;
-    atomic_write_file(settings_path, &bytes, false)?;
+    atomic_write_file(settings_path, &bytes, true)?;
     Ok(true)
 }
 
@@ -2066,35 +2100,47 @@ impl AgentProvider for PiProvider {
             .with_context(|| format!("failed to create {}", dir.display()))?;
 
         let auth_path = dir.join("auth.json");
-        if payload.files.contains_key(AUTH_FILE_KEY)
+        let merged_auth = if payload.files.contains_key(AUTH_FILE_KEY)
             || payload
                 .api_key
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
         {
-            let existing = fs::read(&auth_path).ok();
-            let merged = merge_auth_json(existing.as_deref(), payload)?;
+            let existing = read_existing_file_bytes(&auth_path)?;
+            Some(merge_auth_json(existing.as_deref(), payload)?)
+        } else {
+            None
+        };
+
+        let models_path = dir.join("models.json");
+        let merged_models = if payload.files.contains_key(MODELS_FILE_KEY)
+            || payload
+                .api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            let existing = read_existing_file_bytes(&models_path)?;
+            Some(merge_models_json(existing.as_deref(), payload)?)
+        } else {
+            None
+        };
+
+        let settings_path = dir.join("settings.json");
+        let existing_settings = read_existing_file_bytes(&settings_path)?;
+        let merged_settings = merge_settings_json(existing_settings.as_deref(), payload)?;
+
+        // All merges succeeded (corrupt existing files abort above);
+        // only now does anything reach the disk.
+        if let Some(merged) = merged_auth {
             atomic_write_file(&auth_path, &merged, true)?;
             touched.push(auth_path);
         }
-
-        let models_path = dir.join("models.json");
-        if payload.files.contains_key(MODELS_FILE_KEY)
-            || payload
-                .api_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            let existing = fs::read(&models_path).ok();
-            let merged = merge_models_json(existing.as_deref(), payload)?;
+        if let Some(merged) = merged_models {
             atomic_write_file(&models_path, &merged, true)?;
             touched.push(models_path);
         }
-
-        let settings_path = dir.join("settings.json");
-        let existing_settings = fs::read(&settings_path).ok();
-        if let Some(merged_settings) = merge_settings_json(existing_settings.as_deref(), payload)? {
-            atomic_write_file(&settings_path, &merged_settings, false)?;
+        if let Some(merged_settings) = merged_settings {
+            atomic_write_file(&settings_path, &merged_settings, true)?;
             touched.push(settings_path);
         }
 
@@ -2129,16 +2175,16 @@ impl AgentProvider for PiProvider {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
         {
-            let base_models = fs::read(live_dir.join("models.json")).ok();
+            let base_models = read_existing_file_bytes(&live_dir.join("models.json"))?;
             let merged_models = merge_models_json(base_models.as_deref(), payload)?;
             atomic_write_file(&agent_dir.join("models.json"), &merged_models, true)?;
         }
 
-        let live_settings = fs::read(live_dir.join("settings.json")).ok();
+        let live_settings = read_existing_file_bytes(&live_dir.join("settings.json"))?;
         if let Some(merged_settings) = merge_settings_json(live_settings.as_deref(), payload)? {
-            atomic_write_file(&agent_dir.join("settings.json"), &merged_settings, false)?;
+            atomic_write_file(&agent_dir.join("settings.json"), &merged_settings, true)?;
         } else if let Some(bytes) = live_settings {
-            let _ = atomic_write_file(&agent_dir.join("settings.json"), &bytes, false);
+            let _ = atomic_write_file(&agent_dir.join("settings.json"), &bytes, true);
         }
 
         // Shallow isolation: share host Pi sessions, trust decisions, and extensions/bin
@@ -2281,12 +2327,15 @@ pub fn sync_enabled_models_json(
     if !models_path.exists() {
         return Ok(false);
     }
-    let Ok(bytes) = fs::read(models_path) else {
+    let Some(bytes) = read_existing_file_bytes(models_path)? else {
         return Ok(false);
     };
-    let Ok(mut root) = serde_json::from_slice::<Value>(&bytes) else {
-        return Ok(false);
-    };
+    // A corrupt existing models.json aborts the sync with the original
+    // bytes intact instead of being silently skipped or cleared.
+    let mut root = parse_existing_json_object(
+        Some(&bytes),
+        "existing models.json is not valid JSON",
+    )?;
     let Some(provider_entry) = root
         .get_mut("providers")
         .and_then(Value::as_object_mut)
@@ -2340,7 +2389,7 @@ pub fn sync_enabled_models_json(
     }
     provider_entry.insert("models".to_string(), Value::Array(rebuilt));
     let out = serde_json::to_vec_pretty(&root).context("failed to serialize models.json")?;
-    atomic_write_file(models_path, &out, false)?;
+    atomic_write_file(models_path, &out, true)?;
     Ok(true)
 }
 
@@ -5146,5 +5195,86 @@ mod tests {
         )
         .unwrap();
         assert!(detect_pi_subagents_extension(&home));
+    }
+
+    #[test]
+    fn pi_models_json_mode_0600_and_corrupt_existing_rejected_without_overwrite() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let payload = SecretPayload {
+            api_key: Some("sk-pi-mode-6000".into()),
+            base_url: Some("https://anthropic-relay.example.com".into()),
+            model: Some("claude-sonnet-4".into()),
+            ..Default::default()
+        };
+        PiProvider.apply_to_default(&home, &payload).unwrap();
+        let agent_dir = home.join(".pi/agent");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["models.json", "auth.json", "settings.json"] {
+                let path = agent_dir.join(name);
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{name}"
+                );
+            }
+        }
+
+        // Corrupt non-empty existing JSON: Err and models bytes intact.
+        let models_path = agent_dir.join("models.json");
+        fs::write(&models_path, "{not json").unwrap();
+        let corrupt_before = fs::read(&models_path).unwrap();
+        assert!(PiProvider.apply_to_default(&home, &payload).is_err());
+        assert_eq!(fs::read(&models_path).unwrap(), corrupt_before);
+
+        // Direct merge helpers: corrupt existing errors, whitespace-only
+        // existing initializes safely.
+        assert!(merge_models_json(Some(b" {oops"), &payload).is_err());
+        assert!(merge_models_json(Some(b"  \n\t"), &payload).is_ok());
+        assert!(merge_auth_json(Some(b" {oops"), &payload).is_err());
+        assert!(merge_settings_json(Some(b" {oops"), &payload).is_err());
+    }
+
+    #[test]
+    fn pi_sync_enabled_models_json_mode_0600_and_corrupt_rejected() {
+        let tmp = tempdir().unwrap();
+        let models_path = tmp.path().join("models.json");
+        fs::write(
+            &models_path,
+            r#"{"providers":{"custom":{"apiKey":"sk-keep","models":[{"id":"old-model"}]}}}"#,
+        )
+        .unwrap();
+        let settings = ProfileRuntimeSettings {
+            enabled_models: Some(vec![RuntimeModelOption {
+                id: "new-model".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let ctx = RuntimeApplyContext {
+            is_third_party_api: true,
+            provider_id: Some("custom".into()),
+            model_windows: HashMap::new(),
+            ..Default::default()
+        };
+        assert!(sync_enabled_models_json(&models_path, &settings, &ctx).unwrap());
+        let val: Value = serde_json::from_str(&fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(val["providers"]["custom"]["apiKey"], "sk-keep");
+        assert_eq!(val["providers"]["custom"]["models"][0]["id"], "new-model");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&models_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        fs::write(&models_path, "{broken").unwrap();
+        let corrupt_before = fs::read(&models_path).unwrap();
+        assert!(sync_enabled_models_json(&models_path, &settings, &ctx).is_err());
+        assert_eq!(fs::read(&models_path).unwrap(), corrupt_before);
     }
 }

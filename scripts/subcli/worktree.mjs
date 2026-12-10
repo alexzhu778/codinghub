@@ -105,6 +105,38 @@ export function discoverWorktreeIncludeSeeds(repoDir, opts = {}) {
     const seen = new Set();
     let totalFiles = 0;
     let totalBytes = 0;
+    const isWithinRepo = (targetReal) => {
+      const rel = relative(repoReal, targetReal);
+      return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+    };
+    const assertIntermediateParentsInsideRepo = (relPath) => {
+      const parts = relPath.split('/').filter(Boolean);
+      let cur = repoReal;
+      for (let i = 0; i < parts.length; i += 1) {
+        cur = join(cur, parts[i]);
+        let st;
+        try {
+          st = lstatSync(cur);
+        } catch {
+          return { ok: true };
+        }
+        if (st.isSymbolicLink() || i === parts.length - 1) {
+          let realCur;
+          try {
+            realCur = realpathSync(cur);
+          } catch {
+            return { ok: false, detail: `seed 软链目标不可达: ${relPath}` };
+          }
+          if (!isWithinRepo(realCur)) {
+            return { ok: false, detail: `seed 软链越界逃出主仓: ${relPath}` };
+          }
+        }
+      }
+      return { ok: true };
+    };
+
+    const visitedRealDirs = new Set();
+    let escapedDetail = null;
 
     const countPath = (target) => {
       let lst;
@@ -113,13 +145,58 @@ export function discoverWorktreeIncludeSeeds(repoDir, opts = {}) {
       } catch {
         return false;
       }
-      if (lst.isSymbolicLink()) return false;
+      if (lst.isSymbolicLink()) {
+        let realTarget;
+        try {
+          realTarget = realpathSync(target);
+        } catch {
+          return false;
+        }
+        if (!isWithinRepo(realTarget)) {
+          escapedDetail = `seed 内部软链越界逃出主仓: ${relative(repoReal, target) || target}`;
+          return true;
+        }
+        let st;
+        try {
+          st = statSync(realTarget);
+        } catch {
+          return false;
+        }
+        if (st.isFile()) {
+          totalFiles += 1;
+          totalBytes += st.size;
+          return totalFiles > maxFiles || totalBytes > maxBytes;
+        }
+        if (st.isDirectory()) {
+          if (visitedRealDirs.has(realTarget)) return false;
+          visitedRealDirs.add(realTarget);
+          let entries;
+          try {
+            entries = readdirSync(realTarget, { withFileTypes: true });
+          } catch {
+            return false;
+          }
+          entries.sort((a, b) => a.name.localeCompare(b.name));
+          for (const ent of entries) {
+            if (countPath(join(realTarget, ent.name))) return true;
+          }
+        }
+        return false;
+      }
       if (lst.isFile()) {
         totalFiles += 1;
         totalBytes += lst.size;
         return totalFiles > maxFiles || totalBytes > maxBytes;
       }
       if (lst.isDirectory()) {
+        let realDir = target;
+        try {
+          realDir = realpathSync(target);
+        } catch {
+          realDir = target;
+        }
+        if (visitedRealDirs.has(realDir)) return false;
+        visitedRealDirs.add(realDir);
         let entries;
         try {
           entries = readdirSync(target, { withFileTypes: true });
@@ -162,16 +239,43 @@ export function discoverWorktreeIncludeSeeds(repoDir, opts = {}) {
           detail: `seed 源路径越界: ${relPath}`,
         };
       }
-      if (!existsSync(src)) {
+      let srcExists = existsSync(src);
+      if (!srcExists) {
+        try {
+          lstatSync(src);
+          srcExists = true;
+        } catch {
+          srcExists = false;
+        }
+      }
+      if (!srcExists) {
         skipped.push({ path: relPath, reason: 'not_found' });
         continue;
+      }
+      const parentCheck = assertIntermediateParentsInsideRepo(relPath);
+      if (!parentCheck.ok) {
+        return {
+          ok: false,
+          exitCode: 4,
+          reason: 'invalid_worktreeinclude_path',
+          detail: parentCheck.detail,
+        };
       }
       const ignoreRes = runGit(['-C', repoDir, 'check-ignore', '-q', '--', relPath]);
       if (!ignoreRes.ok) {
         skipped.push({ path: relPath, reason: 'not_gitignored' });
         continue;
       }
+      escapedDetail = null;
       const exceeded = countPath(src);
+      if (escapedDetail) {
+        return {
+          ok: false,
+          exitCode: 4,
+          reason: 'invalid_worktreeinclude_path',
+          detail: escapedDetail,
+        };
+      }
       if (exceeded || totalFiles > maxFiles || totalBytes > maxBytes) {
         return {
           ok: false,
@@ -515,6 +619,51 @@ export function seedWorktree(opts = {}) {
     const worktreeReal = realpathSync(worktreeDir);
     const seededPaths = [];
     const skippedSeeds = [];
+    const isInsideBase = (baseReal, candidateReal) => {
+      const rel = relative(baseReal, candidateReal);
+      return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+    };
+    const validateCopyTreeSymlinks = (targetPath, visited = new Set()) => {
+      let lst;
+      try {
+        lst = lstatSync(targetPath);
+      } catch {
+        return { ok: true };
+      }
+      if (lst.isSymbolicLink()) {
+        let realTarget;
+        try {
+          realTarget = realpathSync(targetPath);
+        } catch {
+          return { ok: false, detail: `seed 内部存在失效或不可达软链: ${relative(repoReal, targetPath) || targetPath}` };
+        }
+        if (!isInsideBase(repoReal, realTarget)) {
+          return { ok: false, detail: `seed 内部软链越界逃出主仓: ${relative(repoReal, targetPath) || targetPath}` };
+        }
+        return { ok: true };
+      }
+      if (lst.isDirectory()) {
+        let realDir = targetPath;
+        try {
+          realDir = realpathSync(targetPath);
+        } catch {
+          realDir = targetPath;
+        }
+        if (visited.has(realDir)) return { ok: true };
+        visited.add(realDir);
+        let entries;
+        try {
+          entries = readdirSync(targetPath, { withFileTypes: true });
+        } catch {
+          return { ok: true };
+        }
+        for (const ent of entries) {
+          const check = validateCopyTreeSymlinks(join(targetPath, ent.name), visited);
+          if (!check.ok) return check;
+        }
+      }
+      return { ok: true };
+    };
 
     for (const item of seeds) {
       if (!item || (item.mode !== 'link' && item.mode !== 'copy')) {
@@ -527,19 +676,56 @@ export function seedWorktree(opts = {}) {
       const relPath = norm.relPath;
       const src = resolve(repoReal, relPath);
       const srcRelCheck = relative(repoReal, src);
-      if (!srcRelCheck || srcRelCheck.startsWith('..') || isAbsolute(srcRelCheck)) {
+      if (!srcRelCheck || srcRelCheck === '..' || srcRelCheck.startsWith(`..${sep}`) || isAbsolute(srcRelCheck)) {
         return fail(4, 'invalid_seed_path', `seed 源路径越界: ${relPath}`);
       }
 
       const dst = resolve(worktreeReal, relPath);
       const dstRelCheck = relative(worktreeReal, dst);
-      if (!dstRelCheck || dstRelCheck.startsWith('..') || isAbsolute(dstRelCheck)) {
+      if (!dstRelCheck || dstRelCheck === '..' || dstRelCheck.startsWith(`..${sep}`) || isAbsolute(dstRelCheck)) {
         return fail(4, 'invalid_seed_path', `seed 目标路径越界: ${relPath}`);
       }
 
-      if (!existsSync(src)) {
+      let srcPresent = existsSync(src);
+      if (!srcPresent) {
+        try {
+          lstatSync(src);
+          srcPresent = true;
+        } catch {
+          srcPresent = false;
+        }
+      }
+      if (!srcPresent) {
         skippedSeeds.push(relPath);
         continue;
+      }
+
+      // 逐级检查中间父目录与目标自身的 realpath 是否严格位于 repoReal 内（防软链逃逸）
+      const segs = relPath.split('/').filter(Boolean);
+      let walkCur = repoReal;
+      for (let i = 0; i < segs.length; i += 1) {
+        walkCur = join(walkCur, segs[i]);
+        let segReal;
+        try {
+          segReal = realpathSync(walkCur);
+        } catch {
+          return fail(4, 'invalid_seed_path', `seed 源路径不可达或软链失效: ${relPath}`);
+        }
+        if (!isInsideBase(repoReal, segReal)) {
+          return fail(4, 'invalid_seed_path', `seed 源路径经软链越界逃出主仓: ${relPath}`);
+        }
+      }
+
+      const srcReal = realpathSync(src);
+      if (!isInsideBase(repoReal, srcReal)) {
+        return fail(4, 'invalid_seed_path', `seed 源路径经软链越界逃出主仓: ${relPath}`);
+      }
+
+      if (item.mode === 'copy') {
+        const treeCheck = validateCopyTreeSymlinks(src);
+        if (!treeCheck.ok) {
+          return fail(4, 'invalid_seed_path', treeCheck.detail);
+        }
       }
 
       mkdirSync(dirname(dst), { recursive: true });
@@ -551,16 +737,10 @@ export function seedWorktree(opts = {}) {
       }
 
       if (item.mode === 'link') {
-        let target;
-        try {
-          target = realpathSync(src);
-        } catch {
-          target = src;
-        }
-        const isDir = statSync(src).isDirectory();
-        symlinkSync(target, dst, isDir ? 'dir' : 'file');
+        const isDir = statSync(srcReal).isDirectory();
+        symlinkSync(srcReal, dst, isDir ? 'dir' : 'file');
       } else {
-        cpSync(src, dst, { recursive: true, force: true });
+        cpSync(src, dst, { recursive: true, force: true, dereference: false });
       }
       seededPaths.push(relPath);
     }
@@ -1061,6 +1241,21 @@ export function mergeJob(opts = {}) {
           rmSync(squashMsgPath, { force: true });
         } catch {
           // ignore
+        }
+      }
+      // B3-01 防丢代码兜底：noChanges 准备删除 worktree 与分支前，核查 worktree 是否仍有未提交/未追踪改动
+      if (worktreeDir && existsSync(worktreeDir)) {
+        const wtStatus = runGit(['-C', worktreeDir, 'status', '--porcelain']);
+        const dirtyLines = wtStatus.ok ? wtStatus.stdout.trim().split(/\r?\n/).filter(Boolean) : [];
+        if (!wtStatus.ok || dirtyLines.length > 0) {
+          return fail(
+            4,
+            'WORKTREE_DIRTY_UNCOMMITTED',
+            !wtStatus.ok
+              ? '无法核查 worktree 洁净状态，已保留 worktree 与分支以防丢代码'
+              : `worktree 存在 ${dirtyLines.length} 项未提交或未追踪改动，已拒绝删除 worktree 与分支以保护现场`,
+            { error: 'WORKTREE_DIRTY_UNCOMMITTED', dirtyFiles: dirtyLines },
+          );
         }
       }
     } else {

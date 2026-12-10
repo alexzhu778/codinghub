@@ -366,6 +366,6 @@ supportsInPlaceNew = true
 newSessionCommand = "/new"
 postNewCommandTemplate = "/thinking {effort}"
 newIdSource = "session_jsonl_latest"
-allowedEfforts = ["off", "minimal", "low", "medium", "high", "xhigh"]
+allowedEfforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 # 阶段 093 S2：/new 后靠补投 /thinking {effort} 恢复档位，屏幕不可稳定读出，仅读数且不匹配时回退。
 effortObservable = false

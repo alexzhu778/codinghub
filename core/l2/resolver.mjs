@@ -21,6 +21,55 @@ const MAX_ANCESTOR_HOPS = 64;
 const TMUX_QUERY_TIMEOUT_MS = 1000;
 const TMUX_QUERY_MAX_BUFFER = 1024 * 1024;
 
+/** 只读解析 /proc/<pid>/environ 为键值对象；ENOENT/EACCES 等任意异常静默返回空对象。 */
+export function readProcEnviron(procRoot, pid) {
+  const num = toPid(pid);
+  if (!num) return {};
+  const root = toText(procRoot) || DEFAULT_PROC_ROOT;
+  try {
+    const raw = readFileSync(join(root, String(num), 'environ'), 'utf8');
+    const out = {};
+    for (const entry of raw.split('\0')) {
+      if (!entry) continue;
+      const eq = entry.indexOf('=');
+      if (eq <= 0) continue;
+      const key = entry.slice(0, eq);
+      if (!Object.prototype.hasOwnProperty.call(out, key)) {
+        out[key] = entry.slice(eq + 1);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** 只读核查 /proc/<pid> 目录是否存在（纯 fs，零外部命令）。 */
+export function isProcPidAlive(pid, procRoot = DEFAULT_PROC_ROOT) {
+  const num = toPid(pid);
+  if (!num) return false;
+  const root = toText(procRoot) || DEFAULT_PROC_ROOT;
+  try {
+    return existsSync(join(root, String(num)));
+  } catch {
+    return false;
+  }
+}
+
+/** 沿 pid 祖先链读取 /proc/<p>/environ，命中 CODINGHUB_SUBCLI=1 或 CODINGHUB_SUBCLI_JOB 即强锁 subcli。 */
+function detectSubcliFromProcEnviron(ancestors, procRoot) {
+  if (!(ancestors instanceof Set) || ancestors.size === 0) return null;
+  for (const pid of ancestors) {
+    const procEnv = readProcEnviron(procRoot, pid);
+    const job = toText(procEnv.CODINGHUB_SUBCLI_JOB);
+    if (job) return { inSubcli: true, job, via: 'proc_environ' };
+    if (toText(procEnv.CODINGHUB_SUBCLI) === '1') {
+      return { inSubcli: true, job: `proc:${pid}`, via: 'proc_environ' };
+    }
+  }
+  return null;
+}
+
 /** 统一文本规整：仅接受字符串/数字，去除首尾空白。 */
 function toText(value) {
   if (typeof value === 'string') return value.trim();
@@ -221,10 +270,15 @@ export async function detectSubcliContextAsync({
     || toText(safeEnv.CODINGHUB_SUBCLI_PROC_ROOT)
     || DEFAULT_PROC_ROOT;
   const tmuxSocket = toText(socket)
+    || toText(safeEnv.CODINGHUB_SUBCLI_TMUX_SOCKET)
     || toText(safeEnv.CODINGHUB_TMUX_SOCKET)
     || DEFAULT_TMUX_SOCKET;
   const startPid = toPid(callerPid) ?? toPid(caller?.pid) ?? process.pid;
   const ancestors = collectAncestorPidsPure(startPid, effectiveProcRoot);
+
+  // 095-120 P0-2：读取 /proc/<p>/environ 祖先链防伪，无视客户端自报字段强制锁定 subcli
+  const fromProcEnv = detectSubcliFromProcEnviron(ancestors, effectiveProcRoot);
+  if (fromProcEnv) return fromProcEnv;
 
   if (effectiveProcRoot !== DEFAULT_PROC_ROOT) {
     for (const pid of ancestors) {
@@ -534,6 +588,12 @@ function resolveExplicitProject(explicitProjectRoot, context) {
   if (unmappedTerm) {
     return { projectRoot, via: 'explicit', roster, caller: unmappedCaller(unmappedTerm) };
   }
+  if (context.terminalsUnavailable === true) {
+    return {
+      error: 'CORE_UNAVAILABLE',
+      message: 'herdr-core 终端列表不可用，拒绝回落为宿主机 human 身份',
+    };
+  }
   return { projectRoot, via: 'explicit', roster, caller: hostCaller() };
 }
 
@@ -607,6 +667,7 @@ export function resolveProjectAndCaller({
   caller = {},
   explicitProjectRoot = null,
   terminals = [],
+  terminalsUnavailable = false,
   registryProjects = null,
   procRoot = null,
   env = process.env,
@@ -616,12 +677,20 @@ export function resolveProjectAndCaller({
   const effectiveProcRoot = toText(procRoot)
     || toText(safeEnv.CODINGHUB_SUBCLI_PROC_ROOT)
     || DEFAULT_PROC_ROOT;
+  const callerPid = toPid(safeCaller.pid);
+  const procEnv = callerPid ? readProcEnviron(effectiveProcRoot, callerPid) : {};
+  const procHcTermId = toText(procEnv.HC_TERMINAL_ID);
+  const effectiveCaller = (!toText(safeCaller.hcTermId) && procHcTermId)
+    ? { ...safeCaller, hcTermId: procHcTermId }
+    : safeCaller;
   const context = {
-    caller: safeCaller,
+    caller: effectiveCaller,
     terminals: normalizeTerminals(terminals),
+    terminalsUnavailable: Boolean(terminalsUnavailable),
+    procSeatHint: Boolean(procHcTermId || toText(procEnv.CODINGHUB_SEAT)),
     env: safeEnv,
     procRoot: effectiveProcRoot,
-    cwd: safeCaller.cwd,
+    cwd: effectiveCaller.cwd,
   };
 
   if (toText(explicitProjectRoot)) {
@@ -633,7 +702,14 @@ export function resolveProjectAndCaller({
   const terminalResult = resolveByTerminal(candidates, context);
   if (terminalResult) return terminalResult;
 
-  const cwdCandidate = bestCwdCandidate(candidates, safeCaller.cwd);
+  if (context.terminalsUnavailable === true) {
+    return {
+      error: 'CORE_UNAVAILABLE',
+      message: 'herdr-core 终端列表不可用，拒绝回落为宿主机 human 身份',
+    };
+  }
+
+  const cwdCandidate = bestCwdCandidate(candidates, effectiveCaller.cwd);
   if (cwdCandidate) {
     return {
       projectRoot: cwdCandidate.dir,
