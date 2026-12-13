@@ -10,6 +10,7 @@ mod engines;
 mod github_auth;
 mod herdr;
 mod keyring_store;
+mod liveness;
 mod models;
 mod net_access;
 mod oauth;
@@ -17,6 +18,7 @@ mod providers;
 mod quota;
 mod sessions;
 mod subcli_pool;
+mod vendor_query;
 
 use anyhow::Context as _;
 use api::{build_router, AppState};

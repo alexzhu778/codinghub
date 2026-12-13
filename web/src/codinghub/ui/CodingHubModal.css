@@ -1,0 +1,74 @@
+/*
+ * CodingHub 共用弹窗外壳（阶段 140 S2 · I-325 / I-319）：
+ * - 经 Portal 挂到 document.body，逃离侧栏抽屉 transform 约束；
+ * - 层级（10100）高于顶栏、抽屉、Ovis 设置弹窗及所有会话区浮层（9996–10002），
+ *   低于 ModelCombobox 下拉 Portal（10200）与登录提示 LoginToast（10300）；
+ * - 键盘弹出只认上游 viewport.ts 维护的 [data-keyboard]，高度只用 --app-height；
+ * - 弹窗本体为滚动容器，空间不足时标题/正文/底部按钮一起滚动，绝不把输入框挤没；
+ * - 手机（<= 640px）铺满整屏宽（留常规安全边距），电脑保持各弹窗原有宽度与外观。
+ */
+
+.ch-modal-shell-scrim {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--app-height, 100dvh);
+  z-index: var(--ch-modal-z, 10100);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding:
+    max(16px, env(safe-area-inset-top, 0px))
+    max(16px, env(safe-area-inset-right, 0px))
+    max(16px, env(safe-area-inset-bottom, 0px))
+    max(16px, env(safe-area-inset-left, 0px));
+  background: var(--scrim, color-mix(in srgb, var(--bg, #000) 64%, transparent));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pinch-zoom;
+}
+
+.ch-modal-shell-dialog {
+  position: relative;
+  box-sizing: border-box;
+  width: min(100%, var(--ch-modal-w, 520px));
+  max-width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  margin: auto 0;
+  outline: none;
+}
+
+/* 键盘弹出或高度紧张时，避免内部子容器锁死高度把输入框挤没：整卡统一随内容滚动 */
+[data-keyboard] .ch-modal-shell-scrim,
+.ch-modal-shell-scrim[data-keyboard-open="1"] {
+  align-items: flex-start;
+  padding-bottom: 8px;
+}
+
+[data-keyboard] .ch-modal-shell-dialog,
+.ch-modal-shell-scrim[data-keyboard-open="1"] .ch-modal-shell-dialog {
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+@media (max-width: 640px) {
+  .ch-modal-shell-scrim {
+    padding:
+      max(12px, env(safe-area-inset-top, 0px))
+      max(12px, env(safe-area-inset-right, 0px))
+      max(12px, env(safe-area-inset-bottom, 0px))
+      max(12px, env(safe-area-inset-left, 0px));
+  }
+
+  /* 手机铺满视口宽度（留两侧 12px 常规边距），突破 280px 侧栏宽度限制 */
+  .ch-modal-shell-dialog {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+}

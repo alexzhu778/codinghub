@@ -133,7 +133,7 @@
   "run.uncaught": "Uncaught exception: {message}",
   "lang.current": "Current CLI language: {lang} (source: {source}; configured: {configured})",
   "lang.updated": "Language preference saved: {lang}",
-  "result.who.header": "Name\tPosition\tEngine\thc Terminal\tNative Session ID\tStatus\tLive State",
+  "result.who.header": "Name\tPosition\tEngine\thc Terminal\tNative Session ID\tStatus\tLive State\tModel\tEffort\tRead At",
   "result.hcLs.empty": "(No terminals)",
   "result.hcLs.header": "Address\tName\tState\tLive State\tPID\tDirectory",
   "result.scheduleList.empty": "(No scheduled tasks)",

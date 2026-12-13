@@ -1,0 +1,87 @@
+/* LaunchSessionModal 窄屏布局（C645-1）：360px / 390px 零横向溢出。 */
+
+/* 弹窗本体与表单在窄屏下可收缩到容器宽内（不靠固定基准宽把内容顶出视口）。 */
+[data-launch-session-modal="1"] {
+  box-sizing: border-box;
+  width: min(100%, 560px);
+  max-width: 100%;
+  min-width: 0;
+}
+
+[data-launch-session-modal="1"] .ch-modal-field,
+[data-launch-session-modal="1"] form,
+.ch-launch-form {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+[data-launch-session-modal="1"] .ch-modal-field > .select,
+[data-launch-session-modal="1"] .ch-modal-field > .input,
+[data-launch-session-modal="1"] .ch-modal-field > textarea.input {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* 模型 + 思考强度行：桌面双列均 minmax(0, 1fr) 口径可收缩（思考强度列上限 150px），
+   不用 flex: 0 0 150px / 1 1 180px 的固定基准在窄屏溢出。 */
+.ch-launch-model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 150px);
+  gap: var(--space-2);
+  align-items: end;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ch-launch-model-field,
+.ch-launch-effort-field {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ch-launch-effort-field > select {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* 模型 combobox（含框内 control 与内部 input）在字段内占满且可收缩，
+   清空/箭头保持在边框内最右侧、不被裁切。 */
+[data-launch-session-modal="1"] .ch-model-combobox,
+[data-launch-session-modal="1"] .ch-combobox-control {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+[data-launch-session-modal="1"] .ch-combobox-control > input.ch-model-combobox-input[type="text"] {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* 窄屏（覆盖 390px 与 360px）：模型/思考强度切单列，每列 minmax(0, 1fr) 占满行宽。 */
+@media (max-width: 480px) {
+  .ch-launch-model-row {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+  }
+
+  .ch-launch-model-field,
+  .ch-launch-effort-field {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+}

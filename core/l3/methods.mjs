@@ -29,6 +29,8 @@ import {
   readMail,
   readOwnMailbox,
 } from '../../scripts/mail.mjs';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 /** 统一 RPC 错误：code 进入响应体，exitCode 供 CLI 直接映射退出码。 */
 export class CoreRpcError extends Error {
@@ -656,6 +658,75 @@ async function handleProjectResolve(ctx, params) {
   };
 }
 
+/** seat-runtime.json 条目/成员 nativeId 归一：空串与占位符（—/-/–）一律归一为 null。 */
+function seatRuntimeNativeId(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text || text === '—' || text === '-' || text === '–') return null;
+  return text;
+}
+
+function seatRuntimeScalar(raw) {
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    return text === '' ? null : text;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  return null;
+}
+
+/**
+ * 读取 `<项目>/work/runtime/seat-runtime.json` 的 members 映射（阶段 138 · T585 / I-297）。
+ * 文件缺失/损坏一律回落空映射（永不抛错，不影响 who 主流程）。
+ */
+export function readSeatRuntimeMembers(projectRoot) {
+  const out = {};
+  if (!projectRoot) return out;
+  try {
+    const parsed = JSON.parse(readFileSync(join(String(projectRoot), 'work', 'runtime', 'seat-runtime.json'), 'utf8'));
+    const members = isPlainObject(parsed?.members) ? parsed.members : {};
+    for (const [name, raw] of Object.entries(members)) {
+      if (!isPlainObject(raw)) continue;
+      out[name] = {
+        model: seatRuntimeScalar(raw.model),
+        effort: seatRuntimeScalar(raw.effort),
+        readAt: seatRuntimeScalar(raw.readAt),
+        nativeId: seatRuntimeNativeId(raw.nativeId),
+      };
+    }
+  } catch { /* 无落盘数据 ⇒ 全部 runtime 为 null */ }
+  return out;
+}
+
+/**
+ * 为 who 成员列表逐个附 `runtime` 字段：按名字取 seat-runtime 条目，
+ * 且条目 nativeId 必须与成员当前 nativeId 一致（不匹配/无数据 ⇒ null，防旧会话数据串号）。
+ */
+export function attachSeatRuntimeToMembers(members, runtimeMembers) {
+  const list = Array.isArray(members) ? members : [];
+  const byName = isPlainObject(runtimeMembers) ? runtimeMembers : {};
+  return list.map((member) => {
+    if (!isPlainObject(member)) return { ...member, runtime: null };
+    const name = toText(member.name) || toText(member.role);
+    const entry = name ? byName[name] : null;
+    if (!entry) return { ...member, runtime: null };
+    const entryNativeId = seatRuntimeNativeId(entry.nativeId);
+    if (entryNativeId !== seatRuntimeNativeId(member.nativeId)) {
+      return { ...member, runtime: null };
+    }
+    return {
+      ...member,
+      runtime: {
+        model: seatRuntimeScalar(entry.model),
+        effort: seatRuntimeScalar(entry.effort),
+        readAt: seatRuntimeScalar(entry.readAt),
+        nativeId: entryNativeId,
+      },
+    };
+  });
+}
+
 async function handleWhoList(ctx, params) {
   const { terminals, unavailable } = await safeTerminalListStatus(ctx, { all: true });
   const resolved = resolveForCaller(ctx, {
@@ -671,11 +742,13 @@ async function handleWhoList(ctx, params) {
     );
   }
   const members = Array.isArray(resolved.roster?.members) ? resolved.roster.members : [];
+  // 阶段 138（T585 / I-297）：附带席位运行时只读快照（seat-runtime.json），nativeId 不匹配时为 null。
+  const runtimeMembers = readSeatRuntimeMembers(resolved.projectRoot);
   return {
     projectRoot: resolved.projectRoot,
     via: resolved.via,
     mode: toText(resolved.roster?.mode) || 'M',
-    members,
+    members: attachSeatRuntimeToMembers(members, runtimeMembers),
     liveByTerm: buildLiveByTerm(terminals, { projectRoot: resolved.projectRoot }, members),
   };
 }

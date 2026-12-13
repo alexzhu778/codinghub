@@ -2,10 +2,13 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$REPO_ROOT/initializer/test-isolated-script-runner.sh"
 TMP="$(mktemp -d /tmp/codinghub-install-test-XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
 # 测试态隔离注册表：install/uninstall 的 scaffold 写入只落在临时文件，绝不触碰宿主或测试 HOME 下的真实注册表。
 export CODINGHUB_PROJECTS_FILE="$TMP/install-projects.json"
+# 清理可能从宿主 agy 会话继承的 shim 绕过变量，避免影响末尾 shim 测试
+unset AGY_SHIM_BYPASS AGENT_PANEL_INSTANCE_DIR || true
 # 子进程 CLI 护栏隔离：本测试可能运行在 subcli tmux 内，使用独立 socket 名避免误判。
 export CODINGHUB_SUBCLI_TMUX_SOCKET="codinghub-install-test-$$"
 
@@ -39,6 +42,13 @@ elif [[ -f "$REPO_ROOT/../AGENTS.md" ]]; then
   cp -a "$REPO_ROOT/../AGENTS.md" "$TMP/bundle/initializer/templates/AGENTS.md.toolbox"
 fi
 cp -a "$REPO_ROOT/CHANGELOG.md" "$TMP/bundle/CHANGELOG.md"
+cp -a "$REPO_ROOT/LICENSE" "$TMP/bundle/LICENSE"
+cp -a "$REPO_ROOT/NOTICE" "$TMP/bundle/NOTICE"
+mkdir -p "$TMP/bundle/web/dist"
+printf '<!doctype html><title>CodingHub Test UI</title>\n' > "$TMP/bundle/web/dist/index.html"
+cp -a "$REPO_ROOT/web/LICENSE" "$TMP/bundle/web/LICENSE"
+cp -a "$REPO_ROOT/web/THIRD_PARTY_NOTICES.md" "$TMP/bundle/web/THIRD_PARTY_NOTICES.md"
+printf '{"version":"4.9.2","sourceCommit":"0000000000000000000000000000000000000000","builtAt":"2026-12-14T00:00:00Z","webDistSha256":"abc","agentPanelSha256":"def","testedWith":{"hc":"0.1.21","ovis":"v0.5.16"}}\n' > "$TMP/bundle/BUILD_INFO.json"
 cp -a "$REPO_ROOT/install.sh" "$TMP/bundle/install.sh"
 cp -a "$REPO_ROOT/uninstall.sh" "$TMP/bundle/uninstall.sh"
 chmod +x "$TMP/bundle/install.sh" "$TMP/bundle/uninstall.sh" "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh"
@@ -90,7 +100,7 @@ chmod +x "$TMP/mockbin/apt-get" "$TMP/mockbin/sudo" "$TMP/mockbin/hc"
 # 1. Verify --no-apt cleanly detects missing curl & iproute2 and aborts without calling sudo
 set +e
 no_apt_out="$(HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TMP/home/.local" \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=none 2>&1)"
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=none 2>&1)"
 rc=$?
 set -e
 test "$rc" -ne 0
@@ -101,7 +111,7 @@ test ! -s "$APT_LOG"
 # 2. Verify non-TTY without --yes aborts cleanly without invoking sudo
 set +e
 HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TMP/home/.local" \
-  TEST_APT_LOG="$APT_LOG" bash "$TMP/bundle/install.sh" --skip-runtime-checks --autostart=none </dev/null >/dev/null 2>&1
+  TEST_APT_LOG="$APT_LOG" run_isolated_script "$TMP/bundle/install.sh" --skip-runtime-checks --autostart=none </dev/null >/dev/null 2>&1
 rc=$?
 set -e
 test "$rc" -ne 0
@@ -110,7 +120,7 @@ test ! -s "$APT_LOG"
 # 3. Verify --yes automatically runs apt-get install for missing curl + iproute2, then installs cleanly
 HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TMP/home/.local" \
   TEST_APT_LOG="$APT_LOG" TEST_MOCKBIN="$TMP/mockbin" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --yes --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --yes --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
 grep -q "sudo apt-get update" "$APT_LOG"
 grep -q "sudo apt-get install -y --no-install-recommends curl iproute2" "$APT_LOG"
 
@@ -118,7 +128,7 @@ grep -q "sudo apt-get install -y --no-install-recommends curl iproute2" "$APT_LO
 : > "$APT_LOG"
 HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TMP/home/.local" \
   TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
 test ! -s "$APT_LOG"
 
 # 4. Verify installed artifacts, systemd unit, and bundled AGENTS.md.toolbox scaffolding
@@ -130,6 +140,38 @@ test -x "$TMP/home/.local/share/codinghub/bin/agent-panel"
 test -L "$TMP/home/.local/bin/agent-panel"
 test "$(readlink "$TMP/home/.local/bin/agent-panel")" = "$TMP/home/.local/share/codinghub/bin/agent-panel"
 test -f "$TMP/home/.local/share/codinghub/initializer/templates/AGENTS.md.toolbox"
+test -f "$TMP/home/.local/share/codinghub/web/dist/index.html"
+test -f "$TMP/home/.local/share/codinghub/LICENSE"
+test -f "$TMP/home/.local/share/codinghub/NOTICE"
+test -f "$TMP/home/.local/share/codinghub/web/LICENSE"
+test -f "$TMP/home/.local/share/codinghub/web/THIRD_PARTY_NOTICES.md"
+test -f "$TMP/home/.local/share/codinghub/BUILD_INFO.json"
+grep -q "CODINGHUB_WEB_DIST_DIR=$TMP/home/.local/share/codinghub/web/dist" "$TMP/home/.config/systemd/user/codinghub.service"
+grep -q "CODINGHUB_PORTAL_AUTH_SCOPE=web" "$TMP/home/.config/systemd/user/codinghub.service"
+! grep -q "CODINGHUB_AUTH_FILE=" "$TMP/home/.config/systemd/user/codinghub.service"
+! grep -q "CODINGHUB_DEVICES_FILE=" "$TMP/home/.config/systemd/user/codinghub.service"
+
+# 4a. Stage 142 A-S3: --no-deps with missing hc/ovis-server aborts non-zero and leaves zero half-installed payload
+NODEPS_HOME="$TMP/nodeps-home"
+mkdir -p "$NODEPS_HOME"
+set +e
+nodeps_out="$(HOME="$NODEPS_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$NODEPS_HOME/.local" \
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --no-deps --autostart=none 2>&1)"
+nodeps_rc=$?
+set -e
+test "$nodeps_rc" -ne 0
+echo "$nodeps_out" | grep -q "ovis-server"
+test ! -d "$NODEPS_HOME/.local/share/codinghub"
+
+# 4b. Stage 142 A-S3: no-systemd environment with default --autostart=auto (no systemctl) degrades cleanly to none
+NOSYS_HOME="$TMP/nosys-home"
+mkdir -p "$NOSYS_HOME/.local/share/ovis/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$NOSYS_HOME/.local/share/ovis/bin/ovis-server"
+chmod +x "$NOSYS_HOME/.local/share/ovis/bin/ovis-server"
+HOME="$NOSYS_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$NOSYS_HOME/.local" \
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --no-deps >/dev/null
+test -f "$NOSYS_HOME/.local/share/codinghub/web/dist/index.html"
+test ! -f "$NOSYS_HOME/.config/systemd/user/codinghub.service"
 # 088 S17（D1.1 / AT14）：agent 定义（_sample + 9 家）已落到 $DEPLOY_ROOT/config/agents
 # （C171：家目录段经变量引用，避免隐私扫描把沙箱路径当真实家目录字面）
 CFG_HOME="$TMP/home"
@@ -232,7 +274,7 @@ OC_TEST_HOME="$TMP/oc-user"
 mkdir -p "$OC_TEST_HOME"
 HOME="$OC_TEST_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$OC_TEST_HOME/.local" \
   TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
 svc_path_without="$(sed -n 's/^Environment=PATH=//p' "$OC_TEST_HOME/.config/systemd/user/codinghub.service")"
 case ":$svc_path_without:" in
   *":$OC_TEST_HOME/.opencode/bin:"*) echo "unexpected .opencode/bin when dir missing: $svc_path_without" >&2; exit 1 ;;
@@ -240,7 +282,7 @@ esac
 mkdir -p "$OC_TEST_HOME/.opencode/bin"
 HOME="$OC_TEST_HOME" PATH="$TMP/mockbin:$OC_TEST_HOME/.opencode/bin:$TMP/sysbin" CODINGHUB_PREFIX="$OC_TEST_HOME/.local" \
   TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
 svc_path_with="$(sed -n 's/^Environment=PATH=//p' "$OC_TEST_HOME/.config/systemd/user/codinghub.service")"
 opencode_count="$(printf '%s\n' "$svc_path_with" | tr ':' '\n' | grep -cFx "$OC_TEST_HOME/.opencode/bin")"
 test "$opencode_count" -eq 1
@@ -251,14 +293,14 @@ mkdir -p "$INOTIFY_TEST_HOME"
 printf '128\n' > "$TMP/inotify-128"
 inotify_warn_out="$(HOME="$INOTIFY_TEST_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$INOTIFY_TEST_HOME/.local" \
   CODINGHUB_INOTIFY_LIMIT_FILE="$TMP/inotify-128" TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none 2>&1)"
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none 2>&1)"
 echo "$inotify_warn_out" | grep -q '\[WARN\]'
 echo "$inotify_warn_out" | grep -q 'max_user_instances=128'
 echo "$inotify_warn_out" | grep -q 'fs.inotify.max_user_instances=512'
 printf '512\n' > "$TMP/inotify-512"
 inotify_ok_out="$(HOME="$INOTIFY_TEST_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$INOTIFY_TEST_HOME/.local" \
   CODINGHUB_INOTIFY_LIMIT_FILE="$TMP/inotify-512" TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none 2>&1)"
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none 2>&1)"
 echo "$inotify_ok_out" | grep -q '\[OK\] fs.inotify.max_user_instances=512'
 ! echo "$inotify_ok_out" | grep -q 'max_user_instances=512 (<= 128)'
 rm -rf "$INOTIFY_TEST_HOME" "$TMP/inotify-128" "$TMP/inotify-512"
@@ -332,7 +374,7 @@ echo "vault-secret-keep" > "$TMP/home/.agent-panel/vault.db"
 printf '#!/usr/bin/env bash\necho external\n' > "$TMP/home/.local/bin/agent-panel"
 chmod +x "$TMP/home/.local/bin/agent-panel"
 HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TMP/home/.local" \
-  CODINGHUB_SKIP_SYSTEMD=1 bash "$TMP/bundle/uninstall.sh" --yes >/dev/null
+  CODINGHUB_SKIP_SYSTEMD=1 run_isolated_script "$TMP/bundle/uninstall.sh" --yes >/dev/null
 test -x "$TMP/home/.local/bin/agent-panel"
 test ! -L "$TMP/home/.local/bin/agent-panel"
 test -f "$TMP/home/.agent-panel/vault.db"
@@ -347,7 +389,7 @@ EOF
 chmod +x "$FOREIGN_CHUB_HOME/.local/bin/chub"
 foreign_inst_out="$(HOME="$FOREIGN_CHUB_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$FOREIGN_CHUB_HOME/.local" \
   TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none 2>&1)"
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none 2>&1)"
 test -f "$FOREIGN_CHUB_HOME/.local/bin/codinghub"
 test -x "$FOREIGN_CHUB_HOME/.local/bin/codinghub"
 test ! -L "$FOREIGN_CHUB_HOME/.local/bin/codinghub"
@@ -710,6 +752,7 @@ const srvProc = spawn(
       OVIS_URL: `http://127.0.0.1:${mockOvisPort}`,
       AGENT_PANEL_UNIX_SOCKET: mockPanelSock,
       AGENT_PANEL_MANAGED: '0',
+      CODINGHUB_LEGACY_PORTAL: '1',
       INITIALIZER_ALLOWED_ROOTS: TMP,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -1503,9 +1546,9 @@ export LESS=-R
 EOF
 HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TMP/home/.local" \
   TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
 test -x "$DEPLOYED_SHIMS/agy"
-grep -qF "Environment=PATH=$DEPLOYED_SHIMS:$TMP/home/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+grep -qE "^Environment=PATH=$DEPLOYED_SHIMS:$TMP/home/\.local/bin:.*:/usr/local/bin:/usr/bin:/bin$" \
   "$TMP/home/.config/systemd/user/codinghub.service"
 test "$(grep -cF '# >>> codinghub agy shim >>>' "$TEST_BASHRC")" -eq 1
 test "$(grep -cF '# >>> codinghub agy shim >>>' "$TEST_PROFILE")" -eq 1
@@ -1518,7 +1561,7 @@ grep -qF 'export LESS=-R' "$TEST_PROFILE"
 # Idempotent: a second install run must NOT duplicate the rc block.
 HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TMP/home/.local" \
   TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
 test "$(grep -cF '# >>> codinghub agy shim >>>' "$TEST_BASHRC")" -eq 1
 test "$(grep -cF '# >>> codinghub agy shim >>>' "$TEST_PROFILE")" -eq 1
 grep -qF 'export EDITOR=vim' "$TEST_BASHRC"
@@ -1536,7 +1579,7 @@ export PATH="$HOME/.local/bin:$PATH"
 EOF
 HOME="$TEST_HOME" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TEST_HOME/.local" \
   TEST_APT_LOG="$APT_LOG" CODINGHUB_SKIP_SYSTEMD=1 \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-runtime-checks --autostart=systemd --port=17320 >/dev/null
 test "$(grep -cF '# >>> codinghub agy shim >>>' "$TEST_PROFILE")" -eq 1
 login_path="$(HOME="$TEST_HOME" bash -l -c 'printf "%s\n" "$PATH"')"
 printf '%s\n' "$login_path" | awk -F: -v shim="$DEPLOYED_SHIMS" -v localbin="$TEST_HOME/.local/bin" '
@@ -1599,7 +1642,7 @@ echo "$shim_out" | grep -qFx 'FORCE_FILE='
 
 # 16f. Scenario 5: uninstall removes rc blocks cleanly, keeps user lines.
 HOME="$TMP/home" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$TMP/home/.local" \
-  CODINGHUB_SKIP_SYSTEMD=1 bash "$TMP/bundle/uninstall.sh" --yes >/dev/null
+  CODINGHUB_SKIP_SYSTEMD=1 run_isolated_script "$TMP/bundle/uninstall.sh" --yes >/dev/null
 test "$(grep -cF '# >>> codinghub agy shim >>>' "$TEST_BASHRC")" -eq 0
 test "$(grep -cF '# codinghub agy shim' "$TEST_BASHRC")" -eq 0
 test "$(grep -cF '# codinghub agy shim' "$TEST_PROFILE")" -eq 0
@@ -1743,7 +1786,7 @@ mkdir -p "$AT11_H"
 : > "$AT11_SYSTEMCTL_LOG"
 at11_out="$(HOME="$AT11_H" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H/.local" \
   CODINGHUB_SKIP_SYSTEMD=1 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=systemd --port=17321 2>&1)"
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=systemd --port=17321 2>&1)"
 test -f "$AT11_UNITS/codinghub-health.service"
 test -f "$AT11_UNITS/codinghub-health.timer"
 grep -q '^Type=oneshot$' "$AT11_UNITS/codinghub-health.service"
@@ -1766,7 +1809,7 @@ AT11_SVC_BEFORE="$(cat "$AT11_UNITS2/codinghub.service")"
 : > "$AT11_SYSTEMCTL_LOG"
 HOME="$AT11_H2" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H2/.local" \
   CODINGHUB_SKIP_SYSTEMD=1 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none --port=17322 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none --port=17322 >/dev/null
 test -f "$AT11_UNITS2/codinghub-health.service"
 test -f "$AT11_UNITS2/codinghub-health.timer"
 test "$(cat "$AT11_UNITS2/codinghub.service")" = "$AT11_SVC_BEFORE"
@@ -1781,7 +1824,7 @@ mkdir -p "$AT11_H3"
 : > "$AT11_SYSTEMCTL_LOG"
 at11_out="$(HOME="$AT11_H3" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H3/.local" \
   CODINGHUB_SKIP_SYSTEMD=1 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none --port=17323 2>&1)"
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --skip-panel --skip-runtime-checks --autostart=none --port=17323 2>&1)"
 test ! -d "$AT11_H3/.config/systemd"
 test ! -e "$AT11_H3/.config/systemd/user/codinghub-health.service"
 test ! -e "$AT11_H3/.config/systemd/user/codinghub-health.timer"
@@ -1792,11 +1835,13 @@ test ! -s "$AT11_SYSTEMCTL_LOG"
 # daemon-reload and enable --now for the health timer.
 AT11_H4="$TMP/at11-h4"
 AT11_UNITS4="$AT11_H4/.config/systemd/user"
-mkdir -p "$AT11_H4"
+mkdir -p "$AT11_H4/.local/share/ovis/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$AT11_H4/.local/share/ovis/bin/ovis-server"
+chmod +x "$AT11_H4/.local/share/ovis/bin/ovis-server"
 : > "$AT11_SYSTEMCTL_LOG"
 HOME="$AT11_H4" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H4/.local" \
   CODINGHUB_SKIP_SYSTEMD=0 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --autostart=systemd --port=17324 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --no-deps --skip-panel --autostart=systemd --port=17324 >/dev/null
 test -f "$AT11_UNITS4/codinghub-health.service"
 test -f "$AT11_UNITS4/codinghub-health.timer"
 grep -qFx 'systemctl --user daemon-reload' "$AT11_SYSTEMCTL_LOG"
@@ -1806,12 +1851,14 @@ grep -qFx 'systemctl --user enable --now codinghub-health.timer' "$AT11_SYSTEMCT
 # daemon-reload and enable --now for the health timer, never real systemd.
 AT11_H5="$TMP/at11-h5"
 AT11_UNITS5="$AT11_H5/.config/systemd/user"
-mkdir -p "$AT11_UNITS5"
+mkdir -p "$AT11_UNITS5" "$AT11_H5/.local/share/ovis/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$AT11_H5/.local/share/ovis/bin/ovis-server"
+chmod +x "$AT11_H5/.local/share/ovis/bin/ovis-server"
 printf '[Unit]\nDescription=pre-existing codinghub sentinel\n' > "$AT11_UNITS5/codinghub.service"
 : > "$AT11_SYSTEMCTL_LOG"
 HOME="$AT11_H5" PATH="$TMP/mockbin:$TMP/sysbin" CODINGHUB_PREFIX="$AT11_H5/.local" \
   CODINGHUB_SKIP_SYSTEMD=0 AT11_SYSTEMCTL_LOG="$AT11_SYSTEMCTL_LOG" \
-  bash "$TMP/bundle/install.sh" --no-apt --skip-panel --autostart=none --port=17325 >/dev/null
+  run_isolated_script "$TMP/bundle/install.sh" --no-apt --no-deps --skip-panel --autostart=none --port=17325 >/dev/null
 test -f "$AT11_UNITS5/codinghub-health.service"
 test -f "$AT11_UNITS5/codinghub-health.timer"
 grep -q 'pre-existing codinghub sentinel' "$AT11_UNITS5/codinghub.service"

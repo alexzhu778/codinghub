@@ -251,18 +251,141 @@ pub fn is_agent_cli_installed(agent: AgentKind) -> bool {
     resolve_cli_binary(agent.default_binary()).is_some()
 }
 
-/// Shared CLI resolution for `detect_clis()` / `is_agent_cli_installed()`:
-/// `PATH` lookup first, then — for Kimi Code CLI v2 only — the bundled
-/// binary at `<user_home>/.kimi-code/bin/kimi` when the launcher is not on
-/// `PATH`. The global `PATH` is never modified.
-pub fn resolve_cli_binary(binary: &str) -> Option<PathBuf> {
-    match which::which(binary) {
-        Ok(path) => Some(path),
-        Err(_) => {
-            let home = resolve_user_home().ok()?;
-            kimi_bundled_binary(binary, &home).or_else(|| opencode_bundled_binary(binary, &home))
+/// I-301: CodingHub's own thin-shim directories. A shim alone must never
+/// count as "the CLI is installed" — the shim only forwards to a real
+/// binary, so install detection skips these directories entirely (launch
+/// `PATH` handling is untouched). Candidates, in order: the explicit
+/// `CODINGHUB_DEPLOY_SHIMS_DIR` override, `$CODINGHUB_PREFIX/share/codinghub/shims`,
+/// `$XDG_DATA_HOME/codinghub/shims`, and `<user_home>/.local/share/codinghub/shims`.
+pub fn codinghub_shims_dirs(user_home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Ok(v) = std::env::var("CODINGHUB_DEPLOY_SHIMS_DIR") {
+        let v = v.trim();
+        if !v.is_empty() {
+            push(PathBuf::from(v));
         }
     }
+    if let Ok(v) = std::env::var("CODINGHUB_PREFIX") {
+        let v = v.trim();
+        if !v.is_empty() {
+            push(
+                PathBuf::from(v)
+                    .join("share")
+                    .join("codinghub")
+                    .join("shims"),
+            );
+        }
+    }
+    if let Ok(v) = std::env::var("XDG_DATA_HOME") {
+        let v = v.trim();
+        if !v.is_empty() {
+            push(PathBuf::from(v).join("codinghub").join("shims"));
+        }
+    }
+    push(
+        user_home
+            .join(".local")
+            .join("share")
+            .join("codinghub")
+            .join("shims"),
+    );
+    dirs
+}
+
+fn canonical_dir_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// True when `candidate`'s parent directory is (by real path) one of the
+/// CodingHub shim directories. Comparison goes through `canonicalize` on
+/// both sides so a symlinked alias of the shims dir is still skipped.
+fn path_is_in_shims_dir(candidate: &Path, shims_dirs: &[PathBuf]) -> bool {
+    let Some(parent) = candidate.parent() else {
+        return false;
+    };
+    if parent.as_os_str().is_empty() {
+        return false;
+    }
+    let parent_key = canonical_dir_key(parent);
+    shims_dirs
+        .iter()
+        .any(|dir| !dir.as_os_str().is_empty() && canonical_dir_key(dir) == parent_key)
+}
+
+/// Manual `PATH` walk: first executable `binary` whose directory is NOT a
+/// CodingHub shims dir. Empty entries mean the current directory (POSIC
+/// `PATH` semantics, matching `which`).
+fn find_binary_in_path_dirs(
+    binary: &str,
+    path_dirs: &[PathBuf],
+    shims_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if binary.trim().is_empty() {
+        return None;
+    }
+    for dir in path_dirs {
+        let dir = if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir.clone()
+        };
+        let candidate = dir.join(binary);
+        if path_is_executable(&candidate) && !path_is_in_shims_dir(&candidate, shims_dirs) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Pure, injectable core of [`resolve_cli_binary`] (explicit `PATH` dirs,
+/// home and shims dirs) so tests never mutate process env or consult the
+/// real host `PATH`. Bundled fallbacks (Kimi v2 / OpenCode standalone) still
+/// apply when no real `PATH` binary exists.
+pub(crate) fn resolve_cli_binary_in_dirs(
+    binary: &str,
+    path_dirs: &[PathBuf],
+    user_home: &Path,
+    shims_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    find_binary_in_path_dirs(binary, path_dirs, shims_dirs)
+        .or_else(|| kimi_bundled_binary(binary, user_home))
+        .or_else(|| opencode_bundled_binary(binary, user_home))
+}
+
+/// Shared CLI resolution for `detect_clis()` / `is_agent_cli_installed()`:
+/// `PATH` lookup first (skipping CodingHub's own shims dirs, I-301), then —
+/// for Kimi Code CLI v2 only — the bundled binary at
+/// `<user_home>/.kimi-code/bin/kimi` when the launcher is not on `PATH`.
+/// The global `PATH` is never modified; this only affects the
+/// installed/not-installed verdict, never the launch `PATH`.
+pub fn resolve_cli_binary(binary: &str) -> Option<PathBuf> {
+    let home = resolve_user_home().ok();
+    let shims_dirs: Vec<PathBuf> = match home.as_deref() {
+        Some(home) => codinghub_shims_dirs(home),
+        None => codinghub_shims_dirs(Path::new("")),
+    };
+    let path_var = std::env::var_os("PATH");
+    let path_dirs: Vec<PathBuf> = path_var
+        .as_deref()
+        .map(|v| std::env::split_paths(v).collect())
+        .unwrap_or_default();
+    if let Some(found) = find_binary_in_path_dirs(binary, &path_dirs, &shims_dirs) {
+        return Some(found);
+    }
+    // `which` fallback for shapes the manual walk cannot see (e.g. Windows
+    // `PATHEXT` extensions); a shim hit from `which` is still skipped.
+    if let Ok(found) = which::which(binary) {
+        if !path_is_in_shims_dir(&found, &shims_dirs) {
+            return Some(found);
+        }
+    }
+    let home = home?;
+    kimi_bundled_binary(binary, &home).or_else(|| opencode_bundled_binary(binary, &home))
 }
 
 /// Kimi Code v2 fallback: `<home>/.kimi-code/bin/kimi` when it exists as a
@@ -531,6 +654,104 @@ mod tests {
         fs::remove_file(&bin).unwrap();
         fs::create_dir(&bin).unwrap();
         assert_eq!(opencode_bundled_binary("opencode", home), None);
+    }
+
+    fn write_executable(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "#!/bin/sh\necho fake-cli\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    // I-301: PATH containing only a CodingHub shim -> not installed (None).
+    #[test]
+    fn resolve_cli_binary_skips_shims_only_path() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let shims = home
+            .join(".local")
+            .join("share")
+            .join("codinghub")
+            .join("shims");
+        write_executable(&shims.join("fake-agent-cli"));
+
+        let shims_dirs = vec![shims.clone()];
+        assert_eq!(
+            resolve_cli_binary_in_dirs("fake-agent-cli", &[shims.clone()], &home, &shims_dirs),
+            None,
+            "a lone CodingHub shim must not count as installed"
+        );
+        // The default shims-dir derivation for this home points at the same dir.
+        assert!(codinghub_shims_dirs(&home).contains(&shims));
+    }
+
+    // I-301: shim first, real binary later on PATH -> the real binary wins.
+    #[test]
+    fn resolve_cli_binary_shim_first_real_binary_later_wins() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let shims = home
+            .join(".local")
+            .join("share")
+            .join("codinghub")
+            .join("shims");
+        write_executable(&shims.join("fake-agent-cli"));
+        let real_dir = tmp.path().join("real-bin");
+        let real_bin = real_dir.join("fake-agent-cli");
+        write_executable(&real_bin);
+
+        let shims_dirs = vec![shims.clone()];
+        assert_eq!(
+            resolve_cli_binary_in_dirs(
+                "fake-agent-cli",
+                &[shims, real_dir.clone()],
+                &home,
+                &shims_dirs,
+            ),
+            Some(real_bin),
+            "a real binary behind the shim must count as installed"
+        );
+    }
+
+    // I-301: a symlinked alias of the shims dir is still skipped (canonical
+    // real-path comparison), and a symlinked alias of the real dir is found.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_cli_binary_skips_symlinked_shims_alias() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let shims = home
+            .join(".local")
+            .join("share")
+            .join("codinghub")
+            .join("shims");
+        write_executable(&shims.join("fake-agent-cli"));
+        let alias = tmp.path().join("shims-alias");
+        std::os::unix::fs::symlink(&shims, &alias).unwrap();
+
+        let shims_dirs = vec![shims.clone()];
+        assert_eq!(
+            resolve_cli_binary_in_dirs("fake-agent-cli", &[alias.clone()], &home, &shims_dirs),
+            None
+        );
+
+        let real_dir = tmp.path().join("real-bin");
+        let real_bin = real_dir.join("fake-agent-cli");
+        write_executable(&real_bin);
+        let real_alias = tmp.path().join("real-alias");
+        std::os::unix::fs::symlink(&real_dir, &real_alias).unwrap();
+        assert_eq!(
+            resolve_cli_binary_in_dirs(
+                "fake-agent-cli",
+                &[alias, real_alias.clone()],
+                &home,
+                &shims_dirs,
+            ),
+            Some(real_alias.join("fake-agent-cli"))
+        );
     }
 
     // I-047: the probe deadline is relaxed to 3500ms for the Kimi Code v2

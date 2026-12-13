@@ -38,16 +38,14 @@ import {
   readWaitLock,
   removeWaitLock,
   resolveJobTmuxMeta,
-  tmuxJobAlive,
-  tmuxKillJobPane,
   tmuxPaneInfoForMeta,
-  tmuxStartJobWindow,
   tmuxWindowName,
   updateJobMetaLocked,
   withJobLock,
   writeJobMeta,
   writeWaitLock,
 } from './subcli/jobs.mjs';
+import { getBackend, resolveSubcliBackend } from './subcli/backends/index.mjs';
 import { resolveSubcliPolicy } from './subcli/policy.mjs';
 import { killProcessGroup, reapSubcliJobs, runJobPane } from './subcli/runner.mjs';
 import { loadTaskFile } from './subcli/taskfile.mjs';
@@ -100,6 +98,37 @@ function isRustJobMeta(meta) {
 
 function describeOpenWriteJobs(jobs) {
   return jobs.map((m) => `${m.job} (${m.status || 'unknown'})`).join(', ');
+}
+
+// ---------- Stage 134 S1a（T559）：双终端后端按 meta 分发（老任务无 backend 按 tmux 兼容） ----------
+
+/** meta 的有效后端名：`meta.backend` 非空则其小写值，否则 'tmux'（老任务兼容）。 */
+function backendNameOfMeta(meta) {
+  return meta && typeof meta.backend === 'string' && meta.backend.trim()
+    ? meta.backend.trim().toLowerCase()
+    : 'tmux';
+}
+
+/** 按 meta 取后端；meta.backend 非法时回退 tmux（绝不因脏 meta 让 status/cancel 崩溃）。 */
+function backendForMeta(meta) {
+  const name = backendNameOfMeta(meta);
+  try {
+    return { name, backend: getBackend(name) };
+  } catch {
+    return { name: 'tmux', backend: getBackend('tmux') };
+  }
+}
+
+function validHerdrParentTerm(parentTerm) {
+  const s = typeof parentTerm === 'string' ? parentTerm.trim() : '';
+  return s && s !== '—' && s !== '-' ? s : null;
+}
+
+/** 按 meta 后端判活（副本任务无终端恒 false）；herdr 任务走 herdr 后端、tmux 任务走 tmux 后端。 */
+function isBackendJobAlive(projectRoot, meta) {
+  if (!meta || typeof meta !== 'object' || isNativeCopyJob(meta)) return false;
+  const { backend } = backendForMeta(meta);
+  return backend.alive({ ...backend.locate(meta), projectRoot });
 }
 
 function isDirectInvocation() {
@@ -375,7 +404,7 @@ function listActiveRunningJobs(projectRoot) {
   const active = [];
   for (const m of listAllJobMetas(projectRoot)) {
     const pidAlive = Boolean(m.runnerPid && isPidAlive(m.runnerPid));
-    const paneAlive = tmuxPaneInfoForMeta(projectRoot, m).alive;
+    const paneAlive = isBackendJobAlive(projectRoot, m);
     if (m.status === 'running' && (pidAlive || paneAlive)) {
       active.push(m);
       continue;
@@ -714,16 +743,23 @@ async function handleSpawnOrRun(subcmd, opts) {
     }
   }
 
+  // Stage 134 S1a：spawn 时按 C535 优先级解析双终端后端，backend/backendReason 写入 meta.json。
+  const { backend: backendName, backendReason } = resolveSubcliBackend(roster, process.env);
+  const parentTermValue = (parentMember?.hcTerm && parentMember.hcTerm !== '—') ? parentMember.hcTerm : (row.parentTerm || '—');
+  const parentNativeIdValue = (parentMember?.nativeId && parentMember.nativeId !== '—') ? parentMember.nativeId : '—';
   const tmuxSocket = resolveSubcliTmuxSocket(process.env);
   const tmuxSession = SUBCLI_TMUX_SESSION;
   const tmuxWindow = tmuxWindowName(projectRoot, row.parentName);
+  const herdrLabels = { kind: 'subcli', job: jobId, project: basename(projectRoot) };
   const paths = jobPaths(projectRoot, jobId);
   const meta = {
     job: jobId,
     subcli: row.name,
     parentName: row.parentName,
-    parentTerm: (parentMember?.hcTerm && parentMember.hcTerm !== '—') ? parentMember.hcTerm : (row.parentTerm || '—'),
-    parentNativeId: (parentMember?.nativeId && parentMember.nativeId !== '—') ? parentMember.nativeId : '—',
+    parentTerm: parentTermValue,
+    parentNativeId: parentNativeIdValue,
+    backend: backendName,
+    backendReason,
     parentPosition,
     network: task.network ?? null,
     effectiveNetwork: resolvedPolicy.network,
@@ -758,11 +794,19 @@ async function handleSpawnOrRun(subcmd, opts) {
     sessionId: null,
     runnerPid: null,
     childPid: null,
-    tmuxSocket,
-    tmuxSession,
-    tmuxWindow,
+    tmuxSocket: backendName === 'tmux' ? tmuxSocket : null,
+    tmuxSession: backendName === 'tmux' ? tmuxSession : null,
+    tmuxWindow: backendName === 'tmux' ? tmuxWindow : null,
     tmuxPaneId: null,
-    tmuxTarget: `${tmuxSession}:${tmuxWindow}`,
+    tmuxTarget: backendName === 'tmux' ? `${tmuxSession}:${tmuxWindow}` : null,
+    ...(backendName === 'herdr'
+      ? {
+        herdrAddress: null,
+        herdrName: null,
+        herdrParent: validHerdrParentTerm(parentTermValue),
+        herdrLabels,
+      }
+      : {}),
     createdAt: new Date().toISOString(),
     startedAt: null,
     endedAt: null,
@@ -795,29 +839,45 @@ async function handleSpawnOrRun(subcmd, opts) {
       ? wtRes.worktreeDir
       : resolve(projectRoot, task.cwd);
 
-    const started = tmuxStartJobWindow({
+    const started = getBackend(backendName).spawn({
       projectRoot,
       jobId,
       parentName: row.parentName,
+      parentTerm: parentTermValue,
       cwd: runnerCwd,
-      commandArgv: [process.execPath, SELF_PATH, '_pane', jobId, '--project-root', projectRoot],
+      argv: [process.execPath, SELF_PATH, '_pane', jobId, '--project-root', projectRoot],
       env: process.env,
+      labels: backendName === 'herdr' ? { ...herdrLabels } : undefined,
     });
     try {
       withJobLock(paths.dir, () => {
         const cur = readJobMeta(paths.dir);
         if (!cur) return;
-        writeJobMeta(paths.dir, {
-          ...cur,
-          tmuxSocket: started.tmuxSocket,
-          tmuxSession: started.tmuxSession,
-          tmuxWindow: started.tmuxWindow,
-          tmuxPaneId: started.tmuxPaneId,
-          tmuxTarget: started.tmuxTarget,
-        });
+        if (backendName === 'herdr') {
+          const loc = started.locator || {};
+          writeJobMeta(paths.dir, {
+            ...cur,
+            backend: backendName,
+            backendReason,
+            herdrAddress: loc.address ?? null,
+            herdrName: loc.name ?? null,
+            herdrParent: validHerdrParentTerm(parentTermValue),
+            herdrLabels: loc.labels ?? { ...herdrLabels },
+          });
+        } else {
+          const loc = started.locator || {};
+          writeJobMeta(paths.dir, {
+            ...cur,
+            tmuxSocket: loc.tmuxSocket ?? loc.socket,
+            tmuxSession: loc.tmuxSession ?? loc.session,
+            tmuxWindow: loc.tmuxWindow ?? loc.window,
+            tmuxPaneId: loc.tmuxPaneId ?? loc.paneId ?? null,
+            tmuxTarget: loc.tmuxTarget ?? loc.target,
+          });
+        }
       });
     } catch {
-      // tmux 坐标落盘失败不阻断已启动任务
+      // 终端坐标落盘失败不阻断已启动任务
     }
   } catch (err) {
     if (subcmd === 'run') {
@@ -956,7 +1016,7 @@ async function handleResume(opts, positional) {
     fail(4, `任务 ${jobId} 为副本任务（无会话），请在副本内施工后 merge / discard`);
   }
 
-  if (meta.status === 'running' || isPidAlive(meta.runnerPid) || tmuxJobAlive(projectRoot, meta)) {
+  if (meta.status === 'running' || isPidAlive(meta.runnerPid) || isBackendJobAlive(projectRoot, meta)) {
     fail(4, `任务 ${jobId} 仍在运行中，必须等 runner 退出后再 resume`);
   }
 
@@ -987,7 +1047,7 @@ async function handleResume(opts, positional) {
   const updated = withJobLock(paths.dir, () => {
     const cur = readJobMeta(paths.dir);
     if (!cur) fail(4, `未找到任务 ${jobId}`);
-    if (cur.status === 'running' || isPidAlive(cur.runnerPid) || tmuxJobAlive(projectRoot, cur)) {
+    if (cur.status === 'running' || isPidAlive(cur.runnerPid) || isBackendJobAlive(projectRoot, cur)) {
       fail(4, `任务 ${jobId} 仍在运行中，无法续接`);
     }
     const curIsReviewResume = cur.status === 'done';
@@ -1023,29 +1083,46 @@ async function handleResume(opts, positional) {
     ? updated.worktree
     : resolve(projectRoot, updated.cwd || 'repo');
 
-  const started = tmuxStartJobWindow({
+  // Stage 134 S1a：resume 沿用任务原 backend（按 meta.backend，老任务 tmux），不按当前 roster/env 重解析。
+  const { name: resumeBackendName, backend: resumeBackend } = backendForMeta(updated);
+  const resumeHerdrLabels = { kind: 'subcli', job: jobId, project: basename(projectRoot) };
+  const started = resumeBackend.spawn({
     projectRoot,
     jobId,
     parentName: updated.parentName,
+    parentTerm: updated.parentTerm,
     cwd: runnerCwd,
-    commandArgv: [process.execPath, SELF_PATH, '_pane', jobId, '--project-root', projectRoot],
+    argv: [process.execPath, SELF_PATH, '_pane', jobId, '--project-root', projectRoot],
     env: process.env,
+    labels: resumeBackendName === 'herdr' ? { ...resumeHerdrLabels } : undefined,
   });
   try {
     withJobLock(paths.dir, () => {
       const cur = readJobMeta(paths.dir);
       if (!cur) return;
-      writeJobMeta(paths.dir, {
-        ...cur,
-        tmuxSocket: started.tmuxSocket,
-        tmuxSession: started.tmuxSession,
-        tmuxWindow: started.tmuxWindow,
-        tmuxPaneId: started.tmuxPaneId,
-        tmuxTarget: started.tmuxTarget,
-      });
+      if (resumeBackendName === 'herdr') {
+        const loc = started.locator || {};
+        writeJobMeta(paths.dir, {
+          ...cur,
+          herdrAddress: loc.address ?? null,
+          herdrName: loc.name ?? null,
+          herdrParent: validHerdrParentTerm(updated.parentTerm),
+          herdrLabels: loc.labels ?? { ...resumeHerdrLabels },
+        });
+      } else {
+        const loc = started.locator || {};
+        writeJobMeta(paths.dir, {
+          ...cur,
+          tmuxSocket: loc.tmuxSocket ?? loc.socket,
+          tmuxSession: loc.tmuxSession ?? loc.session,
+          tmuxWindow: loc.tmuxWindow ?? loc.window,
+          tmuxPaneId: loc.tmuxPaneId ?? loc.paneId ?? null,
+          tmuxTarget: loc.tmuxTarget ?? loc.target,
+        });
+      }
     });
   } catch {
-    // tmux 坐标落盘失败不阻断已启动任务
+    // 终端坐标落盘失败不阻断已启动任务
   }
 
   markParentWaitingStatus(projectRoot, updated.parentName, jobId);
@@ -1064,20 +1141,38 @@ async function handleStatus(opts, positional) {
   const enrich = (m, { forText = false } = {}) => {
     const copy = isNativeCopyJob(m);
     const pidAlive = Boolean(m.runnerPid && isPidAlive(m.runnerPid));
-    // 副本任务没有 tmux 窗口：直接给空坐标，绝不回退按父席位窗口名探测（否则会把父席位的窗口误判为存活）。
-    const paneInfo = copy
-      ? { socket: null, session: null, window: null, paneId: null, matched: false, alive: false }
-      : tmuxPaneInfoForMeta(projectRoot, m);
-    const paneAlive = paneInfo.alive;
+    // Stage 134 S1a：按 meta.backend 判活（老任务无 backend 按 tmux）；--json 原样带出 backend/backendReason。
+    const backendName = backendNameOfMeta(m);
+    let paneInfo = null;
+    let paneAlive = false;
+    if (!copy) {
+      if (backendName === 'herdr') {
+        const { backend } = backendForMeta(m);
+        paneAlive = backend.alive({ ...backend.locate(m), projectRoot });
+        paneInfo = {
+          socket: m.tmuxSocket ?? null,
+          session: m.tmuxSession ?? null,
+          window: m.tmuxWindow ?? null,
+          paneId: m.tmuxPaneId ?? null,
+          matched: false,
+        };
+      } else {
+        // 副本任务没有 tmux 窗口：直接给空坐标，绝不回退按父席位窗口名探测（否则会把父席位的窗口误判为存活）。
+        paneInfo = tmuxPaneInfoForMeta(projectRoot, m);
+        paneAlive = paneInfo.alive;
+      }
+    }
     const orphaned = m.status === 'running' && !pidAlive && !paneAlive;
     const rawDisplay = orphaned ? 'orphaned' : m.status;
     return {
       ...m,
-      tmuxSocket: paneInfo.socket,
-      tmuxSession: paneInfo.session,
-      tmuxWindow: paneInfo.window,
-      tmuxPaneId: paneInfo.paneId || m.tmuxPaneId || null,
-      tmuxPaneMatched: paneInfo.matched,
+      backend: backendName,
+      backendReason: m.backendReason ?? null,
+      tmuxSocket: paneInfo ? paneInfo.socket : null,
+      tmuxSession: paneInfo ? paneInfo.session : null,
+      tmuxWindow: paneInfo ? paneInfo.window : null,
+      tmuxPaneId: paneInfo ? (paneInfo.paneId || m.tmuxPaneId || null) : (m.tmuxPaneId || null),
+      tmuxPaneMatched: paneInfo ? paneInfo.matched : false,
       tmuxPaneAlive: paneAlive,
       runnerAlive: pidAlive,
       paneAlive,
@@ -1088,6 +1183,7 @@ async function handleStatus(opts, positional) {
   };
 
   const formatTmuxSummary = (j) => {
+    if (j.backend === 'herdr') return j.herdrName || j.herdrAddress || j.job;
     if (!j.tmuxSession || !j.tmuxWindow) return '—';
     const pane = j.tmuxPaneId ? ` ${j.tmuxPaneId}` : '';
     return `${j.tmuxSession}/${j.tmuxWindow}${pane}`;
@@ -1110,6 +1206,10 @@ async function handleStatus(opts, positional) {
       );
       if (isNativeCopyJob(enriched)) {
         process.stdout.write(`tmux: —（副本任务，无窗口）\nworktree: ${enriched.worktree || '—'}\n`);
+      } else if (enriched.backend === 'herdr') {
+        process.stdout.write(
+          `herdr: address=${enriched.herdrAddress || '—'} name=${enriched.herdrName || '—'}（hc read ${enriched.herdrAddress || enriched.herdrName || enriched.job}）\n`,
+        );
       } else {
         process.stdout.write(
           `tmux: socket=${enriched.tmuxSocket} session=${enriched.tmuxSession} window=${enriched.tmuxWindow} pane=${enriched.tmuxPaneId || '—'}\n`,
@@ -1163,17 +1263,19 @@ async function handleCancel(opts, positional) {
   assertCanManageJob(detected, roster, meta);
 
   const runnerAlive = Boolean(meta.runnerPid && isPidAlive(meta.runnerPid));
-  const paneInfo = tmuxPaneInfoForMeta(projectRoot, meta);
+  // Stage 134 S1a：按 meta.backend 判活/杀终端（老任务 tmux 兼容）；panePid 仅 tmux 任务有。
+  const paneInfo = backendNameOfMeta(meta) === 'tmux' ? tmuxPaneInfoForMeta(projectRoot, meta) : null;
+  const paneAlive = paneInfo ? paneInfo.alive : isBackendJobAlive(projectRoot, meta);
 
   if (isNativeCopyJob(meta)) {
     fail(4, `任务 ${jobId} 为副本任务，请用 discard`);
   }
 
-  if (meta.status === 'cancelled' && !runnerAlive && !paneInfo.alive) {
+  if (meta.status === 'cancelled' && !runnerAlive && !paneAlive) {
     process.stdout.write(`cancelled ${jobId}\n`);
     return;
   }
-  if (isTerminalStatus(meta.status) && !runnerAlive && !paneInfo.alive) {
+  if (isTerminalStatus(meta.status) && !runnerAlive && !paneAlive) {
     fail(4, `任务 ${jobId} 已终态（${meta.status}），无法取消`);
   }
 
@@ -1199,11 +1301,12 @@ async function handleCancel(opts, positional) {
   if (snapshot.runnerPid && isPidAlive(snapshot.runnerPid)) {
     killTasks.push(killProcessGroup(snapshot.runnerPid, 500));
   }
-  if (paneInfo.panePid && paneInfo.panePid !== snapshot.runnerPid && isPidAlive(paneInfo.panePid)) {
+  if (paneInfo?.panePid && paneInfo.panePid !== snapshot.runnerPid && isPidAlive(paneInfo.panePid)) {
     killTasks.push(killProcessGroup(paneInfo.panePid, 500));
   }
   await Promise.all(killTasks);
-  tmuxKillJobPane(projectRoot, snapshot);
+  const snapshotBackend = backendForMeta(snapshot).backend;
+  snapshotBackend.kill({ ...snapshotBackend.locate(snapshot), projectRoot });
 
   withJobLock(paths.dir, () => {
     const cur = readJobMeta(paths.dir);
@@ -1244,7 +1347,7 @@ async function handleMerge(opts, positional) {
     fail(4, `任务 ${jobId} 为 read 角色，无 worktree 分支可合并`);
   }
 
-  if (meta.status === 'running' || isPidAlive(meta.runnerPid) || tmuxJobAlive(projectRoot, meta)) {
+  if (meta.status === 'running' || isPidAlive(meta.runnerPid) || isBackendJobAlive(projectRoot, meta)) {
     fail(4, `任务 ${jobId} 仍在运行中，禁止合并`);
   }
 
@@ -1426,7 +1529,7 @@ async function handleDiscard(opts, positional) {
   }
   assertCanManageJob(detected, roster, meta);
 
-  if (meta.status === 'running' || isPidAlive(meta.runnerPid) || tmuxJobAlive(projectRoot, meta)) {
+  if (meta.status === 'running' || isPidAlive(meta.runnerPid) || isBackendJobAlive(projectRoot, meta)) {
     fail(4, `任务 ${jobId} 仍在运行中，请先 cancel 再 discard`);
   }
 
@@ -1546,6 +1649,12 @@ async function handleAttach(opts, positional) {
       fail(4, `副本 ${jobId} 的 worktree 不存在（${meta.worktree || '无'}）`);
     }
     process.stdout.write(`worktree ${meta.worktree}\n`);
+    return;
+  }
+  // Stage 134 S1a：herdr 任务只给只读观察指引（hc read / 面板 7320），绝不走 tmux attach。
+  if (backendNameOfMeta(meta) === 'herdr') {
+    const target = meta.herdrAddress || meta.herdrName || jobId;
+    process.stdout.write(`herdr: 只读观察 hc read ${target}，或在面板 7320 只读查看（终端 ${target}）\n`);
     return;
   }
   const coords = resolveJobTmuxMeta(projectRoot, meta);

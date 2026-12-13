@@ -80,3 +80,48 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## 3. Ovis `web/` frontend subset — `web/`
+
+- **Used by / 使用处**: `web/` (frontend subset, with CodingHub seams in `web/UPSTREAM.md`)
+- **Adapted from / 改编自**: Ovis `v0.5.16` (MIT License, Copyright (c) 2026 devswha,
+  source <https://github.com/ovis-sh/ovis>)
+- **License / 许可**: MIT License, Copyright (c) 2026 devswha
+- **Scope / 范围**: Only the frontend subset of that release is included under `web/`;
+  CodingHub extensions are layered at the registered seam points listed in
+  `web/UPSTREAM.md`. The upstream license text in `web/LICENSE` and the third-party
+  notices in `web/THIRD_PARTY_NOTICES.md` are retained unchanged.
+  仅收录该版本的前端子集；CodingHub 扩展仅叠加在 `web/UPSTREAM.md` 登记的接缝处，
+  并保留 `web/LICENSE` 与 `web/THIRD_PARTY_NOTICES.md` 原件。
+
+## 4. `agent-panel` — `agent-panel/`
+
+- **Used by / 使用处**: `agent-panel/` (Rust backend & bundled `bin/agent-panel` binary)
+- **License / 许可**: MIT License, Copyright (c) 2026 agent_panel contributors
+- **Scope / 范围**: Embedded account, API pool, session, and usage management service.
+  The full license text is kept in `agent-panel/LICENSE`. / 内嵌账号、API 池、会话与用量管理服务，
+  完整许可正文保留在 `agent-panel/LICENSE`。
+
+```
+MIT License
+
+Copyright (c) 2026 agent_panel contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

@@ -1,0 +1,87 @@
+[data-ch-worktrees-backdrop="1"] {
+  align-items: center !important;
+}
+
+[data-ch-worktrees-dialog="1"] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--surface-raised, #ffffff);
+  color: var(--text, #111827);
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
+  font-size: 13px;
+}
+
+[data-ch-worktrees-dialog="1"] h2 {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+[data-ch-worktrees-dialog="1"] button {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  background: var(--surface, transparent);
+  color: var(--text, inherit);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+[data-ch-worktrees-dialog="1"] button[data-wt-action="gc"],
+[data-ch-worktrees-dialog="1"] button[data-wt-action="gc-confirm"] {
+  background: var(--danger, #dc2626);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+[data-ch-worktrees-dialog="1"] [data-wt-summary="1"] {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+
+[data-ch-worktrees-dialog="1"] [data-wt-stat] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface, rgba(128, 128, 128, 0.06));
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+}
+
+[data-ch-worktrees-dialog="1"] [data-wt-gc-confirm="1"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger, #dc2626);
+  background: rgba(220, 38, 38, 0.08);
+}
+
+[data-ch-worktrees-dialog="1"] article {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface, rgba(128, 128, 128, 0.06));
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  flex-shrink: 0;
+}
+
+[data-ch-worktrees-dialog="1"] > * {
+  flex-shrink: 0;
+}
+
+[data-ch-worktrees-dialog="1"] pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 11px;
+  background: rgba(0, 0, 0, 0.06);
+}

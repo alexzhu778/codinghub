@@ -43,6 +43,40 @@ pub struct GitHubAccountRow {
     pub last_error: Option<String>,
 }
 
+/// 阶段 135 S2a（C568）：第三方 API 账号池行（`api_pool` 表）。
+/// 只管账号：`encrypted_api_key` 为 AES-256-GCM 密文（`CryptoService::encrypt`），
+/// 绝不明文落盘；无 `claude_mapping` / `default_model` 列（模型映射归受管卡）。
+#[derive(Debug, Clone, Default)]
+pub struct ApiPoolRow {
+    pub id: String,
+    pub name: String,
+    pub vendor_id: String,
+    pub endpoint_id: String,
+    pub provider: String,
+    pub base_url: String,
+    pub custom_urls_json: String,
+    pub encrypted_api_key: String,
+    pub models_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub quota_json: Option<String>,
+    pub models_updated_at: Option<String>,
+    pub models_stale: bool,
+    /// 阶段 137 S1（I-284）：逐模型思考等级明细 JSON
+    /// （`[{id, reasoningLevels}]`，与 `models_json` 同序）；老库为 `None` 时
+    /// 由读取方按 `models_json` + vendor 兜底表构造。`models_json` 本身
+    /// 保持 `Vec<String>` 格式不变，保证旧版仍可读库。
+    pub model_details_json: Option<String>,
+}
+
+/// 阶段 136 R1 #1：`refresh_api_pool_models_tx` 端点指纹比对结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshPoolModelsOutcome {
+    Updated,
+    NotFound,
+    Conflict,
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -115,7 +149,9 @@ impl Db {
                 cwd TEXT NOT NULL,
                 profile_dir TEXT NOT NULL,
                 extra_args_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                launch_model TEXT,
+                launch_effort TEXT
             );
 
             -- I-048：独立非 Agent「GitHub 登录鉴权」账号表。GitHub 账号绝不属于
@@ -138,6 +174,36 @@ impl Db {
                 updated_at TEXT NOT NULL,
                 last_verified_at TEXT,
                 last_error TEXT
+            );
+
+            -- 阶段 135 S2a（C568）：第三方 API 账号池（只管账号，无模型映射列）。
+            CREATE TABLE IF NOT EXISTS api_pool (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                vendor_id TEXT NOT NULL,
+                endpoint_id TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL,
+                base_url TEXT NOT NULL DEFAULT '',
+                custom_urls_json TEXT NOT NULL DEFAULT '{}',
+                encrypted_api_key TEXT NOT NULL,
+                models_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                quota_json TEXT,
+                models_updated_at TEXT,
+                models_stale INTEGER NOT NULL DEFAULT 0,
+                model_details_json TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_api_pool_vendor_created
+                ON api_pool(vendor_id, created_at, id);
+
+            -- 阶段 137 S2（T576 / I-288）：API 专用环境挂载记录（每 agent 至多一条，
+            -- 仅 claude / codex 使用）。对旧版读库无影响（IF NOT EXISTS 惰性建表）。
+            CREATE TABLE IF NOT EXISTS api_environment (
+                agent TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );",
         )
         .context("failed to initialize database schema")?;
@@ -176,6 +242,48 @@ impl Db {
         if !backup_existing_cols.iter().any(|c| c == "restore_base_dir") {
             conn.execute("ALTER TABLE backups ADD COLUMN restore_base_dir TEXT", [])
                 .context("failed to migrate backups.restore_base_dir")?;
+        }
+
+        let api_pool_existing_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(api_pool)")?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            cols
+        };
+        if !api_pool_existing_cols.iter().any(|c| c == "models_updated_at") {
+            conn.execute("ALTER TABLE api_pool ADD COLUMN models_updated_at TEXT", [])
+                .context("failed to migrate api_pool.models_updated_at")?;
+        }
+        if !api_pool_existing_cols.iter().any(|c| c == "models_stale") {
+            conn.execute(
+                "ALTER TABLE api_pool ADD COLUMN models_stale INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .context("failed to migrate api_pool.models_stale")?;
+        }
+        if !api_pool_existing_cols.iter().any(|c| c == "model_details_json") {
+            conn.execute("ALTER TABLE api_pool ADD COLUMN model_details_json TEXT", [])
+                .context("failed to migrate api_pool.model_details_json")?;
+        }
+
+        // Stage 139 S1（I-310）：instances 新建时明确选择的临时模型/等级。
+        // 幂等补列，老记录为 NULL 行为不变；既有 SELECT 显式列顺序不变，
+        // 旧版程序读新库不受影响（新列只在末尾追加、旧 upsert 不触碰）。
+        let instance_existing_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(instances)")?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            cols
+        };
+        if !instance_existing_cols.iter().any(|c| c == "launch_model") {
+            conn.execute("ALTER TABLE instances ADD COLUMN launch_model TEXT", [])
+                .context("failed to migrate instances.launch_model")?;
+        }
+        if !instance_existing_cols.iter().any(|c| c == "launch_effort") {
+            conn.execute("ALTER TABLE instances ADD COLUMN launch_effort TEXT", [])
+                .context("failed to migrate instances.launch_effort")?;
         }
 
         Ok(())
@@ -286,9 +394,113 @@ impl Db {
         Ok(affected > 0)
     }
 
-    pub fn delete_profile(&self, id: &str) -> Result<bool> {
+    /// Stage 138 R1 #1：纯元数据窄更新——仅按请求中实际出现的列
+    /// （`name` / `tags_json` / `notes`）执行
+    /// `UPDATE profiles SET <出现的列> WHERE id = ?`。
+    /// 绝不写 `base_url`、`model`、`credential_hint`、`encrypted_payload`、
+    /// `updated_at`、`runtime_settings_json` 等非元数据列（外层 `Option`
+    /// 为 `None` 表示该列未提交、不更新；`notes` 的内层 `None` 表示
+    /// 提交了清除、写 NULL）。三列均未提交时不执行任何 UPDATE。
+    pub fn update_profile_metadata(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        tags: Option<&[String]>,
+        notes: Option<Option<&str>>,
+    ) -> Result<bool> {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
-        let affected = conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        let mut assignments: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(name) = name {
+            assignments.push(format!("name = ?{}", values.len() + 2));
+            values.push(rusqlite::types::Value::Text(name.to_string()));
+        }
+        if let Some(tags) = tags {
+            assignments.push(format!("tags_json = ?{}", values.len() + 2));
+            values.push(rusqlite::types::Value::Text(serde_json::to_string(tags)?));
+        }
+        if let Some(notes_value) = notes {
+            assignments.push(format!("notes = ?{}", values.len() + 2));
+            values.push(match notes_value {
+                Some(text) => rusqlite::types::Value::Text(text.to_string()),
+                None => rusqlite::types::Value::Null,
+            });
+        }
+        if assignments.is_empty() {
+            return Ok(false);
+        }
+        let sql = format!(
+            "UPDATE profiles SET {} WHERE id = ?1",
+            assignments.join(", ")
+        );
+        let mut params: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(id.to_string())];
+        params.extend(values);
+        let affected = conn.execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_profile(&self, id: &str) -> Result<bool> {
+        // 阶段 137 S2（C597 #3）：同一事务内清除 `api_environment` 中指向被删
+        // 卡的挂载行，覆盖全部删除路径（profiles 删除与挂载清除原子一致）。
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let tx = conn.transaction()?;
+        let affected = tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM api_environment WHERE profile_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// 阶段 137 S2：读取某 agent 当前挂载的 API 卡 id。记录指向的 profile
+    /// 已不存在时按未挂载（`None`）处理（C597 #3 兜底，正常路径已由
+    /// `delete_profile` 同事务清除）。
+    pub fn get_api_environment(&self, agent: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let profile_id: Option<String> = conn
+            .query_row(
+                "SELECT profile_id FROM api_environment WHERE agent = ?1",
+                params![agent],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .context("failed to query api_environment")?;
+        let Some(profile_id) = profile_id else {
+            return Ok(None);
+        };
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM profiles WHERE id = ?1)",
+                params![profile_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .context("failed to check api_environment profile existence")?;
+        Ok(if exists { Some(profile_id) } else { None })
+    }
+
+    /// 阶段 137 S2：写入/覆盖某 agent 的 API 挂载记录（只写本表，不触碰
+    /// `is_active_default` 或任何 CLI 目录）。
+    pub fn set_api_environment(&self, agent: &str, profile_id: &str, updated_at: &str) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        conn.execute(
+            "INSERT INTO api_environment (agent, profile_id, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent) DO UPDATE SET profile_id = excluded.profile_id, updated_at = excluded.updated_at",
+            params![agent, profile_id, updated_at],
+        )
+        .context("failed to set api_environment")?;
+        Ok(())
+    }
+
+    /// 阶段 137 S2：清除某 agent 的 API 挂载记录；返回是否确有行被删除。
+    #[allow(dead_code)]
+    pub fn clear_api_environment(&self, agent: &str) -> Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let affected = conn.execute(
+            "DELETE FROM api_environment WHERE agent = ?1",
+            params![agent],
+        )?;
         Ok(affected > 0)
     }
 
@@ -584,6 +796,50 @@ impl Db {
         Ok(())
     }
 
+    /// C654 #3：将 `upsert_instance` 与写 `launch_model`/`launch_effort` 合并进同一个数据库事务，
+    /// 任一步失败时自动回滚，确保旧记录完整不变。
+    pub fn upsert_instance_with_launch_override(
+        &self,
+        record: &StoredInstanceRecord,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let extra_args_json = serde_json::to_string(&record.extra_args)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO instances (
+                name, herdr_address, agent, profile_id, profile_name, cwd, profile_dir, extra_args_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(name) DO UPDATE SET
+                herdr_address = excluded.herdr_address,
+                agent = excluded.agent,
+                profile_id = excluded.profile_id,
+                profile_name = excluded.profile_name,
+                cwd = excluded.cwd,
+                profile_dir = excluded.profile_dir,
+                extra_args_json = excluded.extra_args_json,
+                created_at = excluded.created_at",
+            params![
+                record.name,
+                record.herdr_address,
+                record.agent.as_str(),
+                record.profile_id,
+                record.profile_name,
+                record.cwd,
+                record.profile_dir,
+                extra_args_json,
+                record.created_at,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE instances SET launch_model = ?2, launch_effort = ?3 WHERE name = ?1",
+            params![record.name, model, effort],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_instances(&self) -> Result<Vec<StoredInstanceRecord>> {
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
         let mut stmt = conn.prepare(
@@ -609,6 +865,65 @@ impl Db {
             .context("failed to query instance")
     }
 
+    /// Stage 139 S1（I-310）：读取实例新建时明确指定的临时模型/等级
+    /// （`launch_model` / `launch_effort` 两列）。实例不存在返回 `None`；
+    /// 老记录两列为 NULL 时返回 `Some((None, None))`，表示未明确指定、
+    /// 重启照旧使用卡片最新设置。
+    pub fn get_instance_launch_override(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT launch_model, launch_effort FROM instances WHERE name = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![name], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .optional()
+            .context("failed to query instance launch override")?;
+        Ok(row)
+    }
+
+    /// Stage 139 S1（I-310）：只写 `launch_model` / `launch_effort` 两列
+    /// （`upsert_instance` 的冲突更新绝不触碰这两列，故重启写回记录后
+    /// 由调用方显式调用本方法保留或清空）。返回是否命中实例行。
+    pub fn set_instance_launch_override(
+        &self,
+        name: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let affected = conn.execute(
+            "UPDATE instances SET launch_model = ?2, launch_effort = ?3 WHERE name = ?1",
+            params![name, model, effort],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Stage 139 S1（I-309）：检查状态回填凭据提示的窄更新——仅写
+    /// `credential_hint` 与 `updated_at` 两列，绝不整行重写
+    /// （`name` / `tags_json` / `notes` / `base_url` / `model` /
+    /// `encrypted_payload` 任一列零触碰，与交错改名不互相覆盖）。
+    pub fn update_profile_credential_hint(
+        &self,
+        id: &str,
+        hint: Option<&str>,
+        updated_at: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let affected = conn.execute(
+            "UPDATE profiles SET credential_hint = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, hint, updated_at],
+        )?;
+        Ok(affected > 0)
+    }
+
     pub fn delete_instance(&self, target: &str) -> Result<Option<StoredInstanceRecord>> {
         let existing = self.get_instance(target)?;
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
@@ -617,6 +932,21 @@ impl Db {
             params![target],
         )?;
         Ok(existing)
+    }
+
+    /// C651 #1c：删除同名但 `herdr_address` 与当前终端编号不同的旧实例记录
+    /// （供无 `profileId` 同名宿主恢复清理上一个同名会话遗留的旧卡绑定与临时模型列）。
+    pub fn delete_stale_instance_by_name(
+        &self,
+        name: &str,
+        keep_address: &str,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let affected = conn.execute(
+            "DELETE FROM instances WHERE name = ?1 AND (herdr_address IS NULL OR herdr_address != ?2)",
+            params![name, keep_address],
+        )?;
+        Ok(affected)
     }
 
     // ---- I-048：独立非 Agent GitHub 鉴权账号（github_accounts 表）完整 CRUD ----
@@ -782,6 +1112,545 @@ impl Db {
         )?;
         Ok(affected > 0)
     }
+
+    // ---- 阶段 135 S2a（C568）：api_pool 账号池 CRUD + import 事务 ----
+
+    pub fn insert_api_pool_entry(&self, row: &ApiPoolRow) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        conn.execute(
+            "INSERT INTO api_pool (
+                id, name, vendor_id, endpoint_id, provider, base_url,
+                custom_urls_json, encrypted_api_key, models_json,
+                created_at, updated_at, quota_json, models_updated_at, models_stale,
+                model_details_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                row.id,
+                row.name,
+                row.vendor_id,
+                row.endpoint_id,
+                row.provider,
+                row.base_url,
+                row.custom_urls_json,
+                row.encrypted_api_key,
+                row.models_json,
+                row.created_at,
+                row.updated_at,
+                row.quota_json,
+                row.models_updated_at,
+                if row.models_stale { 1 } else { 0 },
+                row.model_details_json,
+            ],
+        )
+        .context("failed to insert api_pool entry")?;
+        Ok(())
+    }
+
+    /// 按 `vendor_id ASC, created_at ASC, id ASC` 排序（同一供应商先生成的在上）。
+    pub fn list_api_pool_entries(&self) -> Result<Vec<ApiPoolRow>> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, vendor_id, endpoint_id, provider, base_url,
+                    custom_urls_json, encrypted_api_key, models_json,
+                    created_at, updated_at, quota_json, models_updated_at, models_stale,
+                    model_details_json
+             FROM api_pool
+             ORDER BY vendor_id ASC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], map_api_pool_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_api_pool_entry(&self, id: &str) -> Result<Option<ApiPoolRow>> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, vendor_id, endpoint_id, provider, base_url,
+                    custom_urls_json, encrypted_api_key, models_json,
+                    created_at, updated_at, quota_json, models_updated_at, models_stale,
+                    model_details_json
+             FROM api_pool WHERE id = ?1",
+        )?;
+        stmt.query_row(params![id], map_api_pool_row)
+            .optional()
+            .context("failed to query api_pool entry")
+    }
+
+    /// 全字段更新（不触碰 `created_at`）。`quota_json` 随行一并写入，调用方
+    /// 需传入当前值（查额落盘走 [`Db::set_api_pool_quota_json`]）。
+    pub fn update_api_pool_entry(&self, row: &ApiPoolRow) -> Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let affected = conn.execute(
+            "UPDATE api_pool SET
+                name = ?2,
+                vendor_id = ?3,
+                endpoint_id = ?4,
+                provider = ?5,
+                base_url = ?6,
+                custom_urls_json = ?7,
+                encrypted_api_key = ?8,
+                models_json = ?9,
+                updated_at = ?10,
+                quota_json = ?11,
+                models_updated_at = ?12,
+                models_stale = ?13,
+                model_details_json = ?14
+             WHERE id = ?1",
+            params![
+                row.id,
+                row.name,
+                row.vendor_id,
+                row.endpoint_id,
+                row.provider,
+                row.base_url,
+                row.custom_urls_json,
+                row.encrypted_api_key,
+                row.models_json,
+                row.updated_at,
+                row.quota_json,
+                row.models_updated_at,
+                if row.models_stale { 1 } else { 0 },
+                row.model_details_json,
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_api_pool_entry(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let affected = conn.execute("DELETE FROM api_pool WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// 只写查额快照列（`quota_json`），其余列零触碰。
+    pub fn set_api_pool_quota_json(&self, id: &str, quota_json: Option<&str>) -> Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let affected = conn.execute(
+            "UPDATE api_pool SET quota_json = ?2 WHERE id = ?1",
+            params![id, quota_json],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// `import-existing` 单事务落盘：批量插入新池条目，并给原卡批量回写
+    /// `notes`（追加 `managed-by: api-pool:<pool_id>` 标记，连同 `updated_at`）。
+    /// 任一步失败（含 `fail_after_insert` 测试注入钩子：插入第 N 条后模拟
+    /// 失败，N 为 0 基序号）整笔回滚，池表与原卡均恢复原状、无半成品。
+    /// 返回实际插入的池条目数。
+    pub fn import_api_pool_entries_tx(
+        &self,
+        entries: &[ApiPoolRow],
+        profile_note_updates: &[(String, String, String)],
+        fail_after_insert: Option<usize>,
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let tx = conn.transaction()?;
+        for (index, row) in entries.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO api_pool (
+                    id, name, vendor_id, endpoint_id, provider, base_url,
+                    custom_urls_json, encrypted_api_key, models_json,
+                    created_at, updated_at, quota_json, models_updated_at, models_stale,
+                    model_details_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    row.id,
+                    row.name,
+                    row.vendor_id,
+                    row.endpoint_id,
+                    row.provider,
+                    row.base_url,
+                    row.custom_urls_json,
+                    row.encrypted_api_key,
+                    row.models_json,
+                    row.created_at,
+                    row.updated_at,
+                    row.quota_json,
+                    row.models_updated_at,
+                    if row.models_stale { 1 } else { 0 },
+                    row.model_details_json,
+                ],
+            )
+            .context("failed to insert api_pool entry in import transaction")?;
+            if fail_after_insert == Some(index) {
+                anyhow::bail!(
+                    "api-pool import injected failure after inserting entry {index}"
+                );
+            }
+        }
+        for (profile_id, notes, updated_at) in profile_note_updates {
+            tx.execute(
+                "UPDATE profiles SET notes = ?2, updated_at = ?3 WHERE id = ?1",
+                params![profile_id, notes, updated_at],
+            )
+            .context("failed to tag imported profile in import transaction")?;
+        }
+        tx.commit()?;
+        Ok(entries.len())
+    }
+
+    /// C582 #1（R1）：通过 SQLite `VACUUM INTO` 生成包含全部 WAL 已提交事务的一致单文件备份，
+    /// 并以 0600 权限落盘，避免仅按字节拷贝主 `.db` 文件时漏掉 `-wal` 中的最新已提交数据。
+    pub fn backup_sqlite_consistent(&self, dst: &Path) -> Result<()> {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create backup parent {}", parent.display()))?;
+        }
+        if dst.exists() {
+            let _ = std::fs::remove_file(dst);
+        }
+        let dst_str = dst
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("backup destination path is not valid UTF-8"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        conn.execute("VACUUM INTO ?1", params![dst_str])
+            .with_context(|| format!("SQLite VACUUM INTO failed for {}", dst.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    /// C632 #1：一次提交多条的真单事务——在同一个 SQLite 事务内写入全部
+    /// `api_pool` 条目及各自全部受管卡的 `profiles` 行与 `cached_models_json`，
+    /// 任一条目/任一受管卡写入失败整体回滚（绝不逐条提交后补偿回写）。
+    /// 执行顺序：事务内写库（全部条目 + 全部受管卡）→ `before_commit` 回调
+    /// （调用方在此写供应商 TOML 等事务外文件）→ `tx.commit()`。
+    /// `before_commit` 失败直接返回错误，事务随句柄丢弃自动回滚、DB 零变化；
+    /// `tx.commit()` 失败同样返回错误（调用方须据此还原已写文件到写前字节）。
+    /// 任一池条目不存在时返回 `Ok(false)` 且自动回滚、回调不执行。
+    pub fn update_api_pools_and_managed_profiles_tx<F>(
+        &self,
+        updates: &[(ApiPoolRow, Vec<(ProfileRow, Option<Vec<RuntimeModelOption>>)> )],
+        before_commit: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let tx = conn.transaction()?;
+        for (row, managed_updates) in updates {
+            let affected = tx
+                .execute(
+                    "UPDATE api_pool SET
+                        name = ?2, vendor_id = ?3, endpoint_id = ?4, provider = ?5,
+                        base_url = ?6, custom_urls_json = ?7, encrypted_api_key = ?8,
+                        models_json = ?9, updated_at = ?10, quota_json = ?11,
+                        models_updated_at = ?12, models_stale = ?13,
+                        model_details_json = ?14
+                     WHERE id = ?1",
+                    params![
+                        row.id,
+                        row.name,
+                        row.vendor_id,
+                        row.endpoint_id,
+                        row.provider,
+                        row.base_url,
+                        row.custom_urls_json,
+                        row.encrypted_api_key,
+                        row.models_json,
+                        row.updated_at,
+                        row.quota_json,
+                        row.models_updated_at,
+                        if row.models_stale { 1 } else { 0 },
+                        row.model_details_json,
+                    ],
+                )
+                .context("failed to update api_pool entry in transaction")?;
+            if affected == 0 {
+                return Ok(false);
+            }
+            for (profile_row, cached_models) in managed_updates {
+                let s = &profile_row.summary;
+                let tags_json = serde_json::to_string(&s.tags)?;
+                let cached_json = match cached_models {
+                    Some(list) => Some(serde_json::to_string(list)?),
+                    None => None,
+                };
+                tx.execute(
+                    "UPDATE profiles SET
+                        name = ?2, auth_kind = ?3, base_url = ?4, model = ?5,
+                        credential_hint = ?6, tags_json = ?7, notes = ?8,
+                        encrypted_payload = ?9, updated_at = ?10, cached_models_json = ?11
+                     WHERE id = ?1",
+                    params![
+                        s.id,
+                        s.name,
+                        s.auth_kind.as_str(),
+                        s.base_url,
+                        s.model,
+                        s.credential_hint,
+                        tags_json,
+                        s.notes,
+                        profile_row.encrypted_payload,
+                        s.updated_at,
+                        cached_json,
+                    ],
+                )
+                .with_context(|| {
+                    format!("failed to sync managed profile {} in transaction", s.id)
+                })?;
+            }
+        }
+        before_commit().context("before_commit callback failed in api_pool transaction")?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// C582 #3（R1）：在单个 SQLite 事务内原子更新 `api_pool` 条目及全部受管卡的
+    /// `profiles` 行与 `cached_models_json`；任一受管卡写入失败整体回滚。
+    /// C632 #1：改为委托多条目真单事务函数（单条 + 空回调）。
+    pub fn update_api_pool_and_managed_profiles_tx(
+        &self,
+        row: &ApiPoolRow,
+        managed_updates: &[(ProfileRow, Option<Vec<RuntimeModelOption>>)],
+    ) -> Result<bool> {
+        self.update_api_pools_and_managed_profiles_tx(
+            &[(row.clone(), managed_updates.to_vec())],
+            || Ok(()),
+        )
+    }
+
+    /// 兼容旧签名：刷新模型列表但保留既有 `model_details_json` 不变。
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_api_pool_models_tx(
+        &self,
+        pool_id: &str,
+        expected_vendor_id: &str,
+        expected_endpoint_id: &str,
+        expected_custom_urls_json: &str,
+        expected_updated_at: &str,
+        models_json: &str,
+        models_updated_at: &str,
+        updated_at: &str,
+        managed_cached_updates: &[(String, Option<String>)],
+    ) -> Result<RefreshPoolModelsOutcome> {
+        self.refresh_api_pool_models_inner(
+            pool_id,
+            expected_vendor_id,
+            expected_endpoint_id,
+            expected_custom_urls_json,
+            expected_updated_at,
+            models_json,
+            None,
+            models_updated_at,
+            updated_at,
+            managed_cached_updates,
+            false,
+        )
+    }
+
+    /// 阶段 137 S1（I-284）：同 [`Db::refresh_api_pool_models_tx`]，并在同一
+    /// 单事务内一并落盘逐模型思考等级明细 `model_details_json`
+    /// （`None` 清列）、端点指纹 409 校验与受管卡缓存同步语义完全一致。
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_api_pool_models_with_details_tx(
+        &self,
+        pool_id: &str,
+        expected_vendor_id: &str,
+        expected_endpoint_id: &str,
+        expected_custom_urls_json: &str,
+        expected_updated_at: &str,
+        models_json: &str,
+        model_details_json: Option<&str>,
+        models_updated_at: &str,
+        updated_at: &str,
+        managed_cached_updates: &[(String, Option<String>)],
+    ) -> Result<RefreshPoolModelsOutcome> {
+        self.refresh_api_pool_models_inner(
+            pool_id,
+            expected_vendor_id,
+            expected_endpoint_id,
+            expected_custom_urls_json,
+            expected_updated_at,
+            models_json,
+            model_details_json,
+            models_updated_at,
+            updated_at,
+            managed_cached_updates,
+            true,
+        )
+    }
+
+    /// 阶段 136 S1a / R1 #1（T571 + C587 #3 + C592 #1）：刷新池条目模型列表的单事务落盘。
+    /// 在单个 SQLite 事务内先核对端点指纹（`vendor_id` + `endpoint_id` + `custom_urls_json`
+    /// + `updated_at`）；若期间条目已被修改或再次刷新，直接放弃写入返回 [`RefreshPoolModelsOutcome::Conflict`]；
+    /// 否则更新池行（`models_json` / `models_updated_at` / `models_stale = 0` / `updated_at`），
+    /// 并对每个受管卡仅更新 `cached_models_json` 与 `updated_at`——绝不触碰 `encrypted_payload`、
+    /// `model`、`runtime_settings_json`、`notes`、`name` 等任何其他列；任一步失败事务整体回滚。
+    /// `set_model_details=false` 时保留既有明细列（旧签名兼容路径）。
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_api_pool_models_inner(
+        &self,
+        pool_id: &str,
+        expected_vendor_id: &str,
+        expected_endpoint_id: &str,
+        expected_custom_urls_json: &str,
+        expected_updated_at: &str,
+        models_json: &str,
+        model_details_json: Option<&str>,
+        models_updated_at: &str,
+        updated_at: &str,
+        managed_cached_updates: &[(String, Option<String>)],
+        set_model_details: bool,
+    ) -> Result<RefreshPoolModelsOutcome> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let tx = conn.transaction()?;
+        let current: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT vendor_id, endpoint_id, custom_urls_json, updated_at FROM api_pool WHERE id = ?1",
+                params![pool_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .context("failed to read api_pool fingerprint in refresh transaction")?;
+        let Some((cur_vendor, cur_endpoint, cur_custom_urls, cur_updated_at)) = current else {
+            return Ok(RefreshPoolModelsOutcome::NotFound);
+        };
+        if cur_vendor != expected_vendor_id
+            || cur_endpoint != expected_endpoint_id
+            || cur_custom_urls != expected_custom_urls_json
+            || cur_updated_at != expected_updated_at
+        {
+            return Ok(RefreshPoolModelsOutcome::Conflict);
+        }
+        let affected = if set_model_details {
+            tx.execute(
+                "UPDATE api_pool SET models_json = ?2, model_details_json = ?5, models_updated_at = ?3, models_stale = 0, updated_at = ?4 WHERE id = ?1",
+                params![pool_id, models_json, models_updated_at, updated_at, model_details_json],
+            )
+            .context("failed to refresh api_pool models in transaction")?
+        } else {
+            tx.execute(
+                "UPDATE api_pool SET models_json = ?2, models_updated_at = ?3, models_stale = 0, updated_at = ?4 WHERE id = ?1",
+                params![pool_id, models_json, models_updated_at, updated_at],
+            )
+            .context("failed to refresh api_pool models in transaction")?
+        };
+        if affected == 0 {
+            return Ok(RefreshPoolModelsOutcome::NotFound);
+        }
+        for (profile_id, cached_models_json) in managed_cached_updates {
+            tx.execute(
+                "UPDATE profiles SET cached_models_json = ?2, updated_at = ?3 WHERE id = ?1",
+                params![profile_id, cached_models_json, updated_at],
+            )
+            .with_context(|| {
+                format!("failed to refresh cached models for managed profile {profile_id} in transaction")
+            })?;
+        }
+        tx.commit()?;
+        Ok(RefreshPoolModelsOutcome::Updated)
+    }
+
+    /// 阶段 137 S1（T575）：API 池一次性整理（reconcile）的单 SQLite 事务落盘。
+    /// 在单个事务内依次执行：受管卡 `notes` 回写（剥离不支持 agent 的
+    /// `managed-by` 标记 / 把引用 loser 的标记改指 winner——只更新
+    /// `profiles.notes` 与 `updated_at` 两列，绝不触碰 `encrypted_payload`、
+    /// `runtime_settings_json`、`model` 或 `cached_models_json`，从而
+    /// `providerOptions` 逐字节不变）、winner 池行全字段更新（含合并后的
+    /// 模型/明细/额度与改名）、删除 loser 池行。任一步失败（含
+    /// `fail_after` 测试注入：完成第 N 条语句后模拟失败，N 为 0 基序号）
+    /// 整体回滚，调用方须在调用前已用 [`Db::backup_sqlite_consistent`] 备份。
+    pub fn reconcile_api_pool_tx(
+        &self,
+        profile_note_updates: &[(String, Option<String>, String)],
+        winner_updates: &[ApiPoolRow],
+        loser_ids: &[String],
+        fail_after: Option<usize>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let tx = conn.transaction()?;
+        let mut op_index: usize = 0;
+        for (profile_id, notes, updated_at) in profile_note_updates {
+            tx.execute(
+                "UPDATE profiles SET notes = ?2, updated_at = ?3 WHERE id = ?1",
+                params![profile_id, notes, updated_at],
+            )
+            .with_context(|| format!("failed to reconcile profile notes for {profile_id}"))?;
+            if fail_after == Some(op_index) {
+                anyhow::bail!("api-pool reconcile injected failure after operation {op_index}");
+            }
+            op_index += 1;
+        }
+        for row in winner_updates {
+            tx.execute(
+                "UPDATE api_pool SET
+                    name = ?2, vendor_id = ?3, endpoint_id = ?4, provider = ?5,
+                    base_url = ?6, custom_urls_json = ?7, encrypted_api_key = ?8,
+                    models_json = ?9, updated_at = ?10, quota_json = ?11,
+                    models_updated_at = ?12, models_stale = ?13,
+                    model_details_json = ?14
+                 WHERE id = ?1",
+                params![
+                    row.id,
+                    row.name,
+                    row.vendor_id,
+                    row.endpoint_id,
+                    row.provider,
+                    row.base_url,
+                    row.custom_urls_json,
+                    row.encrypted_api_key,
+                    row.models_json,
+                    row.updated_at,
+                    row.quota_json,
+                    row.models_updated_at,
+                    if row.models_stale { 1 } else { 0 },
+                    row.model_details_json,
+                ],
+            )
+            .with_context(|| format!("failed to reconcile api_pool winner {}", row.id))?;
+            if fail_after == Some(op_index) {
+                anyhow::bail!("api-pool reconcile injected failure after operation {op_index}");
+            }
+            op_index += 1;
+        }
+        for loser_id in loser_ids {
+            tx.execute("DELETE FROM api_pool WHERE id = ?1", params![loser_id])
+                .with_context(|| format!("failed to delete api_pool loser {loser_id}"))?;
+            if fail_after == Some(op_index) {
+                anyhow::bail!("api-pool reconcile injected failure after operation {op_index}");
+            }
+            op_index += 1;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn map_api_pool_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiPoolRow> {
+    let models_stale: i64 = row.get(13)?;
+    Ok(ApiPoolRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        vendor_id: row.get(2)?,
+        endpoint_id: row.get(3)?,
+        provider: row.get(4)?,
+        base_url: row.get(5)?,
+        custom_urls_json: row.get(6)?,
+        encrypted_api_key: row.get(7)?,
+        models_json: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+        quota_json: row.get(11)?,
+        models_updated_at: row.get(12)?,
+        models_stale: models_stale != 0,
+        model_details_json: row.get(14)?,
+    })
 }
 
 fn map_github_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GitHubAccountRow> {
@@ -905,782 +1774,4 @@ fn map_instance_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredInstanceR
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::Utc;
-    use tempfile::tempdir;
-
-    #[test]
-    fn crud_profiles_backups_instances_works() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open(&tmp.path().join("test.db")).unwrap();
-        let now = Utc::now().to_rfc3339();
-
-        let p1 = ProfileRow {
-            summary: ProfileSummary {
-                id: "p1".into(),
-                agent: AgentKind::Claude,
-                name: "Work".into(),
-                auth_kind: AuthKind::ApiKey,
-                base_url: Some("https://api.anthropic.com".into()),
-                model: Some("claude-sonnet-4".into()),
-                credential_hint: Some("sk-ant...1234".into()),
-                tags: vec!["work".into()],
-                notes: None,
-                is_active_default: false,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                last_checked_at: None,
-                last_check_status: None,
-                last_check_message: None,
-                quota: None,
-                runtime_settings: None,
-                cached_models: None,
-                pi_provider_id: None,
-                pi_live_enabled: None,
-                is_host_default: None,
-                host_api_remnants: None,
-            },
-            encrypted_payload: b"encrypted".to_vec(),
-        };
-        db.insert_profile(&p1).unwrap();
-        db.set_active_default(AgentKind::Claude, "p1", &now).unwrap();
-
-        let active = db.get_active_default(AgentKind::Claude).unwrap().unwrap();
-        assert_eq!(active.id, "p1");
-        assert!(active.is_active_default);
-
-        let (total, by_agent) = db.count_profiles_by_agent().unwrap();
-        assert_eq!(total, 1);
-        assert_eq!(by_agent.get(&AgentKind::Claude).copied(), Some(1));
-    }
-
-    // I-043：`clear_active_default_for_agent` 只翻标志位——返回受影响行数、
-    // 幂等（第二次调用 0 行）、其他 agent 不受影响、profile 行永不删除。
-    #[test]
-    fn clear_active_default_for_agent_flips_flag_only_and_is_idempotent() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open(&tmp.path().join("test.db")).unwrap();
-        let now = Utc::now().to_rfc3339();
-
-        let row = ProfileRow {
-            summary: ProfileSummary {
-                id: "flag-1".into(),
-                agent: AgentKind::Omp,
-                name: "Omp Flag".into(),
-                auth_kind: AuthKind::ApiKey,
-                base_url: None,
-                model: None,
-                credential_hint: Some("om...p".into()),
-                tags: vec![],
-                notes: None,
-                is_active_default: false,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                last_checked_at: None,
-                last_check_status: None,
-                last_check_message: None,
-                quota: None,
-                runtime_settings: None,
-                cached_models: None,
-                pi_provider_id: None,
-                pi_live_enabled: None,
-                is_host_default: None,
-                host_api_remnants: None,
-            },
-            encrypted_payload: b"encrypted".to_vec(),
-        };
-        db.insert_profile(&row).unwrap();
-        db.set_active_default(AgentKind::Omp, "flag-1", &now).unwrap();
-
-        assert_eq!(db.clear_active_default_for_agent(AgentKind::Omp).unwrap(), 1);
-        // 幂等：标志已为 0，第二次调用 0 行。
-        assert_eq!(db.clear_active_default_for_agent(AgentKind::Omp).unwrap(), 0);
-        // 其他 agent：0 行。
-        assert_eq!(db.clear_active_default_for_agent(AgentKind::Claude).unwrap(), 0);
-        // 行仍在（只翻标志，不删行）。
-        let kept = db.get_profile("flag-1").unwrap().expect("row must survive");
-        assert!(!kept.summary.is_active_default);
-    }
-
-    #[test]
-    fn legacy_profiles_table_migrates_without_losing_rows() {
-        let tmp = tempdir().unwrap();
-        let db_path = tmp.path().join("legacy.db");
-        let now = Utc::now().to_rfc3339();
-
-        // Create legacy schema WITHOUT quota_json / quota_updated_at
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE profiles (
-                    id TEXT PRIMARY KEY,
-                    agent TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    auth_kind TEXT NOT NULL,
-                    base_url TEXT,
-                    model TEXT,
-                    credential_hint TEXT,
-                    tags_json TEXT NOT NULL,
-                    notes TEXT,
-                    encrypted_payload BLOB NOT NULL,
-                    is_active_default INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    last_checked_at TEXT,
-                    last_check_status TEXT,
-                    last_check_message TEXT
-                );",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO profiles (
-                    id, agent, name, auth_kind, tags_json, encrypted_payload, is_active_default, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)",
-                params!["legacy-1", "claude", "Legacy Claude", "oauth", "[]", b"old-blob".to_vec(), now],
-            )
-            .unwrap();
-        }
-
-        let db = Db::open(&db_path).unwrap();
-        let row = db.get_profile("legacy-1").unwrap().expect("legacy row preserved");
-        assert_eq!(row.summary.name, "Legacy Claude");
-        assert!(row.summary.quota.is_none());
-
-        let snap = QuotaSnapshot {
-            supported: true,
-            plan_tier: Some("Pro".into()),
-            account_email: Some("dev@example.com".into()),
-            windows: vec![crate::models::QuotaWindow {
-                id: "five_hour".into(),
-                label: "5 小时会话".into(),
-                group: None,
-                remaining_percent: 80,
-                reset_at: Some(now.clone()),
-                detail: None,
-            }],
-            is_forbidden: false,
-            error: None,
-            updated_at: now.clone(),
-        };
-        db.update_quota("legacy-1", &snap).unwrap();
-        db.update_payload("legacy-1", b"new-blob", Some("dev@example.com"), &now)
-            .unwrap();
-
-        let updated = db.get_profile("legacy-1").unwrap().unwrap();
-        assert_eq!(updated.encrypted_payload, b"new-blob");
-        assert_eq!(updated.summary.credential_hint.as_deref(), Some("dev@example.com"));
-        let q = updated.summary.quota.expect("quota persisted");
-        assert_eq!(q.plan_tier.as_deref(), Some("Pro"));
-        assert_eq!(q.windows[0].remaining_percent, 80);
-    }
-
-    // 076 S1 (I-107)：`clear_quota` 只清 `quota_json`/`quota_updated_at` 两列，
-    // `credential_hint` / `name` / `encrypted_payload` 及其他字段零触碰；幂等。
-    #[test]
-    fn clear_quota_nulls_quota_columns_only_and_is_idempotent() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open(&tmp.path().join("test.db")).unwrap();
-        let now = Utc::now().to_rfc3339();
-
-        let row = ProfileRow {
-            summary: ProfileSummary {
-                id: "stale-1".into(),
-                agent: AgentKind::Claude,
-                name: "Stale Quota".into(),
-                auth_kind: AuthKind::OAuth,
-                base_url: None,
-                model: None,
-                credential_hint: Some("old@example.com".into()),
-                tags: vec![],
-                notes: None,
-                is_active_default: false,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                last_checked_at: None,
-                last_check_status: None,
-                last_check_message: None,
-                quota: None,
-                runtime_settings: None,
-                cached_models: None,
-                pi_provider_id: None,
-                pi_live_enabled: None,
-                is_host_default: None,
-                host_api_remnants: None,
-            },
-            encrypted_payload: b"encrypted-stale-blob".to_vec(),
-        };
-        db.insert_profile(&row).unwrap();
-        let snap = QuotaSnapshot {
-            supported: true,
-            plan_tier: Some("Starter Quota".into()),
-            account_email: Some("old@example.com".into()),
-            windows: vec![crate::models::QuotaWindow {
-                id: "five_hour".into(),
-                label: "5 小时会话".into(),
-                group: None,
-                remaining_percent: 100,
-                reset_at: Some(now.clone()),
-                detail: None,
-            }],
-            is_forbidden: false,
-            error: None,
-            updated_at: now.clone(),
-        };
-        db.update_quota("stale-1", &snap).unwrap();
-        assert!(db.get_profile("stale-1").unwrap().unwrap().summary.quota.is_some());
-
-        db.clear_quota("stale-1").unwrap();
-        let cleared = db.get_profile("stale-1").unwrap().unwrap();
-        assert!(cleared.summary.quota.is_none(), "quota_json 必须清为 NULL");
-        assert_eq!(
-            cleared.summary.last_checked_at, None,
-            "检测列不得被触碰"
-        );
-        assert_eq!(
-            cleared.summary.credential_hint.as_deref(),
-            Some("old@example.com"),
-            "credential_hint 不得被触碰"
-        );
-        assert_eq!(cleared.summary.name, "Stale Quota", "name 不得被触碰");
-        assert_eq!(
-            cleared.encrypted_payload,
-            b"encrypted-stale-blob",
-            "encrypted_payload 绝不可改"
-        );
-
-        // 幂等：二次清零仍成功。
-        db.clear_quota("stale-1").unwrap();
-        assert!(db.get_profile("stale-1").unwrap().unwrap().summary.quota.is_none());
-    }
-
-    #[test]
-    fn update_runtime_settings_preserves_payload_and_roundtrips() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open(&tmp.path().join("test.db")).unwrap();
-        let now = Utc::now().to_rfc3339();
-
-        let payload_bytes = b"encrypted-secret-blob-0123456789".to_vec();
-        let p1 = ProfileRow {
-            summary: ProfileSummary {
-                id: "rt-1".into(),
-                agent: AgentKind::Claude,
-                name: "Runtime".into(),
-                auth_kind: AuthKind::OAuth,
-                base_url: None,
-                model: None,
-                credential_hint: Some("ab...cd".into()),
-                tags: vec![],
-                notes: None,
-                is_active_default: false,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                last_checked_at: None,
-                last_check_status: None,
-                last_check_message: None,
-                quota: None,
-                runtime_settings: None,
-                cached_models: None,
-                pi_provider_id: None,
-                pi_live_enabled: None,
-                is_host_default: None,
-                host_api_remnants: None,
-            },
-            encrypted_payload: payload_bytes.clone(),
-        };
-        db.insert_profile(&p1).unwrap();
-
-        let settings = ProfileRuntimeSettings {
-            default_model: Some("claude-sonnet-4".into()),
-            default_thinking_level: Some("high".into()),
-            model_thinking_levels: HashMap::from([("gpt-5".to_string(), "medium".to_string())]),
-            subagent_model: Some("explore".into()),
-            subagent_thinking_level: None,
-            auto_compact_enabled: Some(true),
-            auto_compact_trigger_tokens: Some(600_000),
-            auto_compact_keep_recent_tokens: Some(20_000),
-            model_compact_overrides: HashMap::from([("gpt-5".to_string(), 120_000)]),
-            ..Default::default()
-        };
-        assert!(!settings.is_empty());
-        let updated_at = Utc::now().to_rfc3339();
-        assert!(db
-            .update_runtime_settings("rt-1", Some(&settings), &updated_at)
-            .unwrap());
-
-        let row = db.get_profile("rt-1").unwrap().expect("row exists");
-        // encrypted_payload must stay byte-for-byte identical.
-        assert_eq!(row.encrypted_payload, payload_bytes);
-        assert_eq!(row.summary.updated_at, updated_at);
-        assert_eq!(row.summary.runtime_settings.as_ref(), Some(&settings));
-
-        // Clearing settings also must not touch the encrypted payload.
-        let cleared_at = Utc::now().to_rfc3339();
-        assert!(db.update_runtime_settings("rt-1", None, &cleared_at).unwrap());
-        let cleared = db.get_profile("rt-1").unwrap().unwrap();
-        assert!(cleared.summary.runtime_settings.is_none());
-        assert_eq!(cleared.encrypted_payload, payload_bytes);
-        assert_eq!(cleared.summary.updated_at, cleared_at);
-        assert!(!db
-            .update_runtime_settings("missing-id", None, &cleared_at)
-            .unwrap());
-    }
-
-    #[test]
-    fn update_runtime_settings_and_model_syncs_model_column_and_preserves_payload() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open(&tmp.path().join("test.db")).unwrap();
-        let now = Utc::now().to_rfc3339();
-
-        let payload_bytes = b"encrypted-secret-blob-model-sync-0123456789".to_vec();
-        let p1 = ProfileRow {
-            summary: ProfileSummary {
-                id: "rt-model-1".into(),
-                agent: AgentKind::Codex,
-                name: "Runtime Model".into(),
-                auth_kind: AuthKind::OAuth,
-                base_url: None,
-                model: Some("old-plain-model".into()),
-                credential_hint: None,
-                tags: vec![],
-                notes: None,
-                is_active_default: false,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                last_checked_at: None,
-                last_check_status: None,
-                last_check_message: None,
-                quota: None,
-                runtime_settings: None,
-                cached_models: None,
-                pi_provider_id: None,
-                pi_live_enabled: None,
-                is_host_default: None,
-                host_api_remnants: None,
-            },
-            encrypted_payload: payload_bytes.clone(),
-        };
-        db.insert_profile(&p1).unwrap();
-
-        let settings = ProfileRuntimeSettings {
-            default_model: Some("gpt-5.1-codex".into()),
-            ..Default::default()
-        };
-        assert!(!settings.is_empty());
-
-        // Syncing a model writes both the plain `model` column and the
-        // runtime settings JSON; the encrypted payload stays byte-identical.
-        let synced_at = Utc::now().to_rfc3339();
-        assert!(db
-            .update_runtime_settings_and_model(
-                "rt-model-1",
-                Some(&settings),
-                Some(Some("gpt-5.1-codex")),
-                &synced_at
-            )
-            .unwrap());
-        let row = db.get_profile("rt-model-1").unwrap().expect("row exists");
-        assert_eq!(row.summary.model.as_deref(), Some("gpt-5.1-codex"));
-        assert_eq!(row.summary.runtime_settings.as_ref(), Some(&settings));
-        assert_eq!(row.summary.updated_at, synced_at);
-        assert_eq!(row.encrypted_payload, payload_bytes);
-
-        // `Some(None)` clears the plain `model` column, still without
-        // touching the encrypted payload.
-        let cleared_at = Utc::now().to_rfc3339();
-        assert!(db
-            .update_runtime_settings_and_model("rt-model-1", None, Some(None), &cleared_at)
-            .unwrap());
-        let row = db.get_profile("rt-model-1").unwrap().unwrap();
-        assert_eq!(row.summary.model, None);
-        assert!(row.summary.runtime_settings.is_none());
-        assert_eq!(row.encrypted_payload, payload_bytes);
-
-        // `sync_model = None` must behave exactly like
-        // `update_runtime_settings`: the plain `model` column is untouched.
-        let keep_at = Utc::now().to_rfc3339();
-        assert!(db
-            .update_runtime_settings_and_model(
-                "rt-model-1",
-                Some(&settings),
-                None,
-                &keep_at
-            )
-            .unwrap());
-        let row = db.get_profile("rt-model-1").unwrap().unwrap();
-        assert_eq!(row.summary.model, None);
-        assert_eq!(row.summary.runtime_settings.as_ref(), Some(&settings));
-        assert_eq!(row.summary.updated_at, keep_at);
-        assert_eq!(row.encrypted_payload, payload_bytes);
-
-        assert!(!db
-            .update_runtime_settings_and_model(
-                "missing-id",
-                Some(&settings),
-                Some(Some("x")),
-                &keep_at
-            )
-            .unwrap());
-    }
-
-    #[test]
-    fn legacy_table_migrates_runtime_settings_json_column() {
-        let tmp = tempdir().unwrap();
-        let db_path = tmp.path().join("legacy-rt.db");
-        let now = Utc::now().to_rfc3339();
-
-        // Legacy schema predating the quota and runtime-settings columns.
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE profiles (
-                    id TEXT PRIMARY KEY,
-                    agent TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    auth_kind TEXT NOT NULL,
-                    base_url TEXT,
-                    model TEXT,
-                    credential_hint TEXT,
-                    tags_json TEXT NOT NULL,
-                    notes TEXT,
-                    encrypted_payload BLOB NOT NULL,
-                    is_active_default INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    last_checked_at TEXT,
-                    last_check_status TEXT,
-                    last_check_message TEXT
-                );",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO profiles (
-                    id, agent, name, auth_kind, tags_json, encrypted_payload, is_active_default, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)",
-                params!["legacy-rt", "claude", "Legacy RT", "oauth", "[]", b"legacy-blob".to_vec(), now],
-            )
-            .unwrap();
-        }
-
-        let db = Db::open(&db_path).unwrap();
-        let row = db
-            .get_profile("legacy-rt")
-            .unwrap()
-            .expect("legacy row preserved");
-        assert_eq!(row.encrypted_payload, b"legacy-blob");
-        assert!(row.summary.runtime_settings.is_none());
-
-        let settings = ProfileRuntimeSettings {
-            default_model: Some("sonnet".into()),
-            ..Default::default()
-        };
-        let updated_at = Utc::now().to_rfc3339();
-        assert!(db
-            .update_runtime_settings("legacy-rt", Some(&settings), &updated_at)
-            .unwrap());
-        let updated = db.get_profile("legacy-rt").unwrap().unwrap();
-        assert_eq!(updated.encrypted_payload, b"legacy-blob");
-        assert_eq!(updated.summary.runtime_settings.as_ref(), Some(&settings));
-        assert_eq!(updated.summary.updated_at, updated_at);
-    }
-
-    // I-029：cached_models_json 持久化模型缓存 set/get 往返（含显式空列表
-    // 与清空），且 payload / runtime-settings 更新绝不冲掉该列。
-    #[test]
-    fn cached_models_json_roundtrip_and_survives_other_updates() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open(&tmp.path().join("cached-models.db")).unwrap();
-        let now = Utc::now().to_rfc3339();
-        let row = ProfileRow {
-            summary: ProfileSummary {
-                id: "cache-1".into(),
-                agent: AgentKind::Claude,
-                name: "Cache".into(),
-                auth_kind: AuthKind::OAuth,
-                base_url: None,
-                model: None,
-                credential_hint: None,
-                tags: vec![],
-                notes: None,
-                is_active_default: false,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                last_checked_at: None,
-                last_check_status: None,
-                last_check_message: None,
-                quota: None,
-                runtime_settings: None,
-                cached_models: None,
-                pi_provider_id: None,
-                pi_live_enabled: None,
-                is_host_default: None,
-                host_api_remnants: None,
-            },
-            encrypted_payload: b"payload-blob".to_vec(),
-        };
-        db.insert_profile(&row).unwrap();
-        assert_eq!(db.get_profile_cached_models("cache-1").unwrap(), None);
-
-        let models = vec![RuntimeModelOption {
-            id: "claude-fake-9".into(),
-            name: Some("Fake 9".into()),
-            context_window: Some(200_000),
-            reasoning_levels: Some(vec!["low".into(), "high".into()]),
-        }];
-        db.set_profile_cached_models("cache-1", Some(&models)).unwrap();
-        assert_eq!(db.get_profile_cached_models("cache-1").unwrap(), Some(models.clone()));
-        // 行映射同步带出（get_profile 路径）。
-        let fetched = db.get_profile("cache-1").unwrap().unwrap();
-        assert_eq!(fetched.summary.cached_models.as_deref(), Some(models.as_slice()));
-
-        // payload 回写（update_payload）与 runtime-settings 写入都不冲掉该列。
-        db.update_payload("cache-1", b"new-blob", None, &now).unwrap();
-        assert_eq!(
-            db.get_profile_cached_models("cache-1").unwrap().as_deref(),
-            Some(models.as_slice())
-        );
-        let settings = ProfileRuntimeSettings {
-            default_model: Some("sonnet".into()),
-            ..Default::default()
-        };
-        db.update_runtime_settings("cache-1", Some(&settings), &now)
-            .unwrap();
-        assert_eq!(
-            db.get_profile_cached_models("cache-1").unwrap().as_deref(),
-            Some(models.as_slice())
-        );
-
-        // 显式空列表与清空语义：Some(&[]) 保留为空列表，None 清列为 NULL。
-        db.set_profile_cached_models("cache-1", Some(&[])).unwrap();
-        assert_eq!(db.get_profile_cached_models("cache-1").unwrap(), Some(Vec::new()));
-        db.set_profile_cached_models("cache-1", None).unwrap();
-        assert_eq!(db.get_profile_cached_models("cache-1").unwrap(), None);
-    }
-
-    // I-029：老库（无 cached_models_json 列）经幂等 ALTER TABLE 迁移后即可
-    // 读写，且既有行零丢失。
-    // I-048：独立 github_accounts 表 CRUD / 激活切换（全清再置一）/
-    // 验活刷新（成功刷新身份并清错、失败只记 last_error）与删除往返。
-    #[test]
-    fn github_accounts_crud_and_activation_work() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open(&tmp.path().join("github.db")).unwrap();
-        let now = Utc::now().to_rfc3339();
-
-        let make_row = |id: &str, label: &str, login: &str| GitHubAccountRow {
-            id: id.into(),
-            label: label.into(),
-            login: login.into(),
-            display_name: Some(format!("Mock {login}")),
-            email: Some(format!("{login}@example.com")),
-            auth_kind: "pat".into(),
-            scopes: "repo read:user workflow".into(),
-            token_hint: "ghp_...5678".into(),
-            encrypted_token: format!("encrypted-{id}"),
-            git_user_name: Some("Alice A".into()),
-            git_user_email: Some("alice@example.com".into()),
-            is_active: false,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-            last_verified_at: Some(now.clone()),
-            last_error: None,
-        };
-        db.insert_github_account(&make_row("gh-1", "work", "octo-a")).unwrap();
-        db.insert_github_account(&make_row("gh-2", "home", "octo-b")).unwrap();
-
-        assert_eq!(db.list_github_accounts().unwrap().len(), 2);
-        assert!(db.get_github_account("gh-1").unwrap().is_some());
-        assert!(db.get_github_account("missing").unwrap().is_none());
-
-        db.set_active_github_account("gh-1", &now).unwrap();
-        assert!(db.get_github_account("gh-1").unwrap().unwrap().is_active);
-        assert!(!db.get_github_account("gh-2").unwrap().unwrap().is_active);
-        // 切号：先全清再置一。
-        db.set_active_github_account("gh-2", &now).unwrap();
-        assert!(!db.get_github_account("gh-1").unwrap().unwrap().is_active);
-        assert!(db.get_github_account("gh-2").unwrap().unwrap().is_active);
-        assert!(db.set_active_github_account("missing", &now).is_err());
-
-        let mut renamed = db.get_github_account("gh-1").unwrap().unwrap();
-        renamed.label = "renamed".into();
-        renamed.git_user_name = None;
-        assert!(db.update_github_account(&renamed).unwrap());
-        let reread = db.get_github_account("gh-1").unwrap().unwrap();
-        assert_eq!(reread.label, "renamed");
-        assert_eq!(reread.git_user_name, None);
-        assert!(!db.update_github_account(&make_row("missing", "x", "y")).unwrap());
-
-        // 验活刷新：成功路径刷新身份并清空 last_error。
-        db.update_github_account_verification(
-            "gh-1",
-            Some(&now),
-            Some("octo-a2"),
-            Some("Renamed"),
-            Some("octo-a2@example.com"),
-            Some("repo"),
-            Some("ghp_...aaaa"),
-            None,
-        )
-        .unwrap();
-        let verified = db.get_github_account("gh-1").unwrap().unwrap();
-        assert_eq!(verified.login, "octo-a2");
-        assert_eq!(verified.last_error, None);
-        // 失败路径：身份与验活时间原样保留，只记 last_error。
-        db.update_github_account_verification(
-            "gh-1",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("GitHub token 验活失败（HTTP 401）"),
-        )
-        .unwrap();
-        let failed = db.get_github_account("gh-1").unwrap().unwrap();
-        assert_eq!(failed.login, "octo-a2");
-        assert_eq!(failed.last_verified_at.as_deref(), Some(now.as_str()));
-        assert_eq!(
-            failed.last_error.as_deref(),
-            Some("GitHub token 验活失败（HTTP 401）")
-        );
-
-        assert!(db.delete_github_account("gh-1").unwrap());
-        assert!(!db.delete_github_account("gh-1").unwrap());
-        assert_eq!(db.list_github_accounts().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn legacy_table_migrates_cached_models_json_column() {
-        let tmp = tempdir().unwrap();
-        let db_path = tmp.path().join("legacy-cached.db");
-        let now = Utc::now().to_rfc3339();
-
-        // 老表：有 runtime_settings_json、缺 cached_models_json。
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE profiles (
-                    id TEXT PRIMARY KEY,
-                    agent TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    auth_kind TEXT NOT NULL,
-                    base_url TEXT,
-                    model TEXT,
-                    credential_hint TEXT,
-                    tags_json TEXT NOT NULL,
-                    notes TEXT,
-                    encrypted_payload BLOB NOT NULL,
-                    is_active_default INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    last_checked_at TEXT,
-                    last_check_status TEXT,
-                    last_check_message TEXT,
-                    quota_json TEXT,
-                    quota_updated_at TEXT,
-                    runtime_settings_json TEXT
-                );",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO profiles (
-                    id, agent, name, auth_kind, tags_json, encrypted_payload, is_active_default, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)",
-                params!["legacy-cached", "claude", "Legacy Cached", "oauth", "[]", b"legacy-blob".to_vec(), now],
-            )
-            .unwrap();
-        }
-
-        let db = Db::open(&db_path).unwrap();
-        let row = db
-            .get_profile("legacy-cached")
-            .unwrap()
-            .expect("legacy row preserved");
-        assert_eq!(row.encrypted_payload, b"legacy-blob");
-        assert!(row.summary.cached_models.is_none());
-
-        let models = vec![RuntimeModelOption {
-            id: "legacy-model".into(),
-            name: None,
-            context_window: None,
-            reasoning_levels: None,
-        }];
-        db.set_profile_cached_models("legacy-cached", Some(&models)).unwrap();
-        assert_eq!(
-            db.get_profile_cached_models("legacy-cached").unwrap(),
-            Some(models)
-        );
-    }
-
-    #[test]
-    fn backup_restore_base_dir_roundtrip_and_legacy_migration() {
-        let tmp = tempdir().unwrap();
-        let db_path = tmp.path().join("legacy-backups.db");
-        let now = Utc::now().to_rfc3339();
-
-        // Legacy backups table without restore_base_dir + one old row.
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE backups (
-                    id TEXT PRIMARY KEY,
-                    agent TEXT NOT NULL,
-                    reason TEXT NOT NULL,
-                    backup_dir TEXT NOT NULL,
-                    files_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO backups (id, agent, reason, backup_dir, files_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    "legacy-backup",
-                    "claude",
-                    "activate:old",
-                    "/data/backups/claude/old",
-                    r#"["settings.json"]"#,
-                    now
-                ],
-            )
-            .unwrap();
-        }
-
-        let db = Db::open(&db_path).unwrap();
-        let legacy = db.get_backup("legacy-backup").unwrap().expect("legacy row");
-        assert!(legacy.restore_base_dir.is_none());
-
-        let with_root = BackupRecord {
-            id: "new-backup".into(),
-            agent: AgentKind::Claude,
-            reason: "activate:new".into(),
-            backup_dir: "/data/backups/claude/new".into(),
-            files: vec!["settings.json".into()],
-            created_at: now.clone(),
-            restore_base_dir: Some("/data/accounts/claude/account-api".into()),
-        };
-        db.insert_backup(&with_root).unwrap();
-        let fetched = db.get_backup("new-backup").unwrap().expect("new row");
-        assert_eq!(
-            fetched.restore_base_dir.as_deref(),
-            Some("/data/accounts/claude/account-api")
-        );
-        assert_eq!(fetched.files, vec!["settings.json".to_string()]);
-
-        let listed = db.list_backups().unwrap();
-        assert_eq!(listed.len(), 2);
-        assert!(listed.iter().any(|b| b.id == "legacy-backup" && b.restore_base_dir.is_none()));
-        assert!(listed
-            .iter()
-            .any(|b| b.id == "new-backup" && b.restore_base_dir.as_deref() == Some("/data/accounts/claude/account-api")));
-
-        // Reopening an already-migrated database stays idempotent.
-        let reopened = Db::open(&db_path).unwrap();
-        assert_eq!(
-            reopened.get_backup("new-backup").unwrap().unwrap().restore_base_dir.as_deref(),
-            Some("/data/accounts/claude/account-api")
-        );
-    }
-}
+mod tests;

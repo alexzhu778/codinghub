@@ -1177,16 +1177,27 @@ fn apply_runtime_settings_to_value(
 
     // Default model: written when configured; never deleted (the auth channel
     // also writes `model` on activation and owns the fallback).
-    if let Some(model) = settings
-        .default_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let qualified = qualify(model);
-        if obj.get("model").and_then(Value::as_str) != Some(qualified.as_str()) {
-            obj.insert("model".to_string(), Value::String(qualified));
-            changed = true;
+    // T582：补丁形态下未提交跳过；显式 null 才清除顶层 `model`。
+    if ctx.allows_default_model() {
+        match settings
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(model) => {
+                let qualified = qualify(model);
+                if obj.get("model").and_then(Value::as_str) != Some(qualified.as_str()) {
+                    obj.insert("model".to_string(), Value::String(qualified));
+                    changed = true;
+                }
+            }
+            None if ctx.has_field_mask() => {
+                if obj.remove("model").is_some() {
+                    changed = true;
+                }
+            }
+            None => {}
         }
     }
 
@@ -1205,54 +1216,97 @@ fn apply_runtime_settings_to_value(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if obj.remove("small_model").is_some() {
-        changed = true;
+    // T582：subagent 模型/思考是两个独立字段，补丁形态下各自只写自己的键。
+    let sub_model_allowed = ctx.allows_subagent_model();
+    let sub_think_allowed = ctx.allows_subagent_thinking_level();
+    if sub_model_allowed || sub_think_allowed {
+        if obj.remove("small_model").is_some() {
+            changed = true;
+        }
     }
-    if let Some(m) = sub_model {
-        let qualified = qualify(m);
-        let agent = match ensure_object(obj, "agent") {
-            Ok(agent) => agent,
-            Err(_) => return changed,
-        };
-        for slot in ["explore", "general"] {
-            let entry = match ensure_object(agent, slot) {
-                Ok(entry) => entry,
-                Err(_) => continue,
+    if sub_model_allowed {
+        if let Some(m) = sub_model {
+            let qualified = qualify(m);
+            let agent = match ensure_object(obj, "agent") {
+                Ok(agent) => agent,
+                Err(_) => return changed,
             };
-            if entry.get("model").and_then(Value::as_str) != Some(qualified.as_str()) {
-                entry.insert("model".to_string(), Value::String(qualified.clone()));
-                changed = true;
-            }
-            match sub_effort {
-                Some(level) => {
-                    if entry.get("variant").and_then(Value::as_str) != Some(level) {
-                        entry.insert("variant".to_string(), Value::String(level.to_string()));
-                        changed = true;
+            for slot in ["explore", "general"] {
+                let entry = match ensure_object(agent, slot) {
+                    Ok(entry) => entry,
+                    Err(_) => continue,
+                };
+                if entry.get("model").and_then(Value::as_str) != Some(qualified.as_str()) {
+                    entry.insert("model".to_string(), Value::String(qualified.clone()));
+                    changed = true;
+                }
+                if sub_think_allowed {
+                    match sub_effort {
+                        Some(level) => {
+                            if entry.get("variant").and_then(Value::as_str) != Some(level) {
+                                entry.insert("variant".to_string(), Value::String(level.to_string()));
+                                changed = true;
+                            }
+                        }
+                        None => {
+                            if entry.remove("variant").is_some() {
+                                changed = true;
+                            }
+                        }
                     }
                 }
-                None => {
-                    if entry.remove("variant").is_some() {
-                        changed = true;
-                    }
+                if entry.remove("reasoningEffort").is_some() {
+                    changed = true;
                 }
             }
-            if entry.remove("reasoningEffort").is_some() {
-                changed = true;
+        } else if let Some(agent) = obj.get_mut("agent").and_then(Value::as_object_mut) {
+            for slot in ["explore", "general"] {
+                let Some(entry) = agent.get_mut(slot).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                if entry.remove("model").is_some() {
+                    changed = true;
+                }
+                if sub_think_allowed && entry.remove("variant").is_some() {
+                    changed = true;
+                }
+                if entry.remove("reasoningEffort").is_some() {
+                    changed = true;
+                }
             }
         }
-    } else if let Some(agent) = obj.get_mut("agent").and_then(Value::as_object_mut) {
+    } else if sub_think_allowed {
+        // 只提交思考等级：仅写/清 variant，不碰 model。
         for slot in ["explore", "general"] {
-            let Some(entry) = agent.get_mut(slot).and_then(Value::as_object_mut) else {
-                continue;
-            };
-            if entry.remove("model").is_some() {
-                changed = true;
-            }
-            if entry.remove("variant").is_some() {
-                changed = true;
-            }
-            if entry.remove("reasoningEffort").is_some() {
-                changed = true;
+            if sub_effort.is_some() {
+                let agent = match ensure_object(obj, "agent") {
+                    Ok(agent) => agent,
+                    Err(_) => return changed,
+                };
+                let entry = match ensure_object(agent, slot) {
+                    Ok(entry) => entry,
+                    Err(_) => continue,
+                };
+                let level = sub_effort.unwrap();
+                if entry.get("variant").and_then(Value::as_str) != Some(level) {
+                    entry.insert("variant".to_string(), Value::String(level.to_string()));
+                    changed = true;
+                }
+                if entry.remove("reasoningEffort").is_some() {
+                    changed = true;
+                }
+            } else if let Some(entry) = obj
+                .get_mut("agent")
+                .and_then(Value::as_object_mut)
+                .and_then(|agent| agent.get_mut(slot))
+                .and_then(Value::as_object_mut)
+            {
+                if entry.remove("variant").is_some() {
+                    changed = true;
+                }
+                if entry.remove("reasoningEffort").is_some() {
+                    changed = true;
+                }
             }
         }
     }
@@ -1266,20 +1320,33 @@ fn apply_runtime_settings_to_value(
         .as_deref()
         .map(str::trim)
         .filter(|expr| !expr.is_empty());
-    let comp_actionable = settings.auto_compact_enabled.is_some()
-        || settings.auto_compact_trigger_tokens.is_some()
-        || comp_trigger_expr.is_some()
-        || settings.auto_compact_keep_recent_tokens.is_some()
-        || obj.contains_key("compaction");
+    // T582：压缩段只在至少一个压缩字段被提交（或全量旧通道）时进入。
+    let comp_touched = ctx.allows_auto_compact_enabled()
+        || ctx.allows_auto_compact_trigger_tokens()
+        || ctx.allows_auto_compact_trigger_expr()
+        || ctx.allows_auto_compact_keep_recent_tokens();
+    let comp_actionable = comp_touched
+        && (settings.auto_compact_enabled.is_some()
+            || settings.auto_compact_trigger_tokens.is_some()
+            || comp_trigger_expr.is_some()
+            || settings.auto_compact_keep_recent_tokens.is_some()
+            || obj.contains_key("compaction"));
     if comp_actionable {
         let compaction = match ensure_object(obj, "compaction") {
             Ok(comp) => comp,
             Err(_) => return changed,
         };
         // Y2: 面板无表态（None）时清掉历史 `auto: false` 残留的标记。
+        // T582：补丁形态下未提交 autoCompactEnabled 时整段不碰 `auto`；
+        // 显式 null（has_field_mask 且已进入本段）清除任意 `auto` 值。
+        if ctx.allows_auto_compact_enabled() {
         if let Some(enabled) = settings.auto_compact_enabled {
             if compaction.get("auto").and_then(Value::as_bool) != Some(enabled) {
                 compaction.insert("auto".to_string(), Value::Bool(enabled));
+                changed = true;
+            }
+        } else if ctx.has_field_mask() {
+            if compaction.remove("auto").is_some() {
                 changed = true;
             }
         } else if compaction.get("auto").and_then(Value::as_bool) == Some(false) {
@@ -1288,7 +1355,9 @@ fn apply_runtime_settings_to_value(
             compaction.remove("auto");
             changed = true;
         }
+        }
         // `compaction.keep.tokens`：保留 `keep` 内其他键，清空后整键移除。
+        if ctx.allows_auto_compact_keep_recent_tokens() {
         match settings.auto_compact_keep_recent_tokens {
             Some(tokens) => {
                 let keep = match ensure_object(compaction, "keep") {
@@ -1314,11 +1383,19 @@ fn apply_runtime_settings_to_value(
                 }
             }
         }
+        }
         // D3：`compaction.reserved` 旧写法一律清理；阈值改写 `compaction.buffer`。
+        // T582：仅触发字段被提交（或全量通道）时清理/重写阈值槽位。
+        if ctx.allows_auto_compact_trigger_tokens() || ctx.allows_auto_compact_trigger_expr() {
         if compaction.remove("reserved").is_some() {
             changed = true;
         }
-        match resolve_compaction_buffer(settings) {
+        let buffer_value = if ctx.has_field_mask() && !ctx.allows_auto_compact_trigger_expr() {
+            settings.auto_compact_trigger_tokens.map(Value::from)
+        } else {
+            resolve_compaction_buffer(settings)
+        };
+        match buffer_value {
             Some(buffer) => {
                 if compaction.get("buffer") != Some(&buffer) {
                     compaction.insert("buffer".to_string(), buffer);
@@ -1331,11 +1408,13 @@ fn apply_runtime_settings_to_value(
                 }
             }
         }
+        }
     }
 
     // 清理后 `compaction` 变成空对象则一并移除（compaction 借用已随上一块
-    // 结束，此处可安全改写 obj）。
-    if obj
+    // 结束，此处可安全改写 obj）。T582：本次未触碰压缩段时保持原样。
+    if comp_touched
+        && obj
         .get("compaction")
         .and_then(Value::as_object)
         .is_some_and(|m| m.is_empty())
@@ -1354,7 +1433,8 @@ fn apply_runtime_settings_to_value(
     // window); keys absent from the snapshot are removed; key order follows
     // the snapshot.
     if let Some(enabled) = settings.enabled_models.as_ref().filter(|enabled| {
-        !enabled.is_empty()
+        ctx.allows_enabled_models()
+            && !enabled.is_empty()
             && ctx.is_third_party_api
             && ctx
                 .provider_id

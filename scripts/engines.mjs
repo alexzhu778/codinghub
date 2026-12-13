@@ -1748,6 +1748,216 @@ function findProcOpenFileMatch(pid, matcher, procRoot = '/proc') {
   return collectProcOpenFileMatches(pid, matcher, procRoot)[0] ?? null;
 }
 
+function strictCtxPid(ctx = {}) {
+  const n = Number(ctx?.pid);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function strictPidList(ctx, pid) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of [ctx?.pid, ctx?.fgPid, ctx?.termPid]) {
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n <= 0 || seen.has(n)) continue;
+    seen.add(n);
+    out.push(n);
+  }
+  if (!seen.has(pid)) out.unshift(pid);
+  return out;
+}
+
+function strictUniqueResult(set, howUnique, howZero, howMulti = 'proc fd 多会话不写') {
+  if (set.size === 1) return { nativeId: [...set][0], how: howUnique };
+  if (set.size > 1) return { nativeId: '?', how: howMulti };
+  return { nativeId: '?', how: howZero };
+}
+
+/**
+ * 142 C-S3（I-339，方案 A）：strictProcUnique 严格反查——只认进程实际打开的会话文件
+ * 或精确 PID 注册表/锁/presence 记录，去重后恰好 1 个才返回；跳过 argv 直提及全部
+ * 按目录/cwd/mtime/summaries.db/db 头部/宽松锁文件的猜测兜底。
+ */
+function lookupNativeIdStrictProcUnique(engine, spec, store, ctx) {
+  const pid = strictCtxPid(ctx);
+  if (!pid) return { nativeId: '?', how: '缺少进程 pid' };
+  const procRoot = ctx.procRoot || '/proc';
+
+  if (store.type === 'claudeJson') {
+    const set = new Set();
+    const cfgDir = ctx.claudeConfigDir || readProcEnvVar(pid, 'CLAUDE_CONFIG_DIR', procRoot);
+    const cfgSessionsDir = cfgDir ? join(cfgDir, 'sessions') : null;
+    const dirs = [];
+    if (cfgSessionsDir) dirs.push(cfgSessionsDir);
+    const homeCandidates = resolveHomeCandidates({ ...ctx, pid, procRoot });
+    dirs.push(...dedupePaths([expandTilde(store.sessionsDir), ...expandTildeCandidates(store.sessionsDir, homeCandidates)]));
+    let cfgHit = null;
+    for (const sdir of dedupePaths(dirs)) {
+      let j = null;
+      try { j = readClaudeSessionJsonByPid(sdir, pid); } catch { continue; }
+      if (j?.sessionId != null && String(j.sessionId).trim()) {
+        set.add(String(j.sessionId));
+        if (sdir === cfgSessionsDir) cfgHit = String(j.sessionId);
+      }
+    }
+    if (set.size === 1 && cfgHit !== null && [...set][0] === cfgHit) {
+      return { nativeId: cfgHit, how: 'CLAUDE_CONFIG_DIR pid精确' };
+    }
+    return strictUniqueResult(set, 'pid注册表精确', 'claude 注册表未命中', 'pid精确 多会话不写');
+  }
+
+  if (store.type === 'codexRollout') {
+    const sessionPids = collectCodexSessionPids(ctx, procRoot);
+    const rolloutRe = /rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+    const lockRe = /thread-writer-locks\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
+    const set = new Set();
+    let sawRollout = false;
+    let sawLock = false;
+    for (const spid of sessionPids) {
+      for (const id of collectProcOpenFileMatches(spid, (t) => rolloutRe.exec(t)?.[1] ?? null, procRoot)) {
+        set.add(id);
+        sawRollout = true;
+      }
+      for (const id of collectProcOpenFileMatches(spid, (t) => lockRe.exec(t)?.[1] ?? null, procRoot)) {
+        set.add(id);
+        sawLock = true;
+      }
+    }
+    if (set.size > 1) return { nativeId: '?', how: 'proc fd 多会话不写' };
+    if (set.size === 1) {
+      return { nativeId: [...set][0], how: sawRollout ? 'proc fd rollout精确' : 'proc fd lock精确' };
+    }
+    return { nativeId: '?', how: 'proc fd 未命中' };
+  }
+
+  if (store.type === 'agyDb') {
+    const homeCandidates = resolveHomeCandidates({ ...ctx, pid, procRoot });
+    const candidateDirs = dedupePaths([expandTilde(store.conversationsDir), ...expandTildeCandidates(store.conversationsDir, homeCandidates)]);
+    const roots = dedupePaths(candidateDirs.map((d) => dirname(d)));
+    const set = new Set();
+    let sawDb = false;
+    let sawBrain = false;
+    const matcher = (t) => {
+      for (const dir of candidateDirs) {
+        if (!t.startsWith(`${dir}/`) || !t.endsWith('.db')) continue;
+        const base = t.slice(dir.length + 1, -3);
+        if (/^[0-9a-f-]{8,}$/i.test(base)) {
+          sawDb = true;
+          return base;
+        }
+      }
+      for (const rootDir of roots) {
+        const prefix = `${rootDir}/brain/`;
+        if (!t.startsWith(prefix)) continue;
+        const segment = t.slice(prefix.length).split('/')[0];
+        if (/^[0-9a-f-]{8,}$/i.test(segment)) {
+          sawBrain = true;
+          return segment;
+        }
+      }
+      return null;
+    };
+    for (const checkPid of strictPidList(ctx, pid)) {
+      for (const id of collectProcOpenFileMatches(checkPid, matcher, procRoot)) set.add(id);
+    }
+    if (set.size > 1) return { nativeId: '?', how: 'proc fd 多会话不写' };
+    if (set.size === 1) return { nativeId: [...set][0], how: sawDb ? 'proc fd db精确' : 'proc fd brain精确' };
+    return { nativeId: '?', how: 'agy db 未命中' };
+  }
+
+  if (store.type === 'sqlite') {
+    const liv = spec.liveness;
+    if (liv?.type !== 'sqlitePresence') return { nativeId: '?', how: `${engine} sqlite 未命中` };
+    const homeCandidates = resolveHomeCandidates({ ...ctx, pid, procRoot });
+    const rawDbPath = liv.dbPath || store.dbPath;
+    const dbPath = dedupePaths([expandTilde(rawDbPath), ...expandTildeCandidates(rawDbPath, homeCandidates)])
+      .find((p) => existsSync(p)) ?? null;
+    const db = dbPath ? openSqliteRo(dbPath) : null;
+    if (!db) return { nativeId: '?', how: `sqlite 文件不存在: ${store.dbPath}` };
+    try {
+      const pTbl = safeIdent(liv.table);
+      const pSess = safeIdent(liv.sessionCol);
+      const pPid = safeIdent(liv.pidCol);
+      const rows = db.prepare(`SELECT ${pSess} AS sid FROM ${pTbl} WHERE ${pPid} = ?`).all(pid);
+      const set = new Set();
+      for (const row of rows) {
+        if (row?.sid != null && String(row.sid).trim()) set.add(String(row.sid));
+      }
+      return strictUniqueResult(set, 'sqlite runtime_presence pid 精确', `${engine} sqlite 未命中`, 'sqlite pid精确 多会话不写');
+    } finally {
+      try { db.close(); } catch { /* ignore */ }
+    }
+  }
+
+  if (store.type === 'piSessions') {
+    const set = new Set();
+    for (const checkPid of strictPidList(ctx, pid)) {
+      for (const id of collectProcOpenFileMatches(
+        checkPid,
+        (t) => /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(t)?.[1] ?? null,
+        procRoot,
+      )) {
+        set.add(id);
+      }
+    }
+    return strictUniqueResult(set, 'proc fd pi session精确', 'pi sessions 未命中');
+  }
+
+  if (store.type === 'kimiWire') {
+    const set = new Set();
+    let sawLock = false;
+    let sawFd = false;
+    const homeCandidates = resolveHomeCandidates({ ...ctx, pid, procRoot });
+    const homeDir = expandTilde(store.homeDir || '~/.kimi-code');
+    const homeDirCandidates = dedupePaths([homeDir, ...expandTildeCandidates(store.homeDir || '~/.kimi-code', homeCandidates)]);
+    const defaultLocksDir = store.locksDir ? expandTilde(store.locksDir) : join(homeDir, 'locks', 'sessions');
+    const locksDirCandidates = store.locksDir
+      ? dedupePaths([defaultLocksDir, ...expandTildeCandidates(store.locksDir, homeCandidates)])
+      : dedupePaths([defaultLocksDir, ...homeDirCandidates.map((h) => join(h, 'locks', 'sessions'))]);
+    const isoHome = readProcEnvVar(pid, 'KIMI_CODE_HOME', procRoot);
+    const candidateDirs = dedupePaths([
+      ...(isoHome ? expandTildeCandidates(join(isoHome, 'locks', 'sessions'), homeCandidates) : []),
+      ...locksDirCandidates,
+    ]);
+    const seenDirs = new Set();
+    for (const dir of candidateDirs) {
+      if (seenDirs.has(dir) || !existsSync(dir)) continue;
+      seenDirs.add(dir);
+      let entries;
+      try { entries = readdirSync(dir); } catch { continue; }
+      for (const f of entries) {
+        if (!f.endsWith('.lock')) continue;
+        const fileSid = /^((?:session_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i.exec(f)?.[1] ?? null;
+        let j;
+        try { j = JSON.parse(readFileHeadUtf8(join(dir, f), 4096)); } catch { continue; }
+        if (!j || typeof j !== 'object') continue;
+        if (j.pid == null || Number(j.pid) !== pid || !isPidAlive(j.pid, procRoot)) continue;
+        const jsonSid = typeof j.sessionId === 'string' && j.sessionId ? j.sessionId : null;
+        const sid = fileSid || jsonSid;
+        if (!sid) continue;
+        set.add(sid);
+        sawLock = true;
+      }
+    }
+    for (const checkPid of strictPidList(ctx, pid)) {
+      for (const id of collectProcOpenFileMatches(
+        checkPid,
+        (t) => /\/sessions\/[^/]+\/(session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/agents\/[^/]+\/wire\.jsonl$/i.exec(t)?.[1] ?? null,
+        procRoot,
+      )) {
+        set.add(id);
+        sawFd = true;
+      }
+    }
+    if (set.size > 1) return { nativeId: '?', how: 'proc fd 多会话不写' };
+    if (set.size === 1) {
+      return { nativeId: [...set][0], how: sawFd ? 'proc fd wire.jsonl 精确' : 'kimi 锁文件 pid精确' };
+    }
+    return { nativeId: '?', how: 'kimi 会话未命中' };
+  }
+
+  return { nativeId: '?', how: `不支持的 store 类型: ${store.type}` };
+}
+
 function lookupAgyIdFromSummariesDb(dbPath, cwd) {
   if (!dbPath || !cwd) return null;
   const db = openSqliteRo(dbPath);
@@ -1779,6 +1989,16 @@ function lookupAgyIdFromSummariesDb(dbPath, cwd) {
 export function lookupNativeIdByEngine(engine, ctx = {}) {
   const spec = getEngineSpec(engine);
   if (!spec) return { nativeId: '?', how: `未知引擎: ${engine}` };
+
+  if (ctx?.strictProcUnique === true) {
+    const strictStore = spec.sessionStore;
+    if (!strictStore) return { nativeId: '?', how: '无 sessionStore 配置' };
+    try {
+      return lookupNativeIdStrictProcUnique(engine, spec, strictStore, ctx);
+    } catch (e) {
+      return { nativeId: '?', how: `反查异常: ${e.message}` };
+    }
+  }
 
   const argvId = extractIdFromArgv(engine, ctx.fgArgv);
   if (argvId) return { nativeId: argvId, how: 'argv直提' };

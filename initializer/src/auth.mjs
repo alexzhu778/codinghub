@@ -29,6 +29,34 @@ export const DEFAULT_INITIAL_PASSWORD = '111111';
 export const PAIRING_TOKEN_TTL_MS = 10 * 60_000;
 export const PW_STEP_COOKIE_NAME = 'ch_pw_ok';
 export const DEVICE_COOKIE_NAME = 'ch_device';
+export const WEB_PW_STEP_COOKIE_NAME = 'chw_pw_ok';
+export const WEB_DEVICE_COOKIE_NAME = 'chw_device';
+export const WEB_OVIS_DEVICE_COOKIE_NAME = 'chw_ovis_device';
+
+export function getPortalAuthScope(env = process.env) {
+  return String(env?.CODINGHUB_PORTAL_AUTH_SCOPE || '').trim().toLowerCase();
+}
+
+export function isWebAuthScope(env = process.env) {
+  return String(env?.CODINGHUB_PORTAL_AUTH_SCOPE || '').trim().toLowerCase() === 'web';
+}
+
+export function getPasswordStepCookieName(scope = getPortalAuthScope()) {
+  return String(scope || '').trim().toLowerCase() === 'web' ? WEB_PW_STEP_COOKIE_NAME : PW_STEP_COOKIE_NAME;
+}
+
+export function getDeviceCookieName(scope = getPortalAuthScope()) {
+  return String(scope || '').trim().toLowerCase() === 'web' ? WEB_DEVICE_COOKIE_NAME : DEVICE_COOKIE_NAME;
+}
+
+function resolvePortalAuthScopeFromOpts(opts) {
+  if (typeof opts === 'string') return opts.trim().toLowerCase();
+  if (opts && typeof opts === 'object') {
+    if (opts.scope !== undefined && opts.scope !== null) return String(opts.scope).trim().toLowerCase();
+    if ('CODINGHUB_PORTAL_AUTH_SCOPE' in opts) return String(opts.CODINGHUB_PORTAL_AUTH_SCOPE || '').trim().toLowerCase();
+  }
+  return getPortalAuthScope();
+}
 const PW_STEP_TTL_SEC = 10 * 60;
 const DEVICE_COOKIE_MAX_AGE = 365 * 24 * 3600;
 const LAST_SEEN_THROTTLE_MS = 60_000;
@@ -103,7 +131,11 @@ export function verifyPasswordHash(password, storedHash) {
 }
 
 function writeJsonAtomic0600(filePath, obj) {
-  mkdirSync(dirname(filePath), { recursive: true });
+  const parent = dirname(filePath);
+  if (!existsSync(parent)) {
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    try { chmodSync(parent, 0o700); } catch { /* ignore */ }
+  }
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(3).toString('hex')}`;
   try {
     writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { mode: 0o600 });
@@ -177,13 +209,20 @@ export function markFirstDeviceClaimed(authPath = getAuthFilePath()) {
  * 任一已有设备或撤销史立即永久锁闭（markFirstDeviceClaimed）并返回 false。
  * 阶段 086 S1：两侧名单彻底分家——本函数只读统计 Ovis 名单，只写 auth.json，绝不写 CodingHub devices.json，更不写 Ovis devices.json。
  */
-export function isFirstDeviceBootstrapAvailable({ authPath = getAuthFilePath(), mcPath = getMcDevicesFilePath(), ovisPath = getOvisDevicesFilePath() } = {}) {
+export function isFirstDeviceBootstrapAvailable(opts = {}) {
+  const { authPath = getAuthFilePath(), mcPath = getMcDevicesFilePath(), ovisPath = getOvisDevicesFilePath() } = opts ?? {};
   const state = ensureAuthState(authPath);
   if (state.firstDeviceClaimed === true) return false;
   const mc = readMcDevices(mcPath);
   if (mc.devices.length > 0 || mc.revoked.length > 0) {
     markFirstDeviceClaimed(authPath);
     return false;
+  }
+  // 独立库隔离：已显式指向独立 auth/devices 库、调用方未显式传 ovisPath 且未显式设置
+  // OVIS_DEVICES_FILE 时，跳过旧默认 Ovis 名单的存活锁闭检查（既有显式传参/设环境变量路径逐字不变）。
+  const useIndependentStore = Boolean(process.env.CODINGHUB_AUTH_FILE || process.env.CODINGHUB_DEVICES_FILE);
+  if (useIndependentStore && opts?.ovisPath === undefined && !process.env.OVIS_DEVICES_FILE) {
+    return true;
   }
   // Ovis 名单仅只读统计：剔除 CodingHub 撤销墓碑（token_hash / id）后仍存活即永久锁死引导，绝不导入。
   const ovis = readOvisDevicesRaw(ovisPath);
@@ -395,16 +434,39 @@ export function verifyPasswordStepToken(cookieVal, authPath = getAuthFilePath())
   return safeEqualHexOrStr(sig, expectedSig);
 }
 
-export function buildPasswordStepCookie(token) {
-  return `${PW_STEP_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${PW_STEP_TTL_SEC}`;
+export function buildPasswordStepCookie(token, opts) {
+  const scope = resolvePortalAuthScopeFromOpts(opts);
+  return `${getPasswordStepCookieName(scope)}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${PW_STEP_TTL_SEC}`;
 }
 
-export function clearPasswordStepCookie() {
-  return `${PW_STEP_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+export function clearPasswordStepCookie(opts) {
+  const scope = resolvePortalAuthScopeFromOpts(opts);
+  return `${getPasswordStepCookieName(scope)}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
 }
 
-export function buildDeviceCookies(rawToken) {
+/** 退出登录时清除本机设备 Cookie（不吊销白名单）：`ch_device` 与 `ch_ovis_device` 一并失效。 */
+export function clearDeviceCookies(opts) {
+  const scope = resolvePortalAuthScopeFromOpts(opts);
+  if (scope === 'web') {
+    return [
+      `${WEB_DEVICE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+      `${WEB_OVIS_DEVICE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+    ];
+  }
+  return [
+    `${DEVICE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+    `ch_ovis_device=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+  ];
+}
+
+export function buildDeviceCookies(rawToken, opts) {
+  const scope = resolvePortalAuthScopeFromOpts(opts);
   const enc = encodeURIComponent(rawToken);
+  if (scope === 'web') {
+    return [
+      `${WEB_DEVICE_COOKIE_NAME}=${enc}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${DEVICE_COOKIE_MAX_AGE}`,
+    ];
+  }
   return [
     `${DEVICE_COOKIE_NAME}=${enc}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${DEVICE_COOKIE_MAX_AGE}`,
     `ch_ovis_device=${enc}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${DEVICE_COOKIE_MAX_AGE}`,

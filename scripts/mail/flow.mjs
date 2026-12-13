@@ -134,12 +134,22 @@ export function resolveEngineRetryMs(ctx, engine, env = process.env) {
   return RETRY_INTERVAL_MS;
 }
 
+/** I-337：已投信清理（sweepDelivered）与普通过期清理（expireAndNotify）每项目节流间隔（60s），
+ * 避免 40ms 防抖的 herdr_event 每次都对上千份 delivered/*.json 做同步 statSync；投递/收信/.kick 时效零影响。 */
+export const HOUSEKEEPING_INTERVAL_MS = 60_000;
+const lastHousekeepingAtByRoot = new Map();
+
+export function resetHousekeepingThrottle(root = null) {
+  if (root === null || root === undefined) lastHousekeepingAtByRoot.clear();
+  else lastHousekeepingAtByRoot.delete(String(root));
+}
+
 // ---------- runCourierTick：一轮投递 ----------
 
 /**
  * 一轮投递（每收件人至多一批：门禁通过 → queue 全部可投信按 FIFO 合并，上限 8 封或 16 KiB）。
  * 先跑崩溃恢复（recoverInFlight）、暂存删除信号清扫（sweepStashes）与 D1 过期/清理
- * （expireAndNotify + sweepDelivered）。返回逐收件人结果汇总。
+ * （expireAndNotify + sweepDelivered，按项目每 60s 最多跑一次）。返回逐收件人结果汇总。
  */
 export async function runCourierTick(ctx) {
   const root = ctx.root;
@@ -147,8 +157,17 @@ export async function runCourierTick(ctx) {
   try {
   // C107/C108：先把满 30/60 分钟的卡信升级/终结，再跑普通过期与投递（escalated 不再进选批）。
   const stuck = await advanceStuckLetters(ctx, { remind: ctx.mailStuckRemind });
-  const expired = expireAndNotify(root, { now: ctx.now() });
-  sweepDelivered(root, { now: ctx.now() });
+  const nowMs = ctx.now();
+  const prevHousekeeping = lastHousekeepingAtByRoot.get(root);
+  const runHousekeeping = prevHousekeeping === undefined
+    || nowMs < prevHousekeeping
+    || (nowMs - prevHousekeeping) >= HOUSEKEEPING_INTERVAL_MS;
+  let expired = { expired: 0, notified: 0, alarmed: 0, throttled: true };
+  if (runHousekeeping) {
+    lastHousekeepingAtByRoot.set(root, nowMs);
+    expired = expireAndNotify(root, { now: nowMs });
+    sweepDelivered(root, { now: nowMs });
+  }
   const recovery = await recoverInFlight(ctx);
   const swept = await sweepStashes(ctx);
   let roster;

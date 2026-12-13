@@ -1,0 +1,670 @@
+/* 阶段 137 S7：首页固定三条（对照 home-usage-mockup）+ 设置用量页 + 输入框旁额度。
+   全部配色只取 Ovis CSS 变量，零硬编码色值。 */
+
+/* ------------------------------------------------------------- home bar */
+
+.ch-usage-home {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  gap: 6px;
+  color: var(--text);
+  font-size: var(--fs-2xs, 11px);
+  line-height: 1.4;
+  container-type: inline-size;
+  container-name: ch-usage-home;
+}
+
+.ch-usage-home-main {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.ch-usage-tools {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  flex: none;
+  gap: 2px;
+}
+
+.ch-usage-tool-btn {
+  width: 30px;
+  height: 30px;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--radius-sm, 5px);
+  background: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ch-usage-tool-btn:hover {
+  background: var(--bg-hover);
+}
+
+.ch-usage-tool-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ch-usage-tool-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.ch-usage-rf-icon {
+  position: relative;
+  display: block;
+  width: 22px;
+  height: 22px;
+  flex: none;
+}
+
+.ch-usage-rf-icon svg {
+  display: block;
+}
+
+.ch-usage-rf-word {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--text-dim);
+}
+
+.ch-usage-spin {
+  animation: ch-usage-rotate 0.8s linear infinite;
+}
+
+@keyframes ch-usage-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ch-usage-spin {
+    animation: none;
+  }
+}
+
+.ch-usage-rows {
+  display: grid;
+  grid-template-columns: 24px max-content max-content;
+  column-gap: 9px;
+  row-gap: 1px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 0;
+}
+
+.ch-usage-rowline {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-sm, 5px);
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.ch-usage-rowline:hover {
+  background: var(--bg-hover);
+}
+
+.ch-usage-rowline:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ch-usage-rowline[aria-expanded="true"] {
+  background: var(--bg-hover);
+}
+
+.ch-usage-row-icon {
+  position: relative;
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.ch-usage-row-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ch-usage-key-badge {
+  position: absolute;
+  right: -5px;
+  bottom: -4px;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bg-panel);
+  color: var(--text);
+  padding: 1px;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.ch-usage-copy-badge {
+  position: absolute;
+  right: -5px;
+  top: -5px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 10px;
+  font-family: var(--font-mono, monospace);
+  background: var(--bg-panel);
+  border-radius: var(--radius-sm, 5px);
+  padding: 0 1px;
+  pointer-events: none;
+}
+
+.ch-usage-win {
+  display: block;
+  font-size: 11px;
+  line-height: 1.3;
+  font-family: var(--font-mono, monospace);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  min-width: 0;
+}
+
+@container ch-usage-home (max-width: 272px) {
+  .ch-usage-home-main {
+    gap: 4px;
+  }
+
+  .ch-usage-rows {
+    grid-template-columns: 20px max-content max-content;
+    column-gap: 8px;
+  }
+
+  .ch-usage-rowline {
+    padding: 4px 4px;
+  }
+
+  .ch-usage-win-cd {
+    display: none;
+  }
+}
+
+@container ch-usage-home (max-width: 168px) {
+  .ch-usage-rows {
+    column-gap: 6px;
+  }
+
+  .ch-usage-rowline {
+    padding: 4px 2px;
+  }
+
+  .ch-usage-win-left {
+    display: none;
+  }
+}
+
+.ch-usage-win strong {
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.ch-usage-win .ch-usage-win-left {
+  color: var(--text-dim);
+}
+
+.ch-usage-energy {
+  display: block;
+  height: 2px;
+  margin-top: 3px;
+  border-radius: var(--radius-pill, 999px);
+  background: linear-gradient(
+    to right,
+    var(--ch-usage-bar, var(--text-dim)) var(--v, 0%),
+    var(--border-strong) var(--v, 0%)
+  );
+}
+
+.ch-usage-win.is-low strong {
+  color: var(--status-blocked);
+}
+
+.ch-usage-win.is-low .ch-usage-energy {
+  --ch-usage-bar: var(--status-blocked);
+}
+
+.ch-usage-rowline.is-low .ch-usage-win.is-low strong {
+  color: var(--danger-text, var(--status-blocked));
+}
+
+.ch-usage-rowline.is-stale {
+  opacity: 0.45;
+}
+
+.ch-usage-rows.is-busy .ch-usage-win {
+  opacity: 0.45;
+}
+
+/* 上拉选单 */
+.ch-usage-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 4px);
+  width: max-content;
+  max-width: min(340px, calc(100vw - 16px));
+  max-height: min(470px, 70vh);
+  overflow: auto;
+  scrollbar-width: thin;
+  z-index: var(--z-popover, 40);
+  background: var(--bg-panel);
+  border: var(--hairline, 1px) solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  box-shadow: var(--shadow-pop);
+  padding: 4px;
+  color: var(--text);
+}
+
+.ch-usage-menu-title {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-dim);
+  margin: 0;
+  padding: 4px 6px 2px;
+}
+
+.ch-usage-menu-title ~ .ch-usage-menu-title {
+  margin-top: 4px;
+  padding-top: 7px;
+  border-top: var(--hairline, 1px) solid var(--border);
+}
+
+.ch-usage-menu-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-sm, 5px);
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+}
+
+.ch-usage-menu-item:hover {
+  background: var(--bg-hover);
+}
+
+.ch-usage-menu-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ch-usage-menu-item.is-on {
+  background: var(--bg-hover);
+  font-weight: 600;
+}
+
+.ch-usage-menu-icon {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  display: block;
+}
+
+.ch-usage-menu-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ch-usage-menu-item em {
+  font-style: normal;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-usage-menu-item small {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.ch-usage-menu-item small .is-low {
+  color: var(--danger-text, var(--status-blocked));
+}
+
+.ch-usage-at {
+  flex: none;
+  width: 13px;
+  height: 15px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  font-family: var(--font-mono, monospace);
+  text-align: center;
+  border-radius: var(--radius-sm, 5px);
+}
+
+.ch-usage-at:not(:empty) {
+  background: var(--border-strong);
+}
+
+/* ------------------------------------------------------------- settings page */
+
+.ch-usage-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ch-usage-count-btns {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.ch-usage-count-btns button {
+  padding: 4px 10px;
+  border-radius: var(--radius-sm, 6px);
+  border: var(--hairline, 1px) solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: var(--fs-xs, 12px);
+  cursor: pointer;
+}
+
+.ch-usage-count-btns button[aria-pressed="true"] {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--text-strong);
+  font-weight: var(--fw-semibold, 600);
+}
+
+.ch-usage-updated-at {
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ch-usage-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px 4px;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.ch-usage-line {
+  padding: 8px 12px 12px;
+}
+
+.ch-usage-line + .ch-usage-line {
+  border-top: var(--hairline, 1px) solid var(--border);
+}
+
+.ch-usage-group-head + .ch-usage-line {
+  border-top: none;
+}
+
+.ch-usage-line-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ch-usage-line-name {
+  font-weight: 600;
+}
+
+.ch-usage-line-status {
+  color: var(--text-dim);
+  font-size: 12px;
+  margin-left: auto;
+}
+
+.ch-usage-line-windows {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+  margin-top: 8px;
+}
+
+.ch-usage-win-line {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 170px;
+  max-width: 320px;
+  font-size: 12px;
+}
+
+.ch-usage-win-line-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ch-usage-win-line-pct {
+  font-weight: 650;
+}
+
+.ch-usage-win-line.is-low .ch-usage-win-line-pct {
+  color: var(--danger-text, var(--status-blocked));
+}
+
+.ch-usage-win-line-meta {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.ch-usage-progress {
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--border-strong);
+  overflow: hidden;
+  border: 0;
+}
+
+.ch-usage-progress::-webkit-progress-bar {
+  background: var(--border-strong);
+  border-radius: var(--radius-pill, 999px);
+}
+
+.ch-usage-progress::-webkit-progress-value {
+  background: var(--text-dim);
+  border-radius: var(--radius-pill, 999px);
+}
+
+.ch-usage-progress::-moz-progress-bar {
+  background: var(--text-dim);
+}
+
+.ch-usage-win-line.is-low .ch-usage-progress::-webkit-progress-value {
+  background: var(--status-blocked);
+}
+
+.ch-usage-win-line.is-low .ch-usage-progress::-moz-progress-bar {
+  background: var(--status-blocked);
+}
+
+.ch-usage-line.is-low {
+  background: var(--danger-tint);
+  box-shadow: inset 3px 0 0 var(--status-blocked);
+}
+
+.ch-usage-line.is-stale {
+  opacity: 0.55;
+}
+
+.ch-usage-line-empty {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.ch-usage-refresh-spin {
+  display: inline-block;
+  animation: ch-usage-rotate 0.8s linear infinite;
+}
+
+/* 手动刷新失败提示（自动刷新失败不渲染此元素）。 */
+.ch-usage-alert {
+  flex-basis: 100%;
+  color: var(--danger-text, var(--status-blocked));
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ch-usage-page > .ch-usage-alert {
+  padding: 0 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ch-usage-refresh-spin {
+    animation: none;
+  }
+}
+
+@media (max-width: 560px) {
+  /* 窄屏头部保持一行：图标 + 名称（可截断）+ 状态 + 刷新按钮；进度条在下方上下排列。 */
+  .ch-usage-line-head {
+    flex-wrap: nowrap;
+    align-items: center;
+  }
+
+  .ch-usage-line-head > svg,
+  .ch-usage-line-head > span[data-size],
+  .ch-usage-line-head > button {
+    flex: none;
+  }
+
+  .ch-usage-line-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ch-usage-line-status {
+    margin-left: 0;
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .ch-usage-line-windows {
+    flex-direction: column;
+    flex-wrap: nowrap;
+  }
+
+  .ch-usage-win-line {
+    flex: none;
+    max-width: none;
+    width: 100%;
+  }
+
+  .ch-usage-updated-at {
+    white-space: normal;
+  }
+}
+
+/* ------------------------------------------------------------- bars (composer / page cells) */
+
+.ch-usage-bars {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 44px;
+}
+
+.ch-usage-bar-track {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  overflow: hidden;
+}
+
+.ch-usage-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--text-dim);
+}
+
+.ch-usage-bar-fill.is-high {
+  background: var(--status-blocked);
+}
+
+.ch-usage-vendor-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: var(--border-strong);
+  color: var(--text);
+  font-family: var(--font-mono, monospace);
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+}
+
+/* ------------------------------------------------------------- composer usage */
+
+.composer-usage {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.composer-usage .ch-usage-bars {
+  width: 40px;
+}
+
+.composer-usage.is-high {
+  color: var(--status-blocked);
+}

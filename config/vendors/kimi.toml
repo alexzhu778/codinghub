@@ -1,0 +1,113 @@
+# 月之暗面 Kimi供应商预设 —— 数据原样搬自 agent-panel/web/src/constants/vendorRegistry.ts。
+# 由 GET /api/v1/system/vendor-presets 读取；字段 snake_case 与 config/agents/*.toml 对齐。
+
+schema_version = 1
+
+id = "kimi"
+order = 2
+label = "月之暗面 Kimi"
+label_en = "Moonshot Kimi"
+short_label = "Kimi"
+short_label_en = "Kimi"
+description = "Kimi Coding Plan 套餐直连（国内/国际一键切换；默认内置真实短模型 ID 与兼容参数，如需试用按量可在预设内自行改 Base URL）"
+description_en = "Kimi Coding Plan direct endpoints (China / Global) with built-in model IDs and compatibility parameters"
+api_key_placeholder = "sk-kimi-..."
+pinned = true
+
+[[variants]]
+id = "coding-cn"
+label = "Coding Plan"
+label_en = "Coding Plan"
+
+[variants.claude]
+base_url = "https://api.kimi.com/coding/"
+default_model = "kimi-for-coding"
+default_subagent_model = "k3"
+claude_auth_mode = "auth_token"
+hint = "Kimi Coding 国内 · 四槽 kimi-for-coding · 262144 上下文/自动压缩窗口"
+
+[variants.claude.claude_extra_options]
+claudeMaxContextTokens = "262144"
+claudeAutoCompactWindow = "262144"
+
+
+[variants.codex]
+base_url = "https://api.kimi.com/coding/v1"
+default_model = "kimi-for-coding"
+models = ["kimi-for-coding", "k3.1-pro", "k3"]
+default_subagent_model = "k3"
+provider_id = "kimi"
+codex_wire_api = "responses"
+hint = "Kimi Coding 国内 · wire_api=responses · kimi-for-coding / k3.1-pro / k3"
+
+
+[variants.pi]
+default_model = "kimi-for-coding"
+models = ["kimi-for-coding", "kimi-for-coding-highspeed", "k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k"]
+default_subagent_model = "k3"
+provider_id = "kimi-coding"
+pi_native_builtin = true
+pi_exclusive_provider = false
+hint = "Pi 原生内置 kimi-coding（Coding 国内默认端点）· 只写 auth.json + settings.json，models.json 零写入（模型/compat 由 Pi 内置目录维护）"
+
+
+[variants.generic]
+base_url = "https://api.kimi.com/coding/v1"
+default_model = "kimi-for-coding"
+models = ["kimi-for-coding", "kimi-for-coding-highspeed", "k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k"]
+default_subagent_model = "k3"
+provider_id = "kimi"
+
+[[variants]]
+id = "coding-global"
+label = "Coding Plan 国际"
+label_en = "Coding Plan (Global)"
+hidden = true
+
+[variants.claude]
+base_url = "https://api.kimi.ai/coding/"
+default_model = "kimi-for-coding"
+default_subagent_model = "k3"
+claude_auth_mode = "auth_token"
+hint = "Kimi Coding 国际 · 四槽 kimi-for-coding · 262144 上下文/自动压缩窗口"
+
+[variants.claude.claude_extra_options]
+claudeMaxContextTokens = "262144"
+claudeAutoCompactWindow = "262144"
+
+
+[variants.codex]
+base_url = "https://api.kimi.ai/coding/v1"
+default_model = "kimi-for-coding"
+models = ["kimi-for-coding", "k3.1-pro", "k3"]
+default_subagent_model = "k3"
+provider_id = "kimi"
+codex_wire_api = "responses"
+hint = "Kimi Coding 国际 · wire_api=responses · kimi-for-coding / k3.1-pro / k3"
+
+
+[variants.pi]
+default_model = "kimi-for-coding"
+models = ["kimi-for-coding", "kimi-for-coding-highspeed", "k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k"]
+default_subagent_model = "k3"
+provider_id = "kimi-coding"
+pi_native_builtin = true
+pi_exclusive_provider = false
+hint = "Pi 原生内置 kimi-coding（Coding 国内默认端点）· 只写 auth.json + settings.json，models.json 零写入（模型/compat 由 Pi 内置目录维护）"
+
+
+[variants.generic]
+base_url = "https://api.kimi.ai/coding/v1"
+default_model = "kimi-for-coding"
+models = ["kimi-for-coding", "kimi-for-coding-highspeed", "k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k"]
+default_subagent_model = "k3"
+provider_id = "kimi"
+
+# 阶段 137 S1（I-284，等级按 D-016 已核实）：上游未返回逐模型思考等级时的兜底表（可选）；
+# kimi-for-coding-highspeed 无思考档位，故意不填。
+[reasoning_levels]
+"k3" = ["low", "high", "max"]
+"k3-256k" = ["low", "high", "max"]
+"k3.1-pro" = ["low", "high", "max"]
+"k3.1-pro-highspeed" = ["low", "high", "max"]
+"kimi-for-coding" = ["low", "high", "max"]

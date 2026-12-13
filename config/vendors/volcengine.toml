@@ -1,0 +1,136 @@
+# 火山引擎供应商预设 —— 数据原样搬自 agent-panel/web/src/constants/vendorRegistry.ts。
+# 由 GET /api/v1/system/vendor-presets 读取；字段 snake_case 与 config/agents/*.toml 对齐。
+
+schema_version = 1
+
+id = "volcengine"
+order = 5
+label = "火山引擎"
+label_en = "Volcengine"
+short_label = "火山引擎"
+short_label_en = "Volcengine"
+description = "火山方舟 Agent Plan / Coding Plan / 按量 PAYG 三套独立计费端点"
+description_en = "Volcano Ark Agent Plan, Coding Plan, and Pay-as-you-go endpoints"
+api_key_placeholder = "ark-..."
+pinned = true
+
+[[variants]]
+id = "agent-plan"
+label = "Agent Plan"
+label_en = "Agent Plan"
+billing_note = "Agent Plan (/api/plan) 与 Coding Plan、方舟按量 (/api/v3) 各自独立计费，请勿混用套餐额度"
+
+[variants.claude]
+base_url = "https://ark.cn-beijing.volces.com/api/plan"
+default_model = "ark-code-latest"
+default_subagent_model = "doubao-seed-2.1-lite"
+claude_auth_mode = "auth_token"
+hint = "火山 Agent Plan (/api/plan) · 独立计费 · 四槽 ark-code-latest"
+
+
+[variants.codex]
+base_url = "https://ark.cn-beijing.volces.com/api/plan/v3"
+default_model = "ark-code-latest"
+models = ["ark-code-latest", "doubao-seed-2.1-pro", "doubao-seed-2.1-lite"]
+default_subagent_model = "doubao-seed-2.1-lite"
+provider_id = "volcengine"
+codex_wire_api = "responses"
+hint = "火山 Agent Plan /api/plan/v3 · wire_api=responses · 独立计费"
+
+
+[variants.pi]
+base_url = "https://ark.cn-beijing.volces.com/api/plan/v3"
+default_model = "ark-code-latest"
+models = ["ark-code-latest", "doubao-seed-2.1-pro", "doubao-seed-2.1-lite"]
+default_subagent_model = "doubao-seed-2.1-lite"
+provider_id = "volcengine"
+hint = "Pi 原生 volcengine provider (/api/plan/v3) · 模型能力完整落盘 models.json"
+
+
+[variants.generic]
+base_url = "https://ark.cn-beijing.volces.com/api/plan/v3"
+default_model = "ark-code-latest"
+models = ["ark-code-latest", "doubao-seed-2.1-pro", "doubao-seed-2.1-lite"]
+default_subagent_model = "doubao-seed-2.1-lite"
+hint = "火山 Agent Plan /api/plan/v3 · 独立计费"
+
+[[variants]]
+id = "coding-plan"
+label = "Coding Plan"
+label_en = "Coding Plan"
+billing_note = "Coding Plan (/api/coding) 与 Agent Plan、方舟按量 (/api/v3) 各自独立计费，请勿混用套餐额度"
+
+[variants.claude]
+base_url = "https://ark.cn-beijing.volces.com/api/coding"
+default_model = "ark-code-latest"
+default_subagent_model = "doubao-seed-2.1-lite"
+claude_auth_mode = "auth_token"
+hint = "火山 Coding Plan (/api/coding) · 独立计费 · 四槽 ark-code-latest"
+
+
+[variants.codex]
+base_url = "https://ark.cn-beijing.volces.com/api/coding/v3"
+default_model = "ark-code-latest"
+models = ["ark-code-latest", "doubao-seed-2.1-pro", "doubao-seed-2.1-lite"]
+default_subagent_model = "doubao-seed-2.1-lite"
+provider_id = "volcengine"
+codex_wire_api = "responses"
+hint = "火山 Coding Plan /api/coding/v3 · wire_api=responses · 独立计费"
+
+
+[variants.pi]
+base_url = "https://ark.cn-beijing.volces.com/api/coding/v3"
+default_model = "ark-code-latest"
+models = ["ark-code-latest", "doubao-seed-2.1-pro", "doubao-seed-2.1-lite"]
+default_subagent_model = "doubao-seed-2.1-lite"
+provider_id = "volcengine"
+hint = "Pi 原生 volcengine provider (/api/coding/v3) · 模型能力完整落盘 models.json"
+
+
+[variants.generic]
+base_url = "https://ark.cn-beijing.volces.com/api/coding/v3"
+default_model = "ark-code-latest"
+models = ["ark-code-latest", "doubao-seed-2.1-pro", "doubao-seed-2.1-lite"]
+default_subagent_model = "doubao-seed-2.1-lite"
+hint = "火山 Coding Plan /api/coding/v3 · 独立计费"
+
+[[variants]]
+id = "payg"
+label = "方舟按量 PAYG"
+label_en = "Ark Pay-as-you-go"
+hidden = true
+billing_note = "方舟按量 (/api/v3, /api/compatible) 与 Agent Plan、Coding Plan 各自独立计费，请勿混用套餐额度"
+
+[variants.claude]
+base_url = "https://ark.cn-beijing.volces.com/api/compatible"
+default_model = "doubao-seed-2-1-pro-260915"
+default_subagent_model = "doubao-seed-2-1-lite-260915"
+claude_auth_mode = "auth_token"
+hint = "火山方舟按量 (/api/compatible) · 独立计费 · doubao-seed-2-1-pro-260915"
+
+
+[variants.codex]
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+default_model = "doubao-seed-2-1-pro-260915"
+models = ["doubao-seed-2-1-pro-260915", "doubao-seed-2-1-lite-260915"]
+default_subagent_model = "doubao-seed-2-1-lite-260915"
+provider_id = "volcengine"
+codex_wire_api = "responses"
+hint = "火山方舟按量 /api/v3 · wire_api=responses · 独立计费"
+
+
+[variants.pi]
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+default_model = "doubao-seed-2-1-pro-260915"
+models = ["doubao-seed-2-1-pro-260915", "doubao-seed-2-1-lite-260915"]
+default_subagent_model = "doubao-seed-2-1-lite-260915"
+provider_id = "volcengine"
+hint = "Pi 原生 volcengine provider (/api/v3) · 模型能力完整落盘 models.json"
+
+
+[variants.generic]
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+default_model = "doubao-seed-2-1-pro-260915"
+models = ["doubao-seed-2-1-pro-260915", "doubao-seed-2-1-lite-260915"]
+default_subagent_model = "doubao-seed-2-1-lite-260915"
+hint = "火山方舟按量 /api/v3 · 独立计费"

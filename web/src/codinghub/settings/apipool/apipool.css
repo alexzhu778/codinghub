@@ -1,0 +1,239 @@
+[data-ch-api-pool-page="1"] {
+  margin-top: 20px;
+  padding: 16px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 13px;
+}
+
+[data-ch-api-pool-page="1"] h3,
+[data-ch-api-pool-page="1"] h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+[data-ch-api-pool-page="1"] h4 {
+  font-size: 13px;
+  margin-top: 8px;
+}
+
+[data-ch-api-pool-page="1"] p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-header="1"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-header="1"] h3 {
+  margin-right: auto;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-actions="1"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-save-as-vendor="1"],
+[data-ch-api-pool-page="1"] .ch-apipool-save-as-vendor {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-save-as-vendor="1"] > label {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-save-as-vendor="1"] > input[type="text"] {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-bound-agents="1"] {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-models-updated-at="1"],
+[data-ch-api-pool-page="1"] [data-apipool-refresh-result] {
+  display: block;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-dialog] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+}
+
+/* 遮罩定位/对齐由 CodingHubModal 外壳接管（ch-apipool-backdrop 仅保留为兼容类钩子）。
+   弹窗经 Portal 挂到 body 后页面作用域祖先选择器不再命中对话框自身；section 由
+   dialogProps 挂 data-ch-api-pool-page 后代规则仍命中，此处补对话框自身盒子规则。 */
+.ch-modal-shell-dialog.ch-apipool-dialog-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  padding: var(--space-5);
+  border: var(--hairline) solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
+}
+
+.ch-modal-shell-dialog[data-apipool-dialog="import-preview"] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.ch-modal-shell-dialog[data-apipool-dialog="import-preview"] > *,
+.ch-apipool-dialog-card > * {
+  flex-shrink: 0;
+}
+
+[data-ch-api-pool-page="1"] .ch-apipool-dialog-card {
+  width: min(720px, 100%);
+  max-height: calc(100vh - var(--space-6));
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: var(--space-5);
+  border: var(--hairline) solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
+}
+
+.ch-apipool-dialog-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.ch-apipool-duplicate {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--notice);
+  border-radius: var(--radius-md);
+  background: var(--notice-tint);
+  color: var(--notice);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-base);
+}
+
+[data-ch-api-pool-page="1"] .is-highlighted {
+  outline: var(--hairline) solid var(--notice);
+  outline-offset: var(--space-half);
+  background: var(--notice-tint);
+}
+
+@media (max-width: 480px) {
+  .ch-modal-shell-dialog.ch-apipool-dialog-card {
+    padding: var(--space-3);
+  }
+
+  [data-ch-api-pool-page="1"] .ch-apipool-dialog-card {
+    width: 100%;
+    padding: var(--space-3);
+  }
+
+  [data-ch-api-pool-page="1"] label {
+    min-width: 0;
+  }
+
+  [data-ch-api-pool-page="1"] input[type="text"],
+  [data-ch-api-pool-page="1"] input[type="password"],
+  [data-ch-api-pool-page="1"] select {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+}
+
+[data-ch-api-pool-page="1"] label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+[data-ch-api-pool-page="1"] input[type="text"],
+[data-ch-api-pool-page="1"] input[type="password"],
+[data-ch-api-pool-page="1"] select {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: 12px;
+}
+
+/* 设置页窄屏：标签在上、控件在下（I-317，<=640px） */
+@media (max-width: 640px) {
+  [data-ch-api-pool-page="1"] [data-apipool-header="1"],
+  [data-ch-api-pool-page="1"] [data-apipool-actions="1"],
+  [data-ch-api-pool-page="1"] [data-apipool-save-as-vendor="1"],
+  [data-ch-api-pool-page="1"] .ch-apipool-save-as-vendor,
+  [data-ch-api-pool-page="1"] .ch-settings-row,
+  [data-ch-api-pool-page="1"] .settings-row {
+    flex-direction: column;
+    align-items: stretch;
+    min-width: 0;
+  }
+
+  [data-ch-api-pool-page="1"] [data-apipool-header="1"] > *,
+  [data-ch-api-pool-page="1"] [data-apipool-actions="1"] > *,
+  [data-ch-api-pool-page="1"] [data-apipool-save-as-vendor="1"] > *,
+  [data-ch-api-pool-page="1"] label {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  [data-ch-api-pool-page="1"] input[type="text"],
+  [data-ch-api-pool-page="1"] input[type="password"],
+  [data-ch-api-pool-page="1"] select,
+  [data-ch-api-pool-page="1"] textarea {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+}

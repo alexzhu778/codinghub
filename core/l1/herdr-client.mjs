@@ -4,8 +4,9 @@
 //   1. JSON-RPC request/response (newline framed) with per-request timeouts.
 //   2. An event subscription that maintains an in-memory terminal snapshot.
 //
-// Only Node built-ins are used here.  No child processes, no process writes,
-// no dependency on higher layers or repository scripts.
+// Only Node built-ins are used here.  No child processes, no synchronous
+// blocking calls, no process writes, no dependency on higher layers or
+// repository scripts.
 
 import { readFileSync, readdirSync } from 'node:fs';
 import { createConnection } from 'node:net';
@@ -34,6 +35,31 @@ function toArgv(value) {
     return trimmed === '' ? [] : trimmed.split(/\s+/);
   }
   return [];
+}
+
+const PLAIN_SHELL_NAMES = new Set(['bash', 'zsh', 'sh', 'fish', 'dash', 'ash', 'ksh', 'tcsh', 'csh']);
+
+function isInteractivePlainShellForeground(fg) {
+  const fgName = String(fg?.name ?? '').trim().toLowerCase();
+  if (!fgName || !PLAIN_SHELL_NAMES.has(fgName)) return false;
+  const rawArgv = fg?.argv;
+  let argvList = [];
+  if (Array.isArray(rawArgv) && rawArgv.length > 0) {
+    argvList = rawArgv.map((item) => String(item));
+  } else if (typeof rawArgv === 'string' && rawArgv.trim() !== '') {
+    argvList = rawArgv.trim().split(/\s+/);
+  } else {
+    return true;
+  }
+  const args = argvList.slice(1);
+  for (const arg of args) {
+    const token = String(arg);
+    if (token === '') continue;
+    if (token === '-c' || token === '-lc' || token === '-cl' || token === '--command') return false;
+    if (!token.startsWith('--') && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(token)) return false;
+    if (!token.startsWith('-')) return false;
+  }
+  return true;
 }
 
 function normalizeStatusValue(status) {
@@ -662,6 +688,12 @@ export function createHerdrClient({
         next.status_ms = statusMs;
         next.statusMs = statusMs;
       }
+      // I-254：增量 status 事件同步维护顶层 next.agent，供下游快照消费方即时识别新起/复活会话
+      if (isPlainObject(data.status) && typeof data.status.app === 'string' && data.status.app.trim()) {
+        next.agent = data.status.app.trim();
+      } else if (data.status === null && typeof next.foreground?.name === 'string' && next.foreground.name.trim()) {
+        next.agent = next.foreground.name.trim();
+      }
     } else if (type === 'turn') {
       if (data.turn !== undefined) next.turn = data.turn;
       if (typeof data.state === 'string') {
@@ -684,6 +716,14 @@ export function createHerdrClient({
       next.foreground = params.data === null || foreground === null ? null : { ...foreground };
       delete next.fgPid;
       delete next.fgArgv;
+      const fgName = typeof next.foreground?.name === 'string' ? next.foreground.name.trim() : '';
+      const activeApp = isPlainObject(next.status) && typeof next.status.app === 'string' ? next.status.app.trim() : '';
+      if (isInteractivePlainShellForeground(next.foreground)) {
+        next.agent = fgName;
+        next.status = null;
+      } else if (fgName && !activeApp) {
+        next.agent = fgName;
+      }
     } else if (type === 'keep') {
       if (data.keep !== undefined) next.keep = Boolean(data.keep);
       else if (typeof data === 'boolean') next.keep = data;
@@ -973,4 +1013,76 @@ export function createHerdrClient({
     getStats,
     socketPath: resolvedSocketPath,
   };
+}
+
+// ---------- Stage 134 S1a（T559）：一次性异步 RPC ----------
+//
+// socket 路径一律经本模块 `resolveHerdrSocketPath` 解析，调用方绝不硬编码 socket。
+// 同步短命子进程 RPC 帮手归 `scripts/subcli/backends/herdr.mjs` 自行持有，
+// 保持 `core/**` 严格零同步子进程 API（阶段 111 门禁）。
+
+function resolveOneShotSocketPath(env, socketPath) {
+  return socketPath === null || socketPath === undefined
+    ? resolveHerdrSocketPath(env)
+    : String(socketPath);
+}
+
+/**
+ * One-shot async RPC: connect, `hello`, then a single method call.
+ * Resolves with the JSON-RPC `result` (or null); rejects on transport or
+ * RPC errors (`NOT_FOUND` code when herdr reports a missing terminal).
+ */
+export function herdrRpcOnce(method, params, { env = process.env, socketPath, timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
+  const resolvedSocketPath = resolveOneShotSocketPath(env, socketPath);
+  const limitMs = Math.max(1, Number(timeoutMs) || DEFAULT_RPC_TIMEOUT_MS);
+  const methodName = String(method ?? '');
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      try { sock.destroy(); } catch { /* already gone */ }
+      fn(value);
+    };
+    const sock = createConnection({ path: resolvedSocketPath });
+    let buf = '';
+    let sentMethod = false;
+    timer = setTimeout(() => {
+      finish(reject, makeError(`herdr-core ${methodName} timed out after ${limitMs}ms`, 'TIMEOUT'));
+    }, limitMs);
+    timer.unref?.();
+    sock.setEncoding('utf8');
+    sock.on('connect', () => {
+      sock.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'hello', params: {} })}\n`);
+    });
+    sock.on('data', (chunk) => {
+      buf += chunk;
+      for (;;) {
+        const nl = buf.indexOf('\n');
+        if (nl < 0) return;
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id === undefined || msg.id === null) continue;
+        if (msg.error) {
+          finish(reject, rpcErrorFromResponse(msg.error, methodName));
+          return;
+        }
+        if (Number(msg.id) === 1) {
+          if (!sentMethod) {
+            sentMethod = true;
+            sock.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: methodName, params: params ?? {} })}\n`);
+          }
+          continue;
+        }
+        finish(resolve, msg.result ?? null);
+        return;
+      }
+    });
+    sock.on('error', (error) => finish(reject, error));
+  });
 }

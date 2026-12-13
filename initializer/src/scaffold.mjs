@@ -894,7 +894,7 @@ export function unregisterWatchdogProject(targetDir) {
   return { removed: res.removed, projects: readRegistry().projects };
 }
 
-export function applyPlan(plan, targetDir) {
+export function applyPlan(plan, targetDir, opts = {}) {
   assertWritableRoot(targetDir, 'scaffold');
   const made = [];
   let copiedScriptEntries = null;
@@ -945,7 +945,10 @@ export function applyPlan(plan, targetDir) {
   // 统一架构：落盘后幂等补齐在职席位的状态文件与交接区（显式遗留 S 保持旧行为）。
   if (plan.mode !== 'S') ensureMemberRuntimeDirs(targetDir, plan.members);
   // 统一架构项目与显式遗留 S 项目均登记至总台注册表（遗留 S 由总台直调工具箱 watchdog，不复制 scripts/）
-  registerWatchdogProject(targetDir, { mode: plan.mode });
+  // skipRegistry=true 时由异步调用方随后 await registerProjectAsync 完成登记（避免服务端事件循环同步等锁）。
+  if (!(opts?.skipRegistry === true)) {
+    registerWatchdogProject(targetDir, { mode: plan.mode });
+  }
   return made;
 }
 

@@ -35,6 +35,70 @@ pub struct IsolatedDirOptions {
     pub full_copy: bool,
 }
 
+/// T582/I-305：默认运行设置补丁掩码——`Some(mask)` 时各家写盘函数只写
+/// 掩码为 `true` 的字段（值为 `null` 的已提交字段同样为 `true`，表示清除）；
+/// `None`（挂在 [`RuntimeApplyContext::field_mask`] 上）= 全部字段，现有
+/// 单卡全量写调用方零变化。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeFieldMask {
+    pub default_model: bool,
+    pub default_thinking_level: bool,
+    pub subagent_model: bool,
+    pub subagent_thinking_level: bool,
+    pub auto_compact_enabled: bool,
+    pub auto_compact_trigger_tokens: bool,
+    pub model_thinking_levels: bool,
+    pub enabled_models: bool,
+    pub auto_compact_keep_recent_tokens: bool,
+    pub model_compact_overrides: bool,
+    pub auto_compact_trigger_expr: bool,
+    pub model_keep_recent_overrides: bool,
+    pub subagent_model_force: bool,
+}
+
+impl RuntimeFieldMask {
+    /// 全部字段为假（空补丁）。
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// 全部字段为真（与 `None` 语义等价，但形态显式）。
+    #[allow(dead_code)]
+    pub fn all() -> Self {
+        Self {
+            default_model: true,
+            default_thinking_level: true,
+            subagent_model: true,
+            subagent_thinking_level: true,
+            auto_compact_enabled: true,
+            auto_compact_trigger_tokens: true,
+            model_thinking_levels: true,
+            enabled_models: true,
+            auto_compact_keep_recent_tokens: true,
+            model_compact_overrides: true,
+            auto_compact_trigger_expr: true,
+            model_keep_recent_overrides: true,
+            subagent_model_force: true,
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.default_model
+            || self.default_thinking_level
+            || self.subagent_model
+            || self.subagent_thinking_level
+            || self.auto_compact_enabled
+            || self.auto_compact_trigger_tokens
+            || self.model_thinking_levels
+            || self.enabled_models
+            || self.auto_compact_keep_recent_tokens
+            || self.model_compact_overrides
+            || self.auto_compact_trigger_expr
+            || self.model_keep_recent_overrides
+            || self.subagent_model_force
+    }
+}
+
 /// Non-secret context passed to runtime-settings application (never carries credentials).
 /// Callers arrive with stage-026 S2 (`apply_runtime_settings_only` / isolated-dir wiring).
 #[allow(dead_code)]
@@ -55,6 +119,57 @@ pub struct RuntimeApplyContext {
     /// Stage-088 (C158): whether the `pi-subagents` extension is installed.
     /// `Some(true)` installed, `Some(false)` missing, `None` not probed.
     pub pi_subagents_installed: Option<bool>,
+    /// T582/I-305：补丁字段掩码。`None` = 全部字段（既有全量写语义不变）；
+    /// `Some(mask)` = 只写掩码命中的字段段，未命中的磁盘槽位逐字保留。
+    pub field_mask: Option<RuntimeFieldMask>,
+}
+
+impl RuntimeApplyContext {
+    /// 是否存在显式补丁掩码（区别于「全量写」旧通道）。
+    pub fn has_field_mask(&self) -> bool {
+        self.field_mask.is_some()
+    }
+
+    pub fn allows_default_model(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.default_model)
+    }
+    pub fn allows_default_thinking_level(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.default_thinking_level)
+    }
+    pub fn allows_subagent_model(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.subagent_model)
+    }
+    pub fn allows_subagent_thinking_level(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.subagent_thinking_level)
+    }
+    pub fn allows_auto_compact_enabled(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.auto_compact_enabled)
+    }
+    pub fn allows_auto_compact_trigger_tokens(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.auto_compact_trigger_tokens)
+    }
+    pub fn allows_model_thinking_levels(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.model_thinking_levels)
+    }
+    pub fn allows_enabled_models(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.enabled_models)
+    }
+    pub fn allows_auto_compact_keep_recent_tokens(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.auto_compact_keep_recent_tokens)
+    }
+    pub fn allows_model_compact_overrides(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.model_compact_overrides)
+    }
+    pub fn allows_auto_compact_trigger_expr(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.auto_compact_trigger_expr)
+    }
+    pub fn allows_model_keep_recent_overrides(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.model_keep_recent_overrides)
+    }
+    #[allow(dead_code)]
+    pub fn allows_subagent_model_force(&self) -> bool {
+        self.field_mask.map_or(true, |m| m.subagent_model_force)
+    }
 }
 
 impl RuntimeApplyContext {

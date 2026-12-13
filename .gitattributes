@@ -1,0 +1,5 @@
+web/** -whitespace
+web/src/codinghub/** whitespace=blank-at-eol,space-before-tab,blank-at-eof
+web/UPSTREAM.md whitespace=blank-at-eol,space-before-tab,blank-at-eof
+web/codinghub-test-skips.json whitespace=blank-at-eol,space-before-tab,blank-at-eof
+web/tsconfig.codinghub.json whitespace=blank-at-eol,space-before-tab,blank-at-eof

@@ -104,6 +104,48 @@ export function withRegistryLock(fn, registryPath = getRegistryPath()) {
   }
 }
 
+async function acquireLockAsync(lockPath) {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeFileSync(fd, `${process.pid}\n${Date.now()}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        try { unlinkSync(lockPath); } catch { /* ignore */ }
+      };
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+      try {
+        const st = statSync(lockPath);
+        const content = readFileSync(lockPath, 'utf8');
+        const holderPid = Number(content.split('\n')[0]);
+        const ageMs = Date.now() - st.mtimeMs;
+        if ((holderPid && !isPidAliveSimple(holderPid)) || ageMs > LOCK_STALE_MS) {
+          try { unlinkSync(lockPath); } catch { /* race */ }
+          continue;
+        }
+      } catch { /* lock just vanished */ }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+  throw new Error(`获取注册表锁超时: ${lockPath}`);
+}
+
+export async function withRegistryLockAsync(fn, registryPath = getRegistryPath()) {
+  assertWritableRegistry(registryPath, 'registry.withRegistryLockAsync');
+  const release = await acquireLockAsync(`${registryPath}.lock`);
+  try {
+    return await fn(registryPath);
+  } finally {
+    release();
+  }
+}
+
 /**
  * I-218：注册表路径入口 fail-closed 校验（在取锁与写盘之前）。
  * 只接受非空、绝对路径、无 NUL 与 `[object ` 片段的字符串；非法一律抛 TypeError，
@@ -199,6 +241,32 @@ export function registerProject(dir, opts = {}, registryPath = getRegistryPath()
   }, registryPath);
 }
 
+/** 原子写入/更新项目到总台注册表（异步锁变体，争锁时让出事件循环）。 */
+export async function registerProjectAsync(dir, opts = {}, registryPath = getRegistryPath()) {
+  assertValidProjectDir(dir, 'registerProjectAsync');
+  assertWritableRegistry(registryPath, 'registry.registerProjectAsync');
+  const absDir = resolve(dir.trim());
+  const mode = opts.mode === 'S' || opts.mode === 'M' ? opts.mode : null;
+  const nowIso = new Date().toISOString();
+  const time = opts.time || nowTimeStr();
+  return withRegistryLockAsync((p) => {
+    const data = readRegistry(p);
+    const idx = data.projects.findIndex((x) => resolve(x.dir) === absDir);
+    const existing = idx >= 0 ? data.projects[idx] : null;
+    const entry = {
+      dir: absDir,
+      mode: mode ?? existing?.mode ?? null,
+      time,
+      registeredAt: existing?.registeredAt || nowIso,
+      updatedAt: nowIso,
+    };
+    if (idx >= 0) data.projects[idx] = entry;
+    else data.projects.push(entry);
+    writeRegistryAtomic(p, data);
+    return { ...entry, count: data.projects.length, registryPath: p };
+  }, registryPath);
+}
+
 /** 原子从总台注册表移除指定项目。 */
 export function unregisterProject(dir, registryPath = getRegistryPath()) {
   // I-218：参数校验必须在取锁与写盘之前（fail-closed，零落盘副作用）。
@@ -206,6 +274,23 @@ export function unregisterProject(dir, registryPath = getRegistryPath()) {
   assertWritableRegistry(registryPath, 'registry.unregisterProject');
   const absDir = resolve(dir.trim());
   return withRegistryLock((p) => {
+    const data = readRegistry(p);
+    const before = data.projects.length;
+    data.projects = data.projects.filter((x) => resolve(x.dir) !== absDir);
+    const removed = data.projects.length !== before;
+    if (removed || existsSync(p)) {
+      writeRegistryAtomic(p, data);
+    }
+    return { dir: absDir, removed, count: data.projects.length, registryPath: p };
+  }, registryPath);
+}
+
+/** 原子从总台注册表移除指定项目（异步锁变体，争锁时让出事件循环）。 */
+export async function unregisterProjectAsync(dir, registryPath = getRegistryPath()) {
+  assertValidProjectDir(dir, 'unregisterProjectAsync');
+  assertWritableRegistry(registryPath, 'registry.unregisterProjectAsync');
+  const absDir = resolve(dir.trim());
+  return withRegistryLockAsync((p) => {
     const data = readRegistry(p);
     const before = data.projects.length;
     data.projects = data.projects.filter((x) => resolve(x.dir) !== absDir);

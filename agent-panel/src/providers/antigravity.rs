@@ -920,19 +920,54 @@ pub fn apply_runtime_settings_to_account_home_with(
         .context("account settings.json 必须是 JSON 对象")?;
     // 红线 5：只有用户显式设置了默认模型才改写 `model`；缺省时保留账号
     // 目录里用户自己的既有值。
-    if let Some(model) = settings
-        .default_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-    {
-        let display =
-            compose_agy_settings_model(model, settings.default_thinking_level.as_deref(), ctx);
-        obj.insert("model".to_string(), Value::String(display));
+    // T582/I-305：模型与思考等级合成一个展示名——只提交其一时，另一半取
+    // 磁盘现值（反解现有展示名），磁盘没有才取库值（settings）。
+    if ctx.allows_default_model() || ctx.allows_default_thinking_level() {
+        let disk_now = read_runtime_settings_from_account_home(account_home);
+        let settings_model = settings
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
+        let settings_level = settings
+            .default_thinking_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|level| !level.is_empty());
+        let effective_model: Option<String> = if ctx.allows_default_model() {
+            settings_model.map(str::to_string)
+        } else {
+            disk_now
+                .default_model
+                .clone()
+                .or_else(|| settings_model.map(str::to_string))
+        };
+        let effective_level: Option<String> = if ctx.allows_default_thinking_level() {
+            settings_level.map(str::to_string)
+        } else {
+            disk_now
+                .default_thinking_level
+                .clone()
+                .or_else(|| settings_level.map(str::to_string))
+        };
+        match effective_model {
+            Some(model) => {
+                let display = compose_agy_settings_model(
+                    &model,
+                    effective_level.as_deref(),
+                    ctx,
+                );
+                obj.insert("model".to_string(), Value::String(display));
+            }
+            None if ctx.has_field_mask() => {
+                obj.remove("model");
+            }
+            None => {}
+        }
+        // D3：`effort` / `effortByBase` 已废弃，保存时无条件清理旧键。
+        obj.remove("effort");
+        obj.remove("effortByBase");
     }
-    // D3：`effort` / `effortByBase` 已废弃，保存时无条件清理旧键。
-    obj.remove("effort");
-    obj.remove("effortByBase");
     if val != before {
         crate::backup::atomic_write_file(
             &settings_path,
@@ -944,10 +979,26 @@ pub fn apply_runtime_settings_to_account_home_with(
         touched.push(settings_path.clone());
     }
 
-    let override_line = resolve_auto_compact_override(settings)
-        .map(|value| format!("{AGY_AUTO_COMPACT_ENV}={value}\n"));
+    // T582：触发阈值未提交时整段跳过（.codinghub-env 保持原样）；补丁形态
+    // 下只认可提交的 tokens 字段，不让库内残留的 expr 盖过本次提交值。
+    let override_line = if ctx.allows_auto_compact_trigger_tokens()
+        || ctx.allows_auto_compact_trigger_expr()
+    {
+        let resolved = if ctx.has_field_mask() {
+            settings
+                .auto_compact_trigger_tokens
+                .filter(|tokens| *tokens >= AGY_MIN_AUTO_COMPACT_TOKENS)
+                .map(|tokens| tokens.to_string())
+        } else {
+            resolve_auto_compact_override(settings)
+        };
+        Some(resolved)
+    } else {
+        None
+    };
     match override_line {
-        Some(content) => {
+        Some(Some(value)) => {
+            let content = format!("{AGY_AUTO_COMPACT_ENV}={value}\n");
             let already_matches =
                 fs::read_to_string(&env_path).is_ok_and(|existing| existing == content);
             if !already_matches {
@@ -955,13 +1006,14 @@ pub fn apply_runtime_settings_to_account_home_with(
                 touched.push(env_path.clone());
             }
         }
-        None => {
+        Some(None) => {
             if env_path.symlink_metadata().is_ok() {
                 fs::remove_file(&env_path)
                     .with_context(|| format!("failed to remove {}", env_path.display()))?;
                 touched.push(env_path.clone());
             }
         }
+        None => {}
     }
     Ok(touched)
 }

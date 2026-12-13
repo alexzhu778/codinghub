@@ -600,8 +600,15 @@ function matchesPlainPlaceholder(text) {
 const PLAIN_SYSTEM_PREFIXES = ['[from:', '# 🔄', '[会话新生]', '[强制重生]'];
 /** 已知幽灵/占位形状：claude `Try "…"` 新会话提示、对话框编号选项（plain 可按形状区分者）。 */
 const PLAIN_ARTIFACT_RES = [/^Try "[^"]+"$/, /^\d+\.\s/];
-/** 续行终止（与 pty-lock.mjs PROMPT_TAIL_STOP_RE 同族）。 */
-const PLAIN_TAIL_STOP_RE = /↳|never ask|esc to cancel|\? for shortcuts|ctrl\+|context:|auto ·|worked for|^[─━═\s]*[─━═][─━═\s]*$|^\s*[╰╯]/i;
+/** 续行终止（与 pty-lock.mjs PROMPT_TAIL_STOP_RE 同族；I-337：拆出横线分支为线性判定，消除 O(N²) 回溯）。 */
+const PLAIN_TAIL_STOP_TEXT_RE = /↳|never ask|esc to cancel|\? for shortcuts|ctrl\+|context:|auto ·|worked for|^\s*[╰╯]/i;
+const PLAIN_TAIL_RULE_ALL_RE = /^[─━═\s]+$/;
+const PLAIN_TAIL_RULE_CHAR_RE = /[─━═]/;
+export function isPlainTailStopLine(line) {
+  const s = String(line ?? '');
+  if (PLAIN_TAIL_STOP_TEXT_RE.test(s)) return true;
+  return PLAIN_TAIL_RULE_ALL_RE.test(s) && PLAIN_TAIL_RULE_CHAR_RE.test(s);
+}
 
 const PLAIN_READY = { state: 'ready', draftText: '', typed: false, mode: 'plain' };
 const PLAIN_GONE = { state: 'gone', draftText: '', typed: false, mode: 'plain' };
@@ -639,7 +646,7 @@ function recognizePlainRow(engine, plain) {
   const parts = [firstLine];
   for (let i = promptIdx + 1; i < lines.length; i++) {
     const bare = lines[i].replace(/^\s*│/, '').replace(/│\s*$/, '').trim(); // kimi 框线剥边
-    if (PLAIN_TAIL_STOP_RE.test(bare)) break;
+    if (isPlainTailStopLine(bare)) break;
     // codex 底栏状态行（恰两空格缩进的「模型 · 目录」行）不并入（与 pty-lock.mjs 缺陷修复②同规则）
     if (/^ {2}\S.*\s·\s/.test(lines[i])) break;
     parts.push(bare);

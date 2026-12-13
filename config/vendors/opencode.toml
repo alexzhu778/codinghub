@@ -1,0 +1,57 @@
+# OpenCode Go供应商预设 —— 数据原样搬自 agent-panel/web/src/constants/vendorRegistry.ts。
+# 由 GET /api/v1/system/vendor-presets 读取；字段 snake_case 与 config/agents/*.toml 对齐。
+
+schema_version = 1
+
+id = "opencode"
+order = 4
+label = "OpenCode Go"
+label_en = "OpenCode Go"
+short_label = "OpenCode Go"
+short_label_en = "OpenCode Go"
+description = "OpenCode Zen Go 订阅直连（仅订阅套餐，不提供按量 Zen）"
+description_en = "OpenCode Zen Go subscription direct endpoints"
+api_key_placeholder = "OpenCode Zen 订阅密钥"
+pinned = true
+
+[[variants]]
+id = "go"
+label = "OpenCode Go 订阅"
+label_en = "OpenCode Go Subscription"
+billing_note = "仅 OpenCode Go 订阅套餐（不提供按量 Zen）"
+
+[variants.claude]
+base_url = "https://opencode.ai/zen/go"
+default_model = "deepseek-v4.1-flash[1m]"
+default_subagent_model = "glm-5.3-flash"
+claude_auth_mode = "api_key"
+hint = "OpenCode Go · 强制 ANTHROPIC_API_KEY（claudeAuthMode=api_key）· 四槽 deepseek-v4.1-flash[1m]"
+compat_notice = "OpenCode Go 端点走 /zen/go 强制 ANTHROPIC_API_KEY 鉴权（claudeAuthMode=api_key），请填入 Zen 订阅密钥。"
+
+
+[variants.codex]
+base_url = "https://opencode.ai/zen/go/v1"
+default_model = "deepseek-v4.1-flash"
+default_subagent_model = "glm-5.3-flash"
+provider_id = "opencode-go"
+codex_wire_api = "responses"
+hint = "OpenCode Go /zen/go/v1 · wire_api=responses · deepseek-v4.1-flash"
+compat_notice = "Codex 0.173+ 已移除 wire_api = \"chat\"；OpenCode Go 支持 /zen/go/v1/responses（wire_api = \"responses\"）。"
+
+
+[variants.pi]
+default_model = "deepseek-v4.1-flash"
+models = ["glm-5.3", "glm-5.3-flash", "kimi-k3.1-pro", "deepseek-v4.1-flash"]
+default_subagent_model = "glm-5.3-flash"
+provider_id = "opencode-go"
+pi_native_builtin = true
+pi_exclusive_provider = false
+hint = "Pi 原生内置 opencode-go（默认端点含 /zen/go/v1、/zen/go、/inference/go 兼容）· 只写 auth.json + settings.json 保全多协议路由"
+
+
+[variants.generic]
+base_url = "https://opencode.ai/zen/go/v1"
+default_model = "deepseek-v4.1-flash"
+models = ["glm-5.3", "glm-5.3-flash", "kimi-k3.1-pro", "deepseek-v4.1-flash"]
+default_subagent_model = "glm-5.3-flash"
+hint = "OpenCode Go /zen/go/v1（OpenAI 兼容）"

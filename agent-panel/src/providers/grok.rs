@@ -377,6 +377,18 @@ impl GrokProvider {
         config_path: &Path,
         settings: &ProfileRuntimeSettings,
     ) -> Result<bool> {
+        Self::apply_runtime_settings_to_config_path_with_ctx(
+            config_path,
+            settings,
+            &RuntimeApplyContext::default(),
+        )
+    }
+
+    fn apply_runtime_settings_to_config_path_with_ctx(
+        config_path: &Path,
+        settings: &ProfileRuntimeSettings,
+        ctx: &RuntimeApplyContext,
+    ) -> Result<bool> {
         let had_file = config_path.exists();
         let existing_toml = fs::read_to_string(config_path).ok();
         let mut doc: DocumentMut = match existing_toml {
@@ -387,11 +399,21 @@ impl GrokProvider {
         };
         let mut changed = false;
 
-        let sub_model = settings
-            .subagent_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let sub_model = if ctx.allows_subagent_model() {
+            settings
+                .subagent_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            // 未提交子代理模型：跳过整段，磁盘槽位逐字保留。
+            // 以 Some(哨兵) 配合下方已存在槽位检查不可行，故直接短路：
+            if !had_file {
+                return Ok(false);
+            }
+            // 文件已存在且未提交：不做任何改动直接返回内容不变。
+            return Ok(false);
+        };
         if let Some(model) = sub_model {
             if !doc.contains_table("subagents") {
                 doc["subagents"] = Item::Table(Table::new());
@@ -436,6 +458,19 @@ impl GrokProvider {
         settings: &ProfileRuntimeSettings,
     ) -> Result<bool> {
         Self::apply_runtime_settings_to_config_path(&dir.join("config.toml"), settings)
+    }
+
+    /// T582/I-305：带字段掩码的目录写入口（旧两参签名不变）。
+    pub(crate) fn apply_runtime_settings_to_dir_with_ctx(
+        dir: &Path,
+        settings: &ProfileRuntimeSettings,
+        ctx: &RuntimeApplyContext,
+    ) -> Result<bool> {
+        Self::apply_runtime_settings_to_config_path_with_ctx(
+            &dir.join("config.toml"),
+            settings,
+            ctx,
+        )
     }
 
     /// D-021：仅在 `grok_dir` 内写 `auth.json` + `config.toml`，宿主默认通道
@@ -815,10 +850,10 @@ impl AgentProvider for GrokProvider {
         &self,
         user_home: &Path,
         settings: &ProfileRuntimeSettings,
-        _ctx: &RuntimeApplyContext,
+        ctx: &RuntimeApplyContext,
     ) -> Result<Vec<PathBuf>> {
         let config_path = user_home.join(".grok").join("config.toml");
-        if Self::apply_runtime_settings_to_config_path(&config_path, settings)? {
+        if Self::apply_runtime_settings_to_config_path_with_ctx(&config_path, settings, ctx)? {
             Ok(vec![config_path])
         } else {
             Ok(Vec::new())
@@ -829,11 +864,11 @@ impl AgentProvider for GrokProvider {
         &self,
         instance_dir: &Path,
         settings: &ProfileRuntimeSettings,
-        _ctx: &RuntimeApplyContext,
+        ctx: &RuntimeApplyContext,
     ) -> Result<()> {
         // prepare_isolated_dir keeps Grok state in `<instance_dir>/grok`.
         let config_path = instance_dir.join("grok").join("config.toml");
-        Self::apply_runtime_settings_to_config_path(&config_path, settings)?;
+        Self::apply_runtime_settings_to_config_path_with_ctx(&config_path, settings, ctx)?;
         Ok(())
     }
 }

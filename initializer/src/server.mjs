@@ -6,10 +6,12 @@
 //   - 其余路径与 `/ws`        → 透传至 Ovis（127.0.0.1:7317，由 Ovis 原生鉴权与持久设备信任把关）
 
 import http from 'node:http';
+import inspector from 'node:inspector';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import {
+  appendFileSync,
   readdirSync,
   readFileSync,
   writeFileSync,
@@ -24,7 +26,8 @@ import {
   unlinkSync,
   watch,
 } from 'node:fs';
-import { join, dirname, basename } from 'node:path';
+import { stat as fsStatAsync } from 'node:fs/promises';
+import { join, dirname, basename, resolve, sep, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import {
@@ -57,7 +60,9 @@ import { parseRoster, isContractClosed, isContractAssignedToSupervisor, validate
 import { buildCourierCtx, deliverSystemNow, runCourierTick, recoverInFlight, manualSend, markCopied, EMPTY_GATE, MAIL_STUCK_LEDGER, SERVER_MAIL_HC_TIMEOUT_MS, hcAsyncDefault } from '../../scripts/courier.mjs';
 import { readMail, listQueue, MAIL_ID_RE, normalizeNativeId, kickMail, enqueueMail } from '../../scripts/mail.mjs';
 import { recallMail } from '../../scripts/mail-admin.mjs';
-import { createWsGate } from './ws-gate.mjs';
+import { createWsGate, WS_GATE_READONLY_CODE, WS_GATE_READONLY_MESSAGE } from './ws-gate.mjs';
+import { parseSessionPreviewIdsParam, readSessionPreviews } from './session-preview.mjs';
+import { readLaunchDefaults, validateLaunchDefaultsPayload, writeLaunchDefaults } from './launch-defaults.mjs';
 import { forBrowse, forTarget, forSaveFile, allowedRoots } from './allowlist.mjs';
 import { readProject } from './project.mjs';
 import { rosterMd } from './render.mjs';
@@ -68,10 +73,14 @@ import { createAgentPanelProxy } from './panel-proxy.mjs';
 import {
   DEVICE_COOKIE_NAME,
   PW_STEP_COOKIE_NAME,
+  WEB_DEVICE_COOKIE_NAME,
+  getPasswordStepCookieName,
+  isWebAuthScope,
   addWhitelistedDevice,
   buildDeviceCookies,
   buildPasswordStepCookie,
   changePassword,
+  clearDeviceCookies,
   clearPasswordStepCookie,
   closePairingToken,
   completeFirstDeviceBootstrapPassword,
@@ -103,7 +112,21 @@ import {
   toggleSchedule,
   upsertSchedule,
 } from '../../core/l2/schedules.mjs';
+import {
+  changeWorkspaceKindAsync,
+  computeRosterHash,
+  createWorkspaceAsync,
+  deleteWorkspaceAsync,
+  findActiveSeatByTerminalAsync,
+  findActiveSeatsForSnapshotAsync,
+  listWorkspacesEnrichedAsync,
+  preflightWorkspaceAsync,
+  readWorkspacesStore,
+  reconcileWorkspacesWithProjectsAsync,
+  updateWorkspaceAsync,
+} from './workspaces.mjs';
 
+const WEB_ONLY = process.env.CODINGHUB_WEB_ONLY === '1';
 const PORT = Number(process.env.INITIALIZER_PORT || process.env.PORTAL_PORT || 7320);
 // 监听地址（079 S6）：缺省 0.0.0.0 供本机与局域网；测试实例用 INITIALIZER_HOST=127.0.0.1
 const HOST = process.env.INITIALIZER_HOST || '0.0.0.0';
@@ -119,7 +142,136 @@ const WATCHDOG_STOP_TIMEOUT_MS = 15_000;
 const TOOLBOX_WATCHDOG = join(HERE, '..', '..', 'scripts', 'watchdog.mjs');
 const TOOLBOX_ROTATE = join(HERE, '..', '..', 'scripts', 'rotate.mjs');
 const SEAT_ENV_SCRIPT = join(HERE, '..', '..', 'scripts', 'seat-env.mjs');
+const SEAT_RUNTIME_SCRIPT = join(HERE, '..', '..', 'scripts', 'seat-runtime.mjs');
 const WATCHDOG_INTERVAL_MS = Number(process.env.CODINGHUB_WATCHDOG_INTERVAL_MS || process.env.MULTI_CLI_WATCHDOG_INTERVAL_MS || 5 * 60 * 1000);
+
+/** 解析浏览器静态前端直出目录：无副作用纯函数；无效或被 legacy 开关关闭一律返回 null。 */
+export function resolveWebDistDir(env = process.env) {
+  if (env?.CODINGHUB_LEGACY_PORTAL === '1') return null;
+  const raw = String(env?.CODINGHUB_WEB_DIST_DIR || '').trim();
+  if (!raw) return null;
+  try {
+    if (!statSync(raw).isDirectory()) return null;
+    if (!statSync(join(raw, 'index.html')).isFile()) return null;
+    return realpathSync(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A-S1（D-060）：解析最终生效的三合一前端目录。
+ * 优先级：CODINGHUB_LEGACY_PORTAL=1 → null；显式 CODINGHUB_WEB_DIST_DIR（保持 resolveWebDistDir 语义）→
+ * 同部署根 <deployRoot>/web/dist（须含 index.html）。
+ */
+export function resolveDefaultWebDistDir(env = process.env, deployRoot = resolve(HERE, '..', '..')) {
+  if (env?.CODINGHUB_LEGACY_PORTAL === '1') return null;
+  const raw = String(env?.CODINGHUB_WEB_DIST_DIR || '').trim();
+  if (raw) return resolveWebDistDir(env);
+  if (env?.CODINGHUB_WEB_ONLY === '1') return null;
+  const candidate = join(deployRoot, 'web', 'dist');
+  try {
+    if (!statSync(candidate).isDirectory()) return null;
+    if (!statSync(join(candidate, 'index.html')).isFile()) return null;
+    return realpathSync(candidate);
+  } catch {
+    return null;
+  }
+}
+
+const WEB_DIST_ROOT = resolveDefaultWebDistDir();
+
+const WEB_DIST_MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.map': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+/** 浏览器静态前端直出：命中 distRoot 内真实普通文件返回 true 并已写响应；未命中返回 false 交后续路由。 */
+export function tryServeWebDistStatic(distRoot, req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const path = String(pathname ?? '');
+  if (
+    path.startsWith('/_')
+    || path.startsWith('/api/')
+    || path === '/ws'
+    || path.startsWith('/ws/')
+    || path === '/sw.js'
+  ) return false;
+  const rawPath = String(req.url || '/').split('?')[0] || '/';
+  let decodedRaw;
+  let decodedPath;
+  try {
+    decodedRaw = decodeURIComponent(rawPath);
+    decodedPath = decodeURIComponent(path);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end('Bad Request');
+    return true;
+  }
+  const hasTraversal = (value) => value.includes('\0') || value.includes('\\') || value.split('/').includes('..');
+  if (hasTraversal(rawPath) || hasTraversal(decodedRaw) || hasTraversal(path) || hasTraversal(decodedPath)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end('Forbidden');
+    return true;
+  }
+  let rel;
+  if (decodedPath === '/') {
+    rel = 'index.html';
+  } else {
+    rel = decodedPath.replace(/^\/+/, '');
+    if (!rel) return false;
+  }
+  const candidate = resolve(distRoot, rel);
+  if (!candidate.startsWith(distRoot + sep)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end('Forbidden');
+    return true;
+  }
+  if (!existsSync(candidate)) return false;
+  let real;
+  try {
+    real = realpathSync(candidate);
+  } catch {
+    return false;
+  }
+  if (!real.startsWith(distRoot + sep)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end('Forbidden');
+    return true;
+  }
+  let isFile = false;
+  try {
+    isFile = statSync(real).isFile();
+  } catch {
+    return false;
+  }
+  if (!isFile) return false;
+  const ext = extname(real).toLowerCase();
+  const contentType = WEB_DIST_MIME_TYPES[ext] || 'application/octet-stream';
+  let cacheControl = 'public, max-age=3600';
+  if (ext === '.html') cacheControl = 'no-cache';
+  else if (decodedPath.startsWith('/assets/')) cacheControl = 'public, max-age=31536000, immutable';
+  const body = readFileSync(real);
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Cache-Control': cacheControl,
+    'Content-Length': body.length,
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+  return true;
+}
 
 // ---------- 阶段 098（T449）：席位环境定时巡查 / 面板实例操作触发 ----------
 const SEAT_ENV_AUDIT_DEFAULT_INTERVAL_MS = 10 * 60 * 1000;
@@ -308,6 +460,75 @@ export function setupSeatEnvAuditScheduler({
   return seatEnvAuditTimer;
 }
 
+// ---------- 阶段 138（T585 / I-297）：席位运行时只读轮询调度 ----------
+const SEAT_RUNTIME_DEFAULT_INTERVAL_MS = 10 * 60 * 1000;
+const SEAT_RUNTIME_MIN_INTERVAL_MS = 5_000;
+let seatRuntimeTimer = null;
+let seatRuntimeRunning = false;
+
+/**
+ * 解析席位运行时轮询周期：缺省 600_000ms；`0` 关闭；非法值回落缺省；其余下限 5000ms。
+ * 支持 `CODINGHUB_SEAT_RUNTIME_INTERVAL_MS` 覆盖（纯函数，供单测零副作用 import）。
+ */
+export function resolveSeatRuntimeIntervalMs(env = process.env) {
+  const raw = env?.CODINGHUB_SEAT_RUNTIME_INTERVAL_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return SEAT_RUNTIME_DEFAULT_INTERVAL_MS;
+  const n = Number(String(raw).trim());
+  if (!Number.isFinite(n) || n < 0) return SEAT_RUNTIME_DEFAULT_INTERVAL_MS;
+  if (n === 0) return 0;
+  return Math.max(SEAT_RUNTIME_MIN_INTERVAL_MS, Math.floor(n));
+}
+
+/** 异步刷新全部在册项目的席位运行时：子进程运行 seat-runtime.mjs --all（定时轮询通道）。 */
+export function syncAllProjectsSeatRuntimeAsync(options = {}) {
+  const environment = options.env ?? options.environment ?? process.env;
+  if (isTestMode(environment) || String(environment?.HC_BIN ?? '').trim() !== '') {
+    return Promise.resolve({ ok: false, skipped: true, changed: false, count: 0, error: 'test_mode_or_hc_bin' });
+  }
+  return runSeatEnvScriptAsync(['--all'], { ...options, scriptPath: SEAT_RUNTIME_SCRIPT });
+}
+
+/**
+ * 独立 10 分钟席位运行时轮询：仅在 `server.listen` 回调内挂载（NO_LISTEN=1 / EADDRINUSE 重复实例绝不启动）；
+ * 7318 的 WEB_ONLY 进程（`CODINGHUB_WEB_ONLY=1`）不启动；周期由 `CODINGHUB_SEAT_RUNTIME_INTERVAL_MS`
+ * 控制（`0` 关闭，下限 5000ms），定时器 `.unref?.()`，上一轮未结束时跳过本轮（防重入）。
+ * 返回定时器句柄（关闭/已挂载/测试态/WEB_ONLY 时为 null 或既有句柄），供 shutdown 清理。
+ */
+export function setupSeatRuntimeScheduler({
+  env = process.env,
+  intervalMs = resolveSeatRuntimeIntervalMs(env),
+  syncFn = syncAllProjectsSeatRuntimeAsync,
+} = {}) {
+  if (noListenRequested(env) || isTestMode(env)) return null;
+  if (String(env?.CODINGHUB_WEB_ONLY ?? '').trim() === '1') return null;
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) return null;
+  if (seatRuntimeTimer && seatRuntimeTimer._destroyed !== true) return seatRuntimeTimer;
+  seatRuntimeTimer = null;
+  seatRuntimeTimer = setInterval(() => {
+    if (seatRuntimeRunning) return; // 防重入：上一轮探测未结束时跳过本轮
+    seatRuntimeRunning = true;
+    try {
+      const syncResult = syncFn();
+      if (syncResult && typeof syncResult.then === 'function') {
+        syncResult.catch(() => { /* 探测失败不影响服务 */ }).finally(() => { seatRuntimeRunning = false; });
+      } else {
+        seatRuntimeRunning = false;
+      }
+    } catch { seatRuntimeRunning = false; /* 探测失败不影响服务 */ }
+  }, intervalMs);
+  seatRuntimeTimer.unref?.();
+  return seatRuntimeTimer;
+}
+
+/** shutdown 清理：停席位运行时轮询定时器（幂等）。 */
+export function stopSeatRuntimeScheduler() {
+  if (seatRuntimeTimer) {
+    clearInterval(seatRuntimeTimer);
+    seatRuntimeTimer = null;
+  }
+  seatRuntimeRunning = false;
+}
+
 /** shutdown 清理：停巡查与面板触发合并定时器（幂等）。 */
 function stopSeatEnvSchedulers() {
   if (seatEnvAuditTimer) {
@@ -319,6 +540,7 @@ function stopSeatEnvSchedulers() {
     panelSeatEnvSyncTimer = null;
   }
   seatEnvAuditRunning = false;
+  stopSeatRuntimeScheduler();
 }
 const expandHome = (p) => (p === '~' || p.startsWith('~/') ? join(homedir(), p.slice(1)) : p);
 
@@ -493,6 +715,38 @@ function findNewlineInWorktreeHooks(body) {
   for (const src of sources) {
     for (const key of hookKeys) {
       if (Object.prototype.hasOwnProperty.call(src, key) && hasNewline(src[key])) return key;
+    }
+  }
+  return null;
+}
+
+/**
+ * /api/save 的 worktreeSeed 严格校验：顶层与 body.subcliConfig（若为普通对象）中的
+ * worktreeSeed / worktree_seed 两键若存在且值不为 undefined，必须与 roster 现有格式一致
+ * （数组，元素为含合法 mode/path 的普通对象）；不合法返回错误消息字符串，合法返回 null。
+ * 本函数纯校验、绝不改写 body：仅传合法 worktree_seed 而未传 worktreeSeed 时不污染、不覆盖原值。
+ */
+export function validateWorktreeSeedPayload(body) {
+  const sources = [];
+  if (body && typeof body === 'object' && !Array.isArray(body)) sources.push(body);
+  if (body?.subcliConfig && typeof body.subcliConfig === 'object' && !Array.isArray(body.subcliConfig)) sources.push(body.subcliConfig);
+  for (const src of sources) {
+    for (const key of ['worktreeSeed', 'worktree_seed']) {
+      if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+      const val = src[key];
+      if (val === undefined) continue;
+      if (!Array.isArray(val)) return `${key} 必须为数组（每项形如 { mode: 'link'|'copy', path: '...' }）`;
+      for (let i = 0; i < val.length; i += 1) {
+        const item = val[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).length === 0) {
+          return `${key}[${i}] 必须为非空对象（每项形如 { mode: 'link'|'copy', path: '...' }）`;
+        }
+        if (item.mode !== 'link' && item.mode !== 'copy') return `${key}[${i}].mode 必须为 'link' 或 'copy'`;
+        if (typeof item.path !== 'string' || item.path.trim().length === 0) return `${key}[${i}].path 必须为非空字符串`;
+        if (item.path.includes('[object Object]') || /[\r\n]/.test(item.path) || item.path.includes('·')) {
+          return `${key}[${i}].path 包含非法字符`;
+        }
+      }
     }
   }
   return null;
@@ -676,6 +930,24 @@ function writeFileAtomic(targetPath, content) {
   const tmp = join(dirname(targetPath), `.${basename(targetPath)}.tmp-${process.pid}-${Date.now()}`);
   writeFileSync(tmp, content);
   renameSync(tmp, targetPath);
+}
+
+/** 团队配置并发保存临界区：按规范化 projectDir 键控的 Promise 链串行队列，绝不阻塞事件循环。 */
+const projectSaveQueues = new Map();
+
+export function withProjectSaveLock(projectDir, fn) {
+  if (typeof fn !== 'function') return Promise.reject(new TypeError('withProjectSaveLock: fn 必须是函数'));
+  let key = resolve(String(projectDir ?? '').trim());
+  try { key = realpathSync(key); } catch { /* 目录不存在时沿用 resolve 结果 */ }
+  const previous = projectSaveQueues.get(key) ?? Promise.resolve();
+  const run = previous.catch(() => {}).then(() => fn());
+  let tail;
+  tail = run.then(
+    () => { if (projectSaveQueues.get(key) === tail) projectSaveQueues.delete(key); },
+    () => { if (projectSaveQueues.get(key) === tail) projectSaveQueues.delete(key); },
+  );
+  projectSaveQueues.set(key, tail);
+  return run;
 }
 
 /**
@@ -976,12 +1248,14 @@ export async function collectOmpSubcliModels({
 }
 
 /**
- * 扫描总台在管项目的会话新生活跃项（阶段 042 · I-031：:7320 门户顶栏常驻新生标数据源）。
- * - 先查 work/handoffs/<role>/.rotate.lock：无锁项目零 hc 调用；命中锁的角色才单次 hc get 取标签；
+ * 扫描总台在管项目的会话新生活跃项（阶段 042 · I-031：:7320 门户顶栏常驻新生标数据源；
+ * 阶段 139 S6 · I-314 / C648：address 仅取单次 hc get 返回的真实窗格地址，解析不出为 null；
+ * rotatingPaneIds 只登记真实地址，不把 roster 终端名当作窗格编号交给 ws-gate）。
+ * - 先查 work/handoffs/<role>/.rotate.lock：无锁项目零 hc 调用；命中锁的角色才单次 hc get 取标签与真实地址；
  * - lifecycle 经 isRoleRotating（hc 标签 + 锁死锁检测）判定，仅保留 rotating / rotating_blocked 两态活跃项；
- * - 探测失败一律跳过该项，绝不抛错打断整表扫描。opts: { now, runHc } 供单测注入。
+ * - 探测失败一律跳过该项，绝不抛错打断整表扫描。opts: { now, runHc, gate } 供单测注入。
  */
-async function collectActiveRotates({ now = null, runHc = hcRunAsync } = {}) {
+export async function collectActiveRotates({ now = null, runHc = hcRunAsync, gate = mailGate } = {}) {
   const active = [];
   const rotatingPaneIds = [];
   let registered;
@@ -1012,26 +1286,28 @@ async function collectActiveRotates({ now = null, runHc = hcRunAsync } = {}) {
       let lifecycle = null;
       try { lifecycle = isRoleRotating(dir, role, detail?.labels ?? {}, rotateOpts) ?? null; } catch { lifecycle = null; }
       if (lifecycle !== 'rotating' && lifecycle !== 'rotating_blocked') continue;
-      const paneId = typeof lock.hcTerm === 'string' && lock.hcTerm ? lock.hcTerm : hcTerm;
+      // I-314 / C648：address 只认单次 hc get 返回的真实窗格地址，解析不出为 null；hcTerm 保持 roster 原值。
+      const resolvedAddress = typeof detail?.address === 'string' && detail.address.trim() ? detail.address.trim() : null;
       active.push({
         project: basename(dir),
         dir,
         role,
         hcTerm,
-        address: paneId,
+        address: resolvedAddress,
         engine: (typeof lock.engine === 'string' && lock.engine) ? lock.engine : (member?.engine || null),
         lifecycle,
         phase: typeof lock.phase === 'string' ? lock.phase : null,
         mode: typeof lock.mode === 'string' ? lock.mode : null,
         startedAt: lock.startedAt ?? null,
       });
-      // I-125：只有正常 lifecycle==='rotating' 拒收输入；rotating_blocked 需人工介入，必须放开。
-      if (lifecycle === 'rotating') rotatingPaneIds.push(paneId);
+      // I-125 + I-314：只有正常 lifecycle==='rotating' 且真实地址可解析时拒收输入；
+      // rotating_blocked 放开输入；解析不出时不登记、不报错。
+      if (lifecycle === 'rotating' && resolvedAddress) rotatingPaneIds.push(resolvedAddress);
     }
   }
-  // I-125：轮询刷新时同步到 ws-gate（退出 rotating 的窗格自动恢复输入）。
+  // I-125：轮询刷新时同步到 ws-gate（退出 rotating 或更换终端后的旧地址自动恢复输入）。
   try {
-    syncRotatingGatePanes(rotatingPaneIds);
+    syncRotatingGatePanes(rotatingPaneIds, gate);
   } catch {
     /* gate 异常不影响活跃新生清单 */
   }
@@ -1343,6 +1619,1165 @@ async function guardMailJsonPost(req, json) {
     return json(403, { error: '只读观察设备无权操作邮局投递', code: 'forbidden_watch_role' });
   }
   return null;
+}
+
+// ---------- 阶段 131 S1b（T550）：工作区 / 席位接口与看门狗事件提速桥（I-270） ----------
+
+function workspacePickText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return '';
+}
+
+function workspaceSnapshotListFromValue(value) {
+  if (Array.isArray(value)) return value;
+  if (value && typeof value === 'object') {
+    if (Array.isArray(value.terminals)) return value.terminals;
+    if (Array.isArray(value.sessions)) return value.sessions;
+  }
+  return null;
+}
+
+function normalizeLiveTerminalEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const wrapped = entry.terminal && typeof entry.terminal === 'object' ? entry.terminal : null;
+  const rawBase = entry.raw && typeof entry.raw === 'object'
+    ? entry.raw
+    : (wrapped?.raw && typeof wrapped.raw === 'object' ? wrapped.raw : wrapped);
+  const base = rawBase || entry;
+  const merged = { ...base, ...entry };
+  if (wrapped) Object.assign(merged, wrapped, entry);
+  const hcTerm = workspacePickText(merged.hcTerm, merged.name, merged.address, merged.id, merged.terminal_id, merged.terminalId);
+  const labels = merged.labels && typeof merged.labels === 'object' && Object.keys(merged.labels).length > 0
+    ? merged.labels
+    : (base.labels && typeof base.labels === 'object' ? base.labels : (merged.labels ?? {}));
+  return {
+    ...merged,
+    hcTerm: hcTerm || null,
+    address: workspacePickText(merged.address, hcTerm) || null,
+    name: typeof merged.name === 'string' && merged.name.trim() !== '' ? merged.name : null,
+    id: merged.id ?? hcTerm ?? null,
+    terminal: typeof merged.terminal === 'string' && merged.terminal.trim() !== '' ? merged.terminal : (hcTerm || null),
+    labels,
+  };
+}
+
+/**
+ * 实时终端快照：优先读 L1 herdr 客户端内存快照（snapshot / listRawTerminals / listTerminals，
+ * 零子进程），无可用快照时异步回退 hcLsAsync；一切失败回退 []，绝不抛错。
+ */
+export async function getLiveTerminalsSnapshot() {
+  try {
+    let snapList = null;
+    try {
+      snapList = workspaceSnapshotListFromValue(await coreHerdrClient?.snapshot?.());
+    } catch { snapList = null; }
+    if (snapList && snapList.length > 0) {
+      return snapList.map(normalizeLiveTerminalEntry).filter(Boolean);
+    }
+    if (typeof coreHerdrClient?.listRawTerminals === 'function') {
+      try {
+        const rawList = workspaceSnapshotListFromValue(coreHerdrClient.listRawTerminals());
+        if (rawList && rawList.length > 0) {
+          return rawList.map(normalizeLiveTerminalEntry).filter(Boolean);
+        }
+      } catch { /* 继续回退 listTerminals */ }
+    }
+    try {
+      snapList = workspaceSnapshotListFromValue(await coreHerdrClient?.listTerminals?.());
+    } catch { snapList = null; }
+    if (snapList && snapList.length > 0) {
+      return snapList.map(normalizeLiveTerminalEntry).filter(Boolean);
+    }
+  } catch { /* 落入 hcLsAsync 回退 */ }
+  try {
+    const r = await hcLsAsync();
+    const list = workspaceSnapshotListFromValue(r);
+    return list ? list.map(normalizeLiveTerminalEntry).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function watchdogBridgeIsPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function watchdogBridgeFirstText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return '';
+}
+
+function watchdogBridgeTermIdFromValue(value) {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (watchdogBridgeIsPlainObject(value)) {
+    return watchdogBridgeFirstText(value.address, value.name, value.id, value.terminal_id, value.terminalId, value.terminal, value.pane);
+  }
+  return '';
+}
+
+/** 归一 herdr 事件的多形态入参（subscribe 的 (method,params)、单对象、('event',obj)、onEvent 回调 (params,method)）。 */
+function normalizeWatchdogBridgeEvent(args) {
+  const [first, second] = Array.isArray(args) ? args : [];
+  let method = '';
+  let root = {};
+  if (typeof first === 'string') {
+    method = first;
+    root = watchdogBridgeIsPlainObject(second) ? second : {};
+  } else if (watchdogBridgeIsPlainObject(first)) {
+    root = first;
+    if (typeof second === 'string') method = second;
+  } else {
+    return null;
+  }
+  let payload = root;
+  const unwrapParams = (node) => {
+    if (watchdogBridgeIsPlainObject(node?.params) && node.type === undefined && node.kind === undefined) return node.params;
+    return node;
+  };
+  payload = unwrapParams(payload);
+  if (watchdogBridgeIsPlainObject(payload?.event) && payload.type === undefined && payload.kind === undefined) {
+    payload = unwrapParams(payload.event);
+  }
+  const params = unwrapParams(payload);
+  let type = watchdogBridgeFirstText(params.type, params.kind, payload.type, payload.kind, root.type, root.kind);
+  if (!type && method !== '' && method !== 'event') type = method;
+  if (!type && typeof payload.method === 'string' && payload.method !== 'event') type = payload.method;
+  if (!type && typeof root.method === 'string' && root.method !== 'event') type = root.method;
+  return { type: String(type || ''), params, payload, root };
+}
+
+// T608 (I-337)：仅会改变「终端存在 / 地址 / 名字 / 标签」或全量同步的 herdr 事件才直接调度席位缓存刷新；
+// status（非 null）与 turn 事件最多每 2 秒轻量 stat 一次登记表与各项目 roster.md，有变更才调度刷新（不读内容）；
+// title / size / foreground / keep 等高频事件直接忽略。
+const WATCHDOG_BRIDGE_REFRESH_EVENT_TYPES = new Set([
+  'created',
+  'restarted',
+  'labels',
+  'renamed',
+  'name',
+  'missed',
+]);
+const WATCHDOG_BRIDGE_STAT_CHECK_EVENT_TYPES = new Set([
+  'status',
+  'turn',
+]);
+
+function extractWatchdogBridgeTermId({ params, payload }) {
+  const sources = [params, payload, params?.data, payload?.data].filter(watchdogBridgeIsPlainObject);
+  const keys = ['terminal', 'terminal_id', 'terminalId', 'address', 'pane', 'pane_id', 'id', 'name'];
+  for (const source of sources) {
+    for (const key of keys) {
+      const value = watchdogBridgeTermIdFromValue(source[key]);
+      if (value) return value;
+    }
+  }
+  return '';
+}
+
+function watchdogBridgeSnapshotList(value) {
+  if (Array.isArray(value)) return value;
+  if (watchdogBridgeIsPlainObject(value)) {
+    if (Array.isArray(value.terminals)) return value.terminals;
+    if (Array.isArray(value.sessions)) return value.sessions;
+    if (Array.isArray(value.snapshots)) return value.snapshots;
+  }
+  return [];
+}
+
+function watchdogBridgeTerminalIdentifiers(term) {
+  if (typeof term === 'string' || typeof term === 'number') {
+    const value = watchdogBridgeFirstText(term);
+    return value ? [value] : [];
+  }
+  if (!watchdogBridgeIsPlainObject(term)) return [];
+  const keys = ['hcTerm', 'id', 'name', 'address', 'pane_id', 'terminal_id', 'terminal', 'terminalId', 'pane', 'term', 'termId', 'hcTerminal'];
+  const out = [];
+  const seen = new Set();
+  for (const key of keys) {
+    const value = watchdogBridgeTermIdFromValue(term[key]);
+    if (value && !seen.has(value)) {
+      seen.add(value);
+      out.push(value);
+    }
+  }
+  return out;
+}
+
+function extractWatchdogBridgeTermIds(normalized) {
+  const { params, payload } = normalized || {};
+  const sources = [params, payload, params?.data, payload?.data].filter(watchdogBridgeIsPlainObject);
+  const keys = ['terminal', 'terminal_id', 'terminalId', 'address', 'pane', 'pane_id', 'id', 'name'];
+  const out = [];
+  const seen = new Set();
+  for (const source of sources) {
+    for (const key of keys) {
+      const value = watchdogBridgeTermIdFromValue(source[key]);
+      if (value && !seen.has(value)) {
+        seen.add(value);
+        out.push(value);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 看门狗事件提速桥（I-270）：herdr 终端 exited/finished/lost/removed 或 status 新状态为 null 时，
+ * 若该终端命中已登记项目在职席位，按项目独立防抖（debounceMs）+ 最小间隔（minIntervalMs）调 triggerTick。
+ * 订阅方式与 createEventDrivenCourierBridge 同源：优先 subscribe(listener)（返回退订函数），
+ * 其次 on('event', listener) / onEvent(listener)；stop() 时正确解绑并清全部挂起定时器。
+ */
+export function createEventDrivenWatchdogBridge({ herdrClient, triggerTick, findSeatByTerminal, getTerminalsSnapshot, isProjectRegistered, debounceMs = 3000, minIntervalMs = 10000, cacheRefreshMinIntervalMs = 1000, rosterStatMinIntervalMs = 2000, now = () => Date.now() } = {}) {
+  const debounce = Math.max(0, Number(debounceMs) || 0);
+  const minInterval = Math.max(0, Number(minIntervalMs) || 0);
+  const refreshMinInterval = Math.max(0, Number(cacheRefreshMinIntervalMs) || 0);
+  const rosterStatMinInterval = Math.max(0, Number(rosterStatMinIntervalMs) || 0);
+  const clock = typeof now === 'function' ? now : () => Date.now();
+  const tickFn = typeof triggerTick === 'function' ? triggerTick : triggerProjectWatchdogTick;
+  const useBatchSeatIndex = !findSeatByTerminal || findSeatByTerminal === findActiveSeatByTerminalAsync;
+  const perProject = new Map();
+  const terminalSeatCache = new Map();
+  let stopped = false;
+  let unsubscribeDone = false;
+  let eventTriggeredTicks = 0;
+  let scheduledTicks = 0;
+  let lastEventAt = null;
+  let lastEventKind = null;
+  let lastProjectDir = null;
+  let refreshInFlight = null;
+  let refreshPending = false;
+  let refreshTimer = null;
+  let lastRefreshAt = 0;
+  let watchedConfigPaths = [];
+  let watchedStatFingerprints = new Map();
+  let statCheckInFlight = false;
+  let lastStatCheckAt = 0;
+
+  const safeNow = () => {
+    try {
+      const value = Number(clock());
+      return Number.isFinite(value) ? value : Date.now();
+    } catch {
+      return Date.now();
+    }
+  };
+
+  function normalizeProjectDirForRegistry(dir) {
+    if (typeof dir !== 'string' || dir.trim() === '') return '';
+    const abs = resolve(dir.trim());
+    try { return existsSync(abs) ? realpathSync(abs) : abs; } catch { return abs; }
+  }
+
+  async function isProjectCurrentlyRegistered(projectDir) {
+    if (!projectDir) return false;
+    if (typeof isProjectRegistered === 'function') {
+      try { return Boolean(await isProjectRegistered(projectDir)); } catch { return false; }
+    }
+    try {
+      const targetNorm = normalizeProjectDirForRegistry(projectDir);
+      const targetAbs = resolve(projectDir);
+      const rows = readWatchdogRegistry();
+      if (!Array.isArray(rows)) return false;
+      return rows.some((row) => {
+        const rawDir = typeof row?.dir === 'string' ? row.dir.trim() : '';
+        if (!rawDir) return false;
+        return resolve(rawDir) === targetAbs || normalizeProjectDirForRegistry(rawDir) === targetNorm;
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  function evictProjectFromSeatCache(projectDir) {
+    if (!projectDir) return;
+    const targetAbs = resolve(projectDir);
+    for (const [key, value] of [...terminalSeatCache.entries()]) {
+      const dir = hitProjectDir(value);
+      if (dir && resolve(dir) === targetAbs) terminalSeatCache.delete(key);
+    }
+  }
+
+  function scheduleProjectTick(projectDir) {
+    if (stopped || !projectDir) return;
+    let state = perProject.get(projectDir);
+    if (!state) {
+      state = { timer: null, lastTriggeredAt: null };
+      perProject.set(projectDir, state);
+    }
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    let delay = debounce;
+    if (state.lastTriggeredAt !== null && state.lastTriggeredAt !== undefined) {
+      const elapsed = safeNow() - state.lastTriggeredAt;
+      if (elapsed < minInterval) delay = Math.max(debounceMs, minIntervalMs - elapsed);
+    }
+    scheduledTicks += 1;
+    state.timer = setTimeout(async () => {
+      state.timer = null;
+      if (stopped) return;
+      if (!(await isProjectCurrentlyRegistered(projectDir))) {
+        evictProjectFromSeatCache(projectDir);
+        return;
+      }
+      if (stopped) return;
+      state.lastTriggeredAt = safeNow();
+      eventTriggeredTicks += 1;
+      lastProjectDir = projectDir;
+      try {
+        const result = tickFn(projectDir);
+        if (result && typeof result.catch === 'function') result.catch(() => { /* tick 失败不影响事件循环 */ });
+      } catch { /* tick 抛错不影响事件循环 */ }
+    }, delay);
+    state.timer.unref?.();
+  }
+
+  async function fetchTerminalsSnapshot() {
+    try {
+      const raw = typeof getTerminalsSnapshot === 'function'
+        ? await getTerminalsSnapshot()
+        : await getLiveTerminalsSnapshot();
+      return watchdogBridgeSnapshotList(raw);
+    } catch {
+      return [];
+    }
+  }
+
+  async function findSeatForTerminalId(termId, terminalsSnapshot) {
+    try {
+      const hit = typeof findSeatByTerminal === 'function'
+        ? await findSeatByTerminal(termId, { terminalsSnapshot })
+        : await findActiveSeatByTerminalAsync(termId, { terminalsSnapshot });
+      return hit || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function hitProjectDir(hit) {
+    const dir = hit?.projectDir || hit?.dir || hit?.projectRoot || hit?.workspace?.dir || null;
+    return dir ? String(dir) : null;
+  }
+
+  function rosterConfirmsCachedSeat(cached, termId) {
+    const projectDir = hitProjectDir(cached);
+    if (!projectDir) return null;
+    if (!existsSync(join(projectDir, 'ledger', 'roster.md'))) return null;
+    const cachedMember = cached?.member && typeof cached.member === 'object' ? cached.member : null;
+    const cachedNameRaw = cachedMember?.name ?? cachedMember?.role ?? null;
+    const cachedName = typeof cachedNameRaw === 'string' ? cachedNameRaw.trim() : '';
+    const hcRaw = cachedMember?.hcTerm;
+    const hcTerm = typeof hcRaw === 'string' ? hcRaw.trim() : '';
+    const target = hcTerm && hcTerm !== '—' && hcTerm !== '-' ? hcTerm : String(termId || '').trim();
+    if (!target || target === '—' || target === '-') return false;
+    let members;
+    try {
+      members = parseRoster(projectDir)?.members;
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(members)) return null;
+    return members.some((m) => {
+      if (String(m?.hcTerm ?? '').trim() !== target) return false;
+      if (cachedName) {
+        const memberName = String(m?.name ?? m?.role ?? '').trim();
+        if (memberName && memberName !== cachedName) return false;
+      }
+      return true;
+    });
+  }
+
+  async function confirmCachedSeatStillActive(cached, termId) {
+    const rosterResult = rosterConfirmsCachedSeat(cached, termId);
+    if (rosterResult !== null) return rosterResult;
+    const cachedMember = cached?.member && typeof cached.member === 'object' ? cached.member : null;
+    const hcRaw = cachedMember?.hcTerm;
+    const hcTerm = typeof hcRaw === 'string' ? hcRaw.trim() : '';
+    const target = hcTerm && hcTerm !== '—' && hcTerm !== '-' ? hcTerm : String(termId || '').trim();
+    if (!target) return false;
+    const cachedDir = hitProjectDir(cached);
+    const acceptHit = (candidate) => {
+      if (!hitProjectDir(candidate)) return false;
+      const candidateDir = hitProjectDir(candidate);
+      return !(cachedDir && candidateDir && cachedDir !== candidateDir);
+    };
+    const hit = await findSeatForTerminalId(cached.member?.hcTerm, []);
+    if (acceptHit(hit)) return true;
+    if (target !== String(cached.member?.hcTerm ?? '').trim()) {
+      const hitByTermId = await findSeatForTerminalId(target, []);
+      if (acceptHit(hitByTermId)) return true;
+    }
+    return false;
+  }
+
+  async function statFileFingerprint(filePath) {
+    try {
+      const st = await fsStatAsync(filePath);
+      return `${st.ino}:${st.mtimeMs}:${st.size}`;
+    } catch {
+      return 'missing';
+    }
+  }
+
+  async function recordWatchedStatFingerprints(paths) {
+    const unique = [...new Set(paths.filter((p) => typeof p === 'string' && p.length > 0))];
+    const nextMap = new Map();
+    for (const p of unique) {
+      if (stopped) return;
+      nextMap.set(p, await statFileFingerprint(p));
+    }
+    if (stopped) return;
+    watchedConfigPaths = unique;
+    watchedStatFingerprints = nextMap;
+  }
+
+  function maybeCheckRosterStatOnHeartbeatEvent() {
+    if (stopped || statCheckInFlight || refreshInFlight || watchedConfigPaths.length === 0) return;
+    const nowMs = safeNow();
+    if (lastStatCheckAt > 0 && nowMs - lastStatCheckAt < rosterStatMinInterval) return;
+    lastStatCheckAt = nowMs;
+    statCheckInFlight = true;
+    void (async () => {
+      try {
+        for (const p of watchedConfigPaths) {
+          if (stopped) return;
+          const cur = await statFileFingerprint(p);
+          if (cur !== watchedStatFingerprints.get(p)) {
+            scheduleSeatCacheRefresh();
+            return;
+          }
+        }
+      } finally {
+        statCheckInFlight = false;
+      }
+    })();
+  }
+
+  async function refreshSeatCache(snapshot) {
+    let terminalsSnapshot;
+    if (snapshot === undefined) {
+      terminalsSnapshot = await fetchTerminalsSnapshot();
+    } else if (typeof snapshot === 'function') {
+      try { terminalsSnapshot = watchdogBridgeSnapshotList(await snapshot()); } catch { terminalsSnapshot = []; }
+    } else if (snapshot && typeof snapshot.then === 'function') {
+      try { terminalsSnapshot = watchdogBridgeSnapshotList(await snapshot); } catch { terminalsSnapshot = []; }
+    } else {
+      terminalsSnapshot = watchdogBridgeSnapshotList(snapshot);
+    }
+    if (stopped) return terminalSeatCache;
+    const nextCache = new Map();
+    const nextWatchedPaths = new Set();
+    if (useBatchSeatIndex) {
+      // T608 (I-337)：单次读取登记表与每个项目 roster.md，建内存索引后批量匹配全部终端
+      const batchHits = await findActiveSeatsForSnapshotAsync(terminalsSnapshot, { outWatchedPaths: nextWatchedPaths });
+      if (stopped) return terminalSeatCache;
+      for (const [identifier, hit] of batchHits) {
+        const projectDir = hitProjectDir(hit);
+        if (!projectDir) continue;
+        nextCache.set(identifier, {
+          projectDir,
+          workspaceId: hit.workspaceId ?? hit.workspace?.id ?? null,
+          member: hit.member ?? hit,
+        });
+      }
+    } else {
+      let processed = 0;
+      for (const term of terminalsSnapshot) {
+        if (stopped) return terminalSeatCache;
+        if (processed > 0 && processed % 16 === 0) {
+          await new Promise((r) => setImmediate(r));
+          if (stopped) return terminalSeatCache;
+        }
+        processed += 1;
+        const identifiers = watchdogBridgeTerminalIdentifiers(term);
+        if (identifiers.length === 0) continue;
+        let hit = null;
+        for (const identifier of identifiers) {
+          hit = await findSeatForTerminalId(identifier, terminalsSnapshot);
+          if (hitProjectDir(hit)) break;
+          hit = null;
+        }
+        if (!hit || !hitProjectDir(hit)) continue;
+        const projectDir = hitProjectDir(hit);
+        nextWatchedPaths.add(join(projectDir, 'ledger', 'roster.md'));
+        const cached = {
+          projectDir,
+          workspaceId: hit.workspaceId ?? hit.workspace?.id ?? null,
+          member: hit.member ?? hit,
+        };
+        for (const identifier of identifiers) nextCache.set(identifier, cached);
+      }
+    }
+    if (stopped) return terminalSeatCache;
+    terminalSeatCache.clear();
+    for (const [k, v] of nextCache) terminalSeatCache.set(k, v);
+    lastRefreshAt = safeNow();
+    await recordWatchedStatFingerprints([...nextWatchedPaths]);
+    return terminalSeatCache;
+  }
+
+  function scheduleSeatCacheRefresh() {
+    if (stopped) return;
+    if (refreshInFlight) {
+      refreshPending = true;
+      return;
+    }
+    const elapsed = lastRefreshAt > 0 ? Math.max(0, safeNow() - lastRefreshAt) : refreshMinInterval;
+    if (lastRefreshAt > 0 && elapsed < refreshMinInterval) {
+      refreshPending = true;
+      if (!refreshTimer) {
+        const waitMs = Math.max(1, refreshMinInterval - elapsed);
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null;
+          if (stopped || !refreshPending) return;
+          refreshPending = false;
+          runCoalescedSeatCacheRefresh();
+        }, waitMs);
+        refreshTimer.unref?.();
+      }
+      return;
+    }
+    runCoalescedSeatCacheRefresh();
+  }
+
+  function runCoalescedSeatCacheRefresh() {
+    if (stopped || refreshInFlight) return;
+    refreshInFlight = (async () => {
+      // 让出当前微任务队列，避免在事件派发同步帧内抢占网络与定时器
+      await new Promise((r) => setImmediate(r));
+      if (stopped) return;
+      await refreshSeatCache();
+    })().catch(() => { /* 刷新失败由后续事件补齐 */ }).finally(() => {
+      refreshInFlight = null;
+      if (stopped) {
+        refreshPending = false;
+        return;
+      }
+      if (refreshPending) {
+        refreshPending = false;
+        scheduleSeatCacheRefresh();
+      }
+    });
+  }
+
+  async function onHerdrEvent(...args) {
+    if (stopped) return;
+    try {
+      const normalized = normalizeWatchdogBridgeEvent(args);
+      if (!normalized) return;
+      const { type, params, payload } = normalized;
+      const isTerminalGone = type === 'exited' || type === 'finished' || type === 'lost' || type === 'removed';
+      const isStatusCleared = type === 'status' && (
+        params.status === null || params.to === null || params.value === null
+        || params.data?.status === null || params.data?.to === null || params.data?.value === null
+        || payload?.status === null || payload?.data?.status === null
+      );
+      if (!isTerminalGone && !isStatusCleared) {
+        // 白名单事件直接合并调度刷新；status(非null)/turn 最多每 2 秒异步 stat 登记表与 roster.md，有变才刷新；
+        // title / size / foreground / keep 等直接忽略，零 stat、零快照、零读盘。
+        if (WATCHDOG_BRIDGE_REFRESH_EVENT_TYPES.has(type)) {
+          scheduleSeatCacheRefresh();
+        } else if (WATCHDOG_BRIDGE_STAT_CHECK_EVENT_TYPES.has(type)) {
+          maybeCheckRosterStatOnHeartbeatEvent();
+        }
+        return;
+      }
+      // 触发事件（removed/exited/finished/lost/status:null）：绝不先刷新/清空缓存，
+      // 否则 L1 已删终端快照后仅带地址的事件将无从回查缓存命中在职席位。
+      let terminalsSnapshot = [];
+      try {
+        terminalsSnapshot = typeof getTerminalsSnapshot === 'function'
+          ? watchdogBridgeSnapshotList(await getTerminalsSnapshot())
+          : watchdogBridgeSnapshotList(await getLiveTerminalsSnapshot());
+      } catch {
+        terminalsSnapshot = [];
+      }
+      if (stopped) return;
+      const termIds = extractWatchdogBridgeTermIds(normalized);
+      if (termIds.length === 0) return;
+      lastEventAt = safeNow();
+      lastEventKind = type;
+      for (const termId of termIds) {
+        let hit = await findSeatForTerminalId(termId, terminalsSnapshot);
+        let fromCache = false;
+        if (!hitProjectDir(hit)) {
+          const cached = terminalSeatCache.get(termId) || null;
+          if (cached) {
+            const stillActive = await confirmCachedSeatStillActive(cached, termId);
+            if (!stillActive) {
+              for (const [cachedKey, cachedValue] of [...terminalSeatCache.entries()]) {
+                if (cachedValue === cached) terminalSeatCache.delete(cachedKey);
+              }
+              terminalSeatCache.delete(termId);
+              continue;
+            }
+            hit = cached;
+            fromCache = true;
+          }
+        }
+        const projectDir = hitProjectDir(hit);
+        if (!projectDir || stopped) continue;
+        // C505：触发前校验项目目录当前仍在 projects.json 登记中（缓存命中与正常匹配两条路径统一校验）；
+        // 已移出/注销的项目（即使磁盘 roster.md 仍在）一律 0 次 tick 并清缓存。
+        if (!(await isProjectCurrentlyRegistered(projectDir))) {
+          evictProjectFromSeatCache(projectDir);
+          continue;
+        }
+        if (!fromCache) {
+          terminalSeatCache.set(termId, {
+            projectDir,
+            workspaceId: hit.workspaceId ?? hit.workspace?.id ?? null,
+            member: hit.member ?? hit,
+          });
+        }
+        scheduleProjectTick(projectDir);
+        break;
+      }
+    } catch { /* 事件处理异常绝不冒泡 */ }
+  }
+
+  let unsubscribe = null;
+  let subscribeVia = null;
+  const attachAttempts = [
+    () => {
+      if (typeof herdrClient?.subscribe === 'function') {
+        const result = herdrClient.subscribe(onHerdrEvent);
+        subscribeVia = 'subscribe';
+        if (typeof result === 'function') unsubscribe = result;
+        return true;
+      }
+      return false;
+    },
+    () => {
+      if (typeof herdrClient?.on === 'function') {
+        subscribeVia = 'on';
+        if (herdrClient.on.length >= 2) herdrClient.on('event', onHerdrEvent);
+        else herdrClient.on(onHerdrEvent);
+        return true;
+      }
+      return false;
+    },
+    () => {
+      if (typeof herdrClient?.onEvent === 'function') {
+        const result = herdrClient.onEvent(onHerdrEvent);
+        subscribeVia = 'onEvent';
+        if (typeof result === 'function') unsubscribe = result;
+        return true;
+      }
+      return false;
+    },
+    () => {
+      if (typeof herdrClient?.addEventListener === 'function') {
+        herdrClient.addEventListener('event', onHerdrEvent);
+        subscribeVia = 'addEventListener';
+        return true;
+      }
+      return false;
+    },
+  ];
+  for (const attempt of attachAttempts) {
+    if (subscribeVia) break;
+    try { attempt(); } catch { /* 下一种订阅方式继续尝试 */ }
+  }
+
+  // 构造时立即用最新快照预热席位缓存（异步执行，失败静默；不阻塞构造与事件循环）。
+  void refreshSeatCache().catch(() => { /* 预热失败由后续事件刷新补齐 */ });
+
+  function stop() {
+    if (stopped && unsubscribeDone) return;
+    stopped = true;
+    refreshPending = false;
+    if (refreshTimer) {
+      try { clearTimeout(refreshTimer); } catch { /* ignore */ }
+      refreshTimer = null;
+    }
+    for (const state of perProject.values()) {
+      if (state?.timer) {
+        try { clearTimeout(state.timer); } catch { /* ignore */ }
+        state.timer = null;
+      }
+    }
+    perProject.clear();
+    terminalSeatCache.clear();
+    if (unsubscribeDone) return;
+    unsubscribeDone = true;
+    try {
+      if (typeof unsubscribe === 'function') unsubscribe();
+    } catch { /* 解绑失败不影响停机 */ }
+    try {
+      if (subscribeVia === 'on') {
+        if (herdrClient?.on?.length >= 2) {
+          if (typeof herdrClient?.off === 'function') herdrClient.off('event', onHerdrEvent);
+          else if (typeof herdrClient?.removeListener === 'function') herdrClient.removeListener('event', onHerdrEvent);
+        } else if (typeof herdrClient?.off === 'function') {
+          herdrClient.off(onHerdrEvent);
+        } else if (typeof herdrClient?.removeListener === 'function') {
+          herdrClient.removeListener(onHerdrEvent);
+        }
+      } else if (subscribeVia === 'onEvent') {
+        if (typeof herdrClient?.offEvent === 'function') herdrClient.offEvent(onHerdrEvent);
+        else if (typeof herdrClient?.off === 'function') herdrClient.off('event', onHerdrEvent);
+        else if (typeof herdrClient?.removeListener === 'function') herdrClient.removeListener('event', onHerdrEvent);
+      } else if (subscribeVia === 'addEventListener') {
+        if (typeof herdrClient?.removeEventListener === 'function') herdrClient.removeEventListener('event', onHerdrEvent);
+      }
+    } catch { /* 解绑失败不影响停机 */ }
+  }
+
+  function getMetrics() {
+    return {
+      eventTriggeredTicks,
+      scheduledTicks,
+      lastEventAt,
+      lastEventKind,
+      lastProjectDir,
+      pendingProjects: perProject.size,
+    };
+  }
+
+  return { stop, getMetrics, refreshSeatCache, terminalSeatCache };
+}
+
+/** 运维脚本同源执行器别名：透传 core/l2/ops-runner 的 runGlobalScriptOp（本文件既有导入）。 */
+async function runOpsExec(options = {}) {
+  return runGlobalScriptOp(options);
+}
+
+/** 异步拉起 rotate.mjs（剥离 HC_TERMINAL_ID 以宿主 human 身份）；透传 runRotateChild 的超时收割语义。 */
+async function runRotateAsync(args, cwd, env, timeoutMs = 30_000) {
+  return runRotateChild(args, cwd, env ?? buildRotateChildEnv(), timeoutMs);
+}
+
+const WORKSPACE_SEAT_NAME_RE = /^[A-Za-z0-9_-]+$/;
+const WORKSPACE_KIND_PATH_RE = /^\/_portal\/api\/workspaces\/([^/]+)\/kind$/;
+const WORKSPACE_ID_PATH_RE = /^\/_portal\/api\/workspaces\/([^/]+)$/;
+
+function pickWorkspaceBodyFields(body, keys) {
+  const src = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const out = {};
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(src, key)) out[key] = src[key];
+  }
+  return out;
+}
+
+function findWorkspaceRecord(workspaceId) {
+  const id = String(workspaceId ?? '').trim();
+  if (!id) return null;
+  try {
+    const store = readWorkspacesStore();
+    const list = Array.isArray(store?.workspaces) ? store.workspaces : [];
+    return list.find((ws) => String(ws?.id ?? '') === id) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function readWorkspaceJsonBody(req, json) {
+  try {
+    return { body: await readBody(req) };
+  } catch (err) {
+    if (err?.statusCode === 413 || err?.code === 'payload_too_large') {
+      json(413, { error: err.message || '请求体超过大小限制', code: 'payload_too_large' });
+    } else {
+      json(400, { error: '非法 JSON 请求体' });
+    }
+    return { done: true };
+  }
+}
+
+/**
+ * 阶段 131 S1b：/_portal/api/workspaces*、/_portal/api/seat/revive、/_portal/api/rotate/cancel。
+ * 非 GET：同源校验 + Content-Type 含 application/json（DELETE 无体时只在显式声明了非 JSON 类型才拦）
+ * + 设备鉴权（verifyPortalAuth）+ watch 角色 403；GET 仅鉴权（watch 放行）。
+ */
+async function handlePortalWorkspacesApi(req, _res, json, pathname) {
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const og = checkSameOrigin(req);
+    if (!og.ok) return json(403, { error: og.reason, code: 'invalid_origin' });
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    const contentTypeApplies = method !== 'DELETE' || ct.trim() !== '';
+    if (contentTypeApplies && !ct.includes('application/json')) {
+      return json(415, { error: '请求必须携带 Content-Type: application/json', code: 'unsupported_media_type' });
+    }
+  }
+  const auth = await verifyPortalAuth(req);
+  if (!auth.authenticated) {
+    return json(401, { error: '未鉴权：请先完成门户设备白名单认证', code: 'unauthorized' });
+  }
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && auth.role === 'watch') {
+    return json(403, { error: '只读观察设备无权修改工作区', code: 'forbidden_watch_role' });
+  }
+
+  if (pathname === '/_portal/api/workspaces') {
+    if (method === 'GET') {
+      try { await reconcileWorkspacesWithProjectsAsync(); } catch { /* 对账失败回落既有登记簿直读 */ }
+      const terminalsSnapshot = await getLiveTerminalsSnapshot();
+      const workspaces = await listWorkspacesEnrichedAsync({ terminalsSnapshot });
+      return json(200, { workspaces });
+    }
+    if (method === 'POST') {
+      const parsed = await readWorkspaceJsonBody(req, json);
+      if (parsed.done) return true;
+      const cleanBody = pickWorkspaceBodyFields(parsed.body, ['dir', 'parent', 'folderName', 'kind', 'name', 'confirmBak', 'reuseProject']);
+      const result = await createWorkspaceAsync(cleanBody);
+      if (result?.ok && result.workspace?.kind === 'project') {
+        triggerProjectWatchdogTick(result.workspace.dir);
+      }
+      return json(result?.ok ? 200 : (result?.status || 500), result);
+    }
+    return json(405, { error: '仅支持 GET / POST' });
+  }
+
+  if (pathname === '/_portal/api/workspaces/preflight') {
+    if (method !== 'POST') return json(405, { error: '仅支持 POST' });
+    const parsed = await readWorkspaceJsonBody(req, json);
+    if (parsed.done) return true;
+    const cleanBody = pickWorkspaceBodyFields(parsed.body, ['dir', 'parent', 'folderName', 'kind']);
+    const result = await preflightWorkspaceAsync(cleanBody);
+    return json(result?.ok ? 200 : (result?.status || 400), result);
+  }
+
+  const kindMatch = WORKSPACE_KIND_PATH_RE.exec(pathname);
+  if (kindMatch) {
+    if (method !== 'POST') return json(405, { error: '仅支持 POST' });
+    let id = kindMatch[1];
+    try { id = decodeURIComponent(kindMatch[1]); } catch { return json(400, { error: '非法 id', code: 'invalid_id' }); }
+    const parsed = await readWorkspaceJsonBody(req, json);
+    if (parsed.done) return true;
+    const prevKind = findWorkspaceRecord(id)?.kind ?? null;
+    const cleanBody = pickWorkspaceBodyFields(parsed.body, ['kind', 'confirmBak', 'force', 'reuseProject']);
+    const terminalsSnapshot = await getLiveTerminalsSnapshot();
+    const result = await changeWorkspaceKindAsync(id, cleanBody, { terminalsSnapshot });
+    if (result?.ok && result.workspace?.dir) {
+      if (prevKind === 'project' && result.workspace.kind === 'chat') {
+        cancelProjectWatchdogTick(result.workspace.dir);
+      } else if (prevKind === 'chat' && result.workspace.kind === 'project') {
+        triggerProjectWatchdogTick(result.workspace.dir);
+      } else if (!prevKind && cleanBody?.kind === 'chat' && result.workspace.kind === 'chat') {
+        cancelProjectWatchdogTick(result.workspace.dir);
+      } else if (!prevKind && cleanBody?.kind === 'project' && result.workspace.kind === 'project') {
+        triggerProjectWatchdogTick(result.workspace.dir);
+      }
+    }
+    return json(result?.ok ? 200 : (result?.status || 500), result);
+  }
+
+  const workspaceIdMatch = WORKSPACE_ID_PATH_RE.exec(pathname);
+  if (workspaceIdMatch) {
+    let id = workspaceIdMatch[1];
+    try { id = decodeURIComponent(workspaceIdMatch[1]); } catch { return json(400, { error: '非法 id', code: 'invalid_id' }); }
+    if (method === 'PATCH') {
+      const parsed = await readWorkspaceJsonBody(req, json);
+      if (parsed.done) return true;
+      const cleanBody = pickWorkspaceBodyFields(parsed.body, ['name', 'pinned', 'order']);
+      const result = await updateWorkspaceAsync(id, cleanBody);
+      return json(result?.ok ? 200 : (result?.status || 500), result);
+    }
+    if (method === 'DELETE') {
+      const prevKind = findWorkspaceRecord(id)?.kind ?? null;
+      const terminalsSnapshot = await getLiveTerminalsSnapshot();
+      const result = await deleteWorkspaceAsync(id, { terminalsSnapshot });
+      if (result?.ok && (result.workspace?.kind === 'project' || prevKind === 'project') && result.dir) {
+        cancelProjectWatchdogTick(result.dir);
+      }
+      return json(result?.ok ? 200 : (result?.status || 500), result);
+    }
+    return json(405, { error: '仅支持 PATCH / DELETE' });
+  }
+
+  if (pathname === '/_portal/api/seat/revive') {
+    if (method !== 'POST') return json(405, { error: '仅支持 POST' });
+    const parsed = await readWorkspaceJsonBody(req, json);
+    if (parsed.done) return true;
+    const body = parsed.body && typeof parsed.body === 'object' ? parsed.body : {};
+    const workspaceId = String(body.workspaceId ?? '').trim();
+    const ws = findWorkspaceRecord(workspaceId);
+    if (!ws) return json(404, { error: '工作区不存在', code: 'not_found', workspaceId });
+    if (ws.kind !== 'project') return json(400, { error: '仅项目型工作区可复活席位', code: 'not_project', workspaceId });
+    const name = String(body.name ?? '').trim();
+    if (!WORKSPACE_SEAT_NAME_RE.test(name)) {
+      return json(400, { error: 'name 非法：仅允许 [A-Za-z0-9_-]+', code: 'invalid_name', workspaceId });
+    }
+    try {
+      const opRes = await runOpsExec({
+        op: 'revive',
+        args: [name, '--project-root', ws.dir],
+        projectRoot: ws.dir,
+        cwd: ws.dir,
+        env: process.env,
+        caller: null,
+      });
+      const stdout = opRes?.stdout ?? '';
+      const stderr = opRes?.stderr ?? '';
+      if (opRes?.exitCode === 0) {
+        return json(200, { ok: true, workspaceId, name, exitCode: 0, stdout, stderr });
+      }
+      return json(502, {
+        ok: false,
+        error: String(stderr).trim() || 'revive 执行失败',
+        code: 'revive_failed',
+        workspaceId,
+        name,
+        exitCode: opRes?.exitCode ?? -1,
+        stdout,
+        stderr,
+      });
+    } catch (e) {
+      return json(502, {
+        ok: false,
+        error: String(e?.message ?? e),
+        code: e?.code || 'revive_failed',
+        workspaceId,
+        name,
+        exitCode: e?.exitCode ?? -1,
+        stdout: e?.stdout ?? '',
+        stderr: e?.stderr ?? '',
+      });
+    }
+  }
+
+  if (pathname === '/_portal/api/rotate/cancel') {
+    if (method !== 'POST') return json(405, { error: '仅支持 POST' });
+    const parsed = await readWorkspaceJsonBody(req, json);
+    if (parsed.done) return true;
+    const body = parsed.body && typeof parsed.body === 'object' ? parsed.body : {};
+    const workspaceId = String(body.workspaceId ?? '').trim();
+    const ws = findWorkspaceRecord(workspaceId);
+    if (!ws) return json(404, { error: '工作区不存在', code: 'not_found', workspaceId });
+    if (ws.kind !== 'project') return json(400, { error: '仅项目型工作区可取消会话新生', code: 'not_project', workspaceId });
+    const name = String(body.name ?? '').trim();
+    if (!WORKSPACE_SEAT_NAME_RE.test(name)) {
+      return json(400, { error: 'name 非法：仅允许 [A-Za-z0-9_-]+', code: 'invalid_name', workspaceId });
+    }
+    let mode = 'M';
+    try { mode = readProject(ws.dir)?.mode || 'M'; } catch { mode = 'M'; }
+    const rotateScript = resolveRotateScriptPath(ws.dir, mode);
+    const r = await runRotateAsync([rotateScript, name, '--project-root', ws.dir, '--cancel'], ws.dir, buildRotateChildEnv(), 30_000);
+    if (r.spawnError) {
+      return json(502, {
+        ok: false,
+        error: `rotate.mjs --cancel 执行失败：${r.spawnError.message}`,
+        code: 'rotate_spawn_failed',
+        workspaceId,
+        name,
+        exitCode: r.exitCode ?? -1,
+        stdout: r.stdout ?? '',
+        stderr: r.stderr ?? '',
+      });
+    }
+    if (r.timedOut) {
+      return json(502, {
+        ok: false,
+        error: 'rotate.mjs --cancel 超过 30s 未退出，已 SIGTERM/SIGKILL 终止',
+        code: 'rotate_spawn_failed',
+        workspaceId,
+        name,
+        exitCode: r.exitCode ?? -1,
+        stdout: r.stdout ?? '',
+        stderr: r.stderr ?? '',
+        timeout: true,
+      });
+    }
+    if (r.exitCode !== 0) {
+      return json(502, {
+        ok: false,
+        error: String(r.stderr ?? '').trim() || 'rotate.mjs --cancel 执行失败',
+        code: 'rotate_cancel_failed',
+        workspaceId,
+        name,
+        exitCode: r.exitCode ?? -1,
+        stdout: r.stdout ?? '',
+        stderr: r.stderr ?? '',
+      });
+    }
+    return json(200, { ok: true, workspaceId, name, stdout: r.stdout ?? '' });
+  }
+
+  return json(404, { error: 'not found' });
+}
+
+/**
+ * 阶段 133 · S2a：GET /_portal/api/sessions/preview?ids=agent:id,pureId
+ * 历史会话首句/尾句只读预览（与 /_portal/api/workspaces 同级门户鉴权链）：
+ * 未鉴权 401；非 GET 405；ids 空返回空预览；非法 id 400；软链逃逸 403；正常 200。
+ */
+async function handlePortalSessionPreviewApi(req, _res, json, url) {
+  const method = String(req.method || 'GET').toUpperCase();
+  const auth = await verifyPortalAuth(req);
+  if (!auth.authenticated) {
+    return json(401, { error: '未鉴权：请先完成门户设备白名单认证', code: 'unauthorized' });
+  }
+  if (method !== 'GET') {
+    return json(405, { ok: false, error: '仅支持 GET', code: 'method_not_allowed' });
+  }
+  const parsed = parseSessionPreviewIdsParam(url.searchParams.getAll('ids'));
+  if (!parsed.ok) {
+    return json(400, { ok: false, code: parsed.code || 'invalid_session_id', error: parsed.error || 'session id 非法' });
+  }
+  try {
+    const result = await readSessionPreviews(parsed.items, { homeDir: homedir() });
+    return json(200, { ok: true, previews: result.previews });
+  } catch (e) {
+    if (e?.code === 'forbidden_path') {
+      return json(403, { ok: false, code: 'forbidden_path', error: String(e?.message ?? '会话文件路径越界，已拒绝读取') });
+    }
+    if (e?.code === 'invalid_session_id') {
+      return json(400, { ok: false, code: 'invalid_session_id', error: String(e?.message ?? 'session id 非法') });
+    }
+    return json(500, { ok: false, code: e?.code || 'session_preview_failed', error: String(e?.message ?? e) });
+  }
+}
+
+/**
+ * 阶段 135 · S3a：GET/PUT /_portal/api/launch-defaults —— 全局启动默认配置（launch-defaults.json）。
+ * 与 workspaces / sessions/preview 同级门户鉴权链：未鉴权 401；GET 允许只读（含 watch）；
+ * PUT 阻断 watch（403 forbidden_watch_role），并经同源 + Content-Type: application/json 守卫后
+ * 严格校验 JSON 体（非法 400、超限 413），成功回最新保存配置本身 { version, agents }；
+ * 其余方法 405。路径每次请求经 launch-defaults 模块按 process.env 动态解析，
+ * 跟随 CODINGHUB_PROJECTS_FILE 所在目录，绝不缓存构造期路径。
+ */
+async function handlePortalLaunchDefaultsApi(req, _res, json) {
+  const method = String(req.method || 'GET').toUpperCase();
+  const auth = await verifyPortalAuth(req);
+  if (!auth.authenticated) {
+    return json(401, { ok: false, error: '未鉴权：请先完成门户设备白名单认证', code: 'unauthorized' });
+  }
+  if (method !== 'GET' && method !== 'PUT') {
+    return json(405, { ok: false, error: '仅支持 GET / PUT', code: 'method_not_allowed' });
+  }
+  if (method === 'GET') {
+    try {
+      return json(200, readLaunchDefaults(process.env));
+    } catch (e) {
+      return json(500, { ok: false, code: e?.code || 'launch_defaults_read_failed', error: String(e?.message ?? e) });
+    }
+  }
+  // PUT
+  if (auth.role === 'watch') {
+    return json(403, { ok: false, error: '只读观察设备无权修改全局启动默认配置', code: 'forbidden_watch_role' });
+  }
+  const og = checkSameOrigin(req);
+  if (!og.ok) return json(403, { ok: false, error: og.reason, code: 'invalid_origin' });
+  const ct = String(req.headers?.['content-type'] || '').toLowerCase();
+  if (!ct.includes('application/json')) {
+    return json(415, { ok: false, error: '请求必须携带 Content-Type: application/json', code: 'unsupported_media_type' });
+  }
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (err) {
+    if (err?.statusCode === 413 || err?.code === 'payload_too_large') {
+      return json(413, { ok: false, error: err.message || '请求体超过大小限制', code: 'payload_too_large' });
+    }
+    return json(400, { ok: false, error: '非法 JSON 请求体', code: 'invalid_json' });
+  }
+  const validated = validateLaunchDefaultsPayload(body);
+  if (!validated.ok) {
+    return json(400, { ok: false, code: validated.code || 'invalid_launch_defaults', error: validated.error });
+  }
+  try {
+    const saved = writeLaunchDefaults(validated.value, process.env);
+    return json(200, saved);
+  } catch (e) {
+    if (e?.statusCode === 400 || e?.code === 'invalid_launch_defaults') {
+      return json(400, { ok: false, code: e.code, error: String(e?.message ?? e) });
+    }
+    return json(500, { ok: false, code: e?.code || 'launch_defaults_write_failed', error: String(e?.message ?? e) });
+  }
+}
+
+/**
+ * 阶段 134 · S6b（T564 / I-277）：GET /_portal/api/sessions/storage?engine=<e>&nativeId=<id>[&fgPid=<pid>]
+ * 会话存储占用量只读接口（与 sessions/preview 同级门户鉴权链：未鉴权 401，非 GET 405）：
+ * 直接复用 scripts/engines.mjs 的 measureSessionStorage，不另写测量逻辑；
+ * 短时内存缓存（TTL 15s、上限 500 条）避免每次悬停都扫盘；响应只回占用量，
+ * 绝不回传 jsonlPath/dbPath 等宿主机内部绝对路径。
+ */
+const SESSION_STORAGE_CACHE_TTL_MS = 15_000;
+const SESSION_STORAGE_CACHE_MAX = 500;
+const sessionStorageCache = new Map();
+
+async function handlePortalSessionStorageApi(req, _res, json, url) {
+  const method = String(req.method || 'GET').toUpperCase();
+  const auth = await verifyPortalAuth(req);
+  if (!auth.authenticated) {
+    return json(401, { error: '未鉴权：请先完成门户设备白名单认证', code: 'unauthorized' });
+  }
+  if (method !== 'GET') {
+    return json(405, { ok: false, error: '仅支持 GET', code: 'method_not_allowed' });
+  }
+  const engine = String(url.searchParams.get('engine') ?? '');
+  if (!/^[a-z0-9_-]{1,24}$/i.test(engine)) {
+    return json(400, { ok: false, code: 'invalid_engine', error: 'engine 非法' });
+  }
+  const nativeId = String(url.searchParams.get('nativeId') ?? '');
+  if (
+    !/^[A-Za-z0-9._-]{1,128}$/.test(nativeId)
+    || nativeId.includes('..')
+    || nativeId.includes('/')
+    || nativeId.includes('\\')
+    || nativeId.includes('\0')
+  ) {
+    return json(400, { ok: false, code: 'invalid_native_id', error: 'nativeId 非法' });
+  }
+  let fgPid = null;
+  const fgPidRaw = url.searchParams.get('fgPid');
+  if (fgPidRaw !== null && fgPidRaw !== '') {
+    if (!/^\d+$/.test(fgPidRaw)) {
+      return json(400, { ok: false, code: 'invalid_fg_pid', error: 'fgPid 非法' });
+    }
+    const parsedFgPid = Number(fgPidRaw);
+    if (!Number.isInteger(parsedFgPid) || parsedFgPid <= 0) {
+      return json(400, { ok: false, code: 'invalid_fg_pid', error: 'fgPid 非法' });
+    }
+    fgPid = parsedFgPid;
+  }
+  const cacheKey = `${engine}::${nativeId}::${fgPid || ''}`;
+  const now = Date.now();
+  const hit = sessionStorageCache.get(cacheKey);
+  if (hit && hit.expiresAt > now) {
+    return json(200, { ok: true, engine, nativeId, ...hit.payload, cached: true });
+  }
+  if (hit) sessionStorageCache.delete(cacheKey);
+  let measured = null;
+  try {
+    measured = measureSessionStorage(engine, { nativeId, fgPid });
+  } catch {
+    measured = null;
+  }
+  const numOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const dbBytes = numOrNull(measured?.dbBytes);
+  const jsonlBytes = numOrNull(measured?.jsonlBytes);
+  const rssMb = numOrNull(measured?.rssMb);
+  let bytes = null;
+  if (dbBytes !== null && jsonlBytes !== null) bytes = dbBytes + jsonlBytes;
+  else if (jsonlBytes !== null) bytes = jsonlBytes;
+  else if (dbBytes !== null) bytes = dbBytes;
+  const payload = {
+    displayLabel: typeof measured?.displayLabel === 'string' ? measured.displayLabel : null,
+    bytes,
+    dbBytes,
+    jsonlBytes,
+    rssMb,
+  };
+  sessionStorageCache.delete(cacheKey);
+  while (sessionStorageCache.size >= SESSION_STORAGE_CACHE_MAX) {
+    const oldest = sessionStorageCache.keys().next().value;
+    if (oldest === undefined) break;
+    sessionStorageCache.delete(oldest);
+  }
+  sessionStorageCache.set(cacheKey, { expiresAt: now + SESSION_STORAGE_CACHE_TTL_MS, payload });
+  return json(200, { ok: true, engine, nativeId, ...payload, cached: false });
 }
 
 /** 列出项目邮局某收件人的全部暂存（GET mail/state 用）：{stashId, meta, text}；坏档跳过、绝不抛错。 */
@@ -2009,13 +3444,15 @@ function countInboxPending(dir, role) {
   }
 }
 
-/** hc get 单终端细节（labels + 前台 pid/argv），供 lifecycle 判定与体积探测；失败返回 null。 */
+/** hc get 单终端细节（真实 address + labels + 前台 pid/argv），供 lifecycle/新生窗格地址判定与体积探测；失败返回 null。 */
 async function fetchHcTermDetail(term, runHc = hcRunAsync) {
   try {
     const r = await runHc(['get', term], 5000);
     if (r.error || !r.out) return null;
     const j = JSON.parse(r.out);
+    const address = typeof j?.address === 'string' && j.address.trim() ? j.address.trim() : null;
     return {
+      address,
       labels: j?.labels ?? {},
       fgPid: Number.isFinite(j?.foreground?.pid) ? j.foreground.pid : null,
       fgArgv: Array.isArray(j?.foreground?.argv) ? j.foreground.argv : null,
@@ -2101,7 +3538,13 @@ function decorateRegistryEntry(base, mode, members) {
  */
 export async function scanWatchdogRegistry({ runTicks = false, liveTerminals = null, enrich = true } = {}) {
   const entries = readWatchdogRegistry();
-  const termMap = new Map((liveTerminals || []).map((t) => [t.hcTerm, t]));
+  // I-314 同类核对：roster 第四列可写终端名或真实地址，termMap 同时按 hcTerm / address / name 建索引。
+  const termMap = new Map();
+  for (const t of liveTerminals || []) {
+    if (t?.hcTerm) termMap.set(t.hcTerm, t);
+    if (t?.address && !termMap.has(t.address)) termMap.set(t.address, t);
+    if (t?.name && !termMap.has(t.name)) termMap.set(t.name, t);
+  }
   const result = [];
   for (const item of entries) {
     const dir = item?.dir;
@@ -2384,10 +3827,73 @@ export async function collectWatchdogAlerts() {
  * 自有 POST /_portal/api/pane/keys 的 locked 423、投递员 ctx.gate（setPhase/isViewed/sawTypedInput）
  * 与 GET /_portal/api/mail/state 的 phase/until 真源，共用同一份窗格阶段。
  */
-export const mailGate = createWsGate({ log: (msg) => console.warn(`[mail-gate] ${msg}`) });
+/**
+ * 阶段 134 S1b（I-271/T559）：subcli 任务窗格只读判定（零阻塞、零同步子进程）。
+ * 只查 L1 herdr 客户端内存快照（getRawTerminal / listRawTerminals），按 address / name / pane_id
+ * 匹配终端；labels.kind === 'subcli' 时返回 { readOnly: true, jobId }，否则 false。绝不抛错。
+ */
+export function isSubcliReadOnlyPane(paneId) {
+  const id = String(paneId || '');
+  if (!id) return false;
+  try {
+    const client = coreHerdrClient;
+    if (!client) return false;
+    const labelsOf = (term) => {
+      if (!term || typeof term !== 'object') return null;
+      const candidates = [term.labels, term.raw?.labels, term.terminal?.labels, term.terminal?.raw?.labels];
+      for (const candidate of candidates) {
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) return candidate;
+      }
+      return null;
+    };
+    const matchesId = (term) => Boolean(term && typeof term === 'object'
+      && [term.address, term.name, term.pane_id, term.paneId, term.id, term.terminal_id, term.terminalId, term.hcTerm, term.terminal]
+        .some((value) => value === id));
+    let terminal = null;
+    if (typeof client.getRawTerminal === 'function') {
+      try {
+        const raw = client.getRawTerminal(id);
+        if (raw && typeof raw === 'object') terminal = raw;
+      } catch { /* 继续走列表查找 */ }
+    }
+    if (!terminal || !matchesId(terminal)) {
+      let list = null;
+      if (typeof client.listRawTerminals === 'function') {
+        try {
+          list = workspaceSnapshotListFromValue(client.listRawTerminals());
+        } catch {
+          list = null;
+        }
+      }
+      const found = Array.isArray(list) ? list.find((entry) => matchesId(entry) || matchesId(entry?.terminal) || matchesId(entry?.raw)) : null;
+      if (found) terminal = found;
+    }
+    const labels = labelsOf(terminal);
+    if (labels?.kind === 'subcli') {
+      return { readOnly: true, jobId: labels.job ? String(labels.job) : '' };
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
-/** I-125：当前已标记为 rotating 的门禁窗格（跨轮次比对；离开 rotating 集合时必须显式恢复输入）。 */
-const rotatingGatePaneIds = new Set();
+export const mailGate = createWsGate({
+  log: (msg) => console.warn(`[mail-gate] ${msg}`),
+  isReadOnlyPane: (paneId) => isSubcliReadOnlyPane(paneId),
+});
+
+/** I-125 + I-314：按 gate 实例独立记录已标记为 rotating 的门禁窗格（跨轮次比对；离开 rotating 集合或更换终端后旧地址显式恢复输入）。 */
+const rotatingGatePaneIdsByGate = new WeakMap();
+function getTrackedRotatingPanes(gate) {
+  if (!gate || typeof gate !== 'object') return new Set();
+  let set = rotatingGatePaneIdsByGate.get(gate);
+  if (!set) {
+    set = new Set();
+    rotatingGatePaneIdsByGate.set(gate, set);
+  }
+  return set;
+}
 
 /**
  * I-125：把 `lifecycle === 'rotating'` 的窗格集合同步到 ws-gate（严格排除 rotating_blocked）。
@@ -2407,31 +3913,33 @@ export function syncRotatingGatePanes(activeRotatingPaneIds, gate = mailGate) {
   } catch {
     return { rotating: [], released: [] };
   }
+  const tracked = getTrackedRotatingPanes(gate);
   const released = [];
   if (!gate || typeof gate.setRotating !== 'function') {
-    rotatingGatePaneIds.clear();
+    tracked.clear();
     return { rotating: Array.from(next), released };
   }
   const apply = (id, active) => {
     try { gate.setRotating(id, active); } catch { /* 单窗格失败不阻断其余 */ }
   };
-  for (const id of rotatingGatePaneIds) {
+  for (const id of tracked) {
     if (next.has(id)) continue;
     apply(id, false);
     released.push(id);
   }
   for (const id of next) {
-    if (!rotatingGatePaneIds.has(id)) apply(id, true);
+    if (!tracked.has(id)) apply(id, true);
   }
-  rotatingGatePaneIds.clear();
-  for (const id of next) rotatingGatePaneIds.add(id);
+  tracked.clear();
+  for (const id of next) tracked.add(id);
   return { rotating: Array.from(next), released };
 }
 
 const ovis = createOvisProxy(undefined, mailGate);
 ovis.setCodingHubAuthResolver(resolveCodingHubDeviceAuth);
+ovis.setStrictWebBrowserCheck(isStrictWebBrowserRequest);
 const agyProxy = createAgyProxy({ fetchUpstreamJson: ovis.fetchUpstreamJson });
-const agentPanel = createAgentPanelProxy();
+const agentPanel = createAgentPanelProxy(WEB_ONLY ? { managed: false } : {});
 
 export const ALLOWED_PORTAL_KEYS = new Set([
   'alt+m',
@@ -2454,6 +3962,27 @@ export function isNativeOvisAppRequest(req) {
   const cookies = parseCookies(req?.headers?.cookie || '');
   if (cookies.get('ch_native_app') === '1') return true;
   return false;
+}
+
+export function isStrictWebBrowserRequest(req) {
+  return isWebAuthScope() && !isNativeOvisAppRequest(req);
+}
+
+const OVIS_UPDATE_BLOCKED_PREFIXES = ['/api/updates', '/api/herdr/update'];
+
+/**
+ * 阶段 138（T585 / I-268 + C620）：Ovis 更新接口屏蔽判定（纯函数）。
+ * `/api/updates`、`/api/herdr/update`（精确及 `/` 前缀）的非 GET 且非 HEAD 请求一律拦截；
+ * GET / HEAD 放行透传。判定与请求来源无关（浏览器/手机 App、7320/7318 同口径），
+ * 故 handler 必须在 `!isNativeOvisAppRequest(req)` 判断之前执行本判定。
+ */
+export function isOvisUpdatePathBlocked(method, pathname) {
+  const verb = String(method ?? '').trim().toUpperCase();
+  if (verb === 'GET' || verb === 'HEAD') return false;
+  const path = String(pathname ?? '');
+  return OVIS_UPDATE_BLOCKED_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+  );
 }
 
 /** 识别指定终端的引擎（供 POST /_portal/api/pane/keys 的 steer 智能映射使用）。 */
@@ -2507,7 +4036,14 @@ async function readPaneBodyViaGate(req) {
   if (guard && guard.engaged && guard.locked) {
     if (guard.rest) guard.rest.resume(); // 丢弃剩余请求体
     // I-125：保留门禁原因码（rotating / mail_delivering），由调用方回 423 时原样带出。
-    return { locked: true, code: guard.code || 'mail_delivering' };
+    // 阶段 134 S1b：只读窗格保留 subcli_readonly 码与提示文案（error 字段）。
+    return {
+      locked: true,
+      code: guard.code || 'mail_delivering',
+      ...(guard.code === WS_GATE_READONLY_CODE || guard.readOnly
+        ? { readOnly: true, error: guard.error || WS_GATE_READONLY_MESSAGE, jobId: guard.jobId || '' }
+        : {}),
+    };
   }
   let text = guard && guard.prefix && guard.prefix.length ? guard.prefix.toString('utf8') : '';
   if (guard && guard.rest) {
@@ -2545,6 +4081,9 @@ async function handlePortalPaneKeys(req, _res, json, { runHc = hcRunAsync } = {}
       return json(413, { ok: false, code: 'payload_too_large', error: guarded.error || '请求体超过 1 MiB 限制' });
     }
     if (guarded.locked) {
+      if (guarded.code === WS_GATE_READONLY_CODE || guarded.readOnly) {
+        return json(423, { ok: false, code: WS_GATE_READONLY_CODE, error: guarded.error || WS_GATE_READONLY_MESSAGE });
+      }
       if (guarded.code && guarded.code !== 'mail_delivering') return json(423, { ok: false, code: guarded.code });
       return json(423, { ok: false, code: 'mail_delivering' });
     }
@@ -2608,6 +4147,10 @@ const PORTAL_DEVICE_COOKIE_NAMES = [
 
 /** 提取与 verifyPortalAuth 完全一致的设备令牌候选（8 个 Cookie + Authorization: Device/Bearer）。 */
 function extractPortalDeviceCandidates(req) {
+  if (isStrictWebBrowserRequest(req)) {
+    const cookies = parseCookies(req?.headers?.cookie || '');
+    return [cookies.get(WEB_DEVICE_COOKIE_NAME)].filter(Boolean);
+  }
   const cookies = parseCookies(req.headers?.cookie || '');
   const authHdr = String(req.headers?.authorization || '').trim();
   const deviceHdr = /^device\s+(.+)$/i.exec(authHdr)?.[1]?.trim() ?? null;
@@ -2644,6 +4187,14 @@ async function verifyPortalAuth(req) {
     };
   }
 
+  if (isStrictWebBrowserRequest(req)) {
+    return {
+      required: true,
+      authenticated: false,
+      reason: 'codinghub_auth_required',
+    };
+  }
+
   const ovisAuth = await ovis.verifyRequestAuth(req);
   if (ovisAuth.authenticated) {
     // 仅在 Ovis 确实配置了鉴权且验证通过时放行；若 Ovis 未配鉴权（authConfigured=false），门户仍须走 CodingHub 独立鉴权！
@@ -2656,6 +4207,13 @@ async function verifyPortalAuth(req) {
     authenticated: false,
     reason: 'codinghub_auth_required',
   };
+}
+
+/** 已鉴权 agy 会话只读接口接管：供主调度器在通用代理与浏览器拒绝名单之前调用，未鉴权零进入。 */
+async function tryHandleAgyConversation(req, res, url) {
+  const auth = await verifyPortalAuth(req);
+  if (!auth.authenticated) return false;
+  return agyProxy.tryHandle(req, res, url);
 }
 
 function getClientIp(req) {
@@ -2684,12 +4242,22 @@ async function handlePortalAuthApi(subPath, req, res, json) {
     }
   }
 
+  // 退出登录只清本机 Cookie（绝不吊销白名单）；放在鉴权检查之前，已过期/已吊销浏览器也能清干净。
+  if (req.method === 'POST' && subPath === '/logout') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Set-Cookie': [clearPasswordStepCookie(), ...clearDeviceCookies()],
+    });
+    return res.end(JSON.stringify({ ok: true, loggedOut: true }));
+  }
+
   if (req.method === 'GET' && subPath === '/status') {
     const auth = await verifyPortalAuth(req);
     const state = ensureAuthState();
     const tokStatus = getPairingTokenStatus();
     const cookies = parseCookies(req.headers?.cookie || '');
-    const pwStepPassed = verifyPasswordStepToken(cookies.get(PW_STEP_COOKIE_NAME));
+    const pwStepPassed = verifyPasswordStepToken(cookies.get(getPasswordStepCookieName()));
     const firstBootstrapAvailable = isFirstDeviceBootstrapAvailable();
     if (!auth.authenticated) {
       return json(200, {
@@ -2787,7 +4355,7 @@ async function handlePortalAuthApi(subPath, req, res, json) {
 
   if (req.method === 'POST' && subPath === '/verify-token') {
     const cookies = parseCookies(req.headers?.cookie || '');
-    if (!verifyPasswordStepToken(cookies.get(PW_STEP_COOKIE_NAME))) {
+    if (!verifyPasswordStepToken(cookies.get(getPasswordStepCookieName()))) {
       return json(401, { error: '请先完成第一步账号密码验证', code: 'password_step_required' });
     }
     let body;
@@ -2817,7 +4385,7 @@ async function handlePortalAuthApi(subPath, req, res, json) {
   // 阶段 097 / T448：全新安装首机强制改密并免配对码入永久白名单（仅接受第一步签发的短效 ch_pw_ok）。
   if (req.method === 'POST' && subPath === '/bootstrap-complete') {
     const cookies = parseCookies(req.headers?.cookie || '');
-    if (!verifyPasswordStepToken(cookies.get(PW_STEP_COOKIE_NAME))) {
+    if (!verifyPasswordStepToken(cookies.get(getPasswordStepCookieName()))) {
       return json(401, { error: '请先完成第一步账号密码验证', code: 'password_step_required' });
     }
     // ② 任何 await 之前先同步校验引导可用性：已被并发或既有设备锁闭则立刻 409，改密与入白名单都不发生。
@@ -2888,7 +4456,7 @@ async function handlePortalAuthApi(subPath, req, res, json) {
     if (!body.id) return json(400, { error: '缺少设备 id' });
     const r = revokeWhitelistedDevice(String(body.id));
     if (!r.ok) return json(404, { error: r.error });
-    await ovis.revokeDeviceInOvis(String(body.id));
+    if (!isWebAuthScope()) await ovis.revokeDeviceInOvis(String(body.id));
     return json(200, { ok: true, removed: r.removed, devices: listSafeDevices() });
   }
 
@@ -3168,6 +4736,9 @@ async function handleInitializer(subUrl, req, res, json) {
   }
 
   if (req.method === 'POST' && subPath === '/api/pair/start') {
+    if (isStrictWebBrowserRequest(req)) {
+      return json(403, { error: '该上游接口已在 CodingHub 浏览器模式下禁用', code: 'disabled_in_codinghub' });
+    }
     if (auth.role === 'watch') {
       return json(403, { error: '只读观察设备无权签发新设备配对码' });
     }
@@ -3195,7 +4766,14 @@ async function handleInitializer(subUrl, req, res, json) {
       return json(400, { error: `不可读: ${e.message}` });
     }
     const dirs = entries.filter((e) => e.isDirectory() && !e.name.startsWith('.')).map((e) => e.name).sort();
-    return json(200, { path: base, parent: dirname(base), dirs: dirs.slice(0, 300) });
+    const rawParent = dirname(base);
+    const homeRoot = resolve(homedir());
+    let homeReal = homeRoot;
+    try { homeReal = realpathSync(homeRoot); } catch { /* 家目录不存在时沿用词法路径 */ }
+    let baseReal = base;
+    try { baseReal = realpathSync(base); } catch { /* base 不可达时沿用词法路径 */ }
+    const parent = (base === homeRoot || base === homeReal || baseReal === homeRoot || baseReal === homeReal || rawParent === base || !forBrowse(rawParent).ok) ? null : rawParent;
+    return json(200, { path: base, parent, dirs: dirs.slice(0, 300) });
   }
 
   if (req.method === 'GET' && subPath === '/api/project') {
@@ -3204,7 +4782,7 @@ async function handleInitializer(subUrl, req, res, json) {
     if (!guard.ok) return json(403, { error: guard.reason });
     if (!existsSync(guard.resolved)) return json(400, { error: `目录不存在: ${guard.resolved}` });
     const p = readProject(guard.resolved);
-    return json(200, { ...p, ...buildSubcliCapabilitiesPayload(), mode: p.mode || 'M', legacyModeS: p.mode === 'S' });
+    return json(200, { ...p, rosterHash: computeRosterHash(guard.resolved), ...buildSubcliCapabilitiesPayload(), mode: p.mode || 'M', legacyModeS: p.mode === 'S' });
   }
 
   if (req.method === 'GET' && subPath === '/api/schedules') {
@@ -3378,8 +4956,16 @@ async function handleInitializer(subUrl, req, res, json) {
     const dir = expandHome(body.dir);
     const guard = forBrowse(dir);
     if (!guard.ok) return json(403, { error: guard.reason });
+    return await withProjectSaveLock(guard.resolved, async () => {
     const proj = readProject(guard.resolved);
     if (!proj.initialized) return json(409, { error: '目标未初始化（无 ledger/roster.md）——先铺设' });
+    // 阶段 131 S1b：携带 ifMatch 时写入前比对 rosterHash，不一致直接 409 绝不落盘；未携带则基线行为不变。
+    if (body.ifMatch !== undefined && body.ifMatch !== null) {
+      const currentHash = computeRosterHash(guard.resolved);
+      if (body.ifMatch !== currentHash) {
+        return json(409, { error: '团队配置已变更，请重新加载后再保存', code: 'roster_changed', currentHash });
+      }
+    }
     const mode = body.mode ? String(body.mode).toUpperCase() : 'M';
     if (!['S', 'M'].includes(mode)) return json(400, { error: `非法 mode: ${mode}` });
     const upgradedFromLegacyS = proj.mode === 'S' && mode === 'M';
@@ -3388,6 +4974,8 @@ async function handleInitializer(subUrl, req, res, json) {
     if (bad) return json(400, { error: bad });
     const newlineHookField = findNewlineInWorktreeHooks(body);
     if (newlineHookField) return json(400, { error: `${newlineHookField} 包含非法换行符`, code: 'invalid_worktree_hook' });
+    const seedErr = validateWorktreeSeedPayload(body);
+    if (seedErr) return json(400, { error: seedErr, code: 'invalid_worktree_seed' });
     let resolvedMembers;
     try {
       resolvedMembers = await resolveMembersFromList(
@@ -3449,15 +5037,23 @@ async function handleInitializer(subUrl, req, res, json) {
         return parent ? { ...s, parentTerm: parent.hcTerm || s.parentTerm } : s;
       });
     }
-    let backedUpTo = null;
-    if (existsSync(rosterPath)) backedUpTo = backupRosterFile(guard.resolved, rosterPath);
-    writeFileAtomic(rosterPath, rosterMd(mode, resolvedMembers, proj.roleDefs ?? [], {
+    const nextRosterContent = rosterMd(mode, resolvedMembers, proj.roleDefs ?? [], {
       fullAccess,
       subcliConfig,
       subclis: nextSubclis,
       // 阶段 098（T449）：保留既有 `## 席位环境` 未改席位与死壳记录，离职成员由 render 自动清行。
       seatEnvs: proj.seatEnvs,
-    }));
+    });
+    // 写入前再次校验 ifMatch（临界区内与当前磁盘 rosterHash 比对）：并发首写者已落盘时后到者在此 409，绝不覆盖。
+    if (body.ifMatch !== undefined && body.ifMatch !== null) {
+      const currentHash = computeRosterHash(guard.resolved);
+      if (body.ifMatch !== currentHash) {
+        return json(409, { error: '团队配置已变更，请重新加载后再保存', code: 'roster_changed', currentHash });
+      }
+    }
+    let backedUpTo = null;
+    if (existsSync(rosterPath)) backedUpTo = backupRosterFile(guard.resolved, rosterPath);
+    writeFileAtomic(rosterPath, nextRosterContent);
     // 阶段 098（T449）：roster 落盘后尽力刷新本次绑定/更新的活终端席位环境；测试态 / 无 hc 安全降级。
     if (!isTestMode() && !process.env.HC_BIN) {
       try { void syncProjectSeatEnvAsync(guard.resolved).catch(() => { /* 探测/回写失败不阻断保存 */ }); } catch { /* 探测/回写失败不阻断保存 */ }
@@ -3514,8 +5110,10 @@ async function handleInitializer(subUrl, req, res, json) {
       triggerProjectWatchdogTick(realTarget);
     }
     const after = readProject(guard.resolved);
+    try { triggerProjectWatchdogTick(guard.resolved); } catch { /* 保存成功在前，看门狗提速触发失败不回滚响应 */ }
     return json(200, {
       saved: true,
+      rosterHash: computeRosterHash(guard.resolved),
       backedUpTo,
       watchdogStopped,
       watchdogRegistered,
@@ -3524,6 +5122,7 @@ async function handleInitializer(subUrl, req, res, json) {
       runtimeDirsCreated,
       project: after,
       ...(upgradedFromLegacyS ? { upgradedFromLegacyS: true } : {}),
+    });
     });
   }
 
@@ -3613,6 +5212,205 @@ export function createEventLoopStallMonitor({
   return { start, stop, getStallCount: () => stalls, isRunning: () => running };
 }
 
+/**
+ * 阶段 142（I-337 / T606）：卡顿自动抓栈器（进程内 V8 采样剖析器，不开任何端口，零敏感信息落盘）。
+ * - 默认开启（CODINGHUB_STALL_PROFILE=0 关闭；测试态未显式设 1 时默认关闭）；
+ * - 50ms 采样间隔（底层 V8 SIGPROF/OS 采样，即使主线程卡死在同步循环或正则中仍能采到精确调用栈）；
+ * - 每 60s 无卡顿则滚动重置缓冲防内存堆积；捕获到 delayMs >= stallThresholdMs 时立即落盘 Top 15 热点栈
+ *   （仅含函数名、文件路径、1-based 行号、命中次数、估算耗时 ms 与内存摘要，绝不记请求正文/查询串/令牌）；
+ * - 全程仅用递归 setTimeout + unref，不新增周期定时器（满足 047 静态断言）。
+ */
+export function resolveStallProfileEnabled(env = process.env) {
+  const raw = String(env?.CODINGHUB_STALL_PROFILE ?? '').trim();
+  if (raw === '0') return false;
+  if (raw === '1') return true;
+  if (isTestMode(env)) return false;
+  return true;
+}
+
+export function defaultStallProfileLogPath(env = process.env) {
+  const custom = String(env?.CODINGHUB_STALL_PROFILE_LOG ?? '').trim();
+  if (custom) return custom;
+  return join(dirname(fileURLToPath(import.meta.url)), '..', 'logs', 'stall-stacks.log');
+}
+
+function summarizeCpuProfile(profile, samplingIntervalUs, topN) {
+  const nodeMap = new Map();
+  for (const node of Array.isArray(profile?.nodes) ? profile.nodes : []) {
+    if (node && typeof node.id === 'number') nodeMap.set(node.id, node);
+  }
+  const agg = new Map();
+  const samples = Array.isArray(profile?.samples) ? profile.samples : [];
+  const deltas = Array.isArray(profile?.timeDeltas) ? profile.timeDeltas : [];
+  let totalUs = 0;
+
+  const addSample = (node, us) => {
+    const cf = node?.callFrame;
+    if (!cf) return;
+    const fn = String(cf.functionName || '(anonymous)');
+    if (fn === '(idle)') return;
+    const rawUrl = String(cf.url || '');
+    const file = rawUrl ? rawUrl.split('?')[0].split('#')[0] : '(native)';
+    const line = Number.isInteger(cf.lineNumber) && cf.lineNumber >= 0 ? cf.lineNumber + 1 : 0;
+    const key = `${fn}\0${file}\0${line}`;
+    let rec = agg.get(key);
+    if (!rec) {
+      rec = { fn, file, line, hits: 0, estUs: 0 };
+      agg.set(key, rec);
+    }
+    rec.hits += 1;
+    rec.estUs += us;
+    totalUs += us;
+  };
+
+  if (samples.length > 0) {
+    for (let i = 0; i < samples.length; i++) {
+      const node = nodeMap.get(samples[i]);
+      const deltaUs = Number.isFinite(deltas[i]) && deltas[i] > 0 ? deltas[i] : samplingIntervalUs;
+      addSample(node, deltaUs);
+    }
+  } else {
+    for (const node of nodeMap.values()) {
+      const hits = Number(node?.hitCount) || 0;
+      if (hits > 0) addSample(node, hits * samplingIntervalUs);
+    }
+  }
+
+  const topFrames = Array.from(agg.values())
+    .sort((a, b) => (b.estUs - a.estUs) || (b.hits - a.hits))
+    .slice(0, Math.max(1, Number(topN) || 15))
+    .map((f) => ({
+      fn: f.fn,
+      file: f.file,
+      line: f.line,
+      hits: f.hits,
+      ms: Math.round(f.estUs / 1000),
+    }));
+
+  return { totalSampledMs: Math.round(totalUs / 1000), topFrames };
+}
+
+export function createStallStackProfiler({
+  enabled = resolveStallProfileEnabled(process.env),
+  samplingIntervalUs = 50_000,
+  windowMs = 60_000,
+  stallThresholdMs = 3_000,
+  rateLimitMs = 60_000,
+  topN = 15,
+  logPath = defaultStallProfileLogPath(process.env),
+  now = Date.now,
+} = {}) {
+  const intervalUs = Math.max(1_000, Math.floor(Number(samplingIntervalUs) || 50_000));
+  const rollMs = Math.max(1_000, Math.floor(Number(windowMs) || 60_000));
+  const thresholdMs = Math.max(0, Number(stallThresholdMs) || 3_000);
+  const limitMs = Math.max(0, Number(rateLimitMs) || 60_000);
+  let session = null;
+  let running = false;
+  let rollTimer = null;
+  let lastCaptureAt = -Infinity;
+  let captures = 0;
+
+  function scheduleRoll() {
+    if (rollTimer) clearTimeout(rollTimer);
+    rollTimer = null;
+    if (!running) return;
+    rollTimer = setTimeout(() => {
+      rollTimer = null;
+      if (!running || !session) return;
+      try {
+        session.post('Profiler.stop', () => {
+          if (running && session) {
+            try { session.post('Profiler.start'); } catch { /* ignore */ }
+          }
+        });
+      } catch { /* ignore */ }
+      scheduleRoll();
+    }, rollMs);
+    rollTimer.unref?.();
+  }
+
+  function start() {
+    if (!enabled || running) return false;
+    try {
+      const s = new inspector.Session();
+      s.connect();
+      s.post('Profiler.enable');
+      s.post('Profiler.setSamplingInterval', { interval: intervalUs });
+      s.post('Profiler.start');
+      session = s;
+      running = true;
+      scheduleRoll();
+      return true;
+    } catch {
+      session = null;
+      running = false;
+      return false;
+    }
+  }
+
+  function stop() {
+    running = false;
+    if (rollTimer) {
+      clearTimeout(rollTimer);
+      rollTimer = null;
+    }
+    const s = session;
+    session = null;
+    if (s) {
+      try { s.post('Profiler.stop'); } catch { /* ignore */ }
+      try { s.post('Profiler.disable'); } catch { /* ignore */ }
+      try { s.disconnect(); } catch { /* ignore */ }
+    }
+  }
+
+  function handleStall(ev = {}) {
+    if (!running || !session) return null;
+    const delayMs = Number(ev.delayMs) || 0;
+    if (delayMs < thresholdMs) return null;
+    const at = Number.isFinite(ev.at) ? ev.at : now();
+    if (at - lastCaptureAt < limitMs) return null;
+    lastCaptureAt = at;
+
+    let capturedRecord = null;
+    try {
+      session.post('Profiler.stop', (err, params) => {
+        if (!err && params?.profile) {
+          const summary = summarizeCpuProfile(params.profile, intervalUs, topN);
+          const mem = process.memoryUsage();
+          capturedRecord = {
+            ts: new Date(at).toISOString(),
+            delayMs: Math.round(delayMs),
+            courierTick: ev.courierTick === true,
+            rssMB: Math.round(mem.rss / 1048576),
+            heapUsedMB: Math.round(mem.heapUsed / 1048576),
+            totalSampledMs: summary.totalSampledMs,
+            topFrames: summary.topFrames,
+          };
+          try {
+            mkdirSync(dirname(logPath), { recursive: true });
+            appendFileSync(logPath, `${JSON.stringify(capturedRecord)}\n`, { encoding: 'utf8', mode: 0o600 });
+            captures += 1;
+          } catch { /* 写盘失败绝不影响主服务 */ }
+        }
+        if (running && session) {
+          try { session.post('Profiler.start'); } catch { /* ignore */ }
+        }
+      });
+      scheduleRoll();
+    } catch { /* 采样异常绝不影响主服务 */ }
+    return capturedRecord;
+  }
+
+  return {
+    start,
+    stop,
+    handleStall,
+    isRunning: () => running,
+    getCaptureCount: () => captures,
+    getLogPath: () => logPath,
+  };
+}
+
 /** 079 S6：进程内常驻邮局投递员句柄（listen 成功后 startMailCourier() 赋值；shutdown 时 stop）。 */
 let mailCourierLoop = null;
 /** 阶段 103 S3：核心 UDS RPC 服务端与 herdr 长连接句柄（listen 成功后挂载；shutdown 时优雅停止）。 */
@@ -3621,6 +5419,8 @@ let coreHerdrClient = null;
 /** 阶段 108 S3（T482）：邮局快照桥 / 事件秒推桥句柄（herdr 客户端就绪后创建；shutdown 时解绑）。 */
 let courierSnapshotBridge = null;
 let courierEventBridge = null;
+/** 阶段 131 S1b（I-270）：看门狗事件提速桥句柄（herdr 客户端就绪后创建；shutdown 时解绑）。 */
+let watchdogEventBridge = null;
 
 function toMetricCount(value) {
   const number = Number(value);
@@ -3658,6 +5458,8 @@ function getBridgeMetrics() {
 /** 阶段 108 S3（T482）：停止事件秒推桥、丢弃快照桥并解除 sessions 快照提供者（幂等）。 */
 function teardownHerdrBridges() {
   try { courierEventBridge?.stop?.(); } catch { /* ignore */ }
+  try { watchdogEventBridge?.stop?.(); } catch { /* ignore */ }
+  watchdogEventBridge = null;
   courierEventBridge = null;
   courierSnapshotBridge = null;
   try { registerHerdrSnapshotProvider(null); } catch { /* ignore */ }
@@ -3754,6 +5556,17 @@ async function startCoreRpcService() {
       console.error(`[core-rpc] 邮局事件秒推桥创建失败：${error?.message ?? error}`);
       courierEventBridge = null;
     }
+    try {
+      watchdogEventBridge = createEventDrivenWatchdogBridge({
+        herdrClient: coreHerdrClient,
+        triggerTick: triggerProjectWatchdogTick,
+        findSeatByTerminal: findActiveSeatByTerminalAsync,
+        getTerminalsSnapshot: () => getLiveTerminalsSnapshot(),
+      });
+    } catch (error) {
+      console.error(`[core-rpc] 看门狗事件提速桥创建失败：${error?.message ?? error}`);
+      watchdogEventBridge = null;
+    }
   }
 
   try {
@@ -3781,8 +5594,10 @@ function courierTickRunning() {
   try { return Boolean(mailCourierLoop?.isTickRunning?.()); } catch { return false; }
 }
 
+const stallStackProfiler = createStallStackProfiler();
 const eventLoopStallMonitor = createEventLoopStallMonitor({
   getContext: () => ({ req: currentRequestSummary(), courierTick: courierTickRunning() }),
+  onStall: (ev) => stallStackProfiler.handleStall(ev),
 });
 
 const server = http.createServer(async (req, res) => {
@@ -3797,6 +5612,12 @@ const server = http.createServer(async (req, res) => {
     inFlightRequests.set(req, { method: req.method || 'GET', path: pathname });
     res.on('close', () => { inFlightRequests.delete(req); });
 
+    // 阶段 138（T585 / I-268 + C620）：Ovis 更新接口屏蔽——置于一切来源判定（浏览器/手机 App）之前，
+    // 7320、7318、浏览器、手机 App 经本端口的非 GET/HEAD 更新写请求一律 403；GET/HEAD 照旧透传。
+    if (isOvisUpdatePathBlocked(req.method, pathname)) {
+      return json(403, { error: 'Ovis 更新功能已在 CodingHub 中禁用', code: 'disabled_in_codinghub' });
+    }
+
     if (req.method === 'GET' && pathname === '/_portal/health') {
       const auth = await verifyPortalAuth(req);
       return json(200, {
@@ -3807,6 +5628,8 @@ const server = http.createServer(async (req, res) => {
         ovis: ovis.ovisOrigin,
         panel: agentPanel.panelOrigin,
         auth: { required: auth.required, authenticated: auth.authenticated, via: auth.via ?? null },
+        webOnly: WEB_ONLY,
+        webDistActive: Boolean(WEB_DIST_ROOT),
         eventLoopStalls: eventLoopStallMonitor.getStallCount(),
         ...(auth.authenticated ? { homeDir: homedir(), allowedRoots: allowedRoots() } : {}),
       });
@@ -3846,6 +5669,35 @@ const server = http.createServer(async (req, res) => {
       return await handlePortalMailRecall(req, res, json);
     }
 
+    // 阶段 131 S1b：工作区登记簿与席位复活 / 取消新生接口（必须在 Ovis 透传前接管）
+    if (
+      pathname === '/_portal/api/workspaces'
+      || pathname.startsWith('/_portal/api/workspaces/')
+      || pathname === '/_portal/api/seat/revive'
+      || pathname === '/_portal/api/rotate/cancel'
+    ) {
+      return await handlePortalWorkspacesApi(req, res, json, pathname);
+    }
+
+    // 阶段 133 · S2a：历史会话只读预览接口（必须在 Ovis 透传前接管）
+    if (pathname === '/_portal/api/sessions/preview') {
+      return await handlePortalSessionPreviewApi(req, res, json, url);
+    }
+
+    // 阶段 134 · S6b（T564 / I-277）：会话存储占用量只读接口（必须在 Ovis 透传前接管）
+    if (pathname === '/_portal/api/sessions/storage') {
+      return await handlePortalSessionStorageApi(req, res, json, url);
+    }
+
+    // 阶段 135 · S3a：全局启动默认配置接口（必须在 Ovis 透传前接管）
+    if (pathname === '/_portal/api/launch-defaults') {
+      return await handlePortalLaunchDefaultsApi(req, res, json);
+    }
+
+    if (req.method === 'POST' && pathname === '/_portal/api/pair/start' && isStrictWebBrowserRequest(req)) {
+      return json(403, { error: '该上游接口已在 CodingHub 浏览器模式下禁用', code: 'disabled_in_codinghub' });
+    }
+
     // 080 S1：本机脚本同步投递接口（必须在 Ovis 透传前接管；loopback + 本机 Host 才放行）
     if (pathname === '/_internal/mail/system-now') {
       return await handleInternalMailSystemNow(req, res, json);
@@ -3872,6 +5724,13 @@ const server = http.createServer(async (req, res) => {
     // 顶层访问 `/`（非 iframe 且非 Ovis 原生手机 App）或 `/portal` → 单端口三板块壳页
     const isIframe = url.searchParams.get('embed') === '1' || req.headers['sec-fetch-dest'] === 'iframe';
     const isNativeApp = isNativeOvisAppRequest(req);
+    if (WEB_DIST_ROOT && !isNativeApp) {
+      if (tryServeWebDistStatic(WEB_DIST_ROOT, req, res, pathname)) return;
+      if (req.method === 'GET' && (pathname === '/portal' || pathname === '/_init' || pathname === '/_init/' || pathname === '/_init/index.html')) {
+        res.writeHead(302, { Location: '/' });
+        return res.end();
+      }
+    }
     if (req.method === 'GET' && (pathname === '/portal' || (pathname === '/' && !isIframe && !isNativeApp))) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
       return res.end(readFileSync(PORTAL_HTML));
@@ -3907,6 +5766,28 @@ const server = http.createServer(async (req, res) => {
       if (auth.role === 'watch') {
         return json(403, { error: '只读角色无权访问管理面板', code: 'forbidden_watch' });
       }
+      // 阶段 131 S1b（接口 10）：关闭 / 删除在职席位终端必须拒止，绝不转发给 agentPanel.proxyHttp。
+      const panelKillMatch = /^\/_panel\/api\/v1\/instances\/([^/]+)\/kill$/.exec(pathname);
+      const panelInstanceDeleteMatch = /^\/_panel\/api\/v1\/instances\/([^/]+)$/.exec(pathname);
+      const panelSeatBlockMatch = (req.method === 'POST' ? panelKillMatch : null)
+        || (req.method === 'DELETE' ? panelInstanceDeleteMatch : null);
+      if (panelSeatBlockMatch) {
+        let target = panelSeatBlockMatch[1];
+        try { target = decodeURIComponent(panelSeatBlockMatch[1]); } catch { /* 畸形编码按原样比对 */ }
+        try {
+          const terminalsSnapshot = await getLiveTerminalsSnapshot();
+          const hit = await findActiveSeatByTerminalAsync(target, { terminalsSnapshot });
+          if (hit) {
+            return json(409, {
+              error: '该终端为项目在职席位，请先在团队配置中撤席',
+              code: 'seat_active',
+              projectDir: hit.projectDir,
+              workspaceId: hit.workspaceId,
+              member: hit.member,
+            });
+          }
+        } catch { /* 快照 / 查找异常不阻断未命中时的面板转发 */ }
+      }
       // 阶段 098（T449）：面板实例操作（resume / restart / switch-profile）成功后短延迟合并刷新席位环境。
       // 必须在 proxyHttp 之前挂 finish 监听；任何非 2xx（含 4xx/5xx/网络失败）零触发，且绝不等待刷新完成。
       if (isPanelSeatEnvTriggerPath(req.method, pathname)) {
@@ -3915,6 +5796,17 @@ const server = http.createServer(async (req, res) => {
         });
       }
       return agentPanel.proxyHttp(req, res, pathname + url.search, auth);
+    }
+
+    if (
+      isStrictWebBrowserRequest(req)
+      && pathname.startsWith('/api/')
+      && pathname !== '/api/health'
+    ) {
+      const auth = await verifyPortalAuth(req);
+      if (!auth.authenticated) {
+        return json(401, { error: '未鉴权：请先完成门户设备白名单认证', code: 'unauthorized' });
+      }
     }
 
     // D-013 方案 A+：已鉴权请求命中 agy 只读聊天接口时由纯 JSONL 反代接管（Fail-safe：未鉴权/非 agy/空白/异常一律回退原版 Ovis）
@@ -3926,10 +5818,58 @@ const server = http.createServer(async (req, res) => {
         pathname === '/api/pane/summary' ||
         pathname === '/api/pane/conversation/summaries')
     ) {
+      const handled = await tryHandleAgyConversation(req, res, url);
+      if (handled) return;
+    }
+
+    // 浏览器直出模式（WEB_DIST_ROOT && !isNativeApp）：/api/health 统一以 CodingHub 门户鉴权为准，
+    // 防止未登录浏览器绕过 CodingHubGate，并保证已登录浏览器 via='device' 可见注销入口。
+    if ((WEB_DIST_ROOT || isWebAuthScope()) && !isNativeApp && req.method === 'GET' && pathname === '/api/health') {
       const auth = await verifyPortalAuth(req);
-      if (auth.authenticated) {
-        const handled = await agyProxy.tryHandle(req, res, url);
-        if (handled) return;
+      if (!auth.authenticated) {
+        return json(200, {
+          ok: true,
+          bridge_protocol: 1,
+          auth: {
+            required: true,
+            authenticated: false,
+            via: 'none',
+            role: 'drive',
+            reason: 'pairing_required',
+          },
+        });
+      }
+      const upstream = await ovis.fetchUpstreamJson(req, pathname + (url.search || ''), 3000);
+      const base = upstream && upstream.json && typeof upstream.json === 'object'
+        ? { ...upstream.json }
+        : { ok: true, bridge_protocol: 1 };
+      const prevAuth = base.auth && typeof base.auth === 'object' ? base.auth : {};
+      base.auth = {
+        ...prevAuth,
+        required: true,
+        authenticated: true,
+        via: 'device',
+        bearer: false,
+        role: auth.role === 'watch' ? 'watch' : 'drive',
+      };
+      const status = upstream?.status && upstream.status >= 200 && upstream.status < 600 ? upstream.status : 200;
+      return json(status, base);
+    }
+
+    // 浏览器拒绝名单：CodingHub 浏览器模式下禁用上游写/管理接口（原生手机 App 请求完全不拦截、原样透传）。
+    // 严格浏览器（scope=web）扩大为整个 /api/devices 前缀；未设 scope 时保持原 /api/devices/pair 前缀逐字不变。
+    if (
+      !isNativeOvisAppRequest(req)
+      && req.method !== 'GET'
+      && req.method !== 'HEAD'
+    ) {
+      const browserBlockPrefixes = isStrictWebBrowserRequest(req)
+        ? ['/api/relay', '/api/account', '/api/portal', '/api/devices', '/api/machines']
+        : ['/api/relay', '/api/account', '/api/portal', '/api/devices/pair', '/api/machines'];
+      if (browserBlockPrefixes.some(
+        (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+      )) {
+        return json(403, { error: '该上游接口已在 CodingHub 浏览器模式下禁用', code: 'disabled_in_codinghub' });
       }
     }
 
@@ -3957,6 +5897,14 @@ server.on('upgrade', async (req, clientSocket, head) => {
       return;
     }
     return agentPanel.proxyUpgrade(req, clientSocket, head, auth);
+  }
+  if (isStrictWebBrowserRequest(req)) {
+    const auth = await verifyPortalAuth(req);
+    if (!auth.authenticated) {
+      clientSocket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
   }
   return ovis.attachUpgrade(req, clientSocket, head);
 });
@@ -4157,13 +6105,21 @@ const IS_SERVER_MAIN = (() => {
 })();
 
 if ((process.env.CODINGHUB_NO_LISTEN ?? process.env.MULTI_CLI_NO_LISTEN) !== '1' && IS_SERVER_MAIN) {
+  if (!WEB_ONLY && process.env.CODINGHUB_LEGACY_PORTAL !== '1' && !WEB_DIST_ROOT) {
+    const expectedDir = String(process.env.CODINGHUB_WEB_DIST_DIR || '').trim() || join(resolve(HERE, '..', '..'), 'web', 'dist');
+    console.error(`✗ CodingHub 启动中止：缺少三合一前端 web/dist/index.html（查找路径：${expectedDir}），拒绝回落旧门户。`);
+    process.exit(1);
+  }
   ensureAuthState();
 
   const shutdown = () => {
+    try { stallStackProfiler.stop(); } catch { /* ignore */ }
+    try { eventLoopStallMonitor.stop(); } catch { /* ignore */ }
     stopScheduleTicker();
     stopSeatEnvSchedulers();
     agentPanel.stopManaged();
     try { mailCourierLoop?.stop(); } catch { /* ignore */ }
+    try { watchdogEventBridge?.stop?.(); } catch { /* ignore */ }
     teardownHerdrBridges();
     try { coreRpcServer?.stop()?.catch?.(() => {}); } catch { /* ignore */ }
     try { coreHerdrClient?.stop()?.catch?.(() => {}); } catch { /* ignore */ }
@@ -4175,6 +6131,17 @@ if ((process.env.CODINGHUB_NO_LISTEN ?? process.env.MULTI_CLI_NO_LISTEN) !== '1'
   process.on('exit', () => agentPanel.stopManaged());
 
   server.listen(PORT, HOST, () => {
+    reconcileWorkspacesWithProjectsAsync().catch((e) => {
+      console.error(`[workspaces] 启动对账失败（不影响主 HTTP 服务）：${e?.message ?? e}`);
+    });
+    if (WEB_ONLY) {
+      stallStackProfiler.start();
+      eventLoopStallMonitor.start();
+      console.log(
+        `[web-only] CodingHub v${PKG_VERSION}: http://${HOST}:${PORT}（/_init/ + /_panel/ [${agentPanel.panelOrigin}] + Ovis ${ovis.ovisOrigin} [auth=codinghub+ovis-independent]，总台看门狗表: ${getWatchdogRegistryFile()}，白名单根: ${allowedRoots().join(':')}）`
+      );
+      return;
+    }
     // I-082（C039）：startManaged 会先 unlinkSync 既有 agent-panel .sock（panel-proxy.mjs），必须等端口
     // 绑定成功后再执行——置于回调首部，任何重复实例撞 EADDRINUSE 时物理不可能触碰现网 socket；
     // 看门狗调度器同理（重复实例零触碰真实账本）。
@@ -4183,6 +6150,9 @@ if ((process.env.CODINGHUB_NO_LISTEN ?? process.env.MULTI_CLI_NO_LISTEN) !== '1'
     // 阶段 098（T449）：独立 10 分钟席位环境巡查——与看门狗调度器同级，端口绑定成功后才挂载
     // （NO_LISTEN=1 / EADDRINUSE 重复实例物理不可能启动）；shutdown 时统一清理。
     setupSeatEnvAuditScheduler();
+    // 阶段 138（T585 / I-297）：独立 10 分钟席位运行时轮询——WEB_ONLY 进程已在此前 early-return，
+    // 且调度器自身对 WEB_ONLY 同样 fail-closed；shutdown 经 stopSeatEnvSchedulers 统一清理。
+    setupSeatRuntimeScheduler();
     setupScheduleTicker();
     // 079 S6（AT8）：进程内常驻投递员（启动 recover + 无主 mail: 锁清理；每 3s/.kick 触发 tick；
     // CODINGHUB_MAIL_COURIER=0 关闭）——必须在端口绑定成功后启动，重复实例零触碰真实邮局。
@@ -4192,7 +6162,8 @@ if ((process.env.CODINGHUB_NO_LISTEN ?? process.env.MULTI_CLI_NO_LISTEN) !== '1'
     startCoreRpcService().catch((error) => {
       console.error(`[core-rpc] 挂载异常（不影响主 HTTP 服务）：${error?.message ?? error}`);
     });
-    // 084 S2（D2）：主线程卡顿自检（只记录不告警；NO_LISTEN=1 时本回调不执行 ⇒ 零启动）
+    // 084 S2（D2）+ 142（I-337）：主线程卡顿自检与进程内 V8 采样抓栈（NO_LISTEN=1 时不启动）
+    stallStackProfiler.start();
     eventLoopStallMonitor.start();
     console.log(
       `CodingHub v${PKG_VERSION}: http://${HOST}:${PORT}（/_init/ + /_panel/ [${agentPanel.panelOrigin}] + Ovis ${ovis.ovisOrigin} [auth=codinghub+ovis-independent]，总台看门狗表: ${getWatchdogRegistryFile()}，白名单根: ${allowedRoots().join(':')}）`

@@ -570,6 +570,16 @@ pub(crate) fn apply_kimi_runtime_settings(
     dir: &Path,
     settings: &ProfileRuntimeSettings,
 ) -> Result<Option<PathBuf>> {
+    apply_kimi_runtime_settings_with_ctx(dir, settings, &RuntimeApplyContext::default())
+}
+
+/// T582/I-305：带字段掩码的 Kimi 写盘；旧两参入口委托至此（掩码 `None` =
+/// 全量旧语义，签名不变以兼容白名单外调用方）。
+pub(crate) fn apply_kimi_runtime_settings_with_ctx(
+    dir: &Path,
+    settings: &ProfileRuntimeSettings,
+    ctx: &RuntimeApplyContext,
+) -> Result<Option<PathBuf>> {
     let config_path = dir.join(CONFIG_FILE_KEY);
     let existing = if config_path.exists() {
         Some(fs::read_to_string(&config_path)?)
@@ -584,29 +594,67 @@ pub(crate) fn apply_kimi_runtime_settings(
     };
     // Deliberately no early exit: clearing requests (unset fields) must
     // still reach the document diff below, or they would be swallowed.
-    apply_default_model_setting(&mut doc, trimmed_optional(settings.default_model.as_deref()));
-    for (model, level) in &settings.model_thinking_levels {
-        let level = level.trim();
-        if !model.is_empty() && !level.is_empty() {
-            apply_model_effort(&mut doc, model, level);
+    // T582：每段只在对应字段被提交（掩码命中）或全量旧通道时执行。
+    if ctx.allows_default_model() {
+        match trimmed_optional(settings.default_model.as_deref()) {
+            Some(model) => apply_default_model_setting(&mut doc, Some(model)),
+            None if ctx.has_field_mask() => {
+                doc.as_table_mut().remove("default_model");
+            }
+            None => {}
         }
     }
-    match trimmed_optional(settings.default_thinking_level.as_deref()) {
-        Some(level) => set_global_thinking_level(
-            &mut doc,
-            level,
-            trimmed_optional(settings.default_model.as_deref()),
-            &settings.model_thinking_levels,
-        )?,
-        None => clear_global_thinking_effort(&mut doc),
+    if ctx.allows_model_thinking_levels() {
+        for (model, level) in &settings.model_thinking_levels {
+            let level = level.trim();
+            if !model.is_empty() && !level.is_empty() {
+                apply_model_effort(&mut doc, model, level);
+            }
+        }
     }
-    match trimmed_optional(settings.subagent_model.as_deref()) {
-        Some(sub) => pin_secondary_model(
-            &mut doc,
-            sub,
-            trimmed_optional(settings.subagent_thinking_level.as_deref()),
-        )?,
-        None => remove_secondary_model(&mut doc),
+    if ctx.allows_default_thinking_level() {
+        match trimmed_optional(settings.default_thinking_level.as_deref()) {
+            Some(level) => set_global_thinking_level(
+                &mut doc,
+                level,
+                if ctx.allows_default_model() {
+                    trimmed_optional(settings.default_model.as_deref())
+                } else {
+                    None
+                },
+                &settings.model_thinking_levels,
+            )?,
+            None => clear_global_thinking_effort(&mut doc),
+        }
+    }
+    if ctx.allows_subagent_model() {
+        match trimmed_optional(settings.subagent_model.as_deref()) {
+            Some(sub) => {
+                // 思考等级未提交时保留磁盘既有 default_effort；整表为新建时
+                // 才以库值（settings）作伴随。
+                let level_arg: Option<Option<&str>> = if ctx.allows_subagent_thinking_level() {
+                    Some(trimmed_optional(settings.subagent_thinking_level.as_deref()))
+                } else if doc.get("secondary_model").is_some() {
+                    None
+                } else {
+                    Some(trimmed_optional(settings.subagent_thinking_level.as_deref()))
+                };
+                pin_secondary_model(&mut doc, sub, level_arg)?;
+            }
+            None => remove_secondary_model(&mut doc),
+        }
+    } else if ctx.allows_subagent_thinking_level() {
+        // 只提交子代理思考等级：仅更新既有 [secondary_model] 的 default_effort。
+        if let Some(tbl) = doc.get_mut("secondary_model").and_then(|v| v.as_table_mut()) {
+            match trimmed_optional(settings.subagent_thinking_level.as_deref()) {
+                Some(level) => {
+                    tbl["default_effort"] = value(level);
+                }
+                None => {
+                    tbl.remove("default_effort");
+                }
+            }
+        }
     }
     let rendered = doc.to_string();
     let baseline = existing
@@ -710,7 +758,11 @@ fn clear_global_thinking_effort(doc: &mut DocumentMut) {
 /// deprecated `model` / `force` keys (a single pinned `default_model`
 /// conflicts with the legacy multi-model surface, so Kimi would report
 /// `CONFIG_INVALID` on a mixed table), and writes or clears `default_effort`.
-fn pin_secondary_model(doc: &mut DocumentMut, sub: &str, level: Option<&str>) -> Result<()> {
+fn pin_secondary_model(
+    doc: &mut DocumentMut,
+    sub: &str,
+    level: Option<Option<&str>>,
+) -> Result<()> {
     if !doc.contains_table("secondary_model") {
         doc["secondary_model"] = Item::Table(Table::new());
     }
@@ -729,14 +781,15 @@ fn pin_secondary_model(doc: &mut DocumentMut, sub: &str, level: Option<&str>) ->
     secondary.remove("model");
     secondary.remove("force");
     match level {
-        Some(lv) => {
+        Some(Some(lv)) => {
             if secondary.get("default_effort").and_then(|v| v.as_str()) != Some(lv) {
                 secondary["default_effort"] = value(lv);
             }
         }
-        None => {
+        Some(None) => {
             secondary.remove("default_effort");
         }
+        None => {}
     }
     Ok(())
 }
@@ -1137,10 +1190,12 @@ impl AgentProvider for KimiProvider {
         &self,
         user_home: &Path,
         settings: &ProfileRuntimeSettings,
-        _ctx: &RuntimeApplyContext,
+        ctx: &RuntimeApplyContext,
     ) -> Result<Vec<PathBuf>> {
         let dir = Self::resolve_live_dir(user_home);
-        Ok(apply_kimi_runtime_settings(&dir, settings)?.into_iter().collect())
+        Ok(apply_kimi_runtime_settings_with_ctx(&dir, settings, ctx)?
+            .into_iter()
+            .collect())
     }
 
     /// I-049: same pure-config write inside an already-prepared isolated
@@ -1149,9 +1204,9 @@ impl AgentProvider for KimiProvider {
         &self,
         instance_dir: &Path,
         settings: &ProfileRuntimeSettings,
-        _ctx: &RuntimeApplyContext,
+        ctx: &RuntimeApplyContext,
     ) -> Result<()> {
-        apply_kimi_runtime_settings(&instance_dir.join("kimi"), settings)?;
+        apply_kimi_runtime_settings_with_ctx(&instance_dir.join("kimi"), settings, ctx)?;
         Ok(())
     }
 }

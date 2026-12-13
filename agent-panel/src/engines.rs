@@ -786,6 +786,124 @@ impl EngineTable {
         out
     }
 
+    /// 阶段 134 S4：统一单源翻译单次启动的 `model` / `effort` 参数，并返回被忽略的字段清单
+    /// （如 `["effort"]`）。
+    /// - `claude`：`--model` / `--effort`
+    /// - `codex`：`--model` / `-c model_reasoning_effort=`
+    /// - `antigravity`：档位并入模型名（`"<model> (<Effort>)"`，不带 `--effort`）；仅有 `effort` 无 `model` 时忽略 `effort`
+    /// - `pi` / `omp`：`--model` / `--thinking`
+    /// - 其余按 `engines.json`（源自 `config/agents/*.toml`）声明；无对应 flag 的字段忽略并列入 `ignored`。
+    pub fn translate_launch_model_effort(
+        &self,
+        agent: AgentKind,
+        model: Option<&str>,
+        effort: Option<&str>,
+        existing_extra_args: &[String],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut out = Vec::new();
+        let mut ignored = Vec::new();
+        let spec = self.spec_for(agent);
+
+        let clean_model = model.map(str::trim).filter(|s| !s.is_empty());
+        let clean_effort = effort.map(str::trim).filter(|s| {
+            !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "auto" | "default")
+        });
+
+        let has_model_override = existing_extra_args.iter().any(|arg| {
+            let trimmed = arg.trim();
+            trimmed == "--model"
+                || trimmed == "-m"
+                || trimmed.starts_with("--model=")
+                || trimmed.starts_with("-m=")
+        });
+        let has_effort_override = existing_extra_args.iter().any(|arg| {
+            let trimmed = arg.trim();
+            trimmed == "--effort"
+                || trimmed == "--thinking"
+                || trimmed.starts_with("--effort=")
+                || trimmed.starts_with("--thinking=")
+                || trimmed.contains("model_reasoning_effort")
+        });
+
+        if agent == AgentKind::Antigravity {
+            if let Some(m) = clean_model {
+                if has_model_override {
+                    ignored.push("model:overridden".to_string());
+                    if clean_effort.is_some() {
+                        ignored.push("effort:overridden".to_string());
+                    }
+                } else {
+                    let final_model = if let Some(eff) = clean_effort {
+                        if m.ends_with(')') {
+                            // C551: 模型名已带档位后缀（如 `… (High)`）时保留模型名原档位，
+                            // 并把额外传入的 effort 记入 ignored 提示用户未生效。
+                            ignored.push("effort".to_string());
+                            m.to_string()
+                        } else {
+                            let eff_label = match eff.to_ascii_lowercase().as_str() {
+                                "none" => "None".to_string(),
+                                "low" => "Low".to_string(),
+                                "medium" => "Medium".to_string(),
+                                "high" => "High".to_string(),
+                                "xhigh" => "XHigh".to_string(),
+                                "max" => "Max".to_string(),
+                                _ => {
+                                    let mut chars = eff.chars();
+                                    match chars.next() {
+                                        Some(first) => {
+                                            format!("{}{}", first.to_uppercase(), chars.as_str())
+                                        }
+                                        None => eff.to_string(),
+                                    }
+                                }
+                            };
+                            format!("{m} ({eff_label})")
+                        }
+                    } else {
+                        m.to_string()
+                    };
+                    let flag = spec
+                        .and_then(|s| s.model_flag.as_deref())
+                        .unwrap_or("--model");
+                    push_flag_value_tokens(&mut out, flag, &final_model);
+                }
+            } else if clean_effort.is_some() {
+                ignored.push(if has_model_override {
+                    "effort:overridden".to_string()
+                } else {
+                    "effort".to_string()
+                });
+            }
+            return (out, ignored);
+        }
+
+        if let Some(m) = clean_model {
+            if let Some(flag) = spec.and_then(|s| s.model_flag.as_deref()) {
+                if has_model_override {
+                    ignored.push("model:overridden".to_string());
+                } else {
+                    push_flag_value_tokens(&mut out, flag, m);
+                }
+            } else {
+                ignored.push("model".to_string());
+            }
+        }
+
+        if let Some(eff) = clean_effort {
+            if let Some(flag) = spec.and_then(|s| s.effort_flag.as_deref()) {
+                if has_effort_override {
+                    ignored.push("effort:overridden".to_string());
+                } else {
+                    push_flag_value_tokens(&mut out, flag, eff);
+                }
+            } else {
+                ignored.push("effort".to_string());
+            }
+        }
+
+        (out, ignored)
+    }
+
     pub fn build_resume_argv(
         &self,
         agent: AgentKind,
@@ -1634,5 +1752,123 @@ mod tests {
             (k == "AGENT_PANEL_ENGINES_JSON").then(|| agent_env_path.as_os_str().to_os_string())
         });
         assert_eq!(resolved_secondary.as_deref(), Some(agent_env_path.as_path()));
+    }
+
+    #[test]
+    fn translate_launch_model_effort_covers_every_engine_and_ignored_fields() {
+        let table = load_default();
+
+        // claude: --model & --effort
+        let (args, ignored) = table.translate_launch_model_effort(
+            AgentKind::Claude,
+            Some("haiku"),
+            Some("low"),
+            &[],
+        );
+        assert_eq!(args, vec!["--model", "haiku", "--effort", "low"]);
+        assert!(ignored.is_empty());
+
+        // codex: --model & -c model_reasoning_effort=
+        let (args, ignored) = table.translate_launch_model_effort(
+            AgentKind::Codex,
+            Some("gpt-6-luna"),
+            Some("low"),
+            &[],
+        );
+        assert_eq!(
+            args,
+            vec!["--model", "gpt-6-luna", "-c", "model_reasoning_effort=low"]
+        );
+        assert!(ignored.is_empty());
+
+        // antigravity: folds effort into model name, no --effort; effort without model is ignored
+        let (args, ignored) = table.translate_launch_model_effort(
+            AgentKind::Antigravity,
+            Some("Gemini 4 Hydrogen"),
+            Some("low"),
+            &[],
+        );
+        assert_eq!(args, vec!["--model", "Gemini 4 Hydrogen (Low)"]);
+        assert!(ignored.is_empty());
+
+        let (args_pre, ignored_pre) = table.translate_launch_model_effort(
+            AgentKind::Antigravity,
+            Some("Gemini 4 Hydrogen (Low)"),
+            Some("high"),
+            &[],
+        );
+        assert_eq!(args_pre, vec!["--model", "Gemini 4 Hydrogen (Low)"]);
+        assert_eq!(ignored_pre, vec!["effort"]);
+
+        // C551: extra_args overrides --model / --effort / model_reasoning_effort → recorded in ignored
+        let (args_ov, ignored_ov) = table.translate_launch_model_effort(
+            AgentKind::Claude,
+            Some("haiku"),
+            Some("low"),
+            &["--model".to_string(), "opus".to_string(), "--effort=high".to_string()],
+        );
+        assert!(args_ov.is_empty());
+        assert_eq!(ignored_ov, vec!["model:overridden", "effort:overridden"]);
+
+        let (args_agy_ov, ignored_agy_ov) = table.translate_launch_model_effort(
+            AgentKind::Antigravity,
+            Some("Gemini 4 Hydrogen"),
+            Some("low"),
+            &["--model=custom".to_string()],
+        );
+        assert!(args_agy_ov.is_empty());
+        assert_eq!(ignored_agy_ov, vec!["model:overridden", "effort:overridden"]);
+
+        let (args_eff_only, ignored_eff_only) = table.translate_launch_model_effort(
+            AgentKind::Antigravity,
+            None,
+            Some("high"),
+            &[],
+        );
+        assert!(args_eff_only.is_empty());
+        assert_eq!(ignored_eff_only, vec!["effort"]);
+
+        // pi / omp: --model & --thinking
+        let (args, ignored) = table.translate_launch_model_effort(
+            AgentKind::Pi,
+            Some("opencode-go/muse-ember-1.1-free"),
+            Some("low"),
+            &[],
+        );
+        assert_eq!(
+            args,
+            vec!["--model", "opencode-go/muse-ember-1.1-free", "--thinking", "low"]
+        );
+        assert!(ignored.is_empty());
+
+        // kimi: supports model only, ignores effort
+        let (args, ignored) = table.translate_launch_model_effort(
+            AgentKind::Kimi,
+            Some("k3"),
+            Some("high"),
+            &[],
+        );
+        assert_eq!(args, vec!["--model", "k3"]);
+        assert_eq!(ignored, vec!["effort"]);
+
+        // opencode: root command has neither modelFlag nor effortFlag → both ignored
+        let (args, ignored) = table.translate_launch_model_effort(
+            AgentKind::Opencode,
+            Some("opencode-go/muse-ember-1.1-free"),
+            Some("low"),
+            &[],
+        );
+        assert!(args.is_empty());
+        assert_eq!(ignored, vec!["model", "effort"]);
+
+        // auto/default effort is treated as unset (not reported as ignored)
+        let (args, ignored) = table.translate_launch_model_effort(
+            AgentKind::Kimi,
+            Some("k3"),
+            Some("auto"),
+            &[],
+        );
+        assert_eq!(args, vec!["--model", "k3"]);
+        assert!(ignored.is_empty());
     }
 }

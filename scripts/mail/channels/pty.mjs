@@ -14,7 +14,7 @@ import {
 } from '../constants.mjs';
 import { isTerminalCircuitOpen, rotatingStateSafe, runHcAsync, safeGetAsync } from '../steps/identity.mjs';
 import {
-  acquireDeliverLock, acquirePtyLockAsync, clearTtlLabelAsync, releaseDeliverLock, releasePtyLockAsync, renewLocks,
+  acquireDeliverLock, acquirePtyLockAsync, clearTtlLabelAsync, releaseDeliverLockAsync, releasePtyLockAsync, renewLocks,
   setMailPhaseLabelsAsync,
 } from '../steps/lock.mjs';
 import { clearInput, makeInputDeps, readScreenPair, stableText, waitWithRenew } from '../steps/screen.mjs';
@@ -225,7 +225,7 @@ export function createPaneLockSession(ctx, { role, term, reason, message, system
   const claim = async () => {
     const c = await acquireDeliverLock(ctx, role);
     if (!c.ok) return c;
-    deliverLock = { lastRenew: c.at };
+    deliverLock = { lastRenew: c.at, token: c.token };
     return c;
   };
   const setPreviewPhase = async (until) => {
@@ -264,7 +264,7 @@ export function createPaneLockSession(ctx, { role, term, reason, message, system
       try { await clearTtlLabelAsync(ctx, term); } catch { /* ignore */ }
       try { await releasePtyLockAsync(ctx, term); } catch { /* ignore */ }
     }
-    try { releaseDeliverLock(ctx, role); } catch { /* ignore */ }
+    try { await releaseDeliverLockAsync(ctx, role, deliverLock?.token); } catch { /* ignore */ }
   };
 
   return {

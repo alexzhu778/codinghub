@@ -216,6 +216,143 @@ function readTerminalScreenText(term) {
 }
 
 /**
+ * C601 #1：从 engines 注册表推导某引擎的会话恢复参数形态（sessionArg 优先，
+ * 缺失时回退 resumeCmd 模板中 `{id}` 前一 token）——绝不手写硬编码旗标。
+ * 返回 { markers, insertTokens(nativeId) }：markers 用于识别 exec 行是否已含
+ * 本引擎会话参数（旗标含 `=` 形态、subcommand 词形），insertTokens 为待补词符。
+ */
+function resumeArgDescriptorForEngine(engine) {
+  const spec = getEngineSpec(engine);
+  if (!spec) return null;
+  const shape = spec.sessionArg ?? null;
+  if (shape && typeof shape === 'object') {
+    if (shape.kind === 'subcommand') {
+      const word = typeof shape.word === 'string' && shape.word.trim() ? shape.word.trim() : 'resume';
+      return { markers: [word], insertTokens: (sid) => [word, sid] };
+    }
+    const flag = typeof shape.flag === 'string' && shape.flag.trim() ? shape.flag.trim() : null;
+    if (flag) {
+      const markers = [flag, ...(Array.isArray(shape.aliases) ? shape.aliases.filter((a) => typeof a === 'string' && a.trim()).map((a) => a.trim()) : [])];
+      return { markers, insertTokens: (sid) => [flag, sid] };
+    }
+  }
+  const tpl = spec.resumeCmd?.standard || spec.resumeCmd?.fullAccess || null;
+  if (typeof tpl === 'string' && tpl.trim()) {
+    const toks = tpl.trim().split(/\s+/).filter(Boolean);
+    const idx = toks.findIndex((t) => t.includes('{id}'));
+    if (idx >= 1) {
+      const prev = toks[idx - 1];
+      if (prev && prev !== '{binary}' && prev !== '{fullAccessFlags}' && !prev.includes('{id}')) {
+        if (toks[idx] !== '{id}') {
+          // `--flag={id}` 等嵌入形态：整 token 替换即为待补词符，marker 取 `=` 左侧
+          const replaced = toks[idx].replace(/\{id\}/g, '{id}');
+          const marker = replaced.includes('=') ? replaced.split('=')[0] : prev;
+          return { markers: [marker], insertTokens: (sid) => [toks[idx].replace(/\{id\}/g, sid)] };
+        }
+        return { markers: [prev], insertTokens: (sid) => [prev, sid] };
+      }
+    }
+  }
+  return null;
+}
+
+/** 极小 shell 词切分（仅用于检测 exec 行既有会话参数；面向单引号风格脚本，与 rotate shellSplit 同口径）。 */
+function splitExecLineTokens(line) {
+  const out = [];
+  let cur = '';
+  let q = null;
+  let esc = false;
+  let has = false;
+  for (const ch of String(line ?? '')) {
+    if (esc) { cur += ch; esc = false; continue; }
+    if (q === "'") { if (ch === "'") q = null; else cur += ch; continue; }
+    if (q === '"') { if (ch === '"') q = null; else if (ch === '\\') esc = true; else cur += ch; continue; }
+    if (ch === "'" || ch === '"') { q = ch; has = true; continue; }
+    if (ch === '\\') { esc = true; has = true; continue; }
+    if (/\s/.test(ch)) { if (cur || has) { out.push(cur); cur = ''; has = false; } continue; }
+    cur += ch;
+    has = true;
+  }
+  if (cur || has) out.push(cur);
+  return out;
+}
+
+/** exec 行已含本引擎会话参数？旗标 token 精确或 `flag=value` 形态、subcommand 词出现即视为已含。 */
+function execLineHasResumeArg(tokens, descriptor) {
+  if (!descriptor?.markers?.length) return false;
+  return tokens.some((tok) => descriptor.markers.some((m) => tok === m || tok.startsWith(`${m}=`)));
+}
+
+/** 待补词符按 exec 行既有引用风格渲染：单引号风格整行则单引号补入，否则安全词裸写、其余单引号。 */
+function formatInsertedResumeTokens(execLine, tokens) {
+  if (/^\s*exec\s+['"]/.test(execLine)) return tokens.map((t) => shellSingleQuote(t)).join(' ');
+  return formatResumeTokens(tokens);
+}
+
+/**
+ * C601 #1：确保隔离实例 `run-session.sh` 的 exec 行含本引擎会话恢复参数。
+ * - 会话参数形态只来自 engines 注册表（见 resumeArgDescriptorForEngine），不硬编码；
+ * - exec 行已含本引擎参数 → 不写盘，脚本字节零改动；
+ * - 不含 → 仅在 exec 行末尾补入恢复参数，其余行（export/cd/模型/思考等）逐字不变，
+ *   以 0600 临时文件原子 rename 落盘（保持 0600）；
+ * - nativeId 为空 / 无 exec 行 / 无模板形态 → 零改动返回。
+ * 返回 { ok, changed, reason }，供 resolveIsolatedReviveCommand 与独立单测共用。
+ */
+export function ensureIsolatedScriptHasResumeArg(scriptPath, engine, nativeId) {
+  const targetPath = String(scriptPath ?? '').trim();
+  const engineId = String(engine ?? '').trim();
+  const sid = String(nativeId ?? '').trim();
+  if (!targetPath) return { ok: false, changed: false, reason: 'no_script_path' };
+  if (!engineId) return { ok: false, changed: false, reason: 'no_engine' };
+  if (!sid) return { ok: true, changed: false, reason: 'no_native_id' };
+  const descriptor = resumeArgDescriptorForEngine(engineId);
+  if (!descriptor) return { ok: true, changed: false, reason: 'no_session_arg_template' };
+  let text;
+  try {
+    text = readFileSync(targetPath, 'utf8');
+  } catch (e) {
+    return { ok: false, changed: false, reason: `read_failed:${e?.code || e?.message || 'error'}` };
+  }
+  const lines = text.split('\n');
+  let idx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/^\s*exec\s+/.test(lines[i])) { idx = i; break; }
+  }
+  if (idx < 0) return { ok: true, changed: false, reason: 'no_exec_line' };
+  const execLine = lines[idx];
+  const tokens = splitExecLineTokens(execLine.replace(/^\s*exec\s+/, '')).filter(Boolean);
+  if (execLineHasResumeArg(tokens, descriptor)) {
+    return { ok: true, changed: false, reason: 'already_has_resume' };
+  }
+  const insertText = formatInsertedResumeTokens(execLine, descriptor.insertTokens(sid));
+  if (!insertText) return { ok: true, changed: false, reason: 'no_session_arg_template' };
+  const hadCR = execLine.endsWith('\r');
+  const core = (hadCR ? execLine.slice(0, -1) : execLine).replace(/[ \t]+$/, '');
+  lines[idx] = `${core} ${insertText}${hadCR ? '\r' : ''}`;
+  const nextText = lines.join('\n');
+  if (nextText === text) return { ok: true, changed: false, reason: 'already_has_resume' };
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    writeFileSync(tmpPath, nextText, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpPath, targetPath);
+  } catch (e) {
+    try { rmSync(tmpPath, { force: true }); } catch { /* 清理失败不掩盖原错误 */ }
+    return { ok: false, changed: false, reason: `write_failed:${e?.code || e?.message || 'error'}` };
+  }
+  return { ok: true, changed: true, reason: 'inserted_resume_arg' };
+}
+
+/** C601 #1：resolveIsolatedReviveCommand 命中隔离脚本后的补参钩子（obs 优先、seatEnv 回退；失败不阻断复活）。 */
+function patchIsolatedScriptResumeArg(scriptPath, obs, seatEnv = null) {
+  const nativeId = String(obs?.nativeId || seatEnv?.nativeId || '').trim();
+  const engine = String(obs?.engine || seatEnv?.engine || '').trim();
+  if (!nativeId || !engine) return;
+  try {
+    ensureIsolatedScriptHasResumeArg(scriptPath, engine, nativeId);
+  } catch { /* 补参失败不阻断复活主流程（脚本原样仍可启动） */ }
+}
+
+/**
  * 识别 agent_panel 换号隔离实例脚本（run-session.sh）：
  * 1) 优先读终端标签 agent_panel.instance_dir -> <dir>/run-session.sh；
  * 2) 兜底从终端 argv / fgArgv 提取 run-session.sh 绝对路径；
@@ -229,12 +366,14 @@ export function resolveIsolatedReviveCommand(obs, fallbackCmd, seatEnv = null) {
   if (instDir) {
     const scriptPath = join(instDir, 'run-session.sh');
     if (existsSync(scriptPath)) {
+      patchIsolatedScriptResumeArg(scriptPath, obs, seatEnv);
       return { isolated: true, scriptPath, instanceDir: instDir, cmd: `bash ${shellSingleQuote(scriptPath)}`, fromPersistedSeatEnv: false };
     }
   }
   const argvHaystack = `${obs?.g?.argv || ''} ${obs?.g?.fgArgv || ''}`;
   const m = /(\/[^\s'"]+run-session\.sh)\b/.exec(argvHaystack);
   if (m && existsSync(m[1])) {
+    patchIsolatedScriptResumeArg(m[1], obs, seatEnv);
     return { isolated: true, scriptPath: m[1], instanceDir: dirname(m[1]), cmd: `bash ${shellSingleQuote(m[1])}`, fromPersistedSeatEnv: false };
   }
   if (seatEnv && typeof seatEnv === 'object'
@@ -243,6 +382,7 @@ export function resolveIsolatedReviveCommand(obs, fallbackCmd, seatEnv = null) {
     const dir = seatEnv.instanceDir.trim();
     const scriptPath = join(dir, 'run-session.sh');
     if (existsSync(scriptPath)) {
+      patchIsolatedScriptResumeArg(scriptPath, obs, seatEnv);
       return { isolated: true, scriptPath, instanceDir: dir, cmd: `bash ${shellSingleQuote(scriptPath)}`, fromPersistedSeatEnv: true };
     }
   }

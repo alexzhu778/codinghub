@@ -17,12 +17,13 @@ import { enqueueMail, kickMail } from '../mail.mjs';
 import { parseRoster } from '../roster.mjs';
 import { classifyError, detectNeedsContext, parseEvents } from './adapters.mjs';
 import { DEFAULT_SUBCLI_SCRIPT_PATH, writeJobOutputs } from './card.mjs';
+import { getBackend } from './backends/index.mjs';
 import {
+  isNativeCopyJob,
   jobPaths,
   listAllJobMetas,
   readJobMeta,
   readWaitLock,
-  tmuxPaneInfoForMeta,
   updateJobMetaLocked,
   withJobLock,
   writeJobMeta,
@@ -1092,6 +1093,24 @@ export async function runJobPane(projectRoot, jobId, {
   }
 }
 
+/**
+ * Stage 134 S1a（T559）：按任务 meta 的 backend 判活（老任务无 backend 字段按 tmux 兼容；
+ * 副本任务 cli=native 无终端恒判死）。切换 roster backend 配置不影响已在跑任务的判活后端。
+ */
+function isBackendJobAlive(projectRoot, meta) {
+  if (!meta || typeof meta !== 'object' || isNativeCopyJob(meta)) return false;
+  const name = typeof meta.backend === 'string' && meta.backend.trim()
+    ? meta.backend.trim().toLowerCase()
+    : 'tmux';
+  let backend;
+  try {
+    backend = getBackend(name);
+  } catch {
+    backend = getBackend('tmux');
+  }
+  return backend.alive({ ...backend.locate(meta), projectRoot });
+}
+
 export function reapSubcliJobs(projectRoot, {
   nowMs = Date.now(),
   subcliScriptPath = DEFAULT_SUBCLI_SCRIPT_PATH,
@@ -1108,7 +1127,7 @@ export function reapSubcliJobs(projectRoot, {
       (nowMs - Date.parse(m.createdAt) >= 15_000);
     if (m.status !== 'running' && !isStalePending) continue;
 
-    const paneAlive = tmuxPaneInfoForMeta(rootAbs, m).alive;
+    const paneAlive = isBackendJobAlive(rootAbs, m);
     const pidAlive = Boolean(m.runnerPid && isPidAlive(m.runnerPid));
     if (paneAlive || pidAlive) continue;
 
@@ -1122,7 +1141,7 @@ export function reapSubcliJobs(projectRoot, {
         Number.isFinite(Date.parse(cur.createdAt)) &&
         (nowMs - Date.parse(cur.createdAt) >= 15_000);
       if (cur.status !== 'running' && !curPendingStale) return null;
-      if (tmuxPaneInfoForMeta(rootAbs, cur).alive) return null;
+      if (isBackendJobAlive(rootAbs, cur)) return null;
       if (cur.runnerPid && isPidAlive(cur.runnerPid)) return null;
 
       let wtInfo = {};

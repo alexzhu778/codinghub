@@ -1,0 +1,15 @@
+
+  >_ OpenAI Codex (v0.167.0)
+     /tmp/demo-dir/…/codex-cap/work
+
+
+  Keyboard shortcuts
+
+  Compose
+  … resize to see all
+  /keymap customize
+
+› Ask Codex to do anything
+
+  GPT-6.1-Sol default · /tmp/demo-dir/.…
+  ? / esc close

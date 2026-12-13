@@ -714,7 +714,7 @@ function renderRotatePickerForm() {
   if (agents.length === 0) {
     const note = document.createElement('div');
     note.className = 'sess-note';
-    note.textContent = t('暂无可用 Agent：本机未检测到「已安装且已启用默认鉴权 / API」的 Agent。请先在 Agent 面板完成对应 CLI 安装并激活默认档案，再回来重试。');
+    note.textContent = t('暂无可用 Agent：本机未检测到「已安装且已启用默认鉴权 / API」的 Agent。请先在 7320 的「设置 → Agent」完成对应 CLI 安装并激活默认档案，再回来重试。');
     form.appendChild(note);
     go.disabled = true;
     return;
@@ -1199,7 +1199,7 @@ function selectOpenManual() {
 
 /* ---------- 浏览导航（共用渲染） ---------- */
 const navRow = (j, tgt) => `<div style="color:var(--acc);padding:2px 0 6px">📍 ${esc(j.path)}</div>` +
-  `<div class="row" style="margin-bottom:6px"><button class="ghost" onclick="browse('${escJs(j.parent)}','${tgt}')">${t('↑ 上级')}</button><button class="ghost" onclick="browse('~','${tgt}')">${t('🏠 主目录')}</button><button class="ghost" onclick="closeBrowse()">${t('✕ 关闭')}</button></div>` +
+  `<div class="row" style="margin-bottom:6px">${j.parent ? `<button class="ghost" onclick="browse('${escJs(j.parent)}','${tgt}')">${t('↑ 上级')}</button>` : `<button class="ghost" disabled>${t('↑ 上级')}</button>`}<button class="ghost" onclick="browse('~','${tgt}')">${t('🏠 主目录')}</button><button class="ghost" onclick="closeBrowse()">${t('✕ 关闭')}</button></div>` +
   (j.dirs.length ? j.dirs.map((d) => `<div onclick="browse('${escJs(j.path + '/' + d)}','${tgt}')">📁 ${esc(d)}</div>`).join('') : `<div style="color:#8b93a1">${t('（无子目录）')}</div>`);
 async function openBrowse() { $('#browse').style.display = 'block'; await browse($('#dir').value.trim() || '~', 'w'); }
 async function openBrowseO() {

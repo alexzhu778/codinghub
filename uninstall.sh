@@ -60,12 +60,19 @@ done
 
 echo "== CodingHub user-level uninstaller =="
 
+if [[ -x "$SHARE_DIR/initializer/start.sh" ]]; then
+  CODINGHUB_SKIP_SYSTEMD="$SKIP_SYSTEMD" "$SHARE_DIR/initializer/start.sh" --stop >/dev/null 2>&1 || true
+fi
+
 if [[ "$SKIP_SYSTEMD" != "1" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
   for unit in codinghub.service codinghub-health.timer codinghub-health.service multi-cli-initializer.service multi-cli-portal.service; do
     if systemctl --user list-unit-files "$unit" --no-legend 2>/dev/null | grep -q "${unit%%.service}"; then
       systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
     fi
   done
+  if [[ -f "$SYSTEMD_USER_DIR/ovis.service" ]] && grep -q '^Description=Ovis loopback backend for CodingHub' "$SYSTEMD_USER_DIR/ovis.service" 2>/dev/null; then
+    systemctl --user disable --now ovis.service >/dev/null 2>&1 || true
+  fi
   if [[ "$STOP_WATCHDOGS" -eq 1 ]]; then
     while IFS= read -r wtimer; do
       [[ -n "$wtimer" ]] || continue
@@ -75,6 +82,10 @@ if [[ "$SKIP_SYSTEMD" != "1" ]] && command -v systemctl >/dev/null 2>&1 && syste
 fi
 
 rm -f "$SYSTEMD_USER_DIR/codinghub.service" "$SYSTEMD_USER_DIR/codinghub-health.service" "$SYSTEMD_USER_DIR/codinghub-health.timer" "$SYSTEMD_USER_DIR/multi-cli-initializer.service" "$SYSTEMD_USER_DIR/multi-cli-portal.service"
+if [[ -f "$SYSTEMD_USER_DIR/ovis.service" ]] && grep -q '^Description=Ovis loopback backend for CodingHub' "$SYSTEMD_USER_DIR/ovis.service" 2>/dev/null; then
+  rm -f "$SYSTEMD_USER_DIR/ovis.service"
+  echo "  [OK] Removed CodingHub-managed ovis.service unit"
+fi
 if [[ "$STOP_WATCHDOGS" -eq 1 ]]; then
   shopt -s nullglob
   for wf in "$SYSTEMD_USER_DIR"/codinghub-watchdog-*.timer "$SYSTEMD_USER_DIR"/codinghub-watchdog-*.service "$SYSTEMD_USER_DIR"/multi-cli-watchdog-*.timer "$SYSTEMD_USER_DIR"/multi-cli-watchdog-*.service; do
@@ -125,20 +136,22 @@ else
 fi
 
 # Remove the agy-shim PATH block from shell rc files (installed by install.sh,
-# stage 033); leaves all other user configuration lines untouched.
+# stage 033); preserves symlinks, file permissions, and ownership by writing
+# back to the resolved real target in place, and leaves all other user lines untouched.
 AGY_SHIM_RC_START='# >>> codinghub agy shim >>>'
 AGY_SHIM_RC_END='# <<< codinghub agy shim <<<'
 for agy_rc_file in "$HOME/.bashrc" "$HOME/.profile"; do
   if [[ -f "$agy_rc_file" ]] && grep -qF "$AGY_SHIM_RC_START" "$agy_rc_file"; then
-    agy_tmp_rc="$(mktemp "${agy_rc_file}.agyshim.XXXXXX")"
+    agy_rc_target="$(readlink -f "$agy_rc_file" 2>/dev/null || echo "$agy_rc_file")"
+    agy_tmp_rc="$(mktemp "${agy_rc_target}.agyshim.XXXXXX")"
     awk -v start="$AGY_SHIM_RC_START" -v end="$AGY_SHIM_RC_END" '
       $0 == start { skip = 1; next }
       $0 == end { skip = 0; next }
       skip { next }
       { print }
-    ' "$agy_rc_file" > "$agy_tmp_rc"
-    chmod 0644 "$agy_tmp_rc"
-    mv -f "$agy_tmp_rc" "$agy_rc_file"
+    ' "$agy_rc_target" > "$agy_tmp_rc"
+    cat "$agy_tmp_rc" > "$agy_rc_target"
+    rm -f "$agy_tmp_rc"
     echo "  [OK] Removed agy shim PATH block from $agy_rc_file"
   fi
 done
@@ -152,4 +165,5 @@ else
   echo "  [OK] Preserved backup cache in $CACHE_DIR (pass --purge-backups to remove)"
 fi
 
+echo "  [INFO] Preserved herdr-core (hc), ovis-server (~/.local/share/ovis), ~/.config/ovis, ~/.config/codinghub, and ~/.agent-panel user data."
 echo "== CodingHub uninstall complete =="

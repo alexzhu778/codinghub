@@ -345,13 +345,17 @@ export function decideStatus(terminal, spec = normalizeInputSpec(null)) {
     : { state: 'hold', reason: 'status_unknown', terminal };
 }
 
+function stripRightWithSpec(str, pattern) {
+  if (pattern === '\\s+$') return str.trimEnd();
+  const re = compile(pattern);
+  return re ? str.replace(re, '') : str;
+}
+
 function stripBodyLine(raw, spec) {
-  let s = String(raw ?? '').replace(/\r/g, '');
-  const right = compile(spec.body.stripRight);
-  if (right) s = s.replace(right, '');
+  let s = stripRightWithSpec(String(raw ?? '').replace(/\r/g, ''), spec.body.stripRight);
   const left = compile(spec.body.stripLeft);
   if (left) s = s.replace(left, '');
-  return s.replace(/\s+$/, '');
+  return s.trimEnd();
 }
 
 const isBlank = (s) => !/\S/.test(String(s ?? ''));
@@ -394,9 +398,8 @@ export function locateInput(text, spec, { menu = true } = {}) {
     if (menuRe && menuRe.test(line)) return { state: 'ambiguous', promptRow, reason: 'menu', noise: regionNoise() };
   }
   const promptRestRaw = line.slice(m ? m[0].length : 0);
-  const promptRight = compile(spec.body.stripRight);
   // 提示符所在行也要去右边框；不再 stripLeft，避免吃掉首行草稿缩进。
-  const promptRest = stripSgrMouseNoise((promptRight ? promptRestRaw.replace(promptRight, '') : promptRestRaw).replace(/\s+$/, ''));
+  const promptRest = stripSgrMouseNoise(stripRightWithSpec(promptRestRaw, spec.body.stripRight).trimEnd());
 
   let bodyRows = [];
   let bodyEndRow = -1;
@@ -486,7 +489,7 @@ export function locateInput(text, spec, { menu = true } = {}) {
   const noise = regionNoise(bodyEndRow);
   if (bodyRows.length > spec.body.maxRows) return { state: 'ambiguous', promptRow, bodyEndRow, reason: 'too_many_rows', noise };
 
-  const bodyText = [promptRest, ...bodyRows].join('\n').replace(/\s+$/, '');
+  const bodyText = [promptRest, ...bodyRows].join('\n').trimEnd();
   if (!bodyText.trim()) return { state: 'ready', promptRow, bodyEndRow, text: '', noise };
   // C194：单行形态与 blank 结束型引擎同样先判不安全覆盖层，再判可清占位。
   if (isUnsafePlaceholder(bodyText, spec)) return { state: 'ambiguous', promptRow, bodyEndRow, reason: 'unsafe_placeholder', noise };
@@ -689,9 +692,8 @@ export function collectPastedInput(text, spec, anchor) {
   const menuRe = buildMenuRegex(spec);
   if (menuRe && menuRe.test(line)) return { ok: false, reason: 'menu' };
   const m = promptRe.exec(line);
-  const right = compile(spec.body.stripRight);
   const restRaw = line.slice(m ? m[0].length : 0);
-  const promptRest = (right ? restRaw.replace(right, '') : restRaw).replace(/\s+$/, '');
+  const promptRest = stripRightWithSpec(restRaw, spec.body.stripRight).trimEnd();
 
   let bodyEndRow = -1;
   if (spec.body.end === 'blank') {
@@ -737,7 +739,7 @@ export function collectPastedInput(text, spec, anchor) {
   const anchored = Number.isInteger(anchor?.promptRow) && Number.isInteger(anchor?.bodyEndRow)
     && (promptDelta === 0 || endDelta === 0 || (promptDelta !== 0 && promptDelta === endDelta));
   if (!anchored) return { ok: false, reason: 'paste_anchor_mismatch' };
-  return { ok: true, promptRow, bodyEndRow, text: out.replace(/\s+$/, '') };
+  return { ok: true, promptRow, bodyEndRow, text: out.trimEnd() };
 }
 
 function comparable(text) {
@@ -745,9 +747,9 @@ function comparable(text) {
   return String(text ?? '')
     .replace(/\r/g, '')
     .split('\n')
-    .map((line) => line.replace(/\s+$/, ''))
+    .map((line) => line.trimEnd())
     .join('\n')
-    .replace(/\s+$/, '');
+    .trimEnd();
 }
 
 /**
@@ -769,7 +771,7 @@ function softWrapVariants(text) {
 function softWrappedEquals(screenText, payload) {
   const want = comparable(payload);
   if (!want || want.includes('\n')) return false; // 多行 payload 维持严格比对
-  const lines = String(screenText ?? '').replace(/\r/g, '').split('\n').map((line) => line.replace(/\s+$/, ''));
+  const lines = String(screenText ?? '').replace(/\r/g, '').split('\n').map((line) => line.trimEnd());
   if (lines.length < 2) return false; // 没有折行时走既有严格口径
   let candidates = [''];
   for (const line of lines) {

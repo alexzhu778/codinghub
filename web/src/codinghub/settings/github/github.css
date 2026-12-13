@@ -1,0 +1,145 @@
+[data-ch-github-page="1"] {
+  margin-top: 20px;
+}
+
+/* 遮罩定位/对齐由 CodingHubModal 外壳接管（ch-github-backdrop 仅保留为兼容类钩子）；
+   卡片高度改随外壳可视高度（键盘弹出时不按 100vh 超出遮罩），整卡随内容滚动。 */
+.ch-modal-shell-dialog.ch-github-dialog-card {
+  max-height: 100%;
+}
+
+.ch-github-dialog-card {
+  width: min(560px, 100%);
+  max-height: calc(100vh - var(--space-6));
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: var(--space-5);
+  border: var(--hairline) solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.ch-github-dialog-card > * {
+  flex-shrink: 0;
+}
+
+.ch-github-dialog-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.ch-github-dialog-card h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.ch-github-dialog-card p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.ch-github-dialog-card label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.ch-github-dialog-card input[type="text"],
+.ch-github-dialog-card input[type="password"] {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.ch-github-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ch-github-user-code {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  font-family: monospace;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.3em;
+}
+
+.ch-github-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+@media (max-width: 480px) {
+  .ch-github-dialog-card {
+    width: 100%;
+    padding: var(--space-3);
+  }
+}
+
+/* 设置页窄屏：标签在上、控件在下（I-317，<=640px） */
+@media (max-width: 640px) {
+  .ch-github-actions,
+  .ch-github-dialog-card .ch-settings-row,
+  .ch-github-dialog-card .settings-row,
+  [data-ch-github-page="1"] .ch-settings-row,
+  [data-ch-github-page="1"] .settings-row {
+    flex-direction: column;
+    align-items: stretch;
+    min-width: 0;
+  }
+
+  .ch-github-actions > *,
+  .ch-github-dialog-card label {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .ch-github-dialog-card input[type="text"],
+  .ch-github-dialog-card input[type="password"],
+  .ch-github-dialog-card select,
+  .ch-github-dialog-card textarea {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  .ch-github-user-code {
+    flex-wrap: wrap;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}

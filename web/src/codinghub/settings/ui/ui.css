@@ -1,0 +1,795 @@
+/* 设置页通用排版组件样式：颜色/间距/字号/圆角全部复用 Ovis 变量，绝不硬编码颜色、绝不内联 style 的替代写法。 */
+
+/* ---------------- ActionButton ---------------- */
+.ch-ui-action-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  box-sizing: border-box;
+  padding: 0 var(--space-3);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.ch-ui-action-btn.is-sm {
+  min-height: calc(var(--control-h) - var(--space-1));
+}
+
+.ch-ui-action-btn.is-md {
+  min-height: var(--control-h);
+  padding-inline: var(--space-4);
+}
+
+@media (hover: hover) {
+  .ch-ui-action-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-strong);
+  }
+}
+
+.ch-ui-action-btn:focus-visible {
+  outline: var(--hairline) solid var(--accent);
+  outline-offset: var(--space-half);
+}
+
+.ch-ui-action-btn:disabled {
+  color: var(--text-dim);
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.ch-ui-action-btn.is-primary {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-text);
+  font-weight: var(--fw-semibold);
+}
+
+@media (hover: hover) {
+  .ch-ui-action-btn.is-primary:hover:not(:disabled) {
+    border-color: var(--primary-hover);
+    background: var(--primary-hover);
+    color: var(--primary-text);
+  }
+}
+
+.ch-ui-action-btn.is-danger {
+  border-color: var(--border-strong);
+  background: var(--danger-tint);
+  color: var(--danger-text);
+}
+
+@media (hover: hover) {
+  .ch-ui-action-btn.is-danger:hover:not(:disabled) {
+    border-color: var(--status-blocked);
+    background: var(--danger-tint);
+    color: var(--danger-text);
+  }
+}
+
+/* ---------------- VendorBadge ---------------- */
+.ch-ui-vendor-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  line-height: 1;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.ch-ui-vendor-badge[data-size="sm"] {
+  width: 16px;
+  height: 16px;
+  font-size: var(--fs-xs);
+}
+
+.ch-ui-vendor-badge[data-size="md"] {
+  width: 20px;
+  height: 20px;
+  font-size: var(--fs-xs);
+}
+
+.ch-ui-vendor-badge--abbr {
+  background: var(--bg-elevated);
+  border: var(--hairline) solid var(--border);
+  color: var(--text-strong);
+  font-weight: var(--fw-semibold);
+}
+
+.ch-ui-vendor-badge--icon .agent-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ---------------- SettingsSection ---------------- */
+.ch-ui-section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  color: var(--text);
+}
+
+.ch-ui-section-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--surface-raised);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.ch-ui-section-card.is-nested {
+  background: var(--bg-panel);
+  border-color: var(--border-strong);
+}
+
+.ch-ui-section.is-disabled .ch-ui-section-card {
+  color: var(--text-dim);
+}
+
+.ch-ui-section-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+}
+
+.ch-ui-section-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ch-ui-section-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+}
+
+.ch-ui-section-heading-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-half);
+  min-width: 0;
+}
+
+.ch-ui-section-title {
+  color: var(--text-strong);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  overflow-wrap: anywhere;
+}
+
+.ch-ui-section.is-disabled .ch-ui-section-title {
+  color: var(--text-dim);
+}
+
+.ch-ui-section-description {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+.ch-ui-section-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+
+.ch-ui-section-disabled-reason {
+  padding: var(--space-2) var(--space-4);
+  background: var(--notice-tint);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+  border-top: var(--hairline) solid var(--border);
+}
+
+.ch-ui-section-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ch-ui-section-body > * + * {
+  border-top: var(--hairline) solid var(--border);
+}
+
+.ch-ui-section-body > .settings-row,
+.ch-ui-section-body > .ch-ui-account-row {
+  padding: var(--space-3) var(--space-4);
+}
+
+.ch-ui-section-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-top: var(--hairline) solid var(--border);
+  background: var(--bg-hover);
+}
+
+.ch-ui-section-card.is-nested .ch-ui-section-footer {
+  background: var(--bg-elevated);
+}
+
+/* ---------------- AccountRow ---------------- */
+.ch-ui-account-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  color: var(--text);
+  border-inline-start: calc(var(--space-1) + var(--hairline)) solid transparent;
+}
+
+.ch-ui-account-row.is-active {
+  background: var(--accent-tint);
+  border-inline-start-color: var(--accent);
+}
+
+.ch-ui-account-row.is-disabled {
+  color: var(--text-dim);
+}
+
+.ch-ui-account-leading {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+}
+
+.ch-ui-account-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-half);
+  min-width: 0;
+}
+
+.ch-ui-account-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ch-ui-account-title {
+  color: var(--text-strong);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  overflow-wrap: anywhere;
+}
+
+.ch-ui-account-row.is-disabled .ch-ui-account-title {
+  color: var(--text-dim);
+}
+
+.ch-ui-account-subtitle {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ch-ui-account-extra-meta {
+  color: var(--notice);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+.ch-ui-account-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.ch-ui-account-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-half) var(--space-2);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.ch-ui-account-badge.tone-success {
+  border-color: var(--status-done);
+  background: var(--status-done-tint);
+  color: var(--status-done);
+}
+
+.ch-ui-account-badge.tone-danger {
+  border-color: var(--status-blocked);
+  background: var(--status-blocked-tint);
+  color: var(--status-blocked);
+}
+
+.ch-ui-account-badge.tone-warning {
+  border-color: var(--notice);
+  background: var(--notice-tint);
+  color: var(--notice);
+}
+
+.ch-ui-account-badge.tone-accent {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  color: var(--text-strong);
+}
+
+.ch-ui-account-actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+
+/* ---------------- ExpandableAgentRow ---------------- */
+.ch-ui-expandable-agent-row {
+  min-width: 0;
+  color: var(--text);
+  background: var(--surface-raised);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.ch-ui-expandable-agent-row.is-disabled {
+  color: var(--text-dim);
+  background: var(--bg-panel);
+}
+
+.ch-ui-expandable-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  box-sizing: border-box;
+  min-height: calc(var(--control-h) + var(--space-3) * 2);
+  padding: var(--space-3) var(--space-4);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .ch-ui-expandable-toggle:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+}
+
+.ch-ui-expandable-toggle:focus-visible {
+  outline: var(--hairline) solid var(--accent);
+  outline-offset: calc(-1 * var(--hairline));
+}
+
+.ch-ui-expandable-toggle:disabled {
+  cursor: not-allowed;
+}
+
+.ch-ui-expandable-leading {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+}
+
+.ch-ui-expandable-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-half);
+  min-width: 0;
+}
+
+.ch-ui-expandable-name {
+  color: var(--text-strong);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  overflow-wrap: anywhere;
+}
+
+.ch-ui-expandable-agent-row.is-disabled .ch-ui-expandable-name {
+  color: var(--text-dim);
+}
+
+.ch-ui-expandable-summary {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+
+.ch-ui-expandable-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.ch-ui-expandable-chevron {
+  flex: 0 0 auto;
+  width: var(--icon-size-md);
+  height: var(--icon-size-md);
+  color: var(--text-dim);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.ch-ui-expandable-chevron.is-expanded {
+  transform: rotate(90deg);
+}
+
+.ch-ui-expandable-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: 0 var(--space-4) var(--space-4);
+}
+
+/* ---------------- 窄屏折行 ---------------- */
+@media (max-width: 560px) {
+  .ch-ui-account-row {
+    flex-wrap: wrap;
+  }
+
+  .ch-ui-account-main {
+    flex-basis: calc(100% - var(--space-5));
+  }
+
+  .ch-ui-account-actions {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    margin-inline-start: 0;
+    padding-inline-start: calc(var(--space-5) + var(--space-2));
+  }
+
+  .ch-ui-section-header {
+    flex-wrap: wrap;
+  }
+
+  .ch-ui-section-actions {
+    margin-inline-start: 0;
+    justify-content: flex-start;
+  }
+
+  .ch-ui-expandable-toggle {
+    flex-wrap: wrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ch-ui-action-btn,
+  .ch-ui-expandable-chevron {
+    transition: none;
+  }
+}
+
+/* ---------------- ModelCombobox（可搜索模型下拉，I-311 / C645） ---------------- */
+/* 外层与 .ch-settings-select 同宽（min(16rem,100%)），右边缘与下方原生 <select> 齐平；
+   窄屏靠 min-width: 0 + max-width: 100% 可收缩，绝不横向溢出。 */
+.ch-model-combobox {
+  box-sizing: border-box;
+  width: min(16rem, 100%);
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* C645-5：统一边框/圆角/背景/聚焦环由 .ch-combobox-control 承载，
+   尺寸与 .ch-settings-select 一致（min-height/padding/border/radius/bg/font-size）。 */
+.ch-combobox-control {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: var(--control-h);
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-2);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.ch-combobox-control:focus-within {
+  border-color: var(--border-strong);
+  outline: var(--hairline) solid var(--border-strong);
+  outline-offset: var(--space-half);
+}
+
+.ch-combobox-control.is-disabled {
+  color: var(--text-dim);
+  opacity: 0.6;
+}
+
+/* 内部 input 无独立边框/背景/聚焦环（由 control 的 :focus-within 提供），占满剩余宽并可收缩。
+   选择器带 type=text 元素，提高特异性以压过调用方 .input / .ch-settings-text-input 的边框规则。 */
+.ch-model-combobox .ch-combobox-control > input.ch-model-combobox-input[type="text"] {
+  flex: 1;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  min-height: 0;
+  height: auto;
+  padding: 0 var(--space-1);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+}
+
+.ch-model-combobox .ch-combobox-control > input.ch-model-combobox-input[type="text"]:focus,
+.ch-model-combobox .ch-combobox-control > input.ch-model-combobox-input[type="text"]:focus-visible {
+  border: 0;
+  border-color: transparent;
+  background: transparent;
+  outline: none;
+  outline-offset: 0;
+}
+
+/* 清空/箭头内嵌 control 边框最右侧（disabled 时亦在框内，随 control 整体灰显）。 */
+.ch-combobox-control > .ch-model-combobox-clear,
+.ch-combobox-control > .ch-model-combobox-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-self: stretch;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: calc(var(--control-h) - var(--space-2));
+  min-height: 0;
+  padding: 0 var(--space-1);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: var(--fs-md);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ch-model-combobox-chevron {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  color: var(--text-dim);
+}
+
+@media (hover: hover) {
+  .ch-model-combobox-clear:hover:not(:disabled),
+  .ch-model-combobox-toggle:hover:not(:disabled) {
+    color: var(--text-strong);
+    background: var(--bg-hover);
+  }
+}
+
+.ch-model-combobox-clear:focus-visible,
+.ch-model-combobox-toggle:focus-visible {
+  outline: var(--hairline) solid var(--accent);
+  outline-offset: calc(-1 * var(--hairline));
+}
+
+.ch-model-combobox-clear:disabled,
+.ch-model-combobox-toggle:disabled {
+  color: var(--text-dim);
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Portal 到 body 后用 fixed + 动态坐标定位（坐标由组件内联 style 给出，此处不写颜色）。 */
+.ch-model-combobox-list {
+  position: fixed;
+  z-index: 10200;
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  max-height: 288px;
+  overflow-y: auto;
+  padding: var(--space-1);
+  border: var(--hairline) solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.ch-model-combobox-option {
+  box-sizing: border-box;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.ch-model-combobox-option.is-active {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.ch-model-combobox-option.is-selected {
+  background: var(--accent-tint);
+  color: var(--text-strong);
+  font-weight: var(--fw-semibold);
+}
+
+.ch-model-combobox-option.is-selected.is-active {
+  background: var(--accent-tint);
+}
+
+.ch-model-combobox-empty {
+  box-sizing: border-box;
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+/* LaunchSessionModal 字段内：下拉占满字段宽度并可收缩（窄屏零横向溢出） */
+.ch-modal-field .ch-model-combobox,
+.ch-modal-field .ch-combobox-control {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ch-model-combobox-clear,
+  .ch-model-combobox-toggle {
+    transition: none;
+  }
+}
+
+/* ---------------- 设置页直放输入框键盘可见区（阶段 140 S2） ---------------- */
+/* 键盘弹出时浏览器 scrollIntoView 需避开顶部栏与底部键盘/工具条，聚焦输入框才能滚入可见区。 */
+.ch-settings-page input,
+.ch-settings-page select,
+.ch-settings-page textarea {
+  scroll-margin-bottom: 96px;
+  scroll-margin-top: 24px;
+}
+
+/* ---------------- 设置页窄屏：标签在上、控件在下（I-317，<=640px） ---------------- */
+/* 覆盖模型 / 权限页（data-ch-* 作用域）与经 .ch-settings-page 挂载的 Ovis SettingsRow：
+   窄屏时整行纵向排列，标签区占满宽度、控件占满宽度且可收缩，避免标签被挤成竖排。 */
+@media (max-width: 640px) {
+  .ch-settings-row,
+  .ch-settings-page .settings-row,
+  .ch-settings-page .ch-settings-row,
+  [data-ch-models-page="1"] .settings-row,
+  [data-ch-permissions-page="1"] .settings-row,
+  .ch-ui-section-body > .settings-row,
+  .ch-ui-section-body > .ch-settings-row {
+    flex-direction: column;
+    align-items: stretch;
+    min-width: 0;
+  }
+
+  .ch-settings-page .settings-row > .settings-row-text,
+  [data-ch-models-page="1"] .settings-row > .settings-row-text,
+  [data-ch-permissions-page="1"] .settings-row > .settings-row-text,
+  .ch-ui-section-body > .settings-row > .settings-row-text,
+  .ch-settings-row > .settings-row-text {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .ch-settings-page .settings-row > *,
+  [data-ch-models-page="1"] .settings-row > *,
+  [data-ch-permissions-page="1"] .settings-row > *,
+  .ch-ui-section-body > .settings-row > *,
+  .ch-settings-row > * {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .ch-settings-page .settings-row :is(
+    select,
+    textarea,
+    input:not([type="checkbox"]):not([type="radio"]),
+    .ch-settings-select,
+    .ch-settings-text-input,
+    .ch-model-combobox
+  ),
+  [data-ch-models-page="1"] .settings-row :is(
+    select,
+    textarea,
+    input:not([type="checkbox"]):not([type="radio"]),
+    .ch-settings-select,
+    .ch-settings-text-input,
+    .ch-model-combobox
+  ),
+  [data-ch-permissions-page="1"] .settings-row :is(
+    select,
+    textarea,
+    input:not([type="checkbox"]):not([type="radio"]),
+    .ch-settings-select,
+    .ch-settings-text-input,
+    .ch-model-combobox
+  ),
+  .ch-ui-section-body > .settings-row :is(
+    select,
+    textarea,
+    input:not([type="checkbox"]):not([type="radio"]),
+    .ch-settings-select,
+    .ch-settings-text-input,
+    .ch-model-combobox
+  ),
+  .ch-settings-row :is(
+    select,
+    textarea,
+    input:not([type="checkbox"]):not([type="radio"]),
+    .ch-settings-select,
+    .ch-settings-text-input,
+    .ch-model-combobox
+  ) {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  [data-ch-models-page="1"] .settings-row > .ch-pi-model-controls,
+  [data-ch-models-page="1"] .settings-row > .ch-pi-model-add-controls {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .ch-ui-account-row {
+    flex-direction: column;
+    align-items: stretch;
+    min-width: 0;
+  }
+
+  .ch-ui-account-actions {
+    width: 100%;
+    min-width: 0;
+  }
+}

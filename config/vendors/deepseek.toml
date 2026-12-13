@@ -1,0 +1,60 @@
+# DeepSeek供应商预设 —— 数据原样搬自 agent-panel/web/src/constants/vendorRegistry.ts。
+# 由 GET /api/v1/system/vendor-presets 读取；字段 snake_case 与 config/agents/*.toml 对齐。
+
+schema_version = 1
+
+id = "deepseek"
+order = 3
+label = "DeepSeek"
+label_en = "DeepSeek"
+short_label = "DeepSeek"
+short_label_en = "DeepSeek"
+description = "DeepSeek 官方端点，自动按平台适配 Anthropic / Responses / OpenAI 协议"
+description_en = "DeepSeek official endpoints with automatic Anthropic / Responses / OpenAI protocol adaptation"
+api_key_placeholder = "sk-..."
+pinned = true
+
+[[variants]]
+id = "official"
+label = "官方直连"
+label_en = "Official Direct"
+
+[variants.claude]
+base_url = "https://api.deepseek.com/anthropic"
+default_model = "deepseek-flash[1m]"
+default_subagent_model = "deepseek-flash"
+claude_auth_mode = "auth_token"
+models_url_override = "https://api.deepseek.com/models"
+hint = "DeepSeek Anthropic 兼容端点 · 四槽 deepseek-flash[1m] · 拉模走 /models 覆盖"
+
+
+[variants.codex]
+base_url = "https://api.deepseek.com"
+default_model = "deepseek-flash"
+default_subagent_model = "deepseek-flash"
+provider_id = "deepseek"
+codex_wire_api = "responses"
+hint = "DeepSeek 官方根端点 · wire_api=responses · deepseek-flash"
+
+
+[variants.pi]
+default_model = "deepseek-flash"
+models = ["deepseek-flash", "deepseek-v4-pro"]
+default_subagent_model = "deepseek-flash"
+provider_id = "deepseek"
+pi_native_builtin = true
+pi_exclusive_provider = false
+hint = "Pi 原生内置 deepseek（官方根端点即默认端点）· 只写 auth.json + settings.json，models.json 零写入（模型/思考档位由 Pi 内置目录维护）"
+
+
+[variants.generic]
+base_url = "https://api.deepseek.com/v1"
+default_model = "deepseek-flash"
+models = ["deepseek-flash", "deepseek-v4-pro"]
+default_subagent_model = "deepseek-flash"
+hint = "DeepSeek OpenAI /v1 兼容端点 · deepseek-flash"
+
+# 阶段 137 S1（I-284）：上游未返回逐模型思考等级时的兜底表（可选）。
+[reasoning_levels]
+"deepseek-flash" = ["low", "high", "max"]
+"deepseek-v4-pro" = ["high", "max"]

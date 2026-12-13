@@ -1,0 +1,352 @@
+[
+  {
+    "file": "shared/bridge-protocol.test.ts",
+    "reason": "frontend subset missing app/ phone-app bridge protocol sources (Android/iOS trees not included)"
+  },
+  {
+    "file": "shared/conversation-search.test.ts",
+    "reason": "frontend subset missing ../server/codex.ts, ../server/hermes.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "shared/ghostty/engine.test.ts",
+    "reason": "frontend subset missing scripts/ghostty-vt/build.sh (only the 11 build/test scripts are included)"
+  },
+  {
+    "file": "shared/relay-mux-engine.test.ts",
+    "reason": "frontend subset missing ../server/output-window.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "shared/relay-wake.test.ts",
+    "reason": "frontend subset missing ../server/relay/test-helpers.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "shared/terminal-zstd.test.ts",
+    "reason": "frontend subset missing ../server/output-zstd.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/App.moreMenu.test.tsx",
+    "reason": "CH-16 seam: pcRows and agentList replaced by CodingHubSidebar"
+  },
+  {
+    "file": "src/App.paletteButton.test.tsx",
+    "tests": [
+      "hides .palette-button on desktop when one-line sidebar rows show +, and shows it when collapsed"
+    ],
+    "reason": "CH-29 seam (C573): hides upstream .header-side .new-workspace-button behind HIDE_UPSTREAM.ovisNewWorkspace; parity assertion in src/codinghub/settings/seams-stage135.test.tsx ('hides Ovis New workspace buttons behind HIDE_UPSTREAM.ovisNewWorkspace (CH-29/CH-30/C573)')"
+  },
+  {
+    "file": "src/components/AccountMethods.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/AccountSection.addThisPc.test.tsx",
+    "reason": "frontend subset missing ../../scripts/test-herdr.ts, ../../server/account/pairing.test-helpers.ts, ../../server/relay/routes.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/components/AccountSection.deleteAccount.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/AgentSidebar.test.ts",
+    "reason": "frontend subset missing site/demo/fixtures/machines.json (site tree not included)"
+  },
+  {
+    "file": "src/components/AgentSidebar.test.tsx",
+    "reason": "frontend subset missing site/demo/fixtures/machines.json (site tree not included)"
+  },
+  {
+    "file": "src/components/BrowserSidePanel.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/CommandPalette.appLayout.test.tsx",
+    "tests": [
+      "lists none of them on a core PC, and keeps New workspace and New tab",
+      "lists New worktree and Open worktree… for a repository's main checkout, where the PC offers worktrees",
+      "offers no worktree or earlier-sessions row while the PC is disconnected",
+      "lists them for a repository's folder herdr did not mark, as the sidebar's row menu does once git answers for it"
+    ],
+    "reason": "CH-26 seam (C572/C573/C575): hides Ovis New worktree / Open worktree / New workspace palette actions; equivalent coverage in src/codinghub/settings/seams-stage135.test.tsx ('CommandPalette offers no New/Open worktree actions (CH-26)' and 'CommandPalette hides earlier-sessions row while the PC is disconnected (C575-4)')"
+  },
+  {
+    "file": "src/components/ComposerCrossTab.test.tsx",
+    "tests": [
+      "clears an expired usage pill across a reset boundary even while the usage report object stays unchanged",
+      "does not re-render a kept-alive sibling Composer when typing into another pane, and memoizes usage formatting across keystrokes"
+    ],
+    "reason": "CH-24 seam (C570/C577): Composer disables Ovis useUsage/formatResetIn and delegates to memoized CodingHubComposerUsage; equivalent tests in src/codinghub/usage/usage.test.tsx ('ComposerUsage: clears expired usage across resetAt boundary while data stays unchanged (C570)' and 'ComposerUsage: does not re-render kept-alive sibling or re-format across keystrokes (C577)')"
+  },
+  {
+    "file": "src/components/ConnectPhoneDialog.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/DevicesPanel.removal.test.ts",
+    "reason": "CH-01 brand rename: interpolated device-name aria-labels now say CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/FileViewer.save.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/FoundHerdrChoices.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/MachineSidebar.recheck.test.tsx",
+    "reason": "CH-16 seam: pcRows and agentList replaced by CodingHubSidebar"
+  },
+  {
+    "file": "src/components/PagePcs.removed.test.tsx",
+    "reason": "CH-16 seam: pcRows and agentList replaced by CodingHubSidebar"
+  },
+  {
+    "file": "src/components/PagePcs.test.tsx",
+    "reason": "CH-16 seam: pcRows and agentList replaced by CodingHubSidebar"
+  },
+  {
+    "file": "src/components/RelayNotice.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/RelayShell.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/RelaySignIn.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/SettingsBrowserPage.server.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/components/SettingsDevicesPage.map.test.tsx",
+    "reason": "CH-10 seam: upstream relay orbit map and DevicesPanel/MyPcRows entries are hidden by HIDE_UPSTREAM"
+  },
+  {
+    "file": "src/components/SettingsDialog.landing.test.tsx",
+    "reason": "CH-10 seam: upstream relay orbit map entry is hidden by HIDE_UPSTREAM.relay"
+  },
+  {
+    "file": "src/components/ShellPcs.test.tsx",
+    "reason": "frontend subset missing ../../server/relay/test-helpers.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/components/Sidebar.appLayout.test.tsx",
+    "tests": [
+      "filters non-agent shell rows in MachineSidebar when the workspace tree is shown and excludes them otherwise (#5438)",
+      "offers Sort workspaces by name in a PC's menu, the head of its workspaces, where Ovis arranges them and the device drives",
+      "offers a TUI PC's rows their rename, worktree and delete items",
+      "offers no close or delete for a workspace, or its repository's group, holding a locked pinned agent (#2432)",
+      "offers a core PC's rows their rename and worktree items where Ovis keeps its layout"
+    ],
+    "reason": "CH-16 & CH-27 seams (C572/C575): pcRows replaced by CodingHubSidebar and new-worktree/open-worktree menu items hidden; locked-agent close/delete guard parity test in src/codinghub/settings/seams-stage135.test.tsx ('Sidebar still blocks close/delete for a workspace holding a locked pinned agent (#2432 / C575-1)')"
+  },
+  {
+    "file": "src/components/UpdateControls.test.tsx",
+    "reason": "frontend subset missing ../../app/electron/src/text.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/components/pcVocabulary.parity.test.tsx",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/conventions.test.ts",
+    "reason": "frontend subset missing DESIGN.md, and CH-04 brand asset replacement changes the favicon.svg icon hash"
+  },
+  {
+    "file": "src/lib/account/desktopPairingFallback.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/test-helpers.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/account/desktopPcs.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/test-helpers.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/account/leave.test.ts",
+    "reason": "frontend subset missing ../../../server/devices.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/account/pcEnrollment.test.ts",
+    "reason": "frontend subset missing ../../../server/account/step2-upgrade-v057.test-helpers.ts, ../../../server/account/mailbox.ts, ../../../server/relay/identity.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/agentLaunchMode.test.ts",
+    "tests": [
+      "starts Claude Code with its permission mode",
+      "starts Codex with a sandbox and an approval policy together",
+      "puts the model, the effort and then the prompt after the mode, each in the agent's own syntax",
+      "turns Ultracode on with one inline --settings object after the effort it keeps, and adds nothing while it is off",
+      "starts a new agent on the model and effort Settings > Agents sets for it, and on its own while none is set",
+      "starts each other agent on the permission flag Settings > Permissions chose for it, and on nothing it does not take",
+      "changes one launch's permission from a dialog without touching what Settings keeps",
+      "gives the server a launch it accepts for every agent's skip"
+    ],
+    "reason": "CH-25 seam (C571/C575): neutralizes Ovis stored launch model/effort/permission defaults in favor of CodingHub launch-defaults; parity tests in src/codinghub/session/ovisLaunchDefaults.test.ts (including C575-2 manual syntax/order and C575-3 fullAccess server-accepted flags)"
+  },
+  {
+    "file": "src/lib/compose.test.ts",
+    "reason": "frontend subset missing ../../server/commands.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/composerDraft.test.ts",
+    "reason": "frontend subset missing ../../server/pending-input.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/customThemes.test.ts",
+    "reason": "frontend subset missing docs/themes.md (docs tree not included)"
+  },
+  {
+    "file": "src/lib/failedTurn.test.ts",
+    "reason": "frontend subset missing ../../server/machines.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/i18n.test.ts",
+    "reason": "frontend subset missing app/web phone-app sources (app tree not included)"
+  },
+  {
+    "file": "src/lib/inputRow.test.ts",
+    "reason": "frontend subset missing server/fixtures recorded screens (server tree not included)"
+  },
+  {
+    "file": "src/lib/markdownPreview.test.ts",
+    "reason": "pathological 50,000-'(' linkify input takes ~2.1s on this shared host, exceeding upstream 2s PREVIEW_BUDGET_MS; upstream markdownPreview.ts is kept untouched per AT2"
+  },
+  {
+    "file": "src/lib/preferencesSync.hook.test.ts",
+    "reason": "frontend subset missing ../../server/preferences.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/accountController.delete.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/accountController.enrollment.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/accountController.methods.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/accountController.renew.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/accountController.signInSwap.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/accountController.signOutEverywhere.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/accountController.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/boot.test.ts",
+    "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
+  },
+  {
+    "file": "src/lib/relay/channel.test.ts",
+    "reason": "frontend subset missing ../../../scripts/test-herdr.ts, ../../../server/account/pending.ts, ../../../server/devices.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/device.test.ts",
+    "reason": "frontend subset missing ../../../server/devices.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/firstAccountOpen.test.ts",
+    "reason": "frontend subset missing ../../../relay/bun.ts, ../../../scripts/test-herdr.ts, ../../../server/account/listed-pc.test-helpers.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/otherPcs.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/test-helpers.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/otherPcsShell.order.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/test-helpers.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/pairCode.test.ts",
+    "reason": "frontend subset missing ../../../relay/bun.ts, ../../../relay/pair-room.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/resources.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/test-helpers.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/shell.test.tsx",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/shellAccountOpen.test.tsx",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/shellEnrollment.test.tsx",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/shellFingerprint.test.tsx",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/shellFirstLink.test.tsx",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/shellInlineSignIn.test.tsx",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/shellQrLanding.test.tsx",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/shellSignInEntry.test.tsx",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/shellState.test.ts",
+    "reason": "frontend subset missing ../../../server/devices.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/transport.direct.test.ts",
+    "reason": "frontend subset missing ../../../scripts/test-herdr.ts, ../../../relay/bun.ts, ../../../server/account/pc-binding.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/transport.test.ts",
+    "reason": "frontend subset missing ../../../scripts/test-herdr.ts, ../../../server/relay/test-helpers.ts, ../../../server/relay/session.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/relay/updateFlow.test.ts",
+    "reason": "frontend subset missing ../../../server/relay/session.ts, ../../../server/relay/test-helpers.ts, ../../../scripts/test-herdr.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/sidebarActivity.hook.test.ts",
+    "reason": "frontend subset missing ../../site/demo/fixtures/machines.json (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/sidebarOrder.test.ts",
+    "reason": "frontend subset missing ../../site/demo/fixtures/machines.json (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/themes.contrast.test.ts",
+    "reason": "frontend subset missing ../../scripts/herdr-theme-overrides.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/useComposerSends.test.ts",
+    "reason": "frontend subset missing server/fixtures/claude-rewind-2.1.304-closed-40.txt (server tree not included)"
+  },
+  {
+    "file": "src/lib/useMachineRoster.hook.test.ts",
+    "reason": "frontend subset missing ../../server/account/pairing.test-helpers.ts, ../../server/relay/test-helpers.ts (server/relay/site/app trees not included)"
+  },
+  {
+    "file": "src/lib/userError.test.ts",
+    "reason": "frontend subset missing ../../server/remote-json.ts (server/relay/site/app trees not included)"
+  }
+]

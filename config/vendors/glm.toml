@@ -1,0 +1,210 @@
+# 智谱 GLM供应商预设 —— 数据原样搬自 agent-panel/web/src/constants/vendorRegistry.ts。
+# 由 GET /api/v1/system/vendor-presets 读取；字段 snake_case 与 config/agents/*.toml 对齐。
+
+schema_version = 1
+
+id = "glm"
+order = 1
+label = "智谱 GLM"
+label_en = "Zhipu GLM"
+short_label = "智谱 GLM"
+short_label_en = "Zhipu GLM"
+description = "智谱 Coding Plan 与按量 PaaS，BigModel 国内 / Z.ai 国际一键切换"
+description_en = "Zhipu Coding Plan and pay-as-you-go PaaS, switching between BigModel (China) and Z.ai (Global)"
+api_key_placeholder = "zhipu-api-key..."
+pinned = true
+
+[[variants]]
+id = "coding-cn"
+label = "Coding Plan 国内"
+label_en = "Coding Plan (China)"
+
+[variants.claude]
+base_url = "https://open.bigmodel.cn/api/anthropic"
+default_model = "glm-5.4[1M]"
+default_subagent_model = "glm-5.3-flash[1M]"
+claude_model_slot = "glm-5.4[1M]"
+claude_sonnet_model = "glm-5.3-flash[1M]"
+claude_fable_model = "glm-5.4[1M]"
+claude_auth_mode = "auth_token"
+hint = "智谱 Coding Plan 国内 · ANTHROPIC_AUTH_TOKEN · 主/Fable/Opus glm-5.4[1M] · Sonnet/Haiku/SmallFast/Subagent glm-5.3-flash[1M]"
+
+[variants.claude.claude_extra_options]
+claudeTimeoutMs = "3000000"
+
+
+[variants.codex]
+base_url = "https://open.bigmodel.cn/api/v1"
+default_model = "glm-5.4"
+models = ["glm-5.4", "glm-5.3", "glm-5.3-flash"]
+default_subagent_model = "glm-5.3-flash"
+provider_id = "glm"
+codex_wire_api = "responses"
+hint = "智谱 Coding Plan 国内 · wire_api=responses · GLM 主机自动 web_search=disabled"
+
+
+[variants.pi]
+default_model = "glm-5.4"
+models = ["glm-5.4", "glm-5.3", "glm-5.3-flash"]
+default_subagent_model = "glm-5.3-flash"
+provider_id = "zai-coding-cn"
+pi_native_builtin = true
+pi_exclusive_provider = false
+hint = "Pi 原生内置 zai-coding-cn（智谱 Coding 国内默认端点）· 只写 auth.json + settings.json，models.json 零写入（模型/思考档位由 Pi 内置目录维护）"
+
+
+[variants.generic]
+base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+default_model = "glm-5.3"
+models = ["glm-5.3", "glm-5.3-flash", "glm-5.4"]
+default_subagent_model = "glm-5.3-flash"
+
+[[variants]]
+id = "coding-global"
+label = "Coding Plan 国际"
+label_en = "Coding Plan (Global)"
+
+[variants.claude]
+base_url = "https://api.z.ai/api/anthropic"
+default_model = "glm-5.4[1M]"
+default_subagent_model = "glm-5.3-flash[1M]"
+claude_model_slot = "glm-5.4[1M]"
+claude_sonnet_model = "glm-5.3-flash[1M]"
+claude_fable_model = "glm-5.4[1M]"
+claude_auth_mode = "auth_token"
+hint = "智谱 Coding Plan 国际 (Z.ai) · ANTHROPIC_AUTH_TOKEN · 主/Fable/Opus glm-5.4[1M] · Sonnet/Haiku/SmallFast/Subagent glm-5.3-flash[1M]"
+
+[variants.claude.claude_extra_options]
+claudeTimeoutMs = "3000000"
+
+
+[variants.codex]
+base_url = "https://api.z.ai/api/v1"
+default_model = "glm-5.4"
+models = ["glm-5.4", "glm-5.3", "glm-5.3-flash"]
+default_subagent_model = "glm-5.3-flash"
+provider_id = "glm"
+codex_wire_api = "responses"
+hint = "智谱 Coding Plan 国际 · wire_api=responses · Z.ai 主机自动 web_search=disabled"
+
+
+[variants.pi]
+default_model = "glm-5.4"
+models = ["glm-5.4", "glm-5.3", "glm-5.3-flash"]
+default_subagent_model = "glm-5.3-flash"
+provider_id = "zai"
+pi_native_builtin = true
+pi_exclusive_provider = false
+hint = "Pi 原生内置 zai（智谱 Coding 国际 Z.ai 默认端点）· 只写 auth.json + settings.json，models.json 零写入（模型/思考档位由 Pi 内置目录维护）"
+
+
+[variants.generic]
+base_url = "https://api.z.ai/api/coding/paas/v4"
+default_model = "glm-5.3"
+models = ["glm-5.3", "glm-5.3-flash", "glm-5.4"]
+default_subagent_model = "glm-5.3-flash"
+
+[[variants]]
+id = "paas-cn"
+label = "按量 PaaS 国内"
+label_en = "PaaS Pay-as-you-go (China)"
+hidden = true
+billing_note = "标准按量计费（非 Coding Plan 套餐）"
+
+[variants.claude]
+base_url = "https://open.bigmodel.cn/api/anthropic"
+default_model = "glm-5.4[1M]"
+default_subagent_model = "glm-5.3-flash[1M]"
+claude_model_slot = "glm-5.4[1M]"
+claude_sonnet_model = "glm-5.3-flash[1M]"
+claude_fable_model = "glm-5.4[1M]"
+claude_auth_mode = "auth_token"
+hint = "智谱按量 PaaS 国内 · ANTHROPIC_AUTH_TOKEN · 主/Fable/Opus glm-5.4[1M] · Sonnet/Haiku/SmallFast/Subagent glm-5.3-flash[1M]"
+
+[variants.claude.claude_extra_options]
+claudeTimeoutMs = "3000000"
+
+
+[variants.codex]
+base_url = "https://open.bigmodel.cn/api/v1"
+default_model = "glm-5.4"
+models = ["glm-5.4", "glm-5.3", "glm-5.3-flash"]
+default_subagent_model = "glm-5.3-flash"
+provider_id = "glm"
+codex_wire_api = "responses"
+hint = "智谱按量 PaaS 国内 · wire_api=responses · GLM 主机自动 web_search=disabled"
+
+
+[variants.pi]
+base_url = "https://open.bigmodel.cn/api/paas/v4"
+default_model = "glm-5.4"
+models = ["glm-5.4", "glm-5.3", "glm-5.3-flash"]
+default_subagent_model = "glm-5.3-flash"
+provider_id = "zhipu"
+pi_native_builtin = false
+pi_exclusive_provider = false
+pi_display_name = "Zhipu GLM"
+hint = "Pi 自定义 provider zhipu（按量 PaaS 端点）· 与其他厂商 auth.json 键共存，模型能力随卡落盘 models.json"
+
+
+[variants.generic]
+base_url = "https://open.bigmodel.cn/api/paas/v4"
+default_model = "glm-5.3"
+models = ["glm-5.3", "glm-5.3-flash", "glm-5.4"]
+default_subagent_model = "glm-5.3-flash"
+
+[[variants]]
+id = "paas-global"
+label = "按量 PaaS 国际"
+label_en = "PaaS Pay-as-you-go (Global)"
+hidden = true
+billing_note = "标准按量计费（非 Coding Plan 套餐）"
+
+[variants.claude]
+base_url = "https://api.z.ai/api/anthropic"
+default_model = "glm-5.4[1M]"
+default_subagent_model = "glm-5.3-flash[1M]"
+claude_model_slot = "glm-5.4[1M]"
+claude_sonnet_model = "glm-5.3-flash[1M]"
+claude_fable_model = "glm-5.4[1M]"
+claude_auth_mode = "auth_token"
+hint = "智谱按量 PaaS 国际 (Z.ai) · ANTHROPIC_AUTH_TOKEN · 主/Fable/Opus glm-5.4[1M] · Sonnet/Haiku/SmallFast/Subagent glm-5.3-flash[1M]"
+
+[variants.claude.claude_extra_options]
+claudeTimeoutMs = "3000000"
+
+
+[variants.codex]
+base_url = "https://api.z.ai/api/v1"
+default_model = "glm-5.4"
+models = ["glm-5.4", "glm-5.3", "glm-5.3-flash"]
+default_subagent_model = "glm-5.3-flash"
+provider_id = "glm"
+codex_wire_api = "responses"
+hint = "智谱按量 PaaS 国际 · wire_api=responses · Z.ai 主机自动 web_search=disabled"
+
+
+[variants.pi]
+base_url = "https://api.z.ai/api/paas/v4"
+default_model = "glm-5.4"
+models = ["glm-5.4", "glm-5.3", "glm-5.3-flash"]
+default_subagent_model = "glm-5.3-flash"
+provider_id = "zhipu"
+pi_native_builtin = false
+pi_exclusive_provider = false
+pi_display_name = "Zhipu GLM"
+hint = "Pi 自定义 provider zhipu（按量 PaaS 端点）· 与其他厂商 auth.json 键共存，模型能力随卡落盘 models.json"
+
+
+[variants.generic]
+base_url = "https://api.z.ai/api/paas/v4"
+default_model = "glm-5.3"
+models = ["glm-5.3", "glm-5.3-flash", "glm-5.4"]
+default_subagent_model = "glm-5.3-flash"
+
+# 阶段 137 S1（I-284，等级按 D-016 已核实）：上游未返回逐模型思考等级时的兜底表（可选）。
+[reasoning_levels]
+"glm-5.4" = ["low", "high", "max"]
+"glm-5.3" = ["low", "high", "max"]
+"glm-5.3-flash" = ["low", "high", "max"]
+"glm-5.3-highspeed" = ["low", "high", "max"]

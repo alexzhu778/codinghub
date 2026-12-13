@@ -16,7 +16,7 @@ import {
 } from '../constants.mjs';
 import { isConfirmedIdleStatus, isTerminalCircuitOpen, rotatingStateSafe, safeGetAsync } from '../steps/identity.mjs';
 import {
-  acquireDeliverLock, releaseDeliverLock, renewLocks, setMailPhaseLabelsAsync,
+  acquireDeliverLock, releaseDeliverLockAsync, renewLocks, setMailPhaseLabelsAsync,
 } from '../steps/lock.mjs';
 import { waitWithRenew } from '../steps/screen.mjs';
 import { composeNotifyText } from '../steps/confirm.mjs';
@@ -394,7 +394,7 @@ export async function deliverBatchClaudeSocket(ctx, member, letters, spec, opts 
   try {
     const claim = await acquireDeliverLock(ctx, role);
     if (!claim.ok) return { ...result, outcome: 'lock_busy', error: claim.error };
-    deliverLock = { lastRenew: claim.at };
+    deliverLock = { lastRenew: claim.at, token: claim.token };
     try {
       await observe(); // 任何 preview 前：foreign PTY 锁/终端状态
     } catch (e) {
@@ -454,7 +454,10 @@ export async function deliverBatchClaudeSocket(ctx, member, letters, spec, opts 
       } catch { /* ignore */ }
     }
     // 信件保持 sending 直到 PTY 接管（并发 tick 仍排除）；释放本段投递锁后由 PTY 重新 CLAIM。
-    try { releaseDeliverLock(ctx, role); } catch { /* ignore */ }
+    const rel = await releaseDeliverLockAsync(ctx, role, deliverLock?.token);
+    if (!rel?.ok) {
+      return markHold(rel?.error || 'lock_release_failed', { attempt: true });
+    }
     deliverLock = null;
     const ptyResult = await deliverBatchPty(ctx, member, letters, spec, { previewDone: true, previewStartedMs });
     if (ptyResult.outcome === 'lock_busy' && ptyResult.error === 'lock_busy') {
@@ -467,7 +470,7 @@ export async function deliverBatchClaudeSocket(ctx, member, letters, spec, opts 
   } finally {
     await clearPreview();
     if (deliverLock) {
-      try { releaseDeliverLock(ctx, role); } catch { /* ignore */ }
+      try { await releaseDeliverLockAsync(ctx, role, deliverLock?.token); } catch { /* ignore */ }
     }
   }
 }

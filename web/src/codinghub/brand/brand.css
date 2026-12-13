@@ -1,0 +1,23 @@
+/* CodingHub 侧栏 Logo 放大覆盖（CH-04 / 阶段 130）：宽屏侧栏展开时 40px 高、宽度 auto，顶栏 48px；窄屏与折叠态零变化。 */
+@media (min-width: 769px) {
+  :root:not([data-mac-title-bar]) .app:not(.sidebar-collapsed) {
+    --header-h-wide: 48px;
+    --header-h: var(--header-h-wide);
+  }
+
+  .app:not(.sidebar-collapsed) .header-side .sidebar-brand {
+    display: flex;
+    align-items: center;
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .app:not(.sidebar-collapsed) .header-side .sidebar-brand img {
+    display: block;
+    width: auto;
+    height: 40px;
+    max-width: 100%;
+    object-fit: contain;
+  }
+}

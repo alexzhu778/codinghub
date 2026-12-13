@@ -1426,6 +1426,11 @@ function parseCliArgsWithLang(args, lang = 'en') {
   // MCP 原生协议服务与只读配置生成
   if (head === 'mcp') return parseMcpArgs(args.slice(1), effectiveLang);
 
+  // Claude statusLine 宿主/账户目录安装器（离线本地执行，不依赖守护进程）
+  if (head === 'claude-statusline') {
+    return { kind: 'claude_statusline', args: args.slice(1) };
+  }
+
   // 1B 专用与透传命令族
   if (head === 'send') return parseSendArgs(args.slice(1), effectiveLang);
   if (head === 'read') return parseReadArgs(args.slice(1), effectiveLang);
@@ -1898,13 +1903,16 @@ export function formatResultText(cmdKey, result, lang = 'en') {
     lines.push(`mode: ${result?.mode ?? 'M'}`);
     lines.push(tCli(effectiveLang, 'result.who.header'));
     const live = result?.liveByTerm && typeof result.liveByTerm === 'object' ? result.liveByTerm : {};
+    const cell = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim() || '—';
     for (const m of Array.isArray(result?.members) ? result.members : []) {
       const name = m.name || m.role || '—';
       const position = m.position || m.role || '—';
       const term = m.hcTerm || '—';
       const liveInfo = m.hcTerm ? live[m.hcTerm] : null;
       const eff = liveInfo?.effectiveState || '—';
-      lines.push(`${name}\t${position}\t${m.engine || '—'}\t${term}\t${m.nativeId || '—'}\t${m.status || '—'}\t${eff}`);
+      // 阶段 138（T585 / I-297）：末尾追加模型/等级/读取时间三列（原有列顺序不变；无数据显 —）。
+      const runtime = m.runtime && typeof m.runtime === 'object' ? m.runtime : null;
+      lines.push(`${name}\t${position}\t${m.engine || '—'}\t${term}\t${m.nativeId || '—'}\t${m.status || '—'}\t${eff}\t${cell(runtime?.model)}\t${cell(runtime?.effort)}\t${cell(runtime?.readAt)}`);
     }
     return `${lines.join('\n')}\n`;
   }
@@ -2145,6 +2153,11 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       cwd: process.cwd(),
       roleOverride: parsed.role ?? null,
     });
+  }
+
+  if (parsed.kind === 'claude_statusline') {
+    const { runClaudeStatuslineCli } = await import('../core/l2/claude-statusline.mjs');
+    return runClaudeStatuslineCli(parsed.args, env);
   }
 
   if (parsed.kind === 'subcli_attach') {

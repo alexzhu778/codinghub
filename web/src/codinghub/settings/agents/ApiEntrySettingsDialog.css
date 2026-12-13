@@ -1,0 +1,248 @@
+/* API 条目设置弹窗：颜色只取 Ovis CSS 变量，间距/字号/圆角复用现有刻度。
+   遮罩定位/对齐由 CodingHubModal 外壳接管（ch-api-entry-dialog-backdrop 仅保留为兼容类钩子）。 */
+.ch-modal-shell-dialog.ch-api-entry-dialog-panel {
+  max-height: 100%;
+}
+
+.ch-api-entry-dialog-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  width: min(760px, 100%);
+  max-height: calc(100vh - var(--space-6));
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: var(--space-5);
+  border: var(--hairline) solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
+}
+
+.ch-api-entry-dialog-panel > * {
+  flex-shrink: 0;
+}
+
+.ch-api-entry-dialog-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.ch-api-entry-dialog-title {
+  margin: 0;
+  color: var(--text-strong);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+}
+
+.ch-api-entry-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.ch-api-entry-dialog-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.ch-api-entry-dialog-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+}
+
+.ch-api-entry-dialog-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ch-api-entry-dialog-field-label {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+}
+
+.ch-api-entry-dialog-input,
+.ch-api-entry-dialog-select {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  min-height: var(--control-h);
+  padding: 0 var(--space-2);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+}
+
+.ch-api-entry-dialog-input:focus-visible,
+.ch-api-entry-dialog-select:focus-visible {
+  outline: var(--hairline) solid var(--accent);
+  outline-offset: var(--space-half);
+}
+
+.ch-api-entry-dialog-input:disabled,
+.ch-api-entry-dialog-select:disabled {
+  color: var(--text-dim);
+  opacity: 0.6;
+}
+
+.ch-api-entry-dialog-muted {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+.ch-api-entry-dialog-warning-text {
+  color: var(--notice);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-base);
+}
+
+.ch-api-entry-dialog-stale {
+  padding: var(--space-2) var(--space-4);
+  border-top: var(--hairline) solid var(--border);
+  background: var(--notice-tint);
+  color: var(--notice);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-base);
+}
+
+.ch-api-entry-dialog-error {
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--status-blocked);
+  border-radius: var(--radius-md);
+  background: var(--status-blocked-tint);
+  color: var(--status-blocked);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-base);
+}
+
+.ch-api-entry-dialog-partial {
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--notice);
+  border-radius: var(--radius-md);
+  background: var(--notice-tint);
+  color: var(--notice);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-base);
+}
+
+.ch-api-entry-dialog-vanished-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-half) var(--space-2);
+  border: var(--hairline) solid var(--notice);
+  border-radius: var(--radius-pill);
+  background: var(--notice-tint);
+  color: var(--notice);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.ch-api-entry-dialog-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+}
+
+.ch-api-entry-dialog-model-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+.ch-api-entry-dialog-tier-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2) var(--space-4);
+}
+
+.ch-api-entry-dialog-tier-label {
+  flex: 0 0 64px;
+  color: var(--text-strong);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+}
+
+.ch-api-entry-dialog-refresh-success {
+  margin: 0 var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--accent);
+  border-radius: var(--radius-md);
+  background: var(--accent-tint);
+  color: var(--text-strong);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-base);
+}
+
+.ch-api-entry-dialog-thinking-note {
+  margin: 0 var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+.ch-api-entry-dialog-thinking-unsupported {
+  margin: 0 var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--notice);
+  border-radius: var(--radius-md);
+  background: var(--notice-tint);
+  color: var(--notice);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-base);
+}
+
+.ch-api-entry-dialog-onem {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+  .ch-api-entry-dialog-panel {
+    padding: var(--space-3);
+  }
+
+  .ch-api-entry-dialog-tier-label {
+    flex-basis: 100%;
+  }
+}

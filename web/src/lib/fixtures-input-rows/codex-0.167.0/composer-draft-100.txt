@@ -1,0 +1,29 @@
+
+  >_ OpenAI Codex (v0.167.0)
+     /tmp/demo-dir/.cache/ovis-tmp/codex-cap/work
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+› some words typed here
+
+  GPT-6.1-Sol default · /tmp/demo-dir/.cache/ovis-tmp/codex-cap/work

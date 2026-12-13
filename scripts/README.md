@@ -46,6 +46,12 @@ M 模式代理：send.mjs <职位> --type <枚举> [锚点参数] [--wait] [--cl
 - **环境隔离**：任务 pane 外壳的 `HOME` 固定为宿主真实家目录（不继承父席位隔离 `HOME`），只转发白名单变量、`CODINGHUB_SUBCLI_*`、引擎 `envPassthrough` 并集与 runner 必要变量，并剥离 `HC_*` / `HERDR_*` / `CLAUDE*` / `ANTIGRAVITY_*` / `GEMINI_*` / `TMUX*`。
 - **按职位权限与多 supervisor**：`protocol.mjs` / `send.mjs` 按 roster v3.5 职位校验发送/接收权限；第一位 supervisor（名字 `supervisor`）写 `execution.md` / `submission.md`，第二位起写 `execution-<名字>.md` / `submission-<名字>.md`，状态文件与交接目录同步使用 `work/status/<名字>.md` / `work/handoffs/<名字>/`；看门狗与 `server.mjs` 按文件集合分别对账和消警。
 
+## subcli 双终端后端（阶段 134）
+
+- **后端选择优先级**：`spawn` / `run` 时按以下顺序解析本次任务的终端后端（`scripts/subcli/backends/index.mjs::resolveSubcliBackend`）：roster `## subcli` 的 `backend: herdr|tmux`（大小写不敏感，非法值忽略；仅显式写了才生效）＞ 环境变量 `CODINGHUB_SUBCLI_BACKEND`（`herdr`|`tmux`）＞ 显式设置了的 `CODINGHUB_SUBCLI_TMUX_SOCKET`（回落 `tmux`）＞ 缺省 `herdr`。`meta.json` 写入 `backend` 与 `backendReason`（`roster`|`env`|`tmux-socket`|`default`）；herdr 任务额外写入 `herdrAddress` / `herdrName` / `herdrParent` / `herdrLabels`（`kind=subcli`、`job=<完整任务号>`、`project=<项目目录名>`），tmux 任务保持原有 `tmuxSocket` / `tmuxSession` / `tmuxWindow` / `tmuxPaneId` / `tmuxTarget` 字段不变。
+- **按任务自身后端判活**：`status`（含 `--json` 带出 `backend` / `backendReason`）/ `cancel` / `reap` / `attach` / `resume` 一律按 `meta.backend` 走对应后端（老任务无 `backend` 字段自动按 `tmux` 兼容）；切换 roster 的 `backend:` 配置不影响已在跑任务。`attach` 对 herdr 任务输出只读指引（`hc read <address>` 或面板 7320 只读查看），tmux 任务维持 `tmux -L ... attach -r ...`。
+- **herdr 终端名**：`herdrTerminalNameForJob(jobId)` 在 32 字符内原样返回任务号（不加前缀），超长时取前 23 字符 + `-` + sha1 前 8 位（总长严格 32，防截断撞名）；spawn 时带 `--parent`（父终端有效时）、`--cwd`、`--bg`、`--no<|reserved_token_163836|>`，环境隔离与 tmux 版一致（同套收窄逻辑传给 runner 命令）。
+
 ## subcli tmux 查询命令
 
 统一 socket 与 session 下按 pane 查看全部 subcli 任务：

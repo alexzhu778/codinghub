@@ -233,7 +233,7 @@
       <span class="brand" id="portalBrand">CodingHub</span>
       <button data-i18n="Ovis 面板" class="tab on" id="tabOvis" onclick="switchTab('ovis')">Ovis 面板</button>
       <button data-i18n="项目配置面板" class="tab" id="tabInit" onclick="switchTab('init')">项目配置面板</button>
-      <button data-i18n="Agent 面板" class="tab" id="tabPanel" onclick="switchTab('panel')">Agent 面板</button>
+      <!-- 阶段 138（I-304）：7318 仅保留 Ovis 与项目配置两面板，隐藏 Agent 面板入口（不删旧代码、不加服务端拦截） -->
       <!-- 手机端左半区胶囊「CodingHub 面板选择」下拉（阶段 068 · C054/C055）：桌面端由 CSS 默认隐藏，仅 <=768px 显示 -->
       <div class="mobile-panel-picker">
         <button class="mobile-pick-btn" id="mobilePanelBtn" onclick="toggleMobilePanelMenu(event)" title="CodingHub 面板选择" data-i18n-title="CodingHub 面板选择"><span class="pick-glyph">◈</span><span class="pick-brand">CodingHub</span><span class="pick-sep">·</span><span class="pick-cur" id="mobilePanelCur">Ovis</span><span class="pick-arrow">▾</span></button>
@@ -241,7 +241,6 @@
           <div class="mobile-pick-title" data-i18n="CodingHub 面板选择">CodingHub 面板选择</div>
           <button class="mobile-pick-item active" id="mobilePickOvis" data-i18n="Ovis 面板" onclick="selectMobileTab('ovis')"><span class="pick-dot" aria-hidden="true"></span><span class="pick-icon">🖥️</span>Ovis 面板</button>
           <button class="mobile-pick-item" id="mobilePickInit" data-i18n="项目配置面板" onclick="selectMobileTab('init')"><span class="pick-dot" aria-hidden="true"></span><span class="pick-icon">⚙️</span>项目配置面板</button>
-          <button class="mobile-pick-item" id="mobilePickPanel" data-i18n="Agent 面板" onclick="selectMobileTab('panel')"><span class="pick-dot" aria-hidden="true"></span><span class="pick-icon">🤖</span>Agent 面板</button>
         </div>
       </div>
     </div>
@@ -271,7 +270,6 @@
   <div class="stage">
     <iframe id="frameOvis" class="on" title="Ovis 工作台" data-i18n-title="Ovis 工作台"></iframe>
     <iframe id="frameInit" data-src="/_init/" title="项目配置面板" data-i18n-title="项目配置面板"></iframe>
-    <iframe id="framePanel" data-src="/_panel/" title="Agent 面板" data-i18n-title="Agent 面板"></iframe>
     <div id="rotateStageOverlay">
       <div class="rot-stage-icon"></div>
       <div class="rot-stage-main"></div>
@@ -401,10 +399,10 @@ let lastDevices = null; // 最近一次白名单设备列表（语言切换时�
 let lastTokenBanner = { open: false, expiresAt: null }; // 最近一次配对通道状态（语言切换时重绘倒计时文案）
 let loginStepState = { step: 0, tokenOpen: false, remainingSec: 0 }; // 最近一次登录门步骤（语言切换时重绘）
 
-/** 三面板语言广播：postMessage({ type: 'codinghub:lang', lang }) → #frameInit / #framePanel（index.html 与 Agent 面板监听）。 */
+/** 面板语言广播：postMessage({ type: 'codinghub:lang', lang }) → #frameInit（阶段 138 I-304：7318 隐藏 Agent 面板后零报错）。 */
 function broadcastPortalLanguage(lang) {
   const origin = window.location.origin;
-  for (const id of ['frameInit', 'framePanel']) {
+  for (const id of ['frameInit']) {
     try {
       document.getElementById(id)?.contentWindow?.postMessage({ type: 'codinghub:lang', lang }, origin);
     } catch { /* 未加载/跨域静默 */ }
@@ -500,30 +498,29 @@ function loadOvisFrameOnce() {
 }
 
 function switchTab(name) {
-  active = name;
+  // 阶段 138（I-304）：7318 已隐藏 Agent 面板，switchTab('panel') 及未知标签统一落回 ovis。
+  const target = name === 'init' ? 'init' : 'ovis';
+  active = target;
   const frames = {
     ovis: document.getElementById('frameOvis'),
     init: document.getElementById('frameInit'),
-    panel: document.getElementById('framePanel'),
   };
-  document.getElementById('tabOvis').classList.toggle('on', name === 'ovis');
-  document.getElementById('tabInit').classList.toggle('on', name === 'init');
-  document.getElementById('tabPanel').classList.toggle('on', name === 'panel');
-  if (name === 'init' && !frames.init.src) frames.init.src = frames.init.dataset.src;
-  else if (name === 'init' && frames.init.contentWindow && frames.init.contentWindow.checkAuthAndReload) {
+  document.getElementById('tabOvis')?.classList.toggle('on', target === 'ovis');
+  document.getElementById('tabInit')?.classList.toggle('on', target === 'init');
+  if (target === 'init' && frames.init && !frames.init.src) frames.init.src = frames.init.dataset.src;
+  else if (target === 'init' && frames.init?.contentWindow?.checkAuthAndReload) {
     frames.init.contentWindow.checkAuthAndReload();
   }
-  if (name === 'panel' && !frames.panel.src) frames.panel.src = frames.panel.dataset.src;
   for (const [k, el] of Object.entries(frames)) {
-    el.classList.toggle('on', k === name);
+    el?.classList.toggle('on', k === target);
   }
-  renderRotateStageOverlay(name === 'ovis' ? findRotatingMineForPane() : null); // 大号悬浮牌随顶部 Tab 切换即时显隐（Ovis 之外的 Tab 强制隐藏）
+  renderRotateStageOverlay(target === 'ovis' ? findRotatingMineForPane() : null); // 大号悬浮牌随顶部 Tab 切换即时显隐（Ovis 之外的 Tab 强制隐藏）
   const kc = document.getElementById('ovisKeyControls');
-  if (kc) kc.classList.toggle('hidden', name !== 'ovis');
+  if (kc) kc.classList.toggle('hidden', target !== 'ovis');
   closeKeyMenu();
   closeMobilePanelMenu(); // C054：切换 tab 时自动收起手机端胶囊下拉
-  syncMobilePanelCur(name); // C054/C055：同步胶囊当前面板短名（ovis→Ovis / init→项目 / panel→Agent）与下拉菜单激活项
-  if (name === 'ovis') refreshActivePaneTag();
+  syncMobilePanelCur(target); // C054/C055：同步胶囊当前面板短名（ovis→Ovis / init→项目）与下拉菜单激活项
+  if (target === 'ovis') refreshActivePaneTag();
 }
 window.switchPortalTab = switchTab;
 
@@ -560,8 +557,8 @@ document.addEventListener('click', (ev) => {
 
 // ---------- 手机端顶栏胶囊「CodingHub 面板选择」下拉（阶段 068 · C054/C055） ----------
 
-const MOBILE_PANEL_SHORT = { ovis: 'Ovis', init: '项目', panel: 'Agent' }; // 胶囊当前面板短名映射（C055）
-const MOBILE_PANEL_ITEM_ID = { ovis: 'mobilePickOvis', init: 'mobilePickInit', panel: 'mobilePickPanel' };
+const MOBILE_PANEL_SHORT = { ovis: 'Ovis', init: '项目' }; // 胶囊当前面板短名映射（C055，阶段 138 I-304 移除 panel）
+const MOBILE_PANEL_ITEM_ID = { ovis: 'mobilePickOvis', init: 'mobilePickInit' };
 
 /** 同步胶囊当前面板短名与下拉菜单 .active 激活项（随 switchTab 实时更新）。 */
 function syncMobilePanelCur(name) {
@@ -834,7 +831,7 @@ function sendCustomKey(key) {
 }
 
 function reloadActive() {
-  const id = active === 'ovis' ? 'frameOvis' : (active === 'panel' ? 'framePanel' : 'frameInit');
+  const id = active === 'init' ? 'frameInit' : 'frameOvis';
   const f = document.getElementById(id);
   if (f && f.contentWindow) f.contentWindow.location.reload();
 }

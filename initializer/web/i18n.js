@@ -340,7 +340,7 @@
     '目标：{dir} · 角色 {role}（保留当前终端壳；跨 Agent 重生将清理旧隔离标签并按目标 Agent 当前生效默认配置拉起）': 'Target: {dir} · role {role} (keeps the current terminal shell; a cross-Agent rotation cleans up old isolation labels and launches with the target Agent\'s current effective defaults)',
     '读取 Agent 能力清单中…': 'Reading the Agent capability list…',
     '读取失败（HTTP {code}）': 'Read failed (HTTP {code})',
-    '暂无可用 Agent：本机未检测到「已安装且已启用默认鉴权 / API」的 Agent。请先在 Agent 面板完成对应 CLI 安装并激活默认档案，再回来重试。': 'No usable Agent: no CLI with default auth / API installed-and-enabled was detected on this machine. Install the CLI and activate its default profile in the Agent Panel first, then come back and retry.',
+    '暂无可用 Agent：本机未检测到「已安装且已启用默认鉴权 / API」的 Agent。请先在 7320 的「设置 → Agent」完成对应 CLI 安装并激活默认档案，再回来重试。': 'No usable Agent: no CLI with default auth / API installed-and-enabled was detected on this machine. Install the CLI and activate its default profile in 7320 Settings → Agent first, then come back and retry.',
     '{agent}（当前档案：{profile}）': '{agent} (active profile: {profile})',
     '未命名档案': 'unnamed profile',
     '跟随该 Agent 默认（{model}）': 'Follow this Agent\'s default ({model})',

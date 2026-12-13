@@ -1,0 +1,1 @@
+export const HIDE_UPSTREAM = { relay: true, qrPair: true, hostedAccount: true, portal: true, tailscale: true, remotePc: true, ovisStatusline: true, newWorktree: true, ovisNewWorkspace: true, ovisUpdate: true } as const;

@@ -1,0 +1,3 @@
+# CODINGHUB-SEAM: CH-13 drop the test-herdr preload, which is not in this subset
+[test]
+preload = ["./scripts/test-dom.ts", "./scripts/test-languages.ts"]

@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
-import { engineFromHcAgent, matchCustomShellEngine, lookupNativeIdByEngine } from '../../scripts/engines.mjs';
+import { engineFromHcAgent, hasEngine, matchCustomShellEngine, lookupNativeIdByEngine } from '../../scripts/engines.mjs';
 
 // G-010 纪律：spawn hc 一律净环境（本服务进程可能带脏 CLAUDE_CODE_* 等脏变量，绝不可透传）。
 // 每次调用动态读取当前合法环境：优先继承非空的 XDG_RUNTIME_DIR / HC_SOCKET / TMPDIR，
@@ -84,9 +84,68 @@ function normalizeArgvString(raw) {
   return Array.isArray(fgArgv) ? fgArgv.join(' ') : String(fgArgv ?? '');
 }
 
+const PLAIN_SHELL_NAMES = new Set(['bash', 'zsh', 'sh', 'fish', 'dash', 'ash', 'ksh', 'tcsh', 'csh']);
+
+function isInteractivePlainShellForeground(fg) {
+  const fgName = String(fg?.name ?? '').trim().toLowerCase();
+  if (!fgName || !PLAIN_SHELL_NAMES.has(fgName)) return false;
+  const rawArgv = fg?.argv;
+  let argvList = [];
+  if (Array.isArray(rawArgv) && rawArgv.length > 0) {
+    argvList = rawArgv.map((item) => String(item));
+  } else if (typeof rawArgv === 'string' && rawArgv.trim() !== '') {
+    argvList = rawArgv.trim().split(/\s+/);
+  } else {
+    return true;
+  }
+  const args = argvList.slice(1);
+  for (const arg of args) {
+    const token = String(arg);
+    if (token === '') continue;
+    if (token === '-c' || token === '-lc' || token === '-cl' || token === '--command') return false;
+    if (!token.startsWith('--') && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(token)) return false;
+    if (!token.startsWith('-')) return false;
+  }
+  return true;
+}
+
+function matchEngineCandidate(cand) {
+  if (typeof cand !== 'string') return null;
+  const trimmed = cand.trim();
+  if (!trimmed) return null;
+  const fromHc = engineFromHcAgent(trimmed);
+  if (fromHc) return fromHc;
+  return hasEngine(trimmed) ? trimmed : null;
+}
+
+function resolveEngineFromRaw(raw) {
+  const fgName = typeof raw?.foreground?.name === 'string' ? raw.foreground.name.trim() : '';
+  const fg = {
+    ...raw?.foreground,
+    argv: raw?.foreground?.argv ?? raw?.fgArgv,
+  };
+  if (isInteractivePlainShellForeground(fg)) {
+    return matchCustomShellEngine(normalizeArgvString(raw), fgName);
+  }
+  const statusApp = typeof raw?.status?.app === 'string' ? raw.status.app.trim() : '';
+  const fgIsPlainShell = Boolean(fgName) && PLAIN_SHELL_NAMES.has(fgName.toLowerCase());
+  const fromAgent = matchEngineCandidate(raw?.agent);
+  if (fromAgent) return fromAgent;
+  const fromStatusApp = matchEngineCandidate(statusApp);
+  if (fromStatusApp) return fromStatusApp;
+  // I-254 安全护栏：foreground 明确为普通 shell 且无活跃 status.app 时，不因残留标签把纯 shell 误判为活 agent
+  if (!fgIsPlainShell || statusApp) {
+    const fromLabel = matchEngineCandidate(raw?.labels?.['agent_panel.agent']);
+    if (fromLabel) return fromLabel;
+  }
+  const fromFg = matchEngineCandidate(fgName);
+  if (fromFg) return fromFg;
+  return null;
+}
+
 function mapRawTerminal(raw) {
   const hcTerm = raw?.name ?? raw?.address;
-  let engine = engineFromHcAgent(raw?.agent);
+  let engine = resolveEngineFromRaw(raw);
   if (!engine && raw?.state === 'live' && hcTerm) {
     const argv = normalizeArgvString(raw);
     const fgName = raw?.foreground?.name || '';

@@ -40,6 +40,10 @@ export const WS_GATE_INPUT_PAUSE_MESSAGE = '邮局投递中，输入暂停';
 export const WS_GATE_ROTATING_CODE = 'rotating';
 export const WS_GATE_ROTATING_MESSAGE = '会话新生中，暂拒输入';
 export const WS_GATE_ROTATING_SUBMIT_MESSAGE = '会话新生中，未发送，请稍后重发';
+/** 阶段 134 S1b（I-271/T559）：subcli 任务窗格只读拒收的 HTTP 错误码与文案（WS 帧回码仍用 input_not_ready）。 */
+export const WS_GATE_READONLY_CODE = 'subcli_readonly';
+export const WS_GATE_READONLY_MESSAGE = '只读 · subcli 任务窗格不接收输入';
+export const WS_GATE_READONLY_SUBMIT_MESSAGE = '只读 · subcli 任务窗格不接收输入，文字已保留';
 
 const OP_CONT = 0x0;
 const OP_TEXT = 0x1;
@@ -54,6 +58,8 @@ export const MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
 export const HTTP_BODY_LIMIT = 1024 * 1024;
 /** 超过该体积的请求体不再做逐块早期 JSON 判读（省 CPU，等读完或到上限统一判）。 */
 const HTTP_EARLY_PARSE_LIMIT = 64 * 1024;
+/** 上游处于帧中/未 FIN 分片消息中时，代理自造服务端回帧的排队上限（防慢上游无限堆积）。 */
+const MAX_QUEUED_SERVER_FRAMES = 256;
 /** 在看判定的最近客户端帧窗口（D3：该连接 30 秒内有客户端帧）。 */
 const VIEWED_RECENT_MS = 30000;
 
@@ -120,10 +126,34 @@ function encodeServerTextFrame(text) {
 
 function writeTo(sock, buf) {
   try {
-    if (sock && !sock.destroyed && sock.writable) sock.write(buf);
+    if (sock && !sock.destroyed && sock.writable) return sock.write(buf);
   } catch {
     /* 写失败交由 error/close 处理 */
   }
+  return true;
+}
+
+/** Uint32Array 原地异或解掩码：先原生 memcpy 再 4 字节对齐异或，与逐字节 `src[i] ^ key[i & 3]` 逐字节等价，32 MiB 仅 ~15ms。 */
+function unmaskPayload(src, srcOff, len, key) {
+  const out = Buffer.allocUnsafe(len);
+  if (len === 0) return out;
+  src.copy(out, 0, srcOff, srcOff + len);
+  const k0 = key[0];
+  const k1 = key[1];
+  const k2 = key[2];
+  const k3 = key[3];
+  const alignedCount = (out.byteOffset & 3) === 0 ? (len >>> 2) : 0;
+  let i = 0;
+  if (alignedCount > 0) {
+    const mask32 = (k0 | (k1 << 8) | (k2 << 16) | (k3 << 24)) >>> 0;
+    const u32 = new Uint32Array(out.buffer, out.byteOffset, alignedCount);
+    for (let j = 0; j < alignedCount; j++) u32[j] ^= mask32;
+    i = alignedCount << 2;
+  }
+  for (; i < len; i++) {
+    out[i] ^= key[i & 3];
+  }
+  return out;
 }
 
 /**
@@ -135,6 +165,7 @@ export function createWsGate({
   now = () => Date.now(),
   viewedWindowMs = VIEWED_RECENT_MS,
   onLog = null,
+  isReadOnlyPane = null,
   maxPayloadBytes,
   maxPayload,
   httpBodyLimit,
@@ -152,7 +183,81 @@ export function createWsGate({
   const connections = new Set();
   /** paneId → { phase:'', until:null, epoch:0, lastTypedAt:0, rotating:false } */
   const panes = new Map();
+  /** 阶段 134 S1b：显式登记的只读窗格 paneId → { jobId }（setReadOnly/setReadOnlyPanes 维护）。 */
+  const readonlyPanes = new Map();
   let connSeq = 0;
+
+  /** 归一只读判定结果：true / {readOnly:true, jobId?} 均为只读，其余（含 null/false/抛错）非只读。 */
+  function normalizeReadOnlyResult(result) {
+    if (result === true) return { readOnly: true, jobId: '' };
+    if (result && typeof result === 'object' && (result.readOnly === true || result.readonly === true)) {
+      return { readOnly: true, jobId: typeof result.jobId === 'string' ? result.jobId : '' };
+    }
+    return null;
+  }
+
+  /** 窗格只读信息：显式登记优先，其次注入回调 isReadOnlyPane；无则 null。回调异常按非只读（fail-open）。 */
+  function readOnlyInfo(paneId) {
+    const id = String(paneId || '');
+    if (!id) return null;
+    const explicit = readonlyPanes.get(id);
+    if (explicit) return explicit;
+    if (typeof isReadOnlyPane === 'function') {
+      try {
+        return normalizeReadOnlyResult(isReadOnlyPane(id));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function isReadOnly(paneId) {
+    return readOnlyInfo(paneId) != null;
+  }
+
+  function hasAnyReadOnlyPane() {
+    if (readonlyPanes.size > 0) return true;
+    for (const id of panes.keys()) {
+      if (isReadOnly(id)) return true;
+    }
+    return false;
+  }
+
+  /** 阶段 134 S1b：显式登记/解除单个只读窗格（meta 可带 jobId/job）。 */
+  function setReadOnly(paneId, readOnly, meta) {
+    const id = String(paneId || '');
+    if (!id) return { pane_id: '', readOnly: false, jobId: '' };
+    if (readOnly === true) {
+      const jobId = meta && typeof meta === 'object'
+        ? String(meta.jobId ?? meta.job ?? '')
+        : '';
+      readonlyPanes.set(id, { readOnly: true, jobId });
+      return { pane_id: id, readOnly: true, jobId };
+    }
+    readonlyPanes.delete(id);
+    return { pane_id: id, readOnly: false, jobId: '' };
+  }
+
+  /** 阶段 134 S1b：整体替换显式只读集合（元素为 paneId 字符串或 {pane_id/id/address/name, jobId/job} 对象）。 */
+  function setReadOnlyPanes(paneIds) {
+    const next = new Map();
+    const list = paneIds instanceof Set ? Array.from(paneIds) : paneIds;
+    if (Array.isArray(list)) {
+      for (const raw of list) {
+        if (typeof raw === 'string') {
+          const id = raw.trim();
+          if (id) next.set(id, { readOnly: true, jobId: '' });
+        } else if (raw && typeof raw === 'object') {
+          const id = String(raw.pane_id ?? raw.paneId ?? raw.id ?? raw.address ?? raw.name ?? '').trim();
+          if (id) next.set(id, { readOnly: true, jobId: String(raw.jobId ?? raw.job ?? '') });
+        }
+      }
+    }
+    readonlyPanes.clear();
+    for (const [id, info] of next) readonlyPanes.set(id, info);
+    return { readOnly: Array.from(readonlyPanes.keys()) };
+  }
 
   const safeLog = (msg) => {
     try {
@@ -283,11 +388,26 @@ export function createWsGate({
   }
 
   function sendServerFrame(conn, obj) {
-    writeTo(conn.clientSocket, encodeServerTextFrame(JSON.stringify(obj)));
+    const encoded = encodeServerTextFrame(JSON.stringify(obj));
+    if (typeof conn.enqueueServerFrame === 'function') {
+      conn.enqueueServerFrame(encoded);
+    } else {
+      writeTo(conn.clientSocket, encoded);
+    }
   }
 
-  /** 本窗格当前拒收回帧的 code / 文案：I-125 rotating 与邮局投递锁区分。 */
-  function refusalReplyFor(paneId) {
+  /** 本窗格当前拒收回帧的 code / 文案：只读（134 S1b）优先，其次 I-125 rotating 与邮局投递锁。
+   * 只读 WS 回码仍为 input_not_ready（客户端 submitNotTyped 白名单，保证 submit 不丢文字）。 */
+  function refusalReplyFor(paneId, roInfo = null) {
+    const ro = roInfo || readOnlyInfo(paneId);
+    if (ro) {
+      return {
+        code: WS_GATE_REFUSE_CODE,
+        message: WS_GATE_READONLY_MESSAGE,
+        submitMessage: WS_GATE_READONLY_SUBMIT_MESSAGE,
+        readOnly: true,
+      };
+    }
     const rotating = lockReasonCode(paneId) === WS_GATE_ROTATING_CODE;
     return {
       code: rotating ? WS_GATE_ROTATING_CODE : WS_GATE_REFUSE_CODE,
@@ -304,11 +424,13 @@ export function createWsGate({
     sendServerFrame(conn, { type: 'error', code: reply.code, pane_id: paneId, message: reply.message });
   }
 
-  /** 丢弃被拦截消息并按 S1 取证回帧（D6 回帧表；I-125 rotating 锁使用 'rotating' 码）。 */
-  function dropAndReply(conn, parsed, paneId, type) {
+  /** 丢弃被拦截消息并按 S1 取证回帧（D6 回帧表；I-125 rotating 锁使用 'rotating' 码）。
+   * 阶段 134 S1b 只读窗格：submit 回 input_not_ready + 保留文字文案；其余类型每连接回 error
+   * （pending-action 另回 pending-result 结清请求），绝不转发上游。 */
+  function dropAndReply(conn, parsed, paneId, type, roInfo = null) {
     const ps = paneState(paneId);
     const id = parsed && parsed.id != null && Number.isFinite(Number(parsed.id)) ? Number(parsed.id) : null;
-    const reply = refusalReplyFor(paneId);
+    const reply = refusalReplyFor(paneId, roInfo);
     if (type === 'submit') {
       sendServerFrame(conn, {
         type: 'submit-result',
@@ -321,6 +443,9 @@ export function createWsGate({
       return;
     }
     if (type === 'pending-action') {
+      if (reply.readOnly) {
+        sendServerFrame(conn, { type: 'error', code: reply.code, pane_id: paneId, message: reply.message });
+      }
       sendServerFrame(conn, {
         type: 'pending-result',
         id: parsed.id,
@@ -333,6 +458,11 @@ export function createWsGate({
       return;
     }
     // input / keys / insert / secret
+    if (reply.readOnly) {
+      // 134 S1b：只读窗格每连接回 error（input_not_ready），不回 *-result、不转发上游。
+      sendServerFrame(conn, { type: 'error', code: reply.code, pane_id: paneId, message: reply.message });
+      return;
+    }
     sendLockErrorOnce(conn, paneId, ps || paneState(paneId, true));
     if (id == null) return;
     if (type === 'input') {
@@ -345,32 +475,46 @@ export function createWsGate({
   }
 
   /**
-   * 单向中继：按 RFC 6455 解析 `fromSocket` → 转发/拦截 → `toSocket`。
-   * 原则：能解析的帧按原字节转发；结构解析出错交 `conn.fail`（连接级 fail-open）。
+   * 单向中继（I-337 优化）：
+   * - 上游→浏览器（fromClient=false）：仅流式校验 2–10 字节帧头，绝不攒整帧载荷，逐片零拷贝透传并保持背压；
+   * - 浏览器→上游（fromClient=true）：分片队列按需合并（凑齐一整帧才合并一次），4 字节步长解掩码，
+   *   锁态拦截、丢弃与回帧行为一字不变；解析出错交 `conn.fail`（连接级 fail-open）。
    */
-  function makeRelay(conn, toSocket, fromClient) {
-    let buf = Buffer.alloc(0);
-    let msgFrames = null; // 当前分片消息的各帧（含原字节），FIN 到齐后统一裁决
-    let msgOpcode = OP_TEXT;
-    let msgBytes = 0; // 当前分片消息累计载荷字节数（OP_CONT 累加，超上限丢弃并关连接）
+  function makeRelay(conn, fromSocket, toSocket, fromClient) {
+    let paused = false;
+    const onDrain = () => {
+      if (!paused) return;
+      paused = false;
+      try {
+        if (fromSocket && !fromSocket.destroyed && typeof fromSocket.resume === 'function') fromSocket.resume();
+      } catch {
+        /* ignore */
+      }
+    };
+    const writeOut = (data) => {
+      const ok = writeTo(toSocket, data);
+      if (ok === false && !paused && fromSocket && !fromSocket.destroyed && typeof fromSocket.pause === 'function') {
+        paused = true;
+        try { fromSocket.pause(); } catch { /* ignore */ }
+        if (toSocket && typeof toSocket.once === 'function') toSocket.once('drain', onDrain);
+      }
+      return ok;
+    };
+    const cleanupDrain = () => {
+      paused = false;
+      try {
+        if (toSocket && typeof toSocket.removeListener === 'function') toSocket.removeListener('drain', onDrain);
+      } catch {
+        /* ignore */
+      }
+    };
+
     let aborted = false;
 
-    function flushRaw() {
-      const parts = [];
-      if (msgFrames) for (const f of msgFrames) parts.push(f.raw);
-      if (buf && buf.length) parts.push(buf);
-      msgFrames = null;
-      msgBytes = 0;
-      buf = null;
-      if (parts.length) writeTo(toSocket, Buffer.concat(parts));
-    }
-
     /** 分片累计超上限：丢弃缓存、中止消息并关闭连接两端 socket（防分片无限累加 OOM；不走 fail-open 回注）。 */
-    function abortOversizedMessage(reason) {
+    function abortOversizedMessage(reason, clearState) {
       aborted = true;
-      msgFrames = null;
-      msgBytes = 0;
-      buf = Buffer.alloc(0);
+      clearState();
       conn.failed = true;
       safeLog(`[ws-gate] 连接 #${conn.id} 分片消息超上限，丢弃并关闭连接: ${reason}`);
       const seen = new Set();
@@ -386,8 +530,261 @@ export function createWsGate({
       }
     }
 
+    // ---- 上游→浏览器：逐片零拷贝透传，仅校验 2–10 字节帧头，绝不攒整帧载荷 ----
+    if (!fromClient) {
+      let hdrBuf = Buffer.alloc(0);
+      let pendingTail = null;
+      let remainingPayload = 0;
+      let inFragmented = false;
+      let msgBytes = 0;
+      let queuedServerFrames = [];
+
+      const isAtMessageBoundary = () => hdrBuf.length === 0 && remainingPayload === 0 && !inFragmented;
+
+      const clearState = () => {
+        hdrBuf = Buffer.alloc(0);
+        pendingTail = null;
+        remainingPayload = 0;
+        inFragmented = false;
+        msgBytes = 0;
+        queuedServerFrames = [];
+      };
+
+      function flushQueuedServerFrames() {
+        if (queuedServerFrames.length === 0) return;
+        const pending = queuedServerFrames;
+        queuedServerFrames = [];
+        for (const frameBuf of pending) writeOut(frameBuf);
+      }
+
+      function enqueueServerFrame(frameBuf) {
+        if (aborted || conn.closed || !frameBuf || !frameBuf.length) return;
+        if (conn.failed || isAtMessageBoundary()) {
+          writeOut(frameBuf);
+          return;
+        }
+        if (queuedServerFrames.length >= MAX_QUEUED_SERVER_FRAMES) {
+          queuedServerFrames.shift(); // 有界队列：超上限丢弃最旧排队回帧，防内存无限增长
+        }
+        queuedServerFrames.push(frameBuf);
+      }
+
+      function flushRaw() {
+        const queued = remainingPayload === 0 ? queuedServerFrames : [];
+        const h = hdrBuf;
+        const t = pendingTail;
+        clearState();
+        // 转为 fail-open 时，仅在帧边界（remainingPayload===0）写出排队的代理回帧；若处于帧载荷中间，丢弃排队回帧避免破坏帧边界
+        for (const frameBuf of queued) writeOut(frameBuf);
+        if (h && h.length) writeOut(h);
+        if (t && t.length) writeOut(t);
+      }
+
+      function feed(chunk) {
+        if (aborted || !chunk || !chunk.length) return;
+        if (conn.failed) {
+          writeOut(chunk);
+          return;
+        }
+        let off = 0;
+        while (off < chunk.length) {
+          if (remainingPayload > 0) {
+            const take = Math.min(remainingPayload, chunk.length - off);
+            writeOut(off === 0 && take === chunk.length ? chunk : chunk.subarray(off, off + take));
+            off += take;
+            remainingPayload -= take;
+            if (remainingPayload === 0 && isAtMessageBoundary()) {
+              flushQueuedServerFrames();
+            }
+            continue;
+          }
+          // 凑帧头（先凑 2 字节，再按 len7 决定 2 / 4 / 10 字节）
+          const needFirst = hdrBuf.length < 2 ? 2 - hdrBuf.length : 0;
+          if (needFirst > 0) {
+            const take = Math.min(needFirst, chunk.length - off);
+            hdrBuf = hdrBuf.length ? Buffer.concat([hdrBuf, chunk.subarray(off, off + take)]) : Buffer.from(chunk.subarray(off, off + take));
+            off += take;
+            if (hdrBuf.length < 2) return;
+          }
+          const len7 = hdrBuf[1] & 0x7f;
+          const headerLen = len7 === 126 ? 4 : len7 === 127 ? 10 : 2;
+          if (hdrBuf.length < headerLen) {
+            const take = Math.min(headerLen - hdrBuf.length, chunk.length - off);
+            hdrBuf = Buffer.concat([hdrBuf, chunk.subarray(off, off + take)]);
+            off += take;
+            if (hdrBuf.length < headerLen) return;
+          }
+          const b0 = hdrBuf[0];
+          const b1 = hdrBuf[1];
+          const fin = (b0 & 0x80) !== 0;
+          const rsv = b0 & 0x70;
+          const opcode = b0 & 0x0f;
+          const masked = (b1 & 0x80) !== 0;
+          let payloadLen = len7;
+          let err = null;
+          if (len7 === 126) {
+            payloadLen = hdrBuf.readUInt16BE(2);
+          } else if (len7 === 127) {
+            const big = hdrBuf.readBigUInt64BE(2);
+            if (big > BigInt(MAX_PAYLOAD_BYTES)) err = `64 位帧长 ${big} 超上限 ${MAX_PAYLOAD_BYTES}`;
+            else payloadLen = Number(big);
+          }
+          if (!err && rsv !== 0) err = `RSV 位非零（扩展已禁用，无法解析压缩帧）: ${rsv}`;
+          if (!err && opcode >= 0x8) {
+            if (!fin) err = '控制帧不允许分片';
+            else if (payloadLen > 125) err = `控制帧载荷超 125 字节: ${payloadLen}`;
+          }
+          if (!err && masked) err = '服务端方向帧不应带掩码';
+          if (!err && payloadLen > MAX_PAYLOAD_BYTES) err = `帧载荷超上限: ${payloadLen}`;
+          if (!err && (opcode === OP_TEXT || opcode === OP_BINARY) && inFragmented) {
+            err = '上一分片消息未 FIN 即出现新数据帧';
+          }
+          if (err) {
+            pendingTail = off < chunk.length ? chunk.subarray(off) : null;
+            conn.fail(err);
+            return;
+          }
+          if (opcode === OP_TEXT || opcode === OP_BINARY) {
+            msgBytes = payloadLen;
+            if (msgBytes > effectiveMaxPayloadBytes) {
+              abortOversizedMessage(`单帧载荷 ${msgBytes} 超上限 ${effectiveMaxPayloadBytes}`, clearState);
+              return;
+            }
+            inFragmented = !fin;
+          } else if (opcode === OP_CONT) {
+            if (!inFragmented) {
+              if (payloadLen > effectiveMaxPayloadBytes) {
+                abortOversizedMessage(`游离续帧载荷 ${payloadLen} 超上限 ${effectiveMaxPayloadBytes}`, clearState);
+                return;
+              }
+            } else {
+              msgBytes += payloadLen;
+              if (msgBytes > effectiveMaxPayloadBytes) {
+                abortOversizedMessage(`分片累计载荷 ${msgBytes} 超上限 ${effectiveMaxPayloadBytes}`, clearState);
+                return;
+              }
+              if (fin) {
+                inFragmented = false;
+                msgBytes = 0;
+              }
+            }
+          }
+          const outHdr = hdrBuf;
+          hdrBuf = Buffer.alloc(0);
+          writeOut(outHdr);
+          remainingPayload = payloadLen;
+          if (remainingPayload === 0 && isAtMessageBoundary()) {
+            flushQueuedServerFrames();
+          }
+        }
+      }
+
+      return {
+        feed,
+        flushRaw,
+        enqueueServerFrame,
+        cleanup: () => {
+          queuedServerFrames = [];
+          cleanupDrain();
+        },
+      };
+    }
+
+    // ---- 浏览器→上游：分片列表队列，凑齐一整帧才合并一次 ----
+    let chunks = [];
+    let headOffset = 0;
+    let bufferedBytes = 0;
+    let msgFrames = null; // 当前分片消息的各帧（含原字节），FIN 到齐后统一裁决
+    let msgOpcode = OP_TEXT;
+    let msgBytes = 0; // 当前分片消息累计载荷字节数（OP_CONT 累加，超上限丢弃并关连接）
+
+    const clearState = () => {
+      chunks = [];
+      headOffset = 0;
+      bufferedBytes = 0;
+      msgFrames = null;
+      msgBytes = 0;
+    };
+
+    function peekByte(pos) {
+      let idx = pos + headOffset;
+      for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i];
+        if (idx < c.length) return c[idx];
+        idx -= c.length;
+      }
+      return -1;
+    }
+
+    function peekHeaderBytes(len) {
+      const first = chunks[0];
+      if (first && headOffset + len <= first.length) {
+        return first.subarray(headOffset, headOffset + len);
+      }
+      const out = Buffer.allocUnsafe(len);
+      let written = 0;
+      let skip = headOffset;
+      for (let i = 0; i < chunks.length && written < len; i++) {
+        const c = chunks[i];
+        const avail = c.length - skip;
+        if (avail <= 0) { skip = 0; continue; }
+        const take = Math.min(avail, len - written);
+        c.copy(out, written, skip, skip + take);
+        written += take;
+        skip = 0;
+      }
+      return out;
+    }
+
+    function consumeBytes(len) {
+      const first = chunks[0];
+      if (first && headOffset + len <= first.length) {
+        const slice = first.subarray(headOffset, headOffset + len);
+        headOffset += len;
+        bufferedBytes -= len;
+        if (headOffset >= first.length) {
+          chunks.shift();
+          headOffset = 0;
+        }
+        return slice;
+      }
+      const parts = [];
+      let remain = len;
+      while (remain > 0 && chunks.length > 0) {
+        const c = chunks[0];
+        const avail = c.length - headOffset;
+        if (avail <= remain) {
+          parts.push(headOffset === 0 ? c : c.subarray(headOffset));
+          chunks.shift();
+          headOffset = 0;
+          remain -= avail;
+        } else {
+          parts.push(c.subarray(headOffset, headOffset + remain));
+          headOffset += remain;
+          remain = 0;
+        }
+      }
+      bufferedBytes -= len;
+      return parts.length === 1 ? parts[0] : Buffer.concat(parts, len);
+    }
+
+    function flushRaw() {
+      const parts = [];
+      if (msgFrames) for (const f of msgFrames) parts.push(f.raw);
+      for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i];
+        if (i === 0 && headOffset > 0) {
+          if (headOffset < c.length) parts.push(c.subarray(headOffset));
+        } else if (c.length > 0) {
+          parts.push(c);
+        }
+      }
+      clearState();
+      if (parts.length) writeOut(parts.length === 1 ? parts[0] : Buffer.concat(parts));
+    }
+
     function forwardFrames(frames) {
-      for (const f of frames) writeTo(toSocket, f.raw);
+      for (const f of frames) writeOut(f.raw);
     }
 
     function completeMessage() {
@@ -395,15 +792,11 @@ export function createWsGate({
       msgFrames = null;
       msgBytes = 0;
       if (!frames || !frames.length) return;
-      if (!fromClient) {
-        // 上游→客户端：不拦截，原字节转发
-        forwardFrames(frames);
-        return;
-      }
       let parsed = null;
       if (msgOpcode === OP_TEXT) {
         try {
-          const j = JSON.parse(Buffer.concat(frames.map((f) => f.payload)).toString('utf8'));
+          const payloadBuf = frames.length === 1 ? frames[0].payload : Buffer.concat(frames.map((f) => f.payload));
+          const j = JSON.parse(payloadBuf.toString('utf8'));
           if (j && typeof j === 'object' && !Array.isArray(j)) parsed = j;
         } catch {
           parsed = null; // 非 JSON 文本帧 → 不是协议消息，原样转发
@@ -413,9 +806,10 @@ export function createWsGate({
       const type = parsed ? String(parsed.type || '') : '';
       // 登记先于拦截：被丢弃的真人键入帧仍是「人真打过字」的证据（D3 RESTORE 前提）。
       if (parsed) registerClientMessage(conn, parsed, paneId);
+      const roInfo = paneId != null ? readOnlyInfo(paneId) : null;
       const shouldDrop =
         paneId != null &&
-        isLockedPane(paneId) &&
+        (isLockedPane(paneId) || roInfo != null) &&
         DROPPED_CLIENT_TYPES.has(type) &&
         !(type === 'input' && parsed.automatic === true);
       if (!shouldDrop) {
@@ -423,13 +817,20 @@ export function createWsGate({
         return;
       }
       // I-132：逐次记录丢弃（同锁帧回帧仍每连接每锁一次，见 sendLockErrorOnce）。
-      auditRefusal({ paneId, connId: conn.id, type, phase: refusalPhase(paneId), action: 'drop', via: 'ws' });
-      dropAndReply(conn, parsed, paneId, type);
+      auditRefusal({
+        paneId,
+        connId: conn.id,
+        type,
+        phase: roInfo ? WS_GATE_READONLY_CODE : refusalPhase(paneId),
+        action: 'drop',
+        via: 'ws',
+      });
+      dropAndReply(conn, parsed, paneId, type, roInfo);
     }
 
     function handleFrame(f) {
       if (f.opcode === OP_CLOSE || f.opcode === OP_PING || f.opcode === OP_PONG) {
-        writeTo(toSocket, f.raw); // ping/pong/close 原样转发（D6）
+        writeOut(f.raw); // ping/pong/close 原样转发（D6）
         return;
       }
       if (f.opcode === OP_TEXT || f.opcode === OP_BINARY) {
@@ -438,26 +839,26 @@ export function createWsGate({
           return;
         }
         msgOpcode = f.opcode;
-        msgBytes = f.payload ? f.payload.length : 0;
+        msgBytes = f.payloadLen ?? (f.payload ? f.payload.length : 0);
         if (msgBytes > effectiveMaxPayloadBytes) {
-          abortOversizedMessage(`单帧载荷 ${msgBytes} 超上限 ${effectiveMaxPayloadBytes}`);
+          abortOversizedMessage(`单帧载荷 ${msgBytes} 超上限 ${effectiveMaxPayloadBytes}`, clearState);
           return;
         }
         msgFrames = [f];
       } else if (f.opcode === OP_CONT) {
+        const chunkBytes = f.payloadLen ?? (f.payload ? f.payload.length : 0);
         if (!msgFrames) {
           // 游离续帧：边界仍完整，按单帧原样转发，不视为解析错（单帧超上限同样关连接）
-          const strayBytes = f.payload ? f.payload.length : 0;
-          if (strayBytes > effectiveMaxPayloadBytes) {
-            abortOversizedMessage(`游离续帧载荷 ${strayBytes} 超上限 ${effectiveMaxPayloadBytes}`);
+          if (chunkBytes > effectiveMaxPayloadBytes) {
+            abortOversizedMessage(`游离续帧载荷 ${chunkBytes} 超上限 ${effectiveMaxPayloadBytes}`, clearState);
             return;
           }
           forwardFrames([f]);
           return;
         }
-        msgBytes += f.payload ? f.payload.length : 0;
+        msgBytes += chunkBytes;
         if (msgBytes > effectiveMaxPayloadBytes) {
-          abortOversizedMessage(`分片累计载荷 ${msgBytes} 超上限 ${effectiveMaxPayloadBytes}`);
+          abortOversizedMessage(`分片累计载荷 ${msgBytes} 超上限 ${effectiveMaxPayloadBytes}`, clearState);
           return;
         }
         msgFrames.push(f);
@@ -469,76 +870,71 @@ export function createWsGate({
       if (f.fin) completeMessage();
     }
 
-    /** 尝试从 buf[start] 解析一帧。null=需更多数据；{error}=结构错；否则返回帧描述。 */
-    function tryParseFrame(start) {
-      const avail = buf.length - start;
-      if (avail < 2) return null;
-      const b0 = buf[start];
-      const b1 = buf[start + 1];
+    /** 尝试从分片队列头解析一帧。null=需更多数据；{error}=结构错；否则消费该帧并返回帧描述。 */
+    function tryConsumeFrame() {
+      if (bufferedBytes < 2) return null;
+      const b0 = peekByte(0);
+      const b1 = peekByte(1);
       const fin = (b0 & 0x80) !== 0;
       const rsv = b0 & 0x70;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       const len7 = b1 & 0x7f;
-      let off = start + 2;
+      let off = 2;
       let payloadLen = len7;
       if (len7 === 126) {
-        if (avail < 4) return null;
-        payloadLen = buf.readUInt16BE(start + 2);
-        off = start + 4;
+        if (bufferedBytes < 4) return null;
+        const h = peekHeaderBytes(4);
+        payloadLen = h.readUInt16BE(2);
+        off = 4;
       } else if (len7 === 127) {
-        if (avail < 10) return null;
-        const big = buf.readBigUInt64BE(start + 2);
+        if (bufferedBytes < 10) return null;
+        const h = peekHeaderBytes(10);
+        const big = h.readBigUInt64BE(2);
         if (big > BigInt(MAX_PAYLOAD_BYTES)) return { error: `64 位帧长 ${big} 超上限 ${MAX_PAYLOAD_BYTES}` };
         payloadLen = Number(big);
-        off = start + 10;
+        off = 10;
       }
       if (rsv !== 0) return { error: `RSV 位非零（扩展已禁用，无法解析压缩帧）: ${rsv}` };
       if (opcode >= 0x8) {
         if (!fin) return { error: '控制帧不允许分片' };
         if (payloadLen > 125) return { error: `控制帧载荷超 125 字节: ${payloadLen}` };
       }
-      // 客户端→上游必须带掩码；上游→客户端禁止掩码（RFC 6455）
-      if (masked !== fromClient) return { error: masked ? '服务端方向帧不应带掩码' : '客户端方向帧必须带掩码' };
+      // 客户端→上游必须带掩码（RFC 6455）
+      if (!masked) return { error: '客户端方向帧必须带掩码' };
       if (payloadLen > MAX_PAYLOAD_BYTES) return { error: `帧载荷超上限: ${payloadLen}` };
-      const maskLen = masked ? 4 : 0;
-      const end = off + maskLen + payloadLen;
-      if (buf.length < end) return null;
-      let payload;
-      if (masked) {
-        const key = buf.subarray(off, off + 4);
-        payload = Buffer.allocUnsafe(payloadLen);
-        for (let i = 0; i < payloadLen; i++) payload[i] = buf[off + 4 + i] ^ key[i & 3];
-      } else {
-        payload = buf.subarray(off + maskLen, end);
-      }
-      return { frame: { fin, opcode, payload, raw: buf.subarray(start, end), end } };
+      const totalLen = off + 4 + payloadLen;
+      if (bufferedBytes < totalLen) return null;
+      const raw = consumeBytes(totalLen);
+      const needUnmask = opcode === OP_TEXT || (opcode === OP_CONT && msgFrames && msgOpcode === OP_TEXT);
+      const payload = needUnmask
+        ? unmaskPayload(raw, off + 4, payloadLen, raw.subarray(off, off + 4))
+        : null;
+      return { frame: { fin, opcode, payload, payloadLen, raw } };
     }
 
     function feed(chunk) {
-      if (aborted) return; // 已因分片超上限关连接：后续字节直接丢弃，不再透传
+      if (aborted || !chunk || !chunk.length) return; // 已因分片超上限关连接：后续字节直接丢弃，不再透传
       if (conn.failed) {
-        writeTo(toSocket, chunk); // 已 fail-open：原始透传
+        writeOut(chunk); // 已 fail-open：原始透传
         return;
       }
-      buf = buf && buf.length ? Buffer.concat([buf, chunk]) : chunk;
-      let idx = 0;
+      chunks.push(chunk);
+      bufferedBytes += chunk.length;
       for (;;) {
-        const r = tryParseFrame(idx);
+        const r = tryConsumeFrame();
         if (r === null) break;
         if (r.error) {
           conn.fail(r.error);
           return;
         }
-        if (fromClient) conn.lastFrameAt = now();
+        conn.lastFrameAt = now();
         handleFrame(r.frame);
         if (conn.failed) return;
-        idx = r.frame.end;
       }
-      buf = idx > 0 ? buf.subarray(idx) : buf;
     }
 
-    return { feed, flushRaw };
+    return { feed, flushRaw, cleanup: cleanupDrain };
   }
 
   function wrapUpgrade(clientSocket, upSocket, clientHead, upHead) {
@@ -557,8 +953,9 @@ export function createWsGate({
       upstreamSocket: upSocket,
     };
     connections.add(conn);
-    const c2u = makeRelay(conn, upSocket, true);
-    const u2c = makeRelay(conn, clientSocket, false);
+    const c2u = makeRelay(conn, clientSocket, upSocket, true);
+    const u2c = makeRelay(conn, upSocket, clientSocket, false);
+    conn.enqueueServerFrame = u2c.enqueueServerFrame;
     conn.fail = (reason) => {
       if (conn.failed) return;
       conn.failed = true;
@@ -569,6 +966,8 @@ export function createWsGate({
     const cleanup = () => {
       if (conn.closed) return;
       conn.closed = true;
+      c2u.cleanup();
+      u2c.cleanup();
       connections.delete(conn);
     };
     clientSocket.on('close', () => {
@@ -642,21 +1041,29 @@ export function createWsGate({
 
   /** 诊断快照（只读深拷贝）：连接登记与窗格阶段。 */
   function snapshot() {
+    const paneEntries = new Map(panes);
+    for (const id of readonlyPanes.keys()) {
+      if (!paneEntries.has(id)) paneEntries.set(id, { phase: '', until: null, epoch: 0, lastTypedAt: 0, rotating: false });
+    }
     return {
       now: now(),
       panes: Object.fromEntries(
-        Array.from(panes.entries()).map(([id, ps]) => [
-          id,
-          {
-            phase: ps.phase,
-            until: ps.until,
-            locked: isLockedPane(id),
-            epoch: ps.epoch,
-            lastTypedAt: ps.lastTypedAt || null,
-            rotating: ps.rotating === true,
-            lockCode: lockReasonCode(id) || null,
-          },
-        ]),
+        Array.from(paneEntries.entries()).map(([id, ps]) => {
+          const ro = readOnlyInfo(id);
+          return [
+            id,
+            {
+              phase: ps.phase,
+              until: ps.until,
+              locked: isLockedPane(id),
+              epoch: ps.epoch,
+              lastTypedAt: ps.lastTypedAt || null,
+              rotating: ps.rotating === true,
+              lockCode: lockReasonCode(id) || null,
+              ...(ro ? { readOnly: true, jobId: ro.jobId || '' } : {}),
+            },
+          ];
+        }),
       ),
       connections: Array.from(connections).map((conn) => ({
         id: conn.id,
@@ -706,12 +1113,14 @@ export function createWsGate({
         const prefix = chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
         let pane_id = null;
         let locked = false;
+        let roInfo = null;
         let parseFailed = false;
         try {
           const j = JSON.parse(prefix.toString('utf8'));
           if (j && typeof j === 'object' && !Array.isArray(j) && typeof j.pane_id === 'string' && j.pane_id) {
             pane_id = j.pane_id;
             locked = isLockedPane(pane_id);
+            roInfo = readOnlyInfo(pane_id);
           }
         } catch {
           parseFailed = true;
@@ -738,7 +1147,10 @@ export function createWsGate({
           });
           return;
         }
-        if (parseFailed && hasAnyLockedPane()) {
+        const headRoInfo = headPaneId ? readOnlyInfo(headPaneId) : null;
+        const anyLocked = hasAnyLockedPane();
+        const anyReadOnly = headRoInfo != null || hasAnyReadOnlyPane();
+        if (parseFailed && (anyLocked || anyReadOnly)) {
           const headText = prefix.toString('utf8');
           const declared = Number(req.headers?.['content-length'] ?? req.headers?.['Content-Length']);
           const truncated = abnormalEnd
@@ -746,18 +1158,42 @@ export function createWsGate({
             || /^\s*[[{]/.test(headText)
             || headText.includes('"pane_id"');
           if (truncated) {
-            // 截断 / 残缺 JSON 且存在活跃锁窗格：无法定位目标窗格，Fail-Closed 423。
-            resolve({ engaged: true, locked: true, status: 423, pane_id: null, code: 'mail_delivering', prefix, rest: null });
+            // 截断 / 残缺 JSON 且存在活跃锁/只读窗格：无法定位目标窗格，Fail-Closed 423。
+            if (headRoInfo || (!anyLocked && anyReadOnly)) {
+              resolve({
+                engaged: true,
+                locked: true,
+                status: 423,
+                pane_id: headRoInfo ? headPaneId : null,
+                code: WS_GATE_READONLY_CODE,
+                error: WS_GATE_READONLY_MESSAGE,
+                readOnly: true,
+                jobId: (headRoInfo && headRoInfo.jobId) || '',
+                prefix,
+                rest: null,
+              });
+            } else {
+              resolve({ engaged: true, locked: true, status: 423, pane_id: null, code: 'mail_delivering', prefix, rest: null });
+            }
             return;
           }
           // 完整送达的纯文本非 JSON：维持既有透传语义（阶段 079 T12/T16），交上游处置。
         }
-        const code = locked ? lockReasonCode(pane_id) : null;
+        const blocked = locked || roInfo != null;
+        const code = roInfo ? WS_GATE_READONLY_CODE : locked ? lockReasonCode(pane_id) : null;
         // I-132：HTTP 等效输入被 423 拦下时逐次记一行（不含正文）。
-        if (locked) {
-          auditRefusal({ paneId: pane_id, connId: 'http', type: guardedHttpType(req?.url), phase: refusalPhase(pane_id), action: 'http_423', via: 'http' });
+        if (blocked) {
+          auditRefusal({ paneId: pane_id, connId: 'http', type: guardedHttpType(req?.url), phase: roInfo ? WS_GATE_READONLY_CODE : refusalPhase(pane_id), action: 'http_423', via: 'http' });
         }
-        resolve({ engaged: true, locked, pane_id: locked ? pane_id : null, code, prefix, rest: ended ? null : req });
+        resolve({
+          engaged: true,
+          locked: blocked,
+          pane_id: blocked ? pane_id : null,
+          code,
+          ...(roInfo ? { status: 423, error: WS_GATE_READONLY_MESSAGE, readOnly: true, jobId: roInfo.jobId || '' } : {}),
+          prefix,
+          rest: ended ? null : req,
+        });
       };
       const earlyParse = () => {
         try {
@@ -800,5 +1236,22 @@ export function createWsGate({
     });
   }
 
-  return { wrapUpgrade, httpGuard, setPhase, setRotating, isViewed, sawTypedInput, snapshot, isLockedPane, lockReasonCode, hasAnyLockedPane };
+  return {
+    wrapUpgrade,
+    httpGuard,
+    setPhase,
+    setRotating,
+    setReadOnly,
+    setReadOnlyPanes,
+    isReadOnly,
+    isReadOnlyPane: isReadOnly,
+    readOnlyInfo,
+    isViewed,
+    sawTypedInput,
+    snapshot,
+    isLockedPane,
+    lockReasonCode,
+    hasAnyLockedPane,
+    hasAnyReadOnlyPane,
+  };
 }

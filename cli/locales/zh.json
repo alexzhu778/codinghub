@@ -133,7 +133,7 @@
   "run.uncaught": "未捕获异常：{message}",
   "lang.current": "当前 CLI 语言：{lang}（来源：{source}；配置值：{configured}）",
   "lang.updated": "语言偏好已保存：{lang}",
-  "result.who.header": "名字\t职位\t引擎\thc终端\t原生会话id\t状态\t实时态",
+  "result.who.header": "名字\t职位\t引擎\thc终端\t原生会话id\t状态\t实时态\t模型\t等级\t读取时间",
   "result.hcLs.empty": "(无终端)",
   "result.hcLs.header": "地址\t名称\t状态\t实时态\tPID\t目录",
   "result.scheduleList.empty": "(无计划任务)",

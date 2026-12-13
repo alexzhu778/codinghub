@@ -1,0 +1,291 @@
+[data-ch-agents="1"] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+[data-ch-agents="1"] .ch-agents-list { display: flex; flex-direction: column; gap: var(--space-2); }
+
+[data-ch-agents="1"] .ch-agents-expand-body { display: flex; flex-direction: column; gap: var(--space-3); }
+
+[data-ch-agents="1"] .ch-agents-card {
+  min-width: 0;
+}
+
+[data-ch-agents="1"] .ch-agents-command-code {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  border: var(--hairline) solid var(--border);
+  color: var(--text-dim);
+  opacity: 0.72;
+}
+
+[data-ch-agents="1"] .ch-agents-command-code p {
+  margin: 0;
+}
+
+[data-ch-agents="1"] .ch-agents-binary,
+[data-ch-agents="1"] .ch-agents-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-half) var(--space-2);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+[data-ch-agents="1"] .ch-agents-badge-not-installed {
+  background: var(--status-blocked);
+  border-color: var(--status-blocked);
+  color: var(--bg-elevated);
+  font-weight: 600;
+}
+
+[data-ch-agents="1"] .ch-ui-expandable-badge {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+[data-ch-agents="1"] .ch-agents-muted,
+[data-ch-agents="1"] .ch-agents-note {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+[data-ch-agents="1"] .ch-agents-note {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+}
+
+[data-ch-agents="1"] .ch-agents-api-environment,
+[data-ch-agents="1"] .ch-agents-pi-login-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+[data-ch-agents="1"] .ch-agents-pad-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+}
+
+[data-ch-agents="1"] .ch-agents-add-replica,
+[data-ch-agents="1"] .ch-agents-remove-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+[data-ch-agents="1"] input[type="text"],
+[data-ch-agents="1"] select {
+  box-sizing: border-box;
+  min-height: calc(var(--control-h) - var(--space-1));
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  border: var(--hairline) solid var(--border);
+  background: var(--surface-raised);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+}
+
+[data-ch-agents="1"] input[type="text"]:focus-visible,
+[data-ch-agents="1"] select:focus-visible {
+  outline: var(--hairline) solid var(--accent);
+  outline-offset: var(--space-half);
+}
+
+[data-ch-agents="1"] input[type="text"]:disabled,
+[data-ch-agents="1"] select:disabled {
+  color: var(--text-dim);
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+[data-ch-agents="1"] .ch-agents-error {
+  margin: 0;
+  color: var(--status-blocked);
+  font-size: var(--fs-xs);
+}
+
+[data-ch-agents="1"] .ch-agents-remove-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-lg);
+  border: var(--hairline) solid var(--border-strong);
+  background: var(--surface-raised);
+}
+
+[data-ch-agents="1"] .ch-agents-remove-confirm p {
+  margin: 0;
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+[data-ch-agents="1"] .ch-agents-provider-list {
+  margin: 0;
+  padding: var(--space-3) var(--space-4) var(--space-3) calc(var(--space-4) + var(--space-4));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+[data-ch-agents="1"] .ch-agents-checkbox {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+[data-ch-agents="1"] .ch-agents-pi-checkbox {
+  display: inline-flex;
+  align-items: center;
+}
+
+[data-ch-agents="1"] .ch-agents-warning {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--notice-tint);
+  border: var(--hairline) solid var(--notice);
+  color: var(--notice);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+[data-ch-agents="1"] .ch-agents-dialog {
+  padding: var(--space-4);
+  border-radius: var(--radius-lg);
+  border: var(--hairline) solid var(--border-strong);
+  background: var(--surface-raised);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  color: var(--text);
+}
+
+[data-ch-agents="1"] .ch-agents-dialog label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--fs-sm);
+}
+
+[data-ch-agents="1"] .ch-agents-dialog label.ch-agents-checkbox {
+  flex-direction: row;
+  align-items: center;
+}
+
+[data-ch-agents="1"] .ch-agents-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+/* CodingHubModal 经 Portal 挂到 body 后，页面作用域祖先选择器不再命中对话框自身；
+   对话框 section 由 dialogProps 挂 data-ch-agents 后代规则仍命中，此处补自身盒子与 label 规则。 */
+.ch-modal-shell-dialog.ch-agents-dialog,
+.ch-modal-shell-dialog.ch-agents-remove-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  box-sizing: border-box;
+  padding: var(--space-4);
+  border-radius: var(--radius-lg);
+  border: var(--hairline) solid var(--border-strong);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.ch-modal-shell-dialog.ch-agents-dialog label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--fs-sm);
+}
+
+.ch-modal-shell-dialog.ch-agents-dialog label.ch-agents-checkbox {
+  flex-direction: row;
+  align-items: center;
+}
+
+.ch-modal-shell-dialog.ch-agents-remove-confirm p {
+  margin: 0;
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+/* 仅供测试钩子与无障碍读取保留来源池/路径文本，视觉不重复渲染。 */
+[data-ch-agents="1"] .ch-agents-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* 设置页窄屏：标签/说明在上、控件在下（I-317，<=640px） */
+@media (max-width: 640px) {
+  [data-ch-agents="1"] .ch-agents-api-environment,
+  [data-ch-agents="1"] .ch-agents-pi-login-row,
+  [data-ch-agents="1"] .ch-agents-pad-row,
+  [data-ch-agents="1"] .ch-agents-command-code,
+  [data-ch-agents="1"] .ch-settings-row,
+  [data-ch-agents="1"] .settings-row {
+    flex-direction: column;
+    align-items: stretch;
+    min-width: 0;
+  }
+
+  [data-ch-agents="1"] .ch-agents-api-environment > *,
+  [data-ch-agents="1"] .ch-agents-pi-login-row > *,
+  [data-ch-agents="1"] .ch-agents-pad-row > *,
+  [data-ch-agents="1"] .ch-agents-command-code > *,
+  [data-ch-agents="1"] .settings-row > * {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  [data-ch-agents="1"] input[type="text"],
+  [data-ch-agents="1"] select,
+  [data-ch-agents="1"] textarea {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+}

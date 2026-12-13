@@ -534,6 +534,14 @@ export function parseRosterContent(text, opts = {}) {
         if (val && val !== '—' && val !== '-') subcliConfig.worktreeTeardown = val;
         continue;
       }
+      // Stage 134 S1a（C535）：仅显式写了合法 `backend:` 才挂载 subcliConfig.backend
+      // （沿用 rateLimitWaitConfigured 模式，不污染未配置时的对象键形状）；非法值忽略。
+      const mBackend = /^backend:\s*(\S+)\s*$/i.exec(trimmed);
+      if (mBackend) {
+        const v = mBackend[1].trim().toLowerCase();
+        if (v === 'herdr' || v === 'tmux') subcliConfig.backend = v;
+        continue;
+      }
 
       if (!trimmed.startsWith('|')) continue;
       const cells = splitPipeCells(trimmed);

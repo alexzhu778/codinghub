@@ -1,0 +1,44 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noUnusedLocals": true,
+    "skipLibCheck": true,
+    "types": [
+      "bun",
+      "react",
+      "react-dom",
+      "vite/client"
+    ],
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "disableSourceOfProjectReferenceRedirect": true,
+    "resolveJsonModule": true,
+    "paths": {
+      "@shared/*": [
+        "./shared/*"
+      ]
+    }
+  },
+  "references": [{ "path": "./shared/vendor/paseo-e2ee" }],
+  "exclude": ["shared/vendor/**"],
+  "include": [
+    "src",
+    "server",
+    "shared",
+    "telemetry",
+    "push-relay",
+    "relay",
+    "vite.config.ts",
+    "tui/emulator/wasm.d.ts"
+  ]
+}

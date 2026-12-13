@@ -151,6 +151,8 @@ const DEVICE_TOKEN_COOKIE_NAMES = [
   'herdr_web_token',
   'ch_herdr_web_token',
   'mc_herdr_web_token',
+  'chw_device',
+  'chw_ovis_device',
 ];
 
 /**
@@ -192,10 +194,14 @@ export function rewriteUpstreamSetCookie(setCookieHeader) {
   return out;
 }
 
-function buildUpstreamHeaders(req, targetUrl, { forceInjectToken = false, resolveCodingHubAuth = null } = {}) {
+function buildUpstreamHeaders(req, targetUrl, { forceInjectToken = false, resolveCodingHubAuth = null, strictWebBrowser = false } = {}) {
   const reqHeaders = req.headers || {};
   const h = { ...reqHeaders, host: targetUrl.host };
-  if (h.cookie) h.cookie = translateClientCookieForUpstream(h.cookie);
+  let isStrictWebBrowser = false;
+  try {
+    isStrictWebBrowser = typeof strictWebBrowser === 'function' ? Boolean(strictWebBrowser(req)) : Boolean(strictWebBrowser);
+  } catch { isStrictWebBrowser = false; }
+  if (!isStrictWebBrowser && h.cookie) h.cookie = translateClientCookieForUpstream(h.cookie);
   if (h.origin) h.origin = targetUrl.origin;
   if (h.referer) {
     try {
@@ -207,6 +213,30 @@ function buildUpstreamHeaders(req, targetUrl, { forceInjectToken = false, resolv
   const clientIp = normalizeRemoteIp(req.socket?.remoteAddress);
   h['x-forwarded-for'] = clientIp;
   if (reqHeaders.host) h['x-forwarded-host'] = reqHeaders.host;
+
+  if (isStrictWebBrowser) {
+    if (h.cookie) {
+      const cookieMap = parseCookies(h.cookie);
+      let stripped = false;
+      for (const name of [...DEVICE_TOKEN_COOKIE_NAMES, 'chw_pw_ok', 'ch_pw_ok']) {
+        if (cookieMap.delete(name)) stripped = true;
+      }
+      if (stripped) {
+        h.cookie = Array.from(cookieMap.entries())
+          .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+          .join('; ');
+        if (!h.cookie) delete h.cookie;
+      }
+    }
+    delete h.authorization;
+    let codingHubMatch = null;
+    try { codingHubMatch = typeof resolveCodingHubAuth === 'function' ? resolveCodingHubAuth(req) : null; } catch { codingHubMatch = null; }
+    const ovisToken = readOvisToken();
+    if (codingHubMatch?.role === 'drive' && ovisToken) {
+      h.authorization = `Bearer ${ovisToken}`;
+    }
+    return h;
+  }
 
   // 086 S1（D4 / C144）：CodingHub 白名单 drive 设备 + 本机存在 Ovis 主令牌时，由代理代为鉴权——
   // 剥除全部设备/令牌类 Cookie 与客户端 Authorization，只向环回上游注入主令牌。
@@ -244,11 +274,21 @@ function buildUpstreamHeaders(req, targetUrl, { forceInjectToken = false, resolv
   return h;
 }
 
-function rewriteResponseHeaders(headers) {
+function rewriteResponseHeaders(headers, { stripUpstreamAuthCookies = false } = {}) {
   const out = { ...headers };
   delete out['x-frame-options'];
   if (out['set-cookie']) {
-    out['set-cookie'] = rewriteUpstreamSetCookie(out['set-cookie']);
+    if (stripUpstreamAuthCookies) {
+      const list = Array.isArray(out['set-cookie']) ? out['set-cookie'] : [String(out['set-cookie'])];
+      const kept = list.filter((raw) => {
+        const name = String(raw).trim().split('=')[0].trim();
+        return !['ovis_token', 'ovis_device', 'herdr_web_token', 'herdr_web_device'].includes(name);
+      });
+      if (kept.length) out['set-cookie'] = kept;
+      else delete out['set-cookie'];
+    } else {
+      out['set-cookie'] = rewriteUpstreamSetCookie(out['set-cookie']);
+    }
   }
   if (typeof out['content-security-policy'] === 'string') {
     out['content-security-policy'] = out['content-security-policy'].replace(
@@ -265,11 +305,18 @@ function rewriteResponseHeaders(headers) {
 // 判断是否由代理代为注入 Ovis 主令牌；不传时三条路径全部保持旧行为（test-stage079-wsgate 直接调用即为该形态）。
 // 也可在构造后调用 setCodingHubAuthResolver(fn) 注入（server.mjs 为保持 079 S5 的 createOvisProxy(undefined, mailGate)
 // 静态接线锚点不变而采用该形式）。
-export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127.0.0.1:7317', gate = null, { resolveCodingHubAuth = null } = {}) {
+export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127.0.0.1:7317', gate = null, { resolveCodingHubAuth = null, strictWebBrowserCheck: strictWebBrowserCheckOption = null } = {}) {
   const targetUrl = new URL(ovisUrlStr);
   let codingHubAuthResolver = typeof resolveCodingHubAuth === 'function' ? resolveCodingHubAuth : null;
   const setCodingHubAuthResolver = (fn) => {
     codingHubAuthResolver = typeof fn === 'function' ? fn : null;
+  };
+  let strictWebBrowserChecker = typeof strictWebBrowserCheckOption === 'function' ? strictWebBrowserCheckOption : null;
+  const setStrictWebBrowserCheck = (fn) => {
+    strictWebBrowserChecker = typeof fn === 'function' ? fn : null;
+  };
+  const isStrictWebBrowser = (req) => {
+    try { return typeof strictWebBrowserChecker === 'function' ? Boolean(strictWebBrowserChecker(req)) : false; } catch { return false; }
   };
 
   function queryUpstreamHealth(req) {
@@ -280,7 +327,7 @@ export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127
           port: Number(targetUrl.port || 80),
           method: 'GET',
           path: '/api/health',
-          headers: buildUpstreamHeaders(req, targetUrl),
+          headers: buildUpstreamHeaders(req, targetUrl, { strictWebBrowser: strictWebBrowserChecker }),
           timeout: 1500,
         },
         (upRes) => {
@@ -378,7 +425,7 @@ export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127
   /** 已鉴权用户请求生成 Ovis 10 分钟一次性新设备配对码（调用 Ovis /api/devices/pair/start）。 */
   function startDevicePairing(req) {
     return new Promise((resolve) => {
-      const headers = buildUpstreamHeaders(req, targetUrl, { forceInjectToken: true });
+      const headers = buildUpstreamHeaders(req, targetUrl, { forceInjectToken: true, resolveCodingHubAuth: codingHubAuthResolver, strictWebBrowser: strictWebBrowserChecker });
       headers['content-type'] = 'application/json';
       headers['x-herdr-machine'] = '1';
       delete headers['content-length'];
@@ -458,10 +505,10 @@ export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127
           port: Number(targetUrl.port || 80),
           method: req.method,
           path: targetPath,
-          headers: buildUpstreamHeaders(req, targetUrl, { resolveCodingHubAuth: codingHubAuthResolver }),
+          headers: buildUpstreamHeaders(req, targetUrl, { resolveCodingHubAuth: codingHubAuthResolver, strictWebBrowser: strictWebBrowserChecker }),
         },
         (upRes) => {
-          res.writeHead(upRes.statusCode || 502, rewriteResponseHeaders(upRes.headers));
+          res.writeHead(upRes.statusCode || 502, rewriteResponseHeaders(upRes.headers, { stripUpstreamAuthCookies: isStrictWebBrowser(req) }));
           upRes.pipe(res);
         }
       );
@@ -488,7 +535,7 @@ export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127
       return;
     }
     const url = new URL(req.url || '/', 'http://x');
-    const upgradeHeaders = buildUpstreamHeaders(req, targetUrl, { resolveCodingHubAuth: codingHubAuthResolver });
+    const upgradeHeaders = buildUpstreamHeaders(req, targetUrl, { resolveCodingHubAuth: codingHubAuthResolver, strictWebBrowser: strictWebBrowserChecker });
     // 079 S5（D6）：gate 在场时剥离 sec-websocket-extensions（禁压缩，保证代理层可见明文帧）；
     // 无 gate 时保持现状原样转发。
     if (gate) delete upgradeHeaders['sec-websocket-extensions'];
@@ -569,7 +616,7 @@ export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127
           port: Number(targetUrl.port || 80),
           method: 'GET',
           path: targetPath,
-          headers: buildUpstreamHeaders(req, targetUrl, { resolveCodingHubAuth: codingHubAuthResolver }),
+          headers: buildUpstreamHeaders(req, targetUrl, { resolveCodingHubAuth: codingHubAuthResolver, strictWebBrowser: strictWebBrowserChecker }),
           timeout: timeoutMs,
         },
         (upRes) => {
@@ -600,6 +647,7 @@ export function createOvisProxy(ovisUrlStr = process.env.OVIS_URL || 'http://127
     revokeDeviceInOvis,
     fetchUpstreamJson,
     setCodingHubAuthResolver,
+    setStrictWebBrowserCheck,
     proxyHttp,
     attachUpgrade,
   };

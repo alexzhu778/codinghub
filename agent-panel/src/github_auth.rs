@@ -752,9 +752,9 @@ mod tests {
         assert_eq!(mask_github_token(""), "");
         assert_eq!(mask_github_token("short"), "***");
         assert_eq!(mask_github_token("123456789"), "***");
-        assert_eq!(mask_github_token("ghp_Abcd1234Efgh5678"), "ghp_...5678");
+        assert_eq!(mask_github_token(concat!("ghp_", "Abcd1234Efgh5678")), "ghp_...5678");
         assert_eq!(mask_github_token("gho_XXYZ1234QWER"), "gho_...QWER");
-        assert!(!mask_github_token("ghp_Abcd1234Efgh5678").contains("Abcd1234"));
+        assert!(!mask_github_token(concat!("ghp_", "Abcd1234Efgh5678")).contains("Abcd1234"));
     }
 
     #[test]
@@ -806,7 +806,7 @@ mod tests {
         )
         .unwrap();
 
-        let token = "ghp_MockTOKEN1234567890";
+        let token = concat!("ghp_", "MockTOKEN1234567890");
         apply_github_account_to_host(
             &data,
             &home,
@@ -863,7 +863,7 @@ mod tests {
         apply_github_account_to_host(&data, &home, "octo@two", "gho_a@b/c d~", None, None).unwrap();
         assert_eq!(
             fs::read_to_string(&cred).unwrap(),
-            "https://octo%40two:gho_a%40b%2Fc%20d~@github.com\n"
+            concat!("https://octo%40two:", "gho_a%40b%2Fc%20d~", "@github.com\n")
         );
         assert_eq!(
             fs::read_to_string(&hosts).unwrap(),

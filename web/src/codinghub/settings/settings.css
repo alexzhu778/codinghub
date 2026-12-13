@@ -1,0 +1,273 @@
+[data-ch-rotate-settings="1"] {
+  margin-top: 20px;
+  padding: 16px;
+  border-radius: 10px;
+  background: var(--surface, rgba(128, 128, 128, 0.05));
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 13px;
+}
+
+[data-ch-rotate-settings="1"] h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+[data-ch-rotate-settings="1"] p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted, inherit);
+}
+
+[data-ch-rotate-settings="1"] > div:first-of-type {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+[data-ch-rotate-settings="1"] > div:first-of-type > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+[data-ch-rotate-settings="1"] input[type="number"] {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  background: var(--surface-raised, transparent);
+  color: var(--text, inherit);
+  font-size: 12px;
+}
+
+[data-ch-rotate-settings="1"] > div:last-of-type {
+  display: flex;
+  gap: 8px;
+}
+
+[data-ch-rotate-settings="1"] button {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  background: var(--surface-raised, transparent);
+  color: var(--text, inherit);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+[data-ch-rotate-settings="1"] button[data-rotate-action="save"] {
+  background: var(--accent, #2563eb);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+/* 阶段 136 S3a：权限、模型两页改用 settings/ui 通用排版（SettingsSection + Ovis SettingsRow） */
+[data-ch-permissions-page="1"],
+[data-ch-models-page="1"] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.ch-settings-text-input,
+.ch-settings-select,
+[data-ch-permissions-page="1"] .ch-settings-text-input,
+[data-ch-models-page="1"] .ch-settings-text-input,
+[data-ch-models-page="1"] .ch-settings-select {
+  box-sizing: border-box;
+  width: min(16rem, 100%);
+  max-width: 100%;
+  min-height: var(--control-h);
+  padding: var(--space-1) var(--space-2);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.ch-settings-text-input:focus-visible,
+.ch-settings-select:focus-visible {
+  border-color: var(--border-strong);
+  outline: var(--hairline) solid var(--border-strong);
+  outline-offset: var(--space-half);
+}
+
+/* C645-5：模型 combobox 外框与下方 .ch-settings-select 同尺寸/同右边缘对齐，
+   聚焦环在 control 的 :focus-within（与 select 的 :focus-visible 同款）。 */
+.ch-model-combobox {
+  width: min(16rem, 100%);
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ch-combobox-control {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  min-height: var(--control-h);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.ch-combobox-control:focus-within {
+  border-color: var(--border-strong);
+  outline: var(--hairline) solid var(--border-strong);
+  outline-offset: var(--space-half);
+}
+
+.ch-combobox-control.is-disabled {
+  color: var(--text-dim);
+  opacity: 0.6;
+}
+
+.ch-settings-text-input:disabled,
+.ch-settings-select:disabled {
+  color: var(--text-dim);
+  opacity: 0.6;
+}
+
+.ch-pi-effective-notice,
+[data-ch-models-page="1"] [data-pi-effective-notice] {
+  margin: var(--space-3) var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--notice-tint);
+  color: var(--notice);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-base);
+  white-space: normal;
+  word-break: break-word;
+}
+
+.ch-models-message {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-base);
+}
+
+.ch-models-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.ch-models-backup-note {
+  flex: 1 1 12rem;
+  min-width: 0;
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+}
+
+/* pi 逐模型思考等级：标题/每条/添加行与上方 SettingsRow 同内边距对齐 */
+.ch-pi-per-model-head {
+  box-sizing: border-box;
+  padding: var(--space-3) var(--space-4);
+  min-width: 0;
+}
+
+.ch-pi-per-model-head h4 {
+  margin: 0;
+  color: var(--text-strong);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+}
+
+.ch-pi-per-model-hint {
+  margin: var(--space-half) 0 0;
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+.ch-pi-per-model-head p[data-pi-max-reached] {
+  margin: var(--space-half) 0 0;
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+}
+
+.ch-pi-model-entry-row > .settings-row {
+  padding: var(--space-3) var(--space-4);
+}
+
+.ch-pi-model-entry-row .settings-label {
+  overflow-wrap: anywhere;
+}
+
+@media not all and (pointer: coarse) {
+  .ch-pi-per-model-head,
+  .ch-pi-model-entry-row > .settings-row {
+    padding-block: var(--space-2);
+  }
+}
+
+.ch-pi-model-controls,
+.ch-pi-model-add-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
+[data-ch-models-page="1"] .settings-row > .ch-pi-model-controls,
+[data-ch-models-page="1"] .settings-row > .ch-pi-model-add-controls {
+  flex: 0 1 24rem;
+}
+
+.ch-pi-model-controls .ch-settings-select,
+.ch-pi-model-add-controls .ch-settings-select,
+.ch-pi-model-add-controls .ch-settings-text-input {
+  flex: 1 1 9rem;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* pi「添加」合并后的共用下拉：与旁边「添加」按钮同行、窄屏可折行 */
+.ch-pi-model-add-controls .ch-model-combobox {
+  flex: 1 1 12rem;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 640px) {
+  [data-ch-models-page="1"] .settings-row > .ch-pi-model-controls,
+  [data-ch-models-page="1"] .settings-row > .ch-pi-model-add-controls {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  .ch-pi-model-controls .ch-settings-select,
+  .ch-pi-model-add-controls .ch-settings-select,
+  .ch-pi-model-add-controls .ch-settings-text-input {
+    flex: 1 1 8rem;
+  }
+
+  .ch-pi-model-add-controls .ch-model-combobox {
+    flex: 1 1 8rem;
+  }
+}

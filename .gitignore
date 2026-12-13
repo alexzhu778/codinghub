@@ -7,3 +7,8 @@ agent-panel/web/tsconfig.tsbuildinfo
 bin/
 *.bak*
 .DS_Store
+web/node_modules/
+web/dist/
+web/dist-shell/
+web/*.tsbuildinfo
+web/shared/vendor/paseo-e2ee/dist/

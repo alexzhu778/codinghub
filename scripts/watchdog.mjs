@@ -23,10 +23,10 @@ import { join, dirname, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { findProjectRoot, parseRoster, isContractClosed, isContractAssignedToSupervisor } from './roster.mjs';
+import { findProjectRoot, parseRoster, isContractClosed, isContractAssignedToSupervisor, updateRosterMember, upsertRosterSeatEnv } from './roster.mjs';
 import { hc, hcCoreReachable, hcGet, stripAnsi } from './hc.mjs';
 import { isMemberPaused, needsHeal, healMember, waitForEngineReady } from './revive.mjs';
-import { getEngineSpec, getMailSpec, readPidRssMb, measureSessionStorage, extractIdFromArgv, readProcEnvVar, getHalfDeadRules, matchHalfDeadScreen } from './engines.mjs';
+import { getEngineSpec, getMailSpec, readPidRssMb, measureSessionStorage, extractIdFromArgv, readProcEnvVar, getHalfDeadRules, matchHalfDeadScreen, lookupNativeIdByEngine } from './engines.mjs';
 import { readRotateSettings } from './rotate-config.mjs';
 import { buildProtocolMessage, supervisorStageFiles } from './protocol.mjs';
 import { recognizeInputRow } from './input-row.mjs';
@@ -591,6 +591,119 @@ function storageOverThreshold(_engine, s, settings) {
   return null;
 }
 
+/**
+ * 142 C-S3（I-339）：巡检时回填 `?` 原生会话编号。仅当成员 nativeId 为 `?`、终端存活且在跑
+ * agent（未 needsHeal、有效 pid、非 rotating/rotating_blocked）时，以 strictProcUnique
+ * 严格反查（只认进程实际打开的会话文件，唯一才返回）；命中后回写 `## 成员` 与
+ * `## 席位环境` 两张表（席位环境须保留原 accountHome/instanceDir，非空才同步以防删行），
+ * 并同步内存对象与账本事件。依赖函数均可注入便于单测。
+ */
+export function tryBackfillNativeId({
+  root: rootArg,
+  member,
+  live,
+  rosterSeatEnvs,
+  roster: rosterArg = null,
+  procRoot,
+  onLog,
+  updateMemberFn,
+  upsertSeatEnvFn,
+  lookupFn,
+  ledger: ledgerArg = null,
+  L: ledgerAlias = null,
+} = {}) {
+  const projectRoot = rootArg ?? root;
+  const ledger = ledgerArg || ledgerAlias || null;
+  if (!member || typeof member !== 'object') return { updated: false, reason: 'no_member' };
+  const roleName = member.role || member.name || '';
+  if (String(member.nativeId ?? '').trim() !== '?') return { updated: false, reason: 'not_question_mark' };
+  if (!live || typeof live !== 'object' || live.error) return { updated: false, reason: 'not_live' };
+  const pidNum = Number(live.fgPid || live.pid);
+  if (!Number.isInteger(pidNum) || pidNum <= 0) return { updated: false, reason: 'no_pid' };
+  const lifeFromLabels = live.labels?.[LIFECYCLE_LABEL] ?? member.labels?.[LIFECYCLE_LABEL] ?? member.rotState ?? null;
+  if (lifeFromLabels === 'rotating' || lifeFromLabels === 'rotating_blocked') {
+    return { updated: false, reason: 'rotating' };
+  }
+  if (projectRoot && roleName) {
+    try {
+      const rot = isRoleRotating(projectRoot, roleName, live.labels ?? {});
+      if (rot === 'rotating' || rot === 'rotating_blocked') return { updated: false, reason: 'rotating' };
+    } catch { /* 判定异常不放行回填外其余逻辑：保守跳过 */ return { updated: false, reason: 'rotating' }; }
+  }
+  try {
+    if (needsHeal({ ...member, role: roleName || member.role, g: live }, projectRoot)) {
+      return { updated: false, reason: 'needs_heal' };
+    }
+  } catch {
+    return { updated: false, reason: 'needs_heal' };
+  }
+  const lookup = typeof lookupFn === 'function' ? lookupFn : lookupNativeIdByEngine;
+  let res;
+  try {
+    res = lookup(member.engine, {
+      pid: pidNum,
+      fgPid: live.fgPid ?? null,
+      termPid: live.pid ?? null,
+      fgArgv: live.fgArgv,
+      procRoot: procRoot || PROC_ROOT,
+      strictProcUnique: true,
+    });
+  } catch (e) {
+    return { updated: false, reason: 'lookup_error', how: String(e?.message ?? e) };
+  }
+  const found = res?.nativeId != null ? String(res.nativeId).trim() : '';
+  if (!found || found === '?' || found === '—') {
+    return { updated: false, reason: 'lookup_miss', how: res?.how ?? null };
+  }
+  const logFn = typeof onLog === 'function' ? onLog : () => {};
+  const updateFn = typeof updateMemberFn === 'function' ? updateMemberFn : updateRosterMember;
+  let upd;
+  try {
+    upd = updateFn(projectRoot, member.role || member.name, { nativeId: found }, logFn);
+  } catch (e) {
+    return { updated: false, reason: 'update_failed', how: String(e?.message ?? e) };
+  }
+  if (upd && upd.ok === false) return { updated: false, reason: 'update_failed', how: upd.error ?? null };
+
+  let seatList = Array.isArray(rosterSeatEnvs) ? rosterSeatEnvs : null;
+  if (!seatList && rosterArg && Array.isArray(rosterArg.seatEnvs)) seatList = rosterArg.seatEnvs;
+  if (!seatList) {
+    try { seatList = parseRoster(projectRoot).seatEnvs; } catch { seatList = []; }
+  }
+  const existing = seatList.find((s) => s && (s.name === roleName || s.name === member.name || s.role === roleName));
+  const seatPathFilled = (v) => typeof v === 'string' ? (v.trim() !== '' && v.trim() !== '—' && v.trim() !== '-') : Boolean(v);
+  let seatSynced = false;
+  if (existing && (seatPathFilled(existing.accountHome) || seatPathFilled(existing.instanceDir))) {
+    const upsertFn = typeof upsertSeatEnvFn === 'function' ? upsertSeatEnvFn : upsertRosterSeatEnv;
+    try {
+      const up = upsertFn(projectRoot, [{
+        name: roleName || existing.name,
+        engine: existing.engine || member.engine,
+        nativeId: found,
+        accountHome: existing.accountHome,
+        instanceDir: existing.instanceDir,
+      }]);
+      seatSynced = !(up && up.ok === false);
+    } catch {
+      seatSynced = false;
+    }
+    existing.nativeId = found;
+  }
+
+  member.nativeId = found;
+  if (rosterArg && Array.isArray(rosterArg.members)) {
+    const rm = rosterArg.members.find((m) => m && (m.role === roleName || m.name === roleName || m.name === member.name));
+    if (rm) rm.nativeId = found;
+  }
+  const detail = `? → ${found}（${res.how ?? ''}）`;
+  if (ledger) {
+    try { ev(ledger, `${roleName} 会话编号回填`, detail); } catch { /* ignore */ }
+  } else {
+    try { logFn(`${roleName} 会话编号回填`, detail); } catch { /* ignore */ }
+  }
+  return { updated: true, nativeId: found, how: res.how ?? null, seatSynced };
+}
+
 // ---------- 092 S3 / AT4：已送达未读超时提醒（默认 30 分钟，活参数） ----------
 
 const DEFAULT_MAIL_UNREAD_ALERT_MS = 30 * 60_000;
@@ -914,6 +1027,45 @@ function isEditedStageDoc(fp) {
 // ---------- I-235：契约结案与多 supervisor 归属判定（真身已下沉 roster.mjs，此处原样再导出保持向后兼容） ----------
 export { isContractClosed, isContractAssignedToSupervisor };
 
+/**
+ * I-295：检查某席位信箱（queue / delivered / dead）是否存在本阶段的 stage_dispatch 派单信。
+ * 没派过本阶段绝不发「待开工契约对账提醒」，避免合同起草未派工时误催。
+ */
+export function hasStageDispatchMail(projectRoot, memberName, stageSlug) {
+  if (!projectRoot || !memberName || !stageSlug) return false;
+  const numMatch = /^(\d+)/.exec(String(stageSlug));
+  const stageNum = numMatch ? numMatch[1].replace(/^0+/, '') || '0' : null;
+  const stageTagRe = stageNum !== null ? new RegExp(`\\[STAGE\\s+0*${stageNum}\\]`, 'i') : null;
+  const mailBase = join(projectRoot, 'work', 'mail', memberName);
+  for (const box of ['queue', 'delivered', 'dead']) {
+    const dir = join(mailBase, box);
+    if (!existsSync(dir)) continue;
+    let files;
+    try {
+      files = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        const msg = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+        if (!msg || msg.type !== 'stage_dispatch') continue;
+        if (stageNum !== null && msg.stage != null) {
+          const msgNum = String(msg.stage).replace(/^0+/, '') || '0';
+          if (msgNum === stageNum) return true;
+        }
+        const text = `${typeof msg.signed === 'string' ? msg.signed : ''}\n${typeof msg.body === 'string' ? msg.body : ''}`;
+        if (stageTagRe && stageTagRe.test(text)) return true;
+        if (text.includes(`work/stages/${stageSlug}/`) || text.includes(`/${stageSlug}/contract.md`)) return true;
+      } catch {
+        /* 损坏信件忽略 */
+      }
+    }
+  }
+  return false;
+}
+
 function reconcileIdleMailbox(projectRoot, o, st, L2, lastActivityMs) {
   const graceMs = Math.min(5, Math.max(1, L2.params.suspiciousMin)) * MIN;
   const pos = memberPos(o);
@@ -997,9 +1149,11 @@ function reconcileIdleMailbox(projectRoot, o, st, L2, lastActivityMs) {
         .filter((m) => memberPos(m) === 'supervisor')
         .map((m) => m.name ?? m.role)
         .filter(Boolean);
+      const slug = basename(stageDir);
       if (isEditedStageDoc(conPath) && !isEditedStageDoc(exePath)
         && !isContractClosed(conPath)
-        && isContractAssignedToSupervisor(conPath, o.role, supervisorNames)) {
+        && isContractAssignedToSupervisor(conPath, o.role, supervisorNames)
+        && hasStageDispatchMail(projectRoot, o.role, slug)) {
         const conMtime = Math.trunc(statSync(conPath).mtimeMs);
         if (NOW - conMtime >= graceMs && lastActivityMs < conMtime) {
           st.reconciledContractByRole ??= {};
@@ -1009,7 +1163,6 @@ function reconcileIdleMailbox(projectRoot, o, st, L2, lastActivityMs) {
           if (!already) {
             if (o.role === 'supervisor') st.reconciledContract = conMtime;
             st.reconciledContractByRole[o.role] = conMtime;
-            const slug = basename(stageDir);
             ev(L2, `${o.role} 待开工契约对账提醒`, `${slug}/contract.md 已立项但 ${execFile} 仍未初始化且 ${o.role} 空闲——自动补发提醒`);
             sendTyped(o.role, ['--type', 'watchdog_alert', '--code', 'reconcile', '--role', o.role, '--metric', `${slug} contract.md 待接单`]);
           }
@@ -1202,6 +1355,22 @@ for (const o of obs) {
   // —— S3 新生联动：rotating/rotating_blocked 席不进常规状态机（接管/停手分支已前置处理） ——
   const lifeLabel = (g.labels ?? {})[LIFECYCLE_LABEL] ?? null;
   if (lifeLabel === 'rotating' || lifeLabel === 'rotating_blocked') continue;
+
+  // —— 142 C-S3（I-339）：`?` 原生会话编号回填（严格唯一命中才写两张表；异常绝不阻断 tick） ——
+  try {
+    tryBackfillNativeId({
+      root,
+      member: o,
+      live: g,
+      rosterSeatEnvs: roster.seatEnvs,
+      roster,
+      procRoot: PROC_ROOT,
+      onLog: (n, d) => ev(L, n, d),
+      ledger: L,
+    });
+  } catch (e) {
+    ev(L, `${o.role} 会话编号回填异常`, String(e?.message ?? e).slice(0, 200));
+  }
 
   // —— S3 恢复正常态：解除阻塞告警 + 遗留 .inbox/ 队列自动补发（D-014：watchdog 补发任何遗留队列） ——
   if (st.rotateBlocked === true) {

@@ -1,0 +1,43 @@
+# 自定义兼容端点供应商预设 —— 数据原样搬自 agent-panel/web/src/constants/vendorRegistry.ts。
+# 由 GET /api/v1/system/vendor-presets 读取；字段 snake_case 与 config/agents/*.toml 对齐。
+
+schema_version = 1
+
+id = "custom"
+order = 6
+label = "自定义兼容端点"
+label_en = "Custom Compatible Endpoint"
+short_label = "自定义"
+short_label_en = "Custom"
+description = "清空预设，手动配置自定义 Base URL 与协议参数（含 Gemini / Grok / Antigravity）"
+description_en = "Clear presets and manually configure a custom Base URL and protocol parameters"
+api_key_placeholder = "输入对应平台 API Key"
+pinned = false
+
+[[variants]]
+id = "manual"
+label = "手动配置"
+label_en = "Manual Setup"
+
+[variants.claude]
+base_url = ""
+default_model = ""
+claude_auth_mode = "auth_token"
+
+
+[variants.codex]
+base_url = ""
+default_model = ""
+provider_id = "custom"
+codex_wire_api = "responses"
+
+
+[variants.pi]
+base_url = ""
+default_model = ""
+provider_id = "custom"
+
+
+[variants.generic]
+base_url = ""
+default_model = ""
