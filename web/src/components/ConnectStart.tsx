@@ -640,7 +640,7 @@ export function SignedOutRelayPanel({ signIn, signingIn, code }: { readonly sign
   const t = useT();
   return (
     <>
-      <p className="relay-shell-copy">{t("Reach your PCs from anywhere with your Ovis account")}</p>
+      <p className="relay-shell-copy">{t("Reach your PCs from anywhere with your CodingHub account")}</p>
       {signIn}
       <p className="relay-shell-first-time">{t("First time? Your account is made right away.")}</p>
       <QrOrCode code={code} disabled={signingIn} />
@@ -657,7 +657,7 @@ export function AccountRelayPanel({ code }: { readonly code: CodeWays }) {
   const t = useT();
   return (
     <>
-      <p className="relay-shell-copy">{t("Turn on Ovis on the PC and sign in with the same account.")}</p>
+      <p className="relay-shell-copy">{t("Turn on CodingHub on the PC and sign in with the same account.")}</p>
       <QrOrCode code={code} />
     </>
   );
@@ -668,7 +668,7 @@ export function AccountlessRelayPanel({ code }: { readonly code: CodeWays }) {
   const t = useT();
   return (
     <>
-      <p className="relay-shell-copy">{t("On the PC, open Settings → PCs & devices → Add a connection → Ovis relay and scan the QR code.")}</p>
+      <p className="relay-shell-copy">{t("On the PC, open Settings → PCs & devices → Add a connection → CodingHub relay and scan the QR code.")}</p>
       <QrOrCode code={code} />
     </>
   );
@@ -765,7 +765,7 @@ export function AddPcTabs({ title, relay, way, onWay, away, notice, onBack, layo
   readonly hidden?: boolean;
 }) {
   const t = useT();
-  const label: Record<ConnectWay, string> = { relay: t("Ovis relay"), tailscale: "Tailscale", ssh: "SSH" };
+  const label: Record<ConnectWay, string> = { relay: t("CodingHub relay"), tailscale: "Tailscale", ssh: "SSH" };
   // in the pane on screen only; beside My PCs, why an open started there did not go is said there, on its own here
   const status = hidden ? null : <OpenStatus view="add" anyView={layout !== "side"} />;
   return (

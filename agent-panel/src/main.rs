@@ -1,34 +1,9 @@
-mod account_dirs;
-mod agent_config;
-mod agy_usage;
-mod api;
-mod backup;
-mod config;
-mod crypto;
-mod db;
-mod engines;
-mod github_auth;
-mod herdr;
-mod keyring_store;
-mod liveness;
-mod models;
-mod net_access;
-mod oauth;
-mod providers;
-mod quota;
-mod sessions;
-mod subcli_pool;
-mod vendor_query;
-
+use agent_panel::api::build_router;
+use agent_panel::config::AppConfig;
+use agent_panel::net_access::build_access_urls;
+use agent_panel::{init_panel_state, spawn_startup_tasks};
 use anyhow::Context as _;
-use api::{build_router, AppState};
 use clap::Parser;
-use config::AppConfig;
-use crypto::CryptoService;
-use db::Db;
-use herdr::HerdrClient;
-use net_access::build_access_urls;
-use oauth::OAuthManager;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -171,47 +146,7 @@ async fn main() -> anyhow::Result<()> {
         validate_tcp_bind_security(&config.host, config.token.is_some())?;
     }
 
-    let crypto = CryptoService::load_or_create(&config.data_dir)?;
-    let db = Db::open(&config.db_path())?;
-    // I-043: at startup, retire `is_active_default` flags whose agent CLI has
-    // vanished from this host (flag-only; rows are never deleted). Compiled out
-    // under `cfg(test)` so offline integration tests never depend on the
-    // host's CLI installation state.
-    #[cfg(not(test))]
-    {
-        if run_startup_tasks {
-            api::system::reconcile_uninstalled_active_defaults_from_path(&db);
-        }
-    }
-    // 074 S1 (T256)：进程启动即刻同步全量探测一次 CLI 安装态（同时预热
-    // 永久内存缓存，首个网页请求 0ms 秒开），并执行双对账：① 归零已卸载
-    // 平台默认旗标；② 幂等自动补齐五家零拷贝平台内置宿主默认坑位卡并本
-    // 地初检。覆盖服务重启与宿主机重启；cfg(test) 编译排除，离线集成测试
-    // 绝不依赖宿主机 CLI 安装态或真实凭据。S4a：`--no-startup-tasks` 下整
-    // 段跳过。
-    #[cfg(not(test))]
-    {
-        if run_startup_tasks {
-            let startup_clis = api::system::detect_clis_cached(true);
-            api::system::reconcile_uninstalled_active_defaults(&db, &startup_clis);
-            api::system::reconcile_builtin_host_default_accounts(
-                &db,
-                &crypto,
-                &config,
-                &startup_clis,
-            );
-        }
-    }
-    let herdr = HerdrClient::new(config.user_home.clone());
-    let oauth = OAuthManager::new(db.clone(), crypto.clone());
-
-    let state = AppState {
-        config: config.clone(),
-        db,
-        crypto,
-        herdr,
-        oauth,
-    };
+    let state = init_panel_state(config.clone(), run_startup_tasks)?;
 
     // D1（T307）：旧版隐藏 tmux 额度监控已整体移除；面板启动后仅后台执行
     // 一次旧监控 pane / 旧名单清理（5 s 超时，失败只记日志，绝不做
@@ -221,8 +156,7 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(not(test))]
     {
         if run_startup_tasks {
-            agy_usage::spawn_legacy_quota_monitor_cleanup(state.clone());
-            api::profiles::spawn_agy_models_startup_refresh(state.clone());
+            spawn_startup_tasks(&state);
         }
     }
 
@@ -231,28 +165,14 @@ async fn main() -> anyhow::Result<()> {
     if let Some(sock_path) = unix_socket {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if let Some(parent) = sock_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            if sock_path.exists() {
-                let _ = std::fs::remove_file(&sock_path);
-            }
-            let unix_listener = tokio::net::UnixListener::bind(&sock_path)?;
-            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| {
-                    format!(
-                        "failed to set permissions 0600 on unix socket {}",
-                        sock_path.display()
-                    )
-                })?;
+            assert_isolated_unix_socket_if_test(&sock_path)?;
+            let (unix_listener, _socket_guard) = bind_unix_socket_safely(&sock_path)?;
             println!(
                 "agent-panel listening on unix://{} (hub-managed, no TCP port)",
                 sock_path.display()
             );
             println!("data directory: {}", config.data_dir.display());
             axum::serve(unix_listener, app).await?;
-            let _ = std::fs::remove_file(&sock_path);
             return Ok(());
         }
         #[cfg(not(unix))]
@@ -291,6 +211,177 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixSocketGuard {
+    path: std::path::PathBuf,
+    owned_id: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+impl Drop for UnixSocketGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        let Some((expected_dev, expected_ino)) = self.owned_id else {
+            return;
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+            if meta.dev() == expected_dev && meta.ino() == expected_ino {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_temp_path(p: &std::path::Path) -> bool {
+    let raw = p.to_string_lossy();
+    raw.starts_with("/tmp/") || raw.starts_with("/var/tmp/")
+}
+
+#[cfg(unix)]
+fn parse_passwd_home_for_uid(passwd_content: &str, uid: u32) -> Option<std::path::PathBuf> {
+    let uid_str = uid.to_string();
+    for line in passwd_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let _user = fields.next()?;
+        let _pw = fields.next()?;
+        let entry_uid = fields.next()?;
+        let _gid = fields.next()?;
+        let _gecos = fields.next()?;
+        let home = fields.next()?;
+        if entry_uid == uid_str && !home.is_empty() {
+            return Some(std::path::PathBuf::from(home));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: POSIX getuid() has no preconditions and never fails.
+    unsafe { getuid() }
+}
+
+/// Look up the real system account home directory by current UID (independent of $HOME).
+#[cfg(unix)]
+fn system_account_home_dir() -> Option<std::path::PathBuf> {
+    let uid = current_uid();
+    let content = std::fs::read_to_string("/etc/passwd").ok()?;
+    parse_passwd_home_for_uid(&content, uid)
+}
+
+#[cfg(unix)]
+fn assert_isolated_unix_socket_with_env(
+    sock_path: &std::path::Path,
+    test_mode: bool,
+    env_home: Option<&str>,
+    sys_home: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let raw = sock_path.to_string_lossy();
+    let is_run_user_codinghub = raw.starts_with("/run/user/") && raw.contains("/codinghub-");
+    if test_mode && !is_temp_path(sock_path) {
+        anyhow::bail!(
+            "[CODINGHUB_TEST_GUARD] CODINGHUB_TEST=1 refuses non-temp unix socket: {}",
+            sock_path.display()
+        );
+    }
+    if is_run_user_codinghub {
+        if let (Some(eh), Some(sh)) = (env_home, sys_home) {
+            let trimmed = eh.trim();
+            if !trimmed.is_empty() && std::path::Path::new(trimmed) != sh {
+                anyhow::bail!(
+                    "[CODINGHUB_TEST_GUARD] isolated HOME ({}) != system home ({}) refuses host unix socket: {}",
+                    trimmed,
+                    sh.display(),
+                    sock_path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_isolated_unix_socket_if_test(sock_path: &std::path::Path) -> anyhow::Result<()> {
+    let test_mode = std::env::var("CODINGHUB_TEST").ok().as_deref() == Some("1");
+    let env_home = std::env::var("HOME").ok();
+    let sys_home = system_account_home_dir();
+    assert_isolated_unix_socket_with_env(
+        sock_path,
+        test_mode,
+        env_home.as_deref(),
+        sys_home.as_deref(),
+    )
+}
+
+/// Safely bind a Unix domain socket:
+/// 1. If a socket file already exists, try connecting first. If a live process responds,
+///    refuse to unlink or hijack it and return an explicit error.
+/// 2. Only unlink when connect fails with ConnectionRefused / NotFound (stale socket).
+/// 3. Record (dev, ino) after bind; the returned UnixSocketGuard unlinks on drop ONLY if
+///    the path still points to the same (dev, ino).
+#[cfg(unix)]
+fn bind_unix_socket_safely(
+    sock_path: &std::path::Path,
+) -> anyhow::Result<(tokio::net::UnixListener, UnixSocketGuard)> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if sock_path.exists() || std::fs::symlink_metadata(sock_path).is_ok() {
+        match std::os::unix::net::UnixStream::connect(sock_path) {
+            Ok(_) => {
+                anyhow::bail!(
+                    "unix socket {} is already active (live process responded); refusing to unlink or hijack",
+                    sock_path.display()
+                );
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                let _ = std::fs::remove_file(sock_path);
+            }
+            Err(err) => {
+                anyhow::bail!(
+                    "cannot verify existing unix socket {} ({}); refusing to unlink",
+                    sock_path.display(),
+                    err
+                );
+            }
+        }
+    }
+    let unix_listener = tokio::net::UnixListener::bind(sock_path)?;
+    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600)).with_context(
+        || {
+            format!(
+                "failed to set permissions 0600 on unix socket {}",
+                sock_path.display()
+            )
+        },
+    )?;
+    let owned_id = std::fs::symlink_metadata(sock_path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+    Ok((
+        unix_listener,
+        UnixSocketGuard {
+            path: sock_path.to_path_buf(),
+            owned_id,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -360,5 +451,86 @@ mod tests {
                 "non-loopback {host} with token must pass"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_unix_socket_safely_refuses_live_and_checks_inode_on_drop() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("panel.sock");
+
+        // 1. First instance binds cleanly
+        let (listener1, guard1) = bind_unix_socket_safely(&sock).expect("first bind");
+        let ino1 = std::fs::symlink_metadata(&sock).expect("meta1").ino();
+
+        // 2. Second instance trying to bind same live socket must fail without unlinking
+        let err = bind_unix_socket_safely(&sock)
+            .expect_err("must refuse live socket");
+        assert!(err.to_string().contains("already active"), "err={err}");
+        let ino_after = std::fs::symlink_metadata(&sock).expect("still exists").ino();
+        assert_eq!(ino1, ino_after, "live socket inode must stay intact");
+
+        // 3. If someone replaces the path with a new file (different inode), dropping guard1 must NOT delete it
+        drop(listener1);
+        std::fs::remove_file(&sock).expect("simulate external unlink");
+        std::fs::write(&sock, b"replacement").expect("write replacement");
+        let ino_repl = std::fs::symlink_metadata(&sock).expect("meta repl").ino();
+        assert_ne!(ino1, ino_repl);
+        drop(guard1);
+        assert!(sock.exists(), "guard must not delete a different inode");
+        assert_eq!(
+            std::fs::symlink_metadata(&sock).expect("meta repl2").ino(),
+            ino_repl
+        );
+
+        // 4. Stale socket (closed listener) can be replaced cleanly, and normal drop removes it
+        std::fs::remove_file(&sock).expect("cleanup");
+        {
+            let _stale = std::os::unix::net::UnixListener::bind(&sock).expect("stale bind");
+        }
+        assert!(sock.exists());
+        let (_listener2, guard2) = bind_unix_socket_safely(&sock).expect("bind over stale");
+        assert!(sock.exists());
+        drop(guard2);
+        assert!(!sock.exists(), "normal drop must remove own socket");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_home_differs_from_uid_passwd_home_refuses_host_socket() {
+        let sys_home = system_account_home_dir().expect("uid must exist in /etc/passwd");
+        let host_sock = std::path::PathBuf::from(format!(
+            "/run/user/{}/codinghub-agent-panel.sock",
+            current_uid()
+        ));
+        // Overridden HOME (e.g. /tmp/fake-home) differs from uid system home -> MUST refuse
+        let err = assert_isolated_unix_socket_with_env(
+            &host_sock,
+            false,
+            Some("/tmp/isolated-test-home"),
+            Some(&sys_home),
+        )
+        .expect_err("isolated HOME must refuse host /run/user socket");
+        assert!(err.to_string().contains("CODINGHUB_TEST_GUARD"), "err={err}");
+
+        // Normal host HOME matches uid system home -> allowed
+        assert!(assert_isolated_unix_socket_with_env(
+            &host_sock,
+            false,
+            sys_home.to_str(),
+            Some(&sys_home),
+        )
+        .is_ok());
+
+        // Overridden HOME with temp socket -> allowed
+        let temp_sock = std::path::Path::new("/tmp/isolated-rt/codinghub-agent-panel.sock");
+        assert!(assert_isolated_unix_socket_with_env(
+            temp_sock,
+            false,
+            Some("/tmp/isolated-test-home"),
+            Some(&sys_home),
+        )
+        .is_ok());
     }
 }

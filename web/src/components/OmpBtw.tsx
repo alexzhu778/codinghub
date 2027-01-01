@@ -10,6 +10,7 @@ import { useLocale, useT } from "../lib/i18n.ts";
 import { useMachineApi, useMachineId } from "../lib/machineContext.tsx";
 import { useSettings } from "../lib/settings.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
+import { useBackendCapability } from "../codinghub/capabilities.ts";
 import type { OmpBtwExchange, OmpBtwTopic } from "../../shared/protocol.ts";
 
 const OPEN_POLL_MS = 3000;
@@ -24,7 +25,8 @@ const READ_DEADLINE_MS = 10_000;
  */
 export function OmpBtw(props: { paneId: string }) {
   const { settings } = useSettings();
-  return settings.composerBtw ? <OmpBtwChip {...props} /> : null;
+  const btwSupported = useBackendCapability("omp_btw");
+  return settings.composerBtw && btwSupported ? <OmpBtwChip {...props} /> : null;
 }
 
 function OmpBtwChip({ paneId }: { paneId: string }) {

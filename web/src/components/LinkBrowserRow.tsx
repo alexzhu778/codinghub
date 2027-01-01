@@ -44,7 +44,7 @@ export function LinkBrowserRow() {
   };
   return (
     <SettingsRow icon={Compass} label={t("Browser for links")} htmlFor="settings-link-browser"
-      description={t("The browser a web link you click in Ovis opens in, on this computer. Sign-in pages always open in the system's default browser.")}
+      description={t("The browser a web link you click in CodingHub opens in, on this computer. Sign-in pages always open in the system's default browser.")}
       onReset={chosen === SYSTEM_DEFAULT ? undefined : () => choose(SYSTEM_DEFAULT)}>
       <SettingsSelect id="settings-link-browser" value={chosen} onChange={(event) => choose(event.target.value)}>
         <option value={SYSTEM_DEFAULT}>{choices.systemDefault === null ? t("System default") : t("System default ({name})", { name: choices.systemDefault })}</option>

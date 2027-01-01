@@ -1,0 +1,28 @@
+[package]
+name = "ovis-core-status"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+indexmap.workspace = true
+js-blank.workspace = true
+libc.workspace = true
+ovis-acp-tasks.workspace = true
+ovis-agent-rules.workspace = true
+ovis-claude-history-artifacts.workspace = true
+ovis-conv-aux.workspace = true
+ovis-copilot-ops-and-skills.workspace = true
+ovis-core-connections.workspace = true
+ovis-pane-io-helpers.workspace = true
+ovis-pane-state.workspace = true
+ovis-pi-codex-readers.workspace = true
+pending-input.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

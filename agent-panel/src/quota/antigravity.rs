@@ -77,7 +77,7 @@ impl GroupAcc {
             group: None,
             remaining_percent: (self.min_frac.clamp(0.0, 1.0) * 100.0).round() as i32,
             reset_at: self.earliest_reset,
-            detail,
+            detail, balance_text: None,
         }
     }
 }
@@ -153,7 +153,7 @@ pub fn parse_antigravity_quota(
                 group: Some("other_models".to_string()),
                 remaining_percent: (frac.clamp(0.0, 1.0) * 100.0).round() as i32,
                 reset_at: reset_time.map(str::to_string),
-                detail: None,
+                detail: None, balance_text: None,
             });
         }
     }
@@ -232,7 +232,7 @@ pub fn parse_antigravity_quota(
                                     remaining_percent: (frac.clamp(0.0, 1.0) * 100.0).round()
                                         as i32,
                                     reset_at,
-                                    detail,
+                                    detail, balance_text: None,
                                 },
                             ));
                         }

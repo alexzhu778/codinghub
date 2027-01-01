@@ -12,7 +12,7 @@ import { DEFAULT_KEY_BAR_ITEMS, KEY_BAR_FULL_ITEMS, KEY_BAR_LEAN_ITEMS, migrateK
 import { SHARED_SETTING_KEYS } from "../../shared/preferences.ts";
 import { TELEMETRY_SETTINGS_KEYS, TELEMETRY_THEME_SIDE_KEYS, telemetrySettings } from "../../shared/telemetry.ts";
 import { NOTICE_VERSION } from "../../shared/telemetry-notice.ts";
-import { SETTING_SCOPE, telemetrySettingsSnapshot, alertPrefs, CHAT_FONT_MAX, CHAT_FONT_MIN, CHAT_LANE_MAX_REM, CHAT_LANE_MIN, CHAT_WIDTHS, chatFontSize, chatLaneLength, chatLaneWidth, DEFAULT_SETTINGS, QUICK_REPLIES_MAX, QUICK_REPLY_MAX_CHARS, quickReplyButtons, sanitizeSettings, terminalTheme, forgetPaneViews, DICTATION_LANGUAGES, VOICE_BUTTONS, VOICE_ENGINES, wantsVoiceInput } from "./settings.ts";
+import { SETTING_SCOPE, telemetrySettingsSnapshot, alertPrefs, CHAT_FONT_MAX, CHAT_FONT_MIN, CHAT_LANE_MAX_REM, CHAT_LANE_MIN, CHAT_WIDTHS, chatFontSize, chatLaneLength, chatLaneWidth, DEFAULT_SETTINGS, QUICK_REPLIES_MAX, QUICK_REPLY_MAX_CHARS, quickReplyButtons, sanitizeSettings, terminalTheme, forgetPaneViews, DICTATION_LANGUAGES, VOICE_BUTTONS, wantsVoiceInput } from "./settings.ts";
 import { applyToDocument, KEY_BAR_REVISION_STORAGE_KEY, KEY_BAR_STORAGE_KEY, loadSettings, pcLoadOn, saveBootRows, saveSettings, secretFieldOn, TERMINAL_SECRET_FIELD_STORAGE_KEY, WORKING_STYLE_STORAGE_KEY, WORKING_STYLES } from "./settings.ts";
 import { customRow, NO_CUSTOM_THEMES, readThemeFile, withTheme } from "./customThemes.ts";
 import { CUSTOM_ROWS_STORAGE_KEY, CUSTOM_THEMES_STORAGE_KEY } from "./themeBoot.ts";
@@ -1408,10 +1408,10 @@ describe("microphone button", () => {
     for (const voiceLanguage of [null, 1, "", "hu", "hu-hu", "xx-XX", "auto "]) expect(sanitizeSettings({ voiceLanguage }).voiceLanguage).toBe("auto");
   });
 
-  it("keeps the chosen speech recognition per device, auto until one is chosen", () => {
+  it("keeps the chosen speech recognition per device, auto until one is chosen, and migrates legacy server to browser", () => {
     expect(DEFAULT_SETTINGS.voiceEngine).toBe("auto");
     expect(SETTING_SCOPE.voiceEngine).toBe("device");
-    for (const voiceEngine of VOICE_ENGINES) expect(sanitizeSettings({ voiceEngine }).voiceEngine).toBe(voiceEngine);
+    for (const voiceEngine of ["auto", "browser"] as const) expect(sanitizeSettings({ voiceEngine }).voiceEngine).toBe(voiceEngine);
     for (const voiceEngine of [null, 1, "", "openai", "Browser"]) expect(sanitizeSettings({ voiceEngine }).voiceEngine).toBe("auto");
   });
 

@@ -6,7 +6,7 @@ use super::*;
 /// field) so live `opencode models` rows can be enriched without ever
 /// adding or removing entries. `host_config_models` upserts the bare ids to
 /// preserve the original Claude/OpenCode/Grok merge contract.
-pub(super) fn opencode_host_model_declarations(
+pub(crate) fn opencode_host_model_declarations(
     user_home: &FsPath,
 ) -> Vec<(Option<String>, RuntimeModelOption)> {
     let mut declarations: Vec<(Option<String>, RuntimeModelOption)> = Vec::new();
@@ -123,8 +123,74 @@ pub(super) fn enrich_opencode_live_models_with_host_variants(
 }
 
 
+/// Stage 165 (B2): 严格按指定 Grok 环境目录 `env_dir/config.toml` 读取模型列表，
+/// 绝不回落宿主 `~/.grok`；目录无配置或无模型定义时返回空 `Vec`。
+pub(crate) fn grok_dir_config_models(env_dir: &FsPath) -> Vec<RuntimeModelOption> {
+    let mut options: Vec<RuntimeModelOption> = Vec::new();
+    let push_unique = |options: &mut Vec<RuntimeModelOption>, raw: &str| {
+        let Some(id) = trimmed(raw) else {
+            return;
+        };
+        if !options.iter().any(|e| e.id.eq_ignore_ascii_case(&id)) {
+            options.push(RuntimeModelOption {
+                id,
+                name: None,
+                context_window: None,
+                reasoning_levels: None,
+            });
+        }
+    };
+    let path = env_dir.join("config.toml");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return options;
+    };
+    let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return options;
+    };
+    if let Some(model) = doc.get("model").and_then(|v| v.as_str()) {
+        push_unique(&mut options, model);
+    }
+    if let Some(model_tbl) = doc.get("model").and_then(|v| v.as_table_like()) {
+        for (key, item) in model_tbl.iter() {
+            if let Some(sub) = item.as_table_like() {
+                if let Some(m) = sub.get("model").and_then(|v| v.as_str()) {
+                    push_unique(&mut options, m);
+                } else if let Some(m) = sub.get("id").and_then(|v| v.as_str()) {
+                    push_unique(&mut options, m);
+                } else {
+                    push_unique(&mut options, key);
+                }
+            } else if let Some(m) = item.as_str() {
+                push_unique(&mut options, m);
+            }
+        }
+    }
+    if let Some(models_tbl) = doc.get("models").and_then(|v| v.as_table_like()) {
+        for (key, item) in models_tbl.iter() {
+            if let Some(sub) = item.as_table_like() {
+                if let Some(m) = sub.get("model").and_then(|v| v.as_str()) {
+                    push_unique(&mut options, m);
+                } else {
+                    push_unique(&mut options, key);
+                }
+            } else {
+                push_unique(&mut options, key);
+            }
+        }
+    }
+    if let Some(explore) = doc
+        .get("subagents")
+        .and_then(|s| s.get("models"))
+        .and_then(|m| m.get("explore"))
+        .and_then(|e| e.as_str())
+    {
+        push_unique(&mut options, explore);
+    }
+    options
+}
+
 /// Grok `~/.grok/config.toml` (`model` + `subagents.models.explore`).
-pub(super) fn host_config_models(user_home: &FsPath, agent: AgentKind) -> Vec<RuntimeModelOption> {
+pub(crate) fn host_config_models(user_home: &FsPath, agent: AgentKind) -> Vec<RuntimeModelOption> {
     let mut options: Vec<RuntimeModelOption> = Vec::new();
     let upsert_option = |options: &mut Vec<RuntimeModelOption>,
                          raw_id: &str,
@@ -187,22 +253,14 @@ pub(super) fn host_config_models(user_home: &FsPath, agent: AgentKind) -> Vec<Ru
             }
         }
         AgentKind::Grok => {
-            let path = user_home.join(".grok").join("config.toml");
-            if let Ok(doc) = std::fs::read_to_string(&path).and_then(|s| {
-                s.parse::<toml_edit::DocumentMut>()
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.message()))
-            }) {
-                if let Some(model) = doc.get("model").and_then(|v| v.as_str()) {
-                    push_id(&mut options, model);
-                }
-                if let Some(explore) = doc
-                    .get("subagents")
-                    .and_then(|s| s.get("models"))
-                    .and_then(|m| m.get("explore"))
-                    .and_then(|e| e.as_str())
-                {
-                    push_id(&mut options, explore);
-                }
+            for opt in grok_dir_config_models(&user_home.join(".grok")) {
+                upsert_option(
+                    &mut options,
+                    &opt.id,
+                    opt.name,
+                    opt.context_window,
+                    opt.reasoning_levels,
+                );
             }
         }
         _ => {}
@@ -1034,7 +1092,7 @@ pub(super) fn parse_opencode_models_output(stdout: &str) -> Vec<RuntimeModelOpti
 /// `sh -c`), with `HOME=user_home` and a hard 10s timeout. An empty
 /// `AGENT_PANEL_OPENCODE_MODELS_BIN` override replaces argv[0] only.
 /// `live_command == None` keeps the product default `opencode models`.
-pub(super) async fn opencode_cli_models(
+pub(crate) async fn opencode_cli_models(
     live_command: Option<&str>,
     user_home: &FsPath,
 ) -> anyhow::Result<Vec<RuntimeModelOption>> {

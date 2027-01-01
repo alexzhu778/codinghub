@@ -12,16 +12,15 @@ import { useInstallPrompt } from "../lib/install.ts";
 import { changePc, inNativeApp } from "../lib/nativeApp.ts";
 import { demoBuild } from "../lib/demo.ts";
 import { loadRelayShell } from "../lib/relay.ts";
-import { inRelayShell, useRelay, type RelayState } from "../lib/useRelay.ts";
+import { inRelayShell, type RelayState } from "../lib/useRelay.ts";
 import { serverIdOfPath, shellMode } from "../lib/shellMode.ts";
 import { useSettings } from "../lib/settings.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
-import { ListReason } from "./ListReason.tsx";
 import { SettingsFold, SettingsGroup, SettingsQuery, SettingsRow, Toggle } from "./SettingsControls.tsx";
 import { PcLoadSetting } from "./MachineStats.tsx";
 import { pairedPc, type Machine, type MachineSettings } from "../../shared/machines.ts";
 import { canHideMachine, isMachineShown, setHiddenMachines, useHiddenMachines, withMachineHidden } from "../lib/hiddenMachines.ts";
-import { fetchRemoteAccess, requestRelayOffer, machineRequest } from "../lib/api.ts";
+import { requestRelayOffer, machineRequest } from "../lib/api.ts";
 import { isLoopbackHost, labelDevice, phonePlan, tailnetHost, tailscalePlan } from "../lib/phone.ts";
 import type { HealthAuth, RemoteAccess } from "../../shared/protocol.ts";
 import type { SecurityFacts } from "../lib/useAccess.ts";
@@ -90,18 +89,14 @@ export function DevicesPage({ auth, security, onSignOut, onRevokedAll, machines,
   const nativeApp = inNativeApp();
   const relayPc = shellMode() === "relay" ? serverIdOfPath(window.location.pathname) : null;
   const [confirmForget, setConfirmForget] = useState(false);
-  const [access, setAccess] = useState<RemoteAccess | null | undefined>(undefined);
-  const loadAccess = useCallback(() => {
-    setAccess(undefined);
-    fetchRemoteAccess().then(setAccess, () => setAccess(null));
-  }, []);
-  useEffect(() => { loadAccess(); }, [loadAccess]);
-  const plan = phonePlan({ protocol: window.location.protocol, hostname: window.location.hostname, origin: window.location.origin, secure: window.isSecureContext, shell: inRelayShell() }, access ?? null);
+  const access = null as RemoteAccess | null;
+  const plan = phonePlan({ protocol: window.location.protocol, hostname: window.location.hostname, origin: window.location.origin, secure: window.isSecureContext, shell: inRelayShell() }, access);
   const pairUrl = plan.kind === "here" || plan.kind === "served" ? plan.url : isLoopbackHost(window.location.hostname) ? null : window.location.origin;
   // the Tailscale tab's own address: this page's where it is open at one, else what Tailscale serves, never a proxy's
   const tailscale = plan.kind === "here" && tailnetHost(window.location.hostname) ? plan : tailscalePlan(access ?? null);
   const wakeLockProblem = !window.isSecureContext ? t("Needs HTTPS or localhost.") : !("wakeLock" in navigator) ? t("This browser can't keep the screen on.") : null;
-  const relay = useRelay();
+  // Stage 230: the relay endpoints are not part of CodingHub; keep the page self-contained without polling /api/relay.
+  const relay: RelayState = { status: null, unsupported: true, readFailed: false, pending: false, request: async () => { throw new Error("relay disabled"); }, reread: () => {} };
   const relayReadOnly = auth?.role === "watch" || auth?.via === "portal";
   const closesGate = security.state === "known" && security.summary.pairing_gate === "open" && !security.summary.token_configured;
   const [connecting, setConnecting] = useState(false);
@@ -231,7 +226,6 @@ export function DevicesPage({ auth, security, onSignOut, onRevokedAll, machines,
         selectedTarget={selectedOrbit} onSelectTarget={selectOrbit} onShowList={searching ? onShowDevicesFromSearch : showDevices} />}
 
       <SettingsGroup section={DEVICES_SECTION} ref={devicesGroup}>
-        <ListReason />
         <div className="settings-item my-devices">
           {/* CODINGHUB-SEAM: CH-15 CodingHub allowlisted devices list embedded directly in Settings → PCs & devices. */}
           <CodingHubDeviceList refreshKey={chDevicesRefresh} variant="section" />
@@ -316,7 +310,7 @@ function UseRelayHere() {
   const [error, setError] = useState<string | null>(null);
   return (
     <>
-      <button type="button" className="btn" disabled={opening} title={t("Pairs this phone through the relay, so Ovis keeps working away from home.")} onClick={() => {
+      <button type="button" className="btn" disabled={opening} title={t("Pairs this phone through the relay, so CodingHub keeps working away from home.")} onClick={() => {
         setError(null);
         setOpening(true);
         requestRelayOffer().then((offer) => openOwnOffer(offer.url)).catch((reason: unknown) => setError(failureText(reason))).finally(() => setOpening(false));
@@ -329,7 +323,7 @@ function UseRelayHere() {
 function RelayControls({ relay, closesGate, onReset }: { relay: RelayState; closesGate: boolean; onReset: () => void }) {
   const t = useT();
   // the English name stays the one the scripts know
-  const switchLabel = t("Ovis relay|relay switch");
+  const switchLabel = t("CodingHub relay|relay switch");
   const { status, pending, request } = relay;
   const [error, setError] = useState<string | null>(null);
   const [confirmingReset, setConfirmingReset] = useState(false);
@@ -341,8 +335,8 @@ function RelayControls({ relay, closesGate, onReset }: { relay: RelayState; clos
     try { await request(action); } catch (reason) { setError(failureText(reason)); }
   };
   return (
-    <SettingsGroup title={t("Ovis relay")} section="relay">
-      <SettingsRow label={switchLabel} keywords={t("Ovis relay")} description={statusText(t, status)}>
+    <SettingsGroup title={t("CodingHub relay")} section="relay">
+      <SettingsRow label={switchLabel} keywords={t("CodingHub relay")} description={statusText(t, status)}>
         {status.blocked === null && <Toggle label={switchLabel} checked={on} onChange={(next) => { if (!pending) void run(next ? "start" : "stop"); }} />}
       </SettingsRow>
       {closesGate && !on && status.blocked === null && <p className="settings-item settings-condition">{t("Turning on the relay closes the device gate: a new browser then needs a pairing code or the access token.")}</p>}
@@ -486,7 +480,7 @@ export function MyPcRow({ machine, outside, items, rename = null, tail, selected
             {outside && <button type="button" className="devices-kind is-outside" aria-expanded={why} onClick={() => setWhy(!why)}>{t("Outside the account")}</button>}</span>}
         <span className="settings-description">{pcWordText(row.word, t)}</span>
         {runtime !== null && <span className="settings-description">{runtime}</span>}
-        {why && <span className="settings-description devices-outside-why">{t("Sign in to this account in that PC's own Ovis, and it is reached through the relay instead.")}</span>}
+        {why && <span className="settings-description devices-outside-why">{t("Sign in to this account in that PC's own CodingHub, and it is reached through the relay instead.")}</span>}
       </div>
       <CheckOpenAgain retry={row.retryOpen} />
       <AddBack run={row.addBack} />

@@ -1,4 +1,4 @@
-// Service worker for Ovis. Policy: navigations are network-first (so a
+// Service worker for CodingHub. Policy: navigations are network-first (so a
 // fresh build always wins when online) falling back to the cached shell when
 // offline; static assets (hashed bundles, icons, favicons) are cache-first since
 // they are content-addressed or rarely change. The web manifest is not: its URL
@@ -159,7 +159,7 @@ async function relayResourceResponse(event, target) {
   const { request } = event;
   const scope = new URL(self.registration.scope).pathname;
   if (!(await askedByThisPc(event, scope))) {
-    return new Response("Open this file from Ovis.", { status: 403, headers: { "cache-control": "no-store" } });
+    return new Response("Open this file from CodingHub.", { status: 403, headers: { "cache-control": "no-store" } });
   }
   const windows = await self.clients.matchAll({ type: "window" });
   for (const client of windows) {
@@ -228,7 +228,7 @@ async function relayResourceResponse(event, target) {
     });
     if (answer) return answer;
   }
-  return new Response("Open this PC in Ovis to load its files.", { status: 503, headers: { "cache-control": "no-store" } });
+  return new Response("Open this PC in CodingHub to load its files.", { status: 503, headers: { "cache-control": "no-store" } });
 }
 
 self.addEventListener("fetch", (event) => {
@@ -410,7 +410,7 @@ self.addEventListener("push", (event) => {
       const watching = windows.some((client) => client.visibilityState === "visible" && ofThisPc(client.url));
       const earlier = await earlierAlerts(tag);
       const answers = answerButtons(payload);
-      await self.registration.showNotification(payload.title || "Ovis", {
+      await self.registration.showNotification(payload.title || "CodingHub", {
         body: payload.body || "",
         tag,
         renotify: !watching,
@@ -419,7 +419,7 @@ self.addEventListener("push", (event) => {
         data: {
           pane_id: payload.pane_id || null, machine_id: payload.machine_id || "local", workspace_id: payload.workspace_id || null, alert_id: alertId,
           ...(payload.kind ? { kind: payload.kind } : {}),
-          ...(answers ? { prompt_id: payload.prompt_id, actions: answers, title: payload.title || "Ovis", tag } : {}),
+          ...(answers ? { prompt_id: payload.prompt_id, actions: answers, title: payload.title || "CodingHub", tag } : {}),
         },
         icon: "/icons/icon-192.png?v=mono1",
         // Android's status bar and small icon: white on transparent, or Chrome's bell

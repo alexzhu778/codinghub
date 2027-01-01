@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { act, createElement } from "react";
 
+import { en } from "../i18n/en.ts";
+
 import type { Machine } from "../../../shared/machines.ts";
 import type { HerdrPane } from "../../../shared/protocol.ts";
 import type { AppActions } from "../../lib/actions.ts";
 import { openPage, type Page } from "../../lib/page.fixture.ts";
 import { SettingsProvider } from "../../lib/settings.ts";
-import { en } from "../i18n/en.ts";
 import { zh } from "../i18n/zh.ts";
-import { CodingHubSidebar } from "./CodingHubSidebar.tsx";
+import { CodingHubSidebar, PluginSeatRow } from "./CodingHubSidebar.tsx";
+import { PluginResourceModal } from "./PluginResourceModal.tsx";
 import {
   assignPanesToWorkspaces,
   canDeleteHistorySession,
@@ -26,12 +28,14 @@ import {
   sortWorkspaces,
   validateTeamSeats,
 } from "./logic.ts";
+import { fetchInitializerPlugins, fetchPluginChatFeeds, fetchRotateCapabilities } from "./api.ts";
 import { NewWorkspaceModal } from "./NewWorkspaceModal.tsx";
+import { PluginChatSelectionContext, PluginChatView } from "./PluginChatView.tsx";
 import { SessionHistoryModal } from "./SessionHistoryModal.tsx";
-import { SessionRow } from "./SessionRow.tsx";
+import { SessionRow, validRestartSessionId } from "./SessionRow.tsx";
 import { TeamConfigModal } from "./TeamConfigModal.tsx";
 import { WorkspaceMenu } from "./WorkspaceMenu.tsx";
-import type { CodingHubWorkspace, PanelDiscoveredSession, WorkspaceMember } from "./types.ts";
+import type { CodingHubWorkspace, PanelDiscoveredSession, SelectedPluginSeat, WorkspaceMember } from "./types.ts";
 
 function fakePane(id: string, cwd: string, extra: Partial<HerdrPane> = {}): HerdrPane {
   return {
@@ -133,7 +137,6 @@ describe("CodingHub sidebar pure logic (AT7)", () => {
     expect(normalSeat.showRotateActions).toBe(true);
     expect(normalSeat.rotateActionsDisabled).toBe(false);
     expect(normalSeat.showCancelRotate).toBe(false);
-    expect(normalSeat.restartAccountMismatch).toBeNull();
 
     const rotatingSeat = computeSessionMenuState({
       member,
@@ -143,7 +146,6 @@ describe("CodingHub sidebar pure logic (AT7)", () => {
     });
     expect(rotatingSeat.rotateActionsDisabled).toBe(true);
     expect(rotatingSeat.showCancelRotate).toBe(true);
-    expect(rotatingSeat.restartAccountMismatch).toEqual({ current: "acct-B", seat: "acct-A" });
 
     const nonMember = computeSessionMenuState({
       member: null,
@@ -154,7 +156,6 @@ describe("CodingHub sidebar pure logic (AT7)", () => {
     expect(nonMember.canClose).toBe(true);
     expect(nonMember.showRotateActions).toBe(false);
     expect(nonMember.showCancelRotate).toBe(false);
-    expect(nonMember.restartAccountMismatch).toBeNull();
   });
 
   it("validates team seats: missing leader and duplicate sessions are rejected", () => {
@@ -262,6 +263,57 @@ describe("CodingHub sidebar pure logic (AT7)", () => {
     expect(extractHerdrPaneId(null)).toBeNull();
     expect(extractHerdrPaneId(undefined)).toBeNull();
   });
+
+  it("I-360: fetchRotateCapabilities normalizes real object-model schema and filters dirty agents/models", async () => {
+    const payload = {
+      ok: true,
+      agents: [
+        {
+          engine: " agy ",
+          label: "Antigravity",
+          defaultModel: "gemini-4-neon",
+          defaultEffort: "high",
+          models: [
+            {
+              id: "gemini-4-neon",
+              label: "Gemini 4 Neon",
+              efforts: ["low", 42, "", "high", "low"],
+              defaultEffort: null,
+            },
+            { id: "   ", label: "Blank Id" },
+            { label: "Missing Id" },
+            null,
+            "legacy-model",
+            "  ",
+          ],
+        },
+        { label: "No Engine" },
+        { engine: "codex", models: ["gpt-5"], efforts: ["low", null, "high"] },
+        null,
+      ],
+    };
+    const fetchImpl = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    })) as unknown as typeof fetch;
+    const res = await fetchRotateCapabilities(fetchImpl);
+    expect(res.ok).toBe(true);
+    const agents = res.data?.agents ?? [];
+    expect(agents.map((a) => a.engine)).toEqual(["agy", "codex"]);
+    expect(agents[0]).toMatchObject({
+      engine: "agy",
+      label: "Antigravity",
+      defaultModel: "gemini-4-neon",
+      defaultEffort: "high",
+    });
+    expect(agents[0]!.models).toEqual([
+      { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["low", "high"], defaultEffort: null },
+      { id: "legacy-model", label: "legacy-model", efforts: [] },
+    ]);
+    expect(agents[1]!.models).toEqual([{ id: "gpt-5", label: "gpt-5", efforts: [] }]);
+    expect(agents[1]!.efforts).toEqual(["low", "high"]);
+  });
 });
 
 describe("CodingHub sidebar DOM interactions (AT7)", () => {
@@ -295,6 +347,149 @@ describe("CodingHub sidebar DOM interactions (AT7)", () => {
   const flush = async () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
     await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  };
+
+  const setSelectValue = async (el: HTMLSelectElement, value: string) => {
+    await act(async () => {
+      const descriptor = Object.getOwnPropertyDescriptor(page.window.HTMLSelectElement.prototype, "value");
+      if (descriptor?.set) descriptor.set.call(el, value);
+      else el.value = value;
+      el.dispatchEvent(new page.window.Event("change", { bubbles: true }) as unknown as Event);
+    });
+    await flush();
+  };
+
+  const renderRotateMemberRow = async () => {
+    const pane = fakePane("p-leader", "/tmp/demo/project/codinghub");
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(SessionRow, {
+          pane,
+          workspace: WS_CHILD,
+          member: WS_CHILD.members![0]!,
+          specialState: "none",
+          selected: false,
+          onSelect: () => {},
+          onChanged: () => {},
+        }),
+      }),
+    );
+    await flush();
+  };
+
+  const openRowMenu = async () => {
+    const trigger = bodyEl().querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+    await act(async () => { trigger.click(); });
+    await flush();
+  };
+
+  const clickRowMenuItem = async (label: string) => {
+    const items = [...bodyEl().querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    const item = items.find((b) => (b.textContent ?? "") === label);
+    expect(item).toBeDefined();
+    await act(async () => { item!.click(); });
+    await flush();
+  };
+
+  const installRotateFetchMock = () => {
+    const triggerPayloads: Record<string, unknown>[] = [];
+    const profileRequests: string[] = [];
+    const capabilities = {
+      ok: true,
+      agents: [
+        { engine: "claude", label: "Claude", models: ["claude-sonnet-4", "claude opus (max)"], efforts: ["low", "high"] },
+        { engine: "codex", label: "Codex", models: ["gpt-5"], efforts: [] },
+      ],
+    };
+    const profilesByAgent: Record<string, unknown[]> = {
+      claude: [
+        { id: "builtin-host-claude", agent: "claude", name: "Host Default", isHostDefault: true, authKind: "oauth" },
+        { id: "prof-claude-2", agent: "claude", name: "Personal", createdAt: "2026-02-01T00:00:00Z", authKind: "oauth" },
+        { id: "prof-claude-1", agent: "claude", name: "Work", createdAt: "2026-01-01T00:00:00Z", authKind: "oauth" },
+        { id: "prof-claude-api", agent: "claude", name: "API Key", authKind: "api_key" },
+      ],
+      codex: [
+        { id: "prof-codex-1", agent: "codex", name: "Codex Work", createdAt: "2026-01-01T00:00:00Z", authKind: "oauth" },
+      ],
+    };
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/rotate/capabilities")) {
+        return { ok: true, status: 200, json: async () => capabilities };
+      }
+      if (url.startsWith("/_panel/api/v1/profiles")) {
+        profileRequests.push(url);
+        const agent = new URL(url, "https://codinghub.example/").searchParams.get("agent") ?? "";
+        return { ok: true, status: 200, json: async () => profilesByAgent[agent] ?? [] };
+      }
+      if (url.startsWith("/_init/api/rotate/trigger")) {
+        triggerPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+    return { triggerPayloads, profileRequests };
+  };
+
+  const installRealSchemaRotateFetchMock = () => {
+    const triggerPayloads: Record<string, unknown>[] = [];
+    const capabilities = {
+      ok: true,
+      agents: [
+        {
+          engine: "agy",
+          label: "Antigravity",
+          defaultModel: "gemini-4-neon",
+          defaultEffort: "high",
+          models: [
+            {
+              id: "gemini-4-neon",
+              label: "Gemini 4 Neon",
+              efforts: ["low", "medium", "high", "xhigh"],
+              defaultEffort: null,
+            },
+            {
+              id: "claude-sonnet-4-6",
+              label: "Claude Sonnet 4.6",
+              efforts: ["low", "high"],
+              defaultEffort: null,
+            },
+            { id: "fast-no-effort", label: "Fast No Effort", efforts: [], defaultEffort: null },
+            { id: "   ", label: "Blank Id" },
+            { label: "Missing Id" },
+            null,
+          ],
+        },
+        {
+          engine: "claude",
+          label: "Claude",
+          defaultModel: null,
+          defaultEffort: null,
+          models: [
+            { id: "claude-opus-4", label: "Claude Opus 4", efforts: ["low", "high"] },
+          ],
+        },
+        { label: "No Engine Agent", models: ["x"] },
+        null,
+      ],
+    };
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/rotate/capabilities")) {
+        return { ok: true, status: 200, json: async () => capabilities };
+      }
+      if (url.startsWith("/_panel/api/v1/profiles")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (url.startsWith("/_init/api/rotate/trigger")) {
+        triggerPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+    return { triggerPayloads };
   };
 
   // 阶段 140 S2：弹窗经 CodingHubModal Portal 挂到 document.body，以下查询统一从 body 找，
@@ -350,7 +545,7 @@ describe("CodingHub sidebar DOM interactions (AT7)", () => {
     expect(rectAfter.top).toBeGreaterThanOrEqual(12);
   };
 
-  it("renders rotating seat menu with disabled rotate buttons, visible cancel rotate, and disabled close button", async () => {
+  it("renders rotating seat menu with D-109 human unblock actions enabled while same-agent rotate remains disabled", async () => {
     const pane = fakePane("p-leader", "/tmp/demo/project/codinghub");
     const member: WorkspaceMember = WS_CHILD.members![0]!;
     await page.render(
@@ -376,17 +571,247 @@ describe("CodingHub sidebar DOM interactions (AT7)", () => {
     const items = [...bodyEl().querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
     const byText = (label: string) => items.find((b) => (b.textContent ?? "") === label);
 
-    expect(byText("Close session")?.disabled).toBe(true);
+    expect(byText("Close session")?.disabled).toBe(false);
     expect(byText("Rotate (same agent)")?.disabled).toBe(true);
-    expect(byText("Rotate (switch agent)")?.disabled).toBe(true);
-    expect(byText("Force rotate")?.disabled).toBe(true);
+    expect(byText("Rotate (switch agent)")?.disabled).toBe(false);
+    expect(byText("Force rotate")?.disabled).toBe(false);
     expect(byText("Cancel rotation")?.disabled).toBe(false);
 
-    // Click Restart session -> triggers account mismatch warning modal because acct-B != acct-A
-    await act(async () => { byText("Restart session")!.click(); });
+    // D-112: Restart session menu item removed; Switch account disabled while rotating
+    expect(byText("Restart session")).toBeUndefined();
+    expect(byText("Switch account")?.disabled).toBe(true);
+  });
+
+  it("D-112: validRestartSessionId stays intact, Restart session is removed, and Switch account gates & fetches switch-options", async () => {
+    // 纯函数口径与后端 validate_session_id 一致（含 trim 与 ≤128）
+    expect(validRestartSessionId("ses_valid-1.2_X")).toBe("ses_valid-1.2_X");
+    expect(validRestartSessionId("  padded-ok  ")).toBe("padded-ok");
+    expect(validRestartSessionId("")).toBeNull();
+    expect(validRestartSessionId("   ")).toBeNull();
+    expect(validRestartSessionId(null)).toBeNull();
+    expect(validRestartSessionId(undefined)).toBeNull();
+    expect(validRestartSessionId("bad id/with..dots")).toBeNull();
+    expect(validRestartSessionId("a..b")).toBeNull();
+    expect(validRestartSessionId(".")).toBeNull();
+    expect(validRestartSessionId("x".repeat(129))).toBeNull();
+    expect(validRestartSessionId("ünïcode")).toBeNull();
+
+    let requestedUrl = "";
+    let switchBody: Record<string, unknown> | null = null;
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/switch-options")) {
+        requestedUrl = url;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            agent: "claude",
+            allowed: true,
+            currentProfileId: "prof-official-1",
+            currentProfileName: "Work Official",
+            options: [
+              {
+                profileId: "builtin-host-claude",
+                name: "宿主原生环境",
+                isNative: true,
+                isCurrent: false,
+                selectable: true,
+              },
+              {
+                profileId: "prof-official-1",
+                name: "Work Official",
+                isNative: false,
+                isCurrent: true,
+                selectable: true,
+              },
+              {
+                profileId: "prof-deleted-1",
+                name: "Old Account",
+                isNative: false,
+                isCurrent: false,
+                selectable: false,
+                deleted: true,
+              },
+            ],
+          }),
+        };
+      }
+      if (url.includes("/switch-profile")) {
+        switchBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+
+    const member: WorkspaceMember = { ...WS_CHILD.members![0]!, nativeId: "ses_ok_1" };
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(SessionRow, {
+          pane: fakePane("p-leader", "/tmp/demo/project/codinghub", { agent: "claude", display_agent: "claude" }),
+          workspace: WS_CHILD,
+          member,
+          specialState: "none",
+          selected: false,
+          onSelect: () => {},
+          onChanged: () => {},
+        }),
+      }),
+    );
     await flush();
-    expect(bodyEl().textContent ?? "").toContain("acct-B");
-    expect(bodyEl().textContent ?? "").toContain("acct-A");
+    const menuTrigger = bodyEl().querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+    await act(async () => { menuTrigger.click(); });
+    await flush();
+    const menuItems = [...bodyEl().querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    expect(menuItems.find((b) => (b.textContent ?? "") === "Restart session")).toBeUndefined();
+    const switchItem = menuItems.find((b) => (b.textContent ?? "") === "Switch account");
+    expect(switchItem).toBeDefined();
+    expect(switchItem!.disabled).toBe(false);
+
+    await act(async () => { switchItem!.click(); });
+    await flush();
+    expect(requestedUrl).toContain("/_panel/api/v1/instances/p-leader/switch-options");
+    const select = bodyEl().querySelector<HTMLSelectElement>("select")!;
+    expect(select).not.toBeNull();
+    expect(select.value).toBe("prof-official-1");
+    const optTexts = [...select.options].map((o) => o.textContent ?? "");
+    expect(optTexts.some((t) => t.includes("Work Official") && t.includes("（生效环境）"))).toBe(true);
+    expect([...select.options].find((o) => o.value === "prof-deleted-1")?.disabled).toBe(true);
+
+    // Submit switch-profile
+    const confirmBtn = bodyEl().querySelector<HTMLButtonElement>('[data-switch-profile-confirm="1"]');
+    expect(confirmBtn).not.toBeNull();
+    await act(async () => { confirmBtn!.click(); });
+    await flush();
+    expect(switchBody).toMatchObject({ profileId: "prof-official-1" });
+  });
+
+  it("D-112: Switch account disabled for API seats by accurate identity fields, never by account name", async () => {
+    // 1) 准确字段①：herdr profile_id == account-api → 置灰
+    const renderCase = async (opts: {
+      paneExtra?: Record<string, unknown>;
+      member?: WorkspaceMember;
+      accountLabel?: string;
+    }) => {
+      await page.render(
+        createElement(SettingsProvider, {
+          children: createElement(SessionRow, {
+            pane: fakePane("p-api", "/tmp/demo/project/codinghub", {
+              agent: "claude",
+              display_agent: "claude",
+              ...(opts.paneExtra ?? {}),
+            }),
+            workspace: WS_CHILD,
+            member: opts.member ?? WS_CHILD.members![0]!,
+            specialState: "none",
+            accountLabel: opts.accountLabel ?? null,
+            selected: false,
+            onSelect: () => {},
+            onChanged: () => {},
+          }),
+        }),
+      );
+      await flush();
+    };
+    const openMenu = async () => {
+      const trigger = bodyEl().querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+      await act(async () => { trigger.click(); });
+      await flush();
+      const items = [...bodyEl().querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+      return {
+        items,
+        switchBtn: items.find((b) => (b.textContent ?? "") === "Switch account"),
+      };
+    };
+
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/switch-options")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            agent: "claude",
+            allowed: true,
+            currentProfileId: "builtin-host-claude",
+            currentProfileName: "原生鉴权",
+            options: [
+              { profileId: "builtin-host-claude", name: "原生鉴权", isNative: true, isCurrent: true, selectable: true },
+            ],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    }) as unknown as typeof fetch;
+
+    await renderCase({ paneExtra: { state_labels: { "agent_panel.profile_id": "account-api" } } });
+    expect((await openMenu()).switchBtn?.disabled).toBe(true);
+
+    await page.render(createElement("div"));
+    await renderCase({
+      member: {
+        ...WS_CHILD.members![0]!,
+        seatAccount: { accountHome: "/home/x/.agent-panel/claude-accounts/account-api", instanceDir: null },
+      },
+    });
+    expect((await openMenu()).switchBtn?.disabled).toBe(true);
+
+    // 2) 官方副本名字里带 api 不得误判（旧实现按展示名 includes("api") 会误禁）
+    await page.render(createElement("div"));
+    await renderCase({ accountLabel: "副本·api-team" });
+    const replicaMenu = await openMenu();
+    expect(replicaMenu.switchBtn?.disabled).toBe(false);
+    await act(async () => { replicaMenu.switchBtn!.click(); });
+    await flush();
+    expect(bodyEl().querySelector<HTMLSelectElement>("select")).not.toBeNull();
+  });
+
+  it("D-112: unknown identity is not pre-judged in frontend; switch-options allowed gates the modal", async () => {
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/switch-options")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            agent: "claude",
+            allowed: false,
+            reason: "第三方 API 会话不支持原壳换号",
+            isApiSession: true,
+            options: [],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(SessionRow, {
+          pane: fakePane("p-unknown", "/tmp/demo/project/codinghub", { agent: "claude", display_agent: "claude" }),
+          workspace: WS_CHILD,
+          member: { ...WS_CHILD.members![0]!, seatAccount: null, nativeId: null },
+          specialState: "none",
+          selected: false,
+          onSelect: () => {},
+          onChanged: () => {},
+        }),
+      }),
+    );
+    await flush();
+    const trigger = bodyEl().querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+    await act(async () => { trigger.click(); });
+    await flush();
+    const items = [...bodyEl().querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    const switchBtn = items.find((b) => (b.textContent ?? "") === "Switch account")!;
+    expect(switchBtn.disabled).toBe(false);
+    await act(async () => { switchBtn.click(); });
+    await flush();
+    const blocked = bodyEl().querySelector<HTMLElement>("[data-switch-blocked]");
+    expect(blocked?.textContent ?? "").toContain("不支持原壳换号");
   });
 
   it("blocks saving TeamConfigModal when two seats pick the same session", async () => {
@@ -456,12 +881,46 @@ describe("CodingHub sidebar DOM interactions (AT7)", () => {
     expect(mainChildren[0]!.className).toContain("ch-sb-agent-icon");
     expect(mainChildren[0]!.getAttribute("data-agent-icon")).toBe("claude");
     expect(mainChildren[1]!.querySelector(".ch-sb-pane-title")?.textContent).toBe("[leader] leader");
-    expect(mainChildren[1]!.querySelector(".ch-sb-pane-sub")?.textContent).toBe("codinghub");
-    expect(row.querySelector('[data-rotate-icon="rotating_blocked"]')?.textContent).toBe("⚠");
-    expect(row.querySelector('[data-pane-age="56m"]')?.textContent).toBe("56m");
-    expect(row.querySelector('.ch-sb-pane-tail [data-session-dot="attention"]')).not.toBeNull();
+    expect(mainChildren[1]!.querySelector(".ch-sb-pane-sub")).toBeNull();
+    expect(row.getAttribute("data-has-badges")).toBe("1");
+    expect(["Rotate failed", "重生失败"]).toContain(
+      row.querySelector('.ch-sb-pane-tail [data-rotate-icon="rotating_blocked"]')?.textContent?.trim() ?? "",
+    );
+    expect(row.querySelector('[data-pane-age="56m"]')).toBeNull();
+    expect(row.querySelector('.ch-sb-pane-tail [data-session-dot="yellow"]')).not.toBeNull();
     const badges = [...row.querySelectorAll(".ch-sb-badge")].map((el) => el.textContent);
     expect(badges).not.toContain("claude");
+  });
+
+  it("D-148: renders .ch-sb-pane-sub only for different subdir and shows age when no badges", async () => {
+    const subPane = fakePane("p-sub", "/tmp/demo/project/codinghub/work/subcli/worktrees/j1", {
+      agent: "claude",
+      display_agent: "claude",
+      changed_at: Date.now() - 56 * 60_000,
+    });
+    const member: WorkspaceMember = { ...WS_CHILD.members![0]!, position: "supervisor", name: "supervisor2" };
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(SessionRow, {
+          pane: subPane,
+          workspace: WS_CHILD,
+          member,
+          specialState: "none",
+          selected: false,
+          onSelect: () => {},
+          onChanged: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    const row = bodyEl().querySelector<HTMLElement>('[data-session-row="p-sub"]')!;
+    expect(row.getAttribute("data-has-badges")).toBe("0");
+    expect(row.querySelector(".ch-sb-pane-title")?.textContent).toBe("[supervisor] supervisor2");
+    expect(row.querySelector(".ch-sb-seat-pos")?.textContent).toBe("[supervisor] ");
+    expect(row.querySelector(".ch-sb-seat-name")?.textContent).toBe("supervisor2");
+    expect(row.querySelector(".ch-sb-pane-sub")?.textContent).toBe("j1");
+    expect(row.querySelector('[data-pane-age="56m"]')?.textContent).toBe("56m");
   });
 
   it("renders per-seat Enable subcli toggle and CLI/model/effort controls without useWorktree, stripping legacy no-worktree on save (C533)", async () => {
@@ -796,6 +1255,178 @@ describe("CodingHub sidebar DOM interactions (AT7)", () => {
     await act(async () => { confirmBtn.click(); });
     await flush();
     expect(upgradeBody as Record<string, unknown> | null).toEqual({ kind: "project", confirmBak: false, reuseProject: true });
+  });
+
+  it("C810/S3: chat 工作区目标目录非空时进入备份确认态，并按当前语言渲染确认文案（M3）", async () => {
+    let closed = 0;
+    let lastCreateBody: Record<string, unknown> | null = null;
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/browse")) {
+        return { ok: true, status: 200, json: async () => ({ path: "/tmp/demo", parent: null, dirs: ["plain-dir"] }) };
+      }
+      if (url.startsWith("/_portal/api/workspaces/preflight")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            normalizedDir: "/tmp/demo/plain-dir",
+            exists: true,
+            empty: false,
+            entries: ["notes.txt", "data"],
+            entryCount: 2,
+            registered: null,
+            conflict: null,
+            hasProjectStructure: false,
+          }),
+        };
+      }
+      if (url === "/_portal/api/workspaces") {
+        lastCreateBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(NewWorkspaceModal, {
+          open: true,
+          existingWorkspaces: [WS_CHILD],
+          onClose: () => { closed += 1; },
+          onCreated: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    // kind 默认 chat：选中非空目录后点 Next 必须进入备份确认态而不是直接创建
+    await act(async () => {
+      bodyEl().querySelector<HTMLButtonElement>('[data-dir-entry="plain-dir"]')!.click();
+    });
+    await flush();
+    const nextBtn = [...bodyEl().querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Next",
+    )!;
+    await act(async () => { nextBtn.click(); });
+    await flush();
+
+    expect(lastCreateBody).toBeNull();
+    const warn = bodyEl().querySelector<HTMLElement>('[data-bak-confirm="1"]')!;
+    expect(warn).not.toBeNull();
+    expect(warn.textContent ?? "").toContain("not empty");
+    expect(warn.textContent ?? "").toContain("notes.txt");
+    expect(warn.textContent ?? "").toContain("data");
+    expect(bodyEl().textContent ?? "").toContain(en["workspace.new.bakConfirmPrompt"]!.replace("{count}", "2"));
+    expect(zh["workspace.new.bakConfirmPrompt"]).toBeTruthy();
+
+    const confirmBtn = [...bodyEl().querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Confirm & create",
+    )!;
+    expect(confirmBtn).not.toBeUndefined();
+    await act(async () => { confirmBtn.click(); });
+    await flush();
+
+    expect(lastCreateBody).toMatchObject({ kind: "chat", confirmBak: true });
+    expect(closed).toBe(1);
+  });
+
+  it("C810/S3: 竞态下创建返回 409 bak_confirm_required 时自动切回备份确认态并可确认提交（M3）", async () => {
+    let closed = 0;
+    const createBodies: Array<Record<string, unknown>> = [];
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/browse")) {
+        return { ok: true, status: 200, json: async () => ({ path: "/tmp/demo", parent: null, dirs: ["race-dir"] }) };
+      }
+      if (url.startsWith("/_portal/api/workspaces/preflight")) {
+        // 预检时目录为空 → 直接提交
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            normalizedDir: "/tmp/demo/race-dir",
+            exists: true,
+            empty: true,
+            entries: [],
+            entryCount: 0,
+            registered: null,
+            conflict: null,
+            hasProjectStructure: false,
+          }),
+        };
+      }
+      if (url === "/_portal/api/workspaces") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        createBodies.push(body);
+        if (body.confirmBak !== true) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({
+              ok: false,
+              code: "bak_confirm_required",
+              error: "目标目录非空，确认后将把现有内容移入 ref/bak-* 备份",
+              entries: ["race-a.txt", "race-b.txt"],
+              entryCount: 2,
+              normalizedDir: "/tmp/demo/race-dir",
+              hasProjectStructure: false,
+              agentsMdSigned: false,
+              swapOnly: false,
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(NewWorkspaceModal, {
+          open: true,
+          existingWorkspaces: [WS_CHILD],
+          onClose: () => { closed += 1; },
+          onCreated: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    await act(async () => {
+      bodyEl().querySelector<HTMLButtonElement>('[data-dir-entry="race-dir"]')!.click();
+    });
+    await flush();
+    const nextBtn = [...bodyEl().querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Next",
+    )!;
+    await act(async () => { nextBtn.click(); });
+    await flush();
+
+    // 首次提交 confirmBak=false 被 409 拒绝，但弹窗不关闭、不显示失败，而是切回备份确认态
+    expect(createBodies.length).toBe(1);
+    expect(createBodies[0]).toMatchObject({ kind: "chat", confirmBak: false });
+    expect(closed).toBe(0);
+    expect(bodyEl().querySelector('[role="alert"]')).toBeNull();
+    const warn = bodyEl().querySelector<HTMLElement>('[data-bak-confirm="1"]')!;
+    expect(warn).not.toBeNull();
+    expect(warn.textContent ?? "").toContain("not empty");
+    expect(warn.textContent ?? "").toContain("race-a.txt");
+    expect(warn.textContent ?? "").toContain("race-b.txt");
+
+    const confirmBtn = [...bodyEl().querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Confirm & create",
+    )!;
+    await act(async () => { confirmBtn.click(); });
+    await flush();
+
+    expect(createBodies.length).toBe(2);
+    expect(createBodies[1]).toMatchObject({ kind: "chat", confirmBak: true });
+    expect(closed).toBe(1);
   });
 
   it("renders honest swapOnly / agentsMdSigned copy on downgrade (AT9 ⑩)", async () => {
@@ -1864,52 +2495,123 @@ describe("CodingHub sidebar DOM interactions (AT7)", () => {
     }
   });
 
-  it("C668 #2: SessionHistoryModal hides resumeWithAuth for pi/omp/opencode/copilot and keeps it for claude", async () => {
+  it("D-112: SessionHistoryModal removes auth picker, shows unresumable, confirms native resume for claude API history", async () => {
     const prevFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const resumeRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const allUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      allUrls.push(url);
       if (url.includes("/_panel/api/v1/sessions/trash")) return { ok: true, status: 200, json: async () => ([]) };
       if (url.includes("/_panel/api/v1/sessions")) {
         return {
           ok: true,
           status: 200,
           json: async () => ([
-            { agent: "claude", sessionId: "s-claude", cwd: WS_CHILD.dir, title: "Claude hist", updatedAt: "2026-12-08T09:14:00+08:00" },
-            { agent: "pi", sessionId: "s-pi", cwd: WS_CHILD.dir, title: "Pi hist", updatedAt: "2026-12-08T09:14:00+08:00" },
-            { agent: "omp", sessionId: "s-omp", cwd: WS_CHILD.dir, title: "Omp hist", updatedAt: "2026-12-08T09:14:00+08:00" },
-            { agent: "opencode", sessionId: "s-oc", cwd: WS_CHILD.dir, title: "Opencode hist", updatedAt: "2026-12-08T09:14:00+08:00" },
-            { agent: "copilot", sessionId: "s-cp", cwd: WS_CHILD.dir, title: "Copilot hist", updatedAt: "2026-12-08T09:14:00+08:00" },
+            { agent: "claude", sessionId: "s-plain", cwd: WS_CHILD.dir, title: "Claude plain", updatedAt: "2026-12-08T09:14:00+08:00", resumable: true, resumeUsesNativeAccount: false },
+            { agent: "claude", sessionId: "s-claude-api", cwd: WS_CHILD.dir, title: "Claude API hist", updatedAt: "2026-12-08T09:15:00+08:00", resumable: true, resumeUsesNativeAccount: true },
+            { agent: "codex", sessionId: "s-codex-api", cwd: WS_CHILD.dir, title: "Codex API hist", updatedAt: "2026-12-08T09:16:00+08:00", resumable: false, unresumableReason: "Codex 第三方 API 历史会话不支持恢复" },
+            { agent: "kimi", sessionId: "s-kimi", cwd: WS_CHILD.dir, title: "Kimi hist", updatedAt: "2026-12-08T09:17:00+08:00", resumable: true, resumeUsesNativeAccount: false },
           ]),
         };
+      }
+      if (url.includes("/_panel/api/v1/instances/resume")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        resumeRequests.push({ url, body });
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
       }
       if (url.includes("/_portal/api/sessions/preview")) return { ok: true, status: 200, json: async () => ({ ok: true, previews: {} }) };
       return { ok: true, status: 200, json: async () => ({}) };
     }) as unknown as typeof fetch;
     try {
+      let resumed = 0;
+      let closed = 0;
       await page.render(
         createElement(SettingsProvider, {
           children: createElement(SessionHistoryModal, {
             open: true,
             workspace: WS_CHILD,
-            onClose: () => {},
-            onResumed: () => {},
+            onClose: () => { closed += 1; },
+            onResumed: () => { resumed += 1; },
           }),
         }),
       );
       await flush();
 
-      const rows = [...bodyEl().querySelectorAll<HTMLElement>(".ch-history-row")];
-      expect(rows.length).toBe(5);
-      const authBtns = rows.filter((r) => (r.textContent ?? "").includes("Resume with auth"));
-      expect(authBtns.length).toBe(1);
-      expect(authBtns[0]!.textContent ?? "").toContain("Claude hist");
+      const modalText = bodyEl().textContent ?? "";
+      expect(modalText).not.toContain("选鉴权恢复");
+      expect(modalText).not.toContain("Resume with auth");
+      expect("session.history.resumeWithAuth" in en).toBe(false);
+      expect("session.history.pickProfile" in en).toBe(false);
+      const rows = [...bodyEl().querySelectorAll<HTMLElement>("[data-history-session]")];
+      expect(rows.length).toBe(4);
+
+      const rowOf = (sid: string) => bodyEl().querySelector<HTMLElement>(`[data-history-session="${sid}"]`)!;
+
+      // codex API: 无法恢复 + hover reason, no resume button
+      const codexRow = rowOf("s-codex-api");
+      const unresumable = codexRow.querySelector<HTMLElement>('[data-history-unresumable="1"]')!;
+      expect(unresumable).not.toBeNull();
+      expect(unresumable.textContent).toBe(en["session.history.unresumable"]!);
+      expect(unresumable.getAttribute("title")).toBe("Codex 第三方 API 历史会话不支持恢复");
+      expect(codexRow.querySelector("[data-history-resume]")).toBeNull();
+      expect([...codexRow.querySelectorAll("button")].some((b) => (b.textContent ?? "").includes("Resume"))).toBe(false);
+
+      // plain row: direct resume, payload only agent/sessionId/cwd
+      const plainBtn = rowOf("s-plain").querySelector<HTMLButtonElement>('[data-history-resume="s-plain"]')!;
+      await act(async () => { plainBtn.click(); });
+      await flush();
+      expect(resumeRequests.length).toBe(1);
+      expect(resumeRequests[0]!.url).toContain("/_panel/api/v1/instances/resume");
+      expect(resumeRequests[0]!.body).toEqual({ agent: "claude", sessionId: "s-plain", cwd: WS_CHILD.dir });
+      expect("profileId" in resumeRequests[0]!.body).toBe(false);
+      expect("model" in resumeRequests[0]!.body).toBe(false);
+      expect("effort" in resumeRequests[0]!.body).toBe(false);
+      expect(resumed).toBe(1);
+      expect(closed).toBe(1);
+
+      // claude API row: click -> confirm; cancel -> zero request; confirm -> one clean request
+      const apiBtn = rowOf("s-claude-api").querySelector<HTMLButtonElement>('[data-history-resume="s-claude-api"]')!;
+      await act(async () => { apiBtn.click(); });
+      await flush();
+      const confirmBox = bodyEl().querySelector<HTMLElement>('[data-history-native-confirm="1"]')!;
+      expect(confirmBox).not.toBeNull();
+      expect(confirmBox.textContent ?? "").toContain(en["session.history.nativeConfirmTitle"]!);
+      expect(confirmBox.textContent ?? "").toContain(en["session.history.nativeConfirmBody"]!);
+      expect(resumeRequests.length).toBe(1);
+      const cancelBtn = confirmBox.querySelector<HTMLButtonElement>('[data-history-native-cancel-btn="1"]')!;
+      await act(async () => { cancelBtn.click(); });
+      await flush();
+      expect(bodyEl().querySelector('[data-history-native-confirm="1"]')).toBeNull();
+      expect(resumeRequests.length).toBe(1);
+      expect(resumed).toBe(1);
+      await act(async () => { apiBtn.click(); });
+      await flush();
+      const confirmBtn = bodyEl().querySelector<HTMLButtonElement>('[data-history-native-confirm-btn="1"]')!;
+      await act(async () => { confirmBtn.click(); });
+      await flush();
+      expect(resumeRequests.length).toBe(2);
+      expect(resumeRequests[1]!.body).toEqual({ agent: "claude", sessionId: "s-claude-api", cwd: WS_CHILD.dir });
+      expect("profileId" in resumeRequests[1]!.body).toBe(false);
+      expect("model" in resumeRequests[1]!.body).toBe(false);
+      expect("effort" in resumeRequests[1]!.body).toBe(false);
+      expect(resumed).toBe(2);
+      expect(closed).toBe(2);
+
+      // kimi single-env row: direct resume
+      const kimiBtn = rowOf("s-kimi").querySelector<HTMLButtonElement>('[data-history-resume="s-kimi"]')!;
+      await act(async () => { kimiBtn.click(); });
+      await flush();
+      expect(resumeRequests.length).toBe(3);
+      expect(resumeRequests[2]!.body).toEqual({ agent: "kimi", sessionId: "s-kimi", cwd: WS_CHILD.dir });
+      expect(allUrls.some((u) => u.includes("/_panel/api/v1/profiles"))).toBe(false);
     } finally {
       globalThis.fetch = prevFetch;
     }
   });
 
-  it("C668 #2: SessionRow menu hides switchProfile for pi/omp/opencode/copilot (incl. copilot) and keeps it for claude", async () => {
-    for (const [agent, shouldShow] of [
+  it("D-112: SessionRow menu disables switchProfile for pi/omp/opencode/copilot and keeps it enabled for claude", async () => {
+    for (const [agent, enabled] of [
       ["pi", false],
       ["omp", false],
       ["opencode", false],
@@ -1940,7 +2642,10 @@ describe("CodingHub sidebar DOM interactions (AT7)", () => {
       }
       const menu = bodyEl().querySelector<HTMLElement>('[data-session-menu="t19g"]')!;
       expect(menu).not.toBeNull();
-      expect((menu.textContent ?? "").includes("Switch account")).toBe(shouldShow);
+      const switchBtn = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+        .find((b) => (b.textContent ?? "") === "Switch account");
+      expect(switchBtn).toBeDefined();
+      expect(switchBtn!.disabled).toBe(!enabled);
     }
   });
 
@@ -1963,5 +2668,2107 @@ describe("CodingHub sidebar DOM interactions (AT7)", () => {
     expect(schedulesCss).toContain('[data-ch-schedules-dialog="1"] [data-sched-list="1"] > *');
     expect(worktreesCss).toContain('[data-ch-worktrees-dialog="1"] > *');
     expect(apipoolCss).toContain('.ch-modal-shell-dialog[data-apipool-dialog="import-preview"] > *');
+  });
+
+  it("C844: omits external seats section entirely when no plugins are enabled", async () => {
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/plugins")) {
+        return { ok: true, status: 200, json: async () => ({ plugins: [] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          initialized: true,
+          rosterHash: "hash-1",
+          subcliClis: ["opencode"],
+          members: [{ name: "leader", position: "leader", hcTerm: "t1" }],
+          subcliConfig: {},
+          subclis: [],
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(TeamConfigModal, {
+          open: true,
+          workspace: WS_CHILD,
+          livePanes: [fakePane("t1", WS_CHILD.dir)],
+          onClose: () => {},
+          onSaved: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    expect(bodyEl().querySelector('[data-external-plugins-section="1"]')).toBeNull();
+    expect(bodyEl().textContent ?? "").not.toContain(en["team.external.title"]!);
+  });
+
+  it("C844: local architect seat toggle renders and saves as a regular local member", async () => {
+    let savedPayload: Record<string, unknown> | null = null;
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/plugins")) {
+        return { ok: true, status: 200, json: async () => ({ plugins: [] }) };
+      }
+      if (url.startsWith("/_init/api/save")) {
+        savedPayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return { ok: true, status: 200, json: async () => ({ ok: true, rosterHash: "hash-2" }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          initialized: true,
+          rosterHash: "hash-1",
+          subcliClis: ["opencode"],
+          members: [{ name: "leader", position: "leader", hcTerm: "t1" }],
+          subcliConfig: {},
+          subclis: [],
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(TeamConfigModal, {
+          open: true,
+          workspace: WS_CHILD,
+          livePanes: [fakePane("t1", WS_CHILD.dir), fakePane("t2", WS_CHILD.dir)],
+          onClose: () => {},
+          onSaved: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    const toggle = bodyEl().querySelector<HTMLButtonElement>('[data-team-toggle-architect="1"]')!;
+    expect(toggle).not.toBeNull();
+    expect(toggle.textContent).toBe(en["team.addArchitect"]!);
+    await act(async () => { toggle.click(); });
+    await flush();
+
+    const architectMeta = bodyEl().querySelector<HTMLElement>('[data-seat-meta="architect"]')!;
+    expect(architectMeta).not.toBeNull();
+    expect(architectMeta.querySelector('[data-seat-position="architect"]')?.textContent).toBe("[architect]");
+    expect(bodyEl().querySelector<HTMLButtonElement>('[data-team-toggle-architect="1"]')?.textContent).toBe(
+      en["team.removeArchitect"]!,
+    );
+
+    const saveBtn = [...bodyEl().querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Save team",
+    )!;
+    await act(async () => { saveBtn.click(); });
+    await flush();
+
+    expect(savedPayload).not.toBeNull();
+    const members = (savedPayload! as { members: Array<Record<string, unknown>> }).members;
+    expect(members).toContainEqual(expect.objectContaining({ name: "architect", position: "architect" }));
+    expect(members.some((m) => m.name === "leader" && m.position === "leader")).toBe(true);
+  });
+
+  it("C844: renders enabled mock plugin with initialState echo, dynamic seat rows, and submits externalPlugins without polluting local members", async () => {
+    let savedPayload: Record<string, unknown> | null = null;
+    const mockPlugin = {
+      pluginName: "mock-ext",
+      title: "Mock Extension",
+      description: "Mock external seats extension",
+      fields: [
+        { key: "region", label: "Region", type: "text", default: "local", required: true },
+        { key: "strict", label: "Strict", type: "checkbox", default: false },
+      ],
+      seats: [],
+      seatColumns: [
+        { key: "name", title: "Name", type: "string", required: true },
+        { key: "position", title: "Position", type: "string", enum: ["architect", "supervisor"], default: "architect", required: true },
+        { key: "engine", title: "Engine", type: "string", default: "claude-code" },
+      ],
+      initialState: {
+        enabled: true,
+        config: { region: "eu", strict: true },
+        seats: [{ name: "advisor", position: "architect", engine: "claude-code" }],
+      },
+    };
+
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/plugins")) {
+        return { ok: true, status: 200, json: async () => ({ plugins: [mockPlugin] }) };
+      }
+      if (url.startsWith("/_init/api/save")) {
+        savedPayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return { ok: true, status: 200, json: async () => ({ ok: true, rosterHash: "hash-2" }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          initialized: true,
+          rosterHash: "hash-1",
+          subcliClis: ["opencode"],
+          members: [{ name: "leader", position: "leader", hcTerm: "t1" }],
+          subcliConfig: {},
+          subclis: [],
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(TeamConfigModal, {
+          open: true,
+          workspace: WS_CHILD,
+          livePanes: [fakePane("t1", WS_CHILD.dir)],
+          onClose: () => {},
+          onSaved: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    const card = bodyEl().querySelector<HTMLElement>('[data-external-plugin="mock-ext"]')!;
+    expect(card).not.toBeNull();
+    expect(bodyEl().textContent ?? "").toContain("Mock Extension");
+    expect(bodyEl().textContent ?? "").toContain("Mock external seats extension");
+    const pluginToggle = bodyEl().querySelector<HTMLInputElement>('[data-external-plugin-toggle="mock-ext"]')!;
+    expect(pluginToggle.checked).toBe(true);
+
+    // initialState.config echo
+    const regionInput = bodyEl().querySelector<HTMLInputElement>('[data-external-field="mock-ext:region"]')!;
+    expect(regionInput.value).toBe("eu");
+    const strictInput = bodyEl().querySelector<HTMLInputElement>('[data-external-field="mock-ext:strict"]')!;
+    expect(strictInput.checked).toBe(true);
+
+    // initialState.seats echo in dynamic table
+    expect(bodyEl().querySelectorAll('[data-external-seat-row]').length).toBe(1);
+    expect(bodyEl().querySelector<HTMLInputElement>('[data-external-seat-cell="mock-ext:0:name"]')?.value).toBe("advisor");
+    expect(bodyEl().querySelector<HTMLSelectElement>('[data-external-seat-cell="mock-ext:0:position"]')?.value).toBe("architect");
+    expect(bodyEl().querySelector<HTMLInputElement>('[data-external-seat-cell="mock-ext:0:engine"]')?.value).toBe("claude-code");
+
+    // Synced architect row is read-only and cannot be deleted independently
+    expect(bodyEl().querySelector<HTMLElement>('[data-external-seat-row="0"]')?.getAttribute("data-external-seat-synced")).toBe("architect");
+    expect(bodyEl().querySelector('[data-external-seat-remove="mock-ext:0"]')).toBeNull();
+
+    // Add manual row (position locked to supervisor), edit, remove, then add again
+    const addBtn = bodyEl().querySelector<HTMLButtonElement>('[data-external-seat-add="mock-ext"]')!;
+    await act(async () => { addBtn.click(); });
+    await flush();
+    expect(bodyEl().querySelectorAll('[data-external-seat-row]').length).toBe(2);
+    expect(bodyEl().querySelector<HTMLSelectElement>('[data-external-seat-cell="mock-ext:1:position"]')?.value).toBe("supervisor");
+    expect(bodyEl().querySelector<HTMLInputElement>('[data-external-seat-cell="mock-ext:1:engine"]')?.value).toBe("claude-code");
+    const removeSecond = bodyEl().querySelector<HTMLButtonElement>('[data-external-seat-remove="mock-ext:1"]')!;
+    await act(async () => { removeSecond.click(); });
+    await flush();
+    expect(bodyEl().querySelectorAll('[data-external-seat-row]').length).toBe(1);
+    expect(bodyEl().querySelector<HTMLInputElement>('[data-external-seat-cell="mock-ext:0:name"]')?.value).toBe("advisor");
+
+    await act(async () => { addBtn.click(); });
+    await flush();
+    const newNameInput = bodyEl().querySelector<HTMLInputElement>('[data-external-seat-cell="mock-ext:1:name"]')!;
+    await page.type(newNameInput, "reviewer");
+    await flush();
+
+    const saveBtn = [...bodyEl().querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Save team",
+    )!;
+    await act(async () => { saveBtn.click(); });
+    await flush();
+
+    expect(savedPayload).not.toBeNull();
+    const payload = savedPayload! as {
+      members: Array<Record<string, unknown>>;
+      externalPlugins?: Array<Record<string, unknown>>;
+    };
+    // local members stay pure local seats
+    expect(payload.members.map((m) => m.name)).toEqual(["leader"]);
+    expect(payload.members.some((m) => m.name === "advisor" || m.name === "reviewer")).toBe(false);
+    expect(payload.externalPlugins).toEqual([
+      {
+        pluginName: "mock-ext",
+        enabled: true,
+        config: { region: "eu", strict: true },
+        externalSeats: [
+          { name: "advisor", position: "architect", engine: "claude-code" },
+          { name: "reviewer", position: "supervisor", engine: "claude-code" },
+        ],
+      },
+    ]);
+  });
+
+  it("C844: surfaces explicit hook error when save returns 502 / externalHookError", async () => {
+    const mockPlugin = {
+      pluginName: "mock-ext",
+      title: "Mock Extension",
+      description: "",
+      fields: [{ key: "note", label: "Note", type: "text", default: "" }], // Stage 166 M5: 项目级字段使夹具插件可渲染（isRenderableExternalPlugin）
+      seats: [],
+      seatColumns: [],
+      initialState: { enabled: true, config: {}, seats: [] },
+    };
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/plugins")) {
+        return { ok: true, status: 200, json: async () => [mockPlugin] };
+      }
+      if (url.startsWith("/_init/api/save")) {
+        return {
+          ok: false,
+          status: 502,
+          json: async () => ({
+            ok: false,
+            error: "插件 mock-ext 初始化钩子失败：退出码 3；stderr: boom",
+            externalHookError: { pluginName: "mock-ext", stderr: "boom" },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          initialized: true,
+          rosterHash: "hash-1",
+          subcliClis: ["opencode"],
+          members: [{ name: "leader", position: "leader", hcTerm: "t1" }],
+          subcliConfig: {},
+          subclis: [],
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(TeamConfigModal, {
+          open: true,
+          workspace: WS_CHILD,
+          livePanes: [fakePane("t1", WS_CHILD.dir)],
+          onClose: () => {},
+          onSaved: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    expect(bodyEl().querySelector<HTMLInputElement>('[data-external-plugin-toggle="mock-ext"]')?.checked).toBe(true);
+    const saveBtn = [...bodyEl().querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Save team",
+    )!;
+    await act(async () => { saveBtn.click(); });
+    await flush();
+
+    const alerts = [...bodyEl().querySelectorAll<HTMLElement>('[role="alert"]')];
+    const text = alerts.map((el) => el.textContent ?? "").join("\n");
+    expect(text).toContain("初始化钩子失败");
+    expect(text).toContain("boom");
+    expect(bodyEl().querySelector('[data-ch-modal="1"]')).not.toBeNull();
+  });
+
+  it("C847: fetchInitializerPlugins normalizes and preserves initialState.copyBlocks", async () => {
+    const plugin = {
+      pluginName: "mock-ext",
+      title: "Mock Extension",
+      fields: [],
+      seats: [],
+      seatColumns: [],
+      initialState: {
+        enabled: true,
+        config: {},
+        seats: [],
+        copyBlocks: [
+          {
+            id: "  b1  ",
+            group: "  Alpha  ",
+            title: "  First  ",
+            subtitle: "  Sub  ",
+            badge: "  tag  ",
+            content: "line1\nline2",
+            path: "/etc/passwd",
+            unknownField: "drop-me",
+          },
+          { id: "no-title", content: "ignored" },
+          { title: "No id", content: "content-2" },
+          { title: "No content" },
+        ],
+      },
+    };
+    const fetchImpl = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ plugins: [plugin] }),
+    })) as unknown as typeof fetch;
+    const result = await fetchInitializerPlugins("/tmp/demo", fetchImpl);
+    expect(result.length).toBe(1);
+    const blocks = result[0]!.initialState?.copyBlocks;
+    expect(blocks).toEqual([
+      {
+        id: "b1",
+        group: "Alpha",
+        title: "First",
+        subtitle: "Sub",
+        badge: "tag",
+        content: "line1\nline2",
+      },
+      { id: "block-2", title: "No id", content: "content-2" },
+    ]);
+
+    const emptyFetch = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        plugins: [{ ...plugin, initialState: { enabled: true, config: {}, seats: [], copyBlocks: [] } }],
+      }),
+    })) as unknown as typeof fetch;
+    const emptyResult = await fetchInitializerPlugins("/tmp/demo", emptyFetch);
+    expect(emptyResult[0]!.initialState?.copyBlocks).toBeUndefined();
+    expect("copyBlocks" in (emptyResult[0]!.initialState ?? {})).toBe(false);
+  });
+
+  it("C847: TeamConfigModal renders copyBlocks grouped by group order, previews content, and copies on click", async () => {
+    const mockPlugin = {
+      pluginName: "mock-ext",
+      title: "Mock Extension",
+      description: "",
+      fields: [],
+      seats: [],
+      seatColumns: [],
+      initialState: {
+        enabled: true,
+        config: {},
+        seats: [],
+        copyBlocks: [
+          { id: "b1", group: "Alpha", title: "First", content: "one" },
+          { id: "b2", group: "Beta", title: "Second", content: "two" },
+          { id: "b3", group: "Alpha", title: "Third", subtitle: "Sub three", badge: "tag", content: "three" },
+          { id: "b4", title: "Ungrouped", content: "four" },
+        ],
+      },
+    };
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/plugins")) {
+        return { ok: true, status: 200, json: async () => ({ plugins: [mockPlugin] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          initialized: true,
+          rosterHash: "hash-1",
+          subcliClis: ["opencode"],
+          members: [{ name: "leader", position: "leader", hcTerm: "t1" }],
+          subcliConfig: {},
+          subclis: [],
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    const copiedTexts: string[] = [];
+    const prevClip = Object.getOwnPropertyDescriptor(page.window.navigator, "clipboard");
+    Object.defineProperty(page.window.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (text: string) => { copiedTexts.push(text); } },
+    });
+    try {
+      await page.render(
+        createElement(SettingsProvider, {
+          children: createElement(TeamConfigModal, {
+            open: true,
+            workspace: WS_CHILD,
+            livePanes: [fakePane("t1", WS_CHILD.dir)],
+            onClose: () => {},
+            onSaved: () => {},
+          }),
+        }),
+      );
+      await flush();
+
+      const section = bodyEl().querySelector<HTMLElement>('[data-external-copy-blocks="mock-ext"]');
+      expect(section).not.toBeNull();
+      const groupTitles = [...section!.querySelectorAll<HTMLElement>(".ch-external-copy-group-title")]
+        .map((el) => el.textContent);
+      expect(groupTitles).toEqual(["Alpha", "Beta"]);
+      const order = [...section!.querySelectorAll<HTMLElement>("[data-external-copy-block]")]
+        .map((el) => el.getAttribute("data-external-copy-block"));
+      expect(order).toEqual(["mock-ext:b1", "mock-ext:b3", "mock-ext:b2", "mock-ext:b4"]);
+      expect(section!.textContent).toContain("tag");
+      expect(section!.textContent).toContain("Sub three");
+      const preview = section!.querySelector<HTMLElement>('[data-external-copy-block="mock-ext:b1"] pre');
+      expect(preview?.textContent).toBe("one");
+
+      const copyBtn = section!.querySelector<HTMLButtonElement>('[data-external-copy-btn="mock-ext:b1"]')!;
+      expect(copyBtn.textContent).toBe(en["team.external.copyAction"]!);
+      await act(async () => { copyBtn.click(); });
+      await flush();
+      expect(copiedTexts).toEqual(["one"]);
+      expect(copyBtn.textContent).toBe(en["team.external.copiedAction"]!);
+    } finally {
+      if (prevClip) Object.defineProperty(page.window.navigator, "clipboard", prevClip);
+      else Reflect.deleteProperty(page.window.navigator, "clipboard");
+    }
+  });
+
+  it("C847: TeamConfigModal omits the copy blocks section when copyBlocks is empty or absent", async () => {
+    const plugins = [
+      {
+        pluginName: "absent-ext",
+        title: "Absent",
+        description: "",
+        fields: [],
+        seats: [],
+        seatColumns: [],
+        initialState: { enabled: true, config: {}, seats: [] },
+      },
+      {
+        pluginName: "empty-ext",
+        title: "Empty",
+        description: "",
+        fields: [],
+        seats: [],
+        seatColumns: [],
+        initialState: { enabled: true, config: {}, seats: [], copyBlocks: [] },
+      },
+    ];
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/plugins")) {
+        return { ok: true, status: 200, json: async () => ({ plugins }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          initialized: true,
+          rosterHash: "hash-1",
+          subcliClis: ["opencode"],
+          members: [{ name: "leader", position: "leader", hcTerm: "t1" }],
+          subcliConfig: {},
+          subclis: [],
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(TeamConfigModal, {
+          open: true,
+          workspace: WS_CHILD,
+          livePanes: [fakePane("t1", WS_CHILD.dir)],
+          onClose: () => {},
+          onSaved: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    expect(bodyEl().querySelector('[data-external-copy-blocks]')).toBeNull();
+  });
+
+  it("I-362: fetchInitializerPlugins normalizes and preserves prerequisites with dirty-field filtering and fallback", async () => {
+    const many = Array.from({ length: 14 }, (_, i) => ` dep-${i} `);
+    const plugin = {
+      pluginName: "mock-ext",
+      title: "Mock Extension",
+      fields: [],
+      seats: [],
+      seatColumns: [],
+      initialState: {
+        enabled: false,
+        config: {},
+        seats: [],
+        prerequisites: {
+          ready: false,
+          missing: [" docker ", "", "   ", 42, "x".repeat(300), ...many],
+          guide: "  install docker first  ",
+          secretPath: "/etc/passwd",
+          extra: "drop-me",
+        },
+      },
+    };
+    const fetchImpl = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ plugins: [plugin] }),
+    })) as unknown as typeof fetch;
+    const result = await fetchInitializerPlugins("/tmp/demo", fetchImpl);
+    expect(result.length).toBe(1);
+    expect(result[0]!.initialState?.prerequisites).toEqual({
+      ready: false,
+      missing: ["docker", "x".repeat(240), ...Array.from({ length: 10 }, (_, i) => `dep-${i}`)],
+      guide: "install docker first",
+    });
+
+    const fallbackFetch = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        plugins: [
+          { ...plugin, initialState: { enabled: false, config: {}, seats: [] } },
+          { ...plugin, initialState: { enabled: false, config: {}, seats: [], prerequisites: "bad" } },
+          { ...plugin, initialState: { enabled: false, config: {}, seats: [], prerequisites: { ready: "yes", missing: "nope" } } },
+        ],
+      }),
+    })) as unknown as typeof fetch;
+    const fallbackResult = await fetchInitializerPlugins("/tmp/demo", fallbackFetch);
+    expect(fallbackResult.length).toBe(3);
+    for (const item of fallbackResult) {
+      expect(item.initialState?.prerequisites).toEqual({ ready: true, missing: [] });
+    }
+  });
+
+  it("I-362: TeamConfigModal blocks enabling a plugin whose prerequisites are not ready and shows missing + guide", async () => {
+    const mockPlugin = {
+      pluginName: "blocked-ext",
+      title: "Blocked Extension",
+      description: "",
+      fields: [{ key: "note", label: "Note", type: "text", default: "" }], // Stage 166 M5: 项目级字段使夹具插件可渲染（isRenderableExternalPlugin）
+      seats: [],
+      seatColumns: [],
+      initialState: {
+        enabled: false,
+        config: {},
+        seats: [],
+        prerequisites: {
+          ready: false,
+          missing: ["missing-bin", "python3"],
+          guide: "Install missing-bin and python3, then reload.",
+        },
+      },
+    };
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/plugins")) {
+        return { ok: true, status: 200, json: async () => ({ plugins: [mockPlugin] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          initialized: true,
+          rosterHash: "hash-1",
+          subcliClis: ["opencode"],
+          members: [{ name: "leader", position: "leader", hcTerm: "t1" }],
+          subcliConfig: {},
+          subclis: [],
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(TeamConfigModal, {
+          open: true,
+          workspace: WS_CHILD,
+          livePanes: [fakePane("t1", WS_CHILD.dir)],
+          onClose: () => {},
+          onSaved: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    const toggle = bodyEl().querySelector<HTMLInputElement>('[data-external-plugin-toggle="blocked-ext"]')!;
+    expect(toggle.checked).toBe(false);
+    await act(async () => { toggle.click(); });
+    await flush();
+
+    expect(toggle.checked).toBe(false);
+    const alert = bodyEl().querySelector<HTMLElement>('[data-external-prereq-alert="blocked-ext"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain("missing-bin");
+    expect(alert!.textContent).toContain("python3");
+    expect(alert!.textContent).toContain("Install missing-bin and python3, then reload.");
+  });
+
+  it("I-362: TeamConfigModal enables normally when prerequisites are ready", async () => {
+    const mockPlugin = {
+      pluginName: "ready-ext",
+      title: "Ready Extension",
+      description: "",
+      fields: [{ key: "note", label: "Note", type: "text", default: "" }], // Stage 166 M5: 项目级字段使夹具插件可渲染（isRenderableExternalPlugin）
+      seats: [],
+      seatColumns: [],
+      initialState: {
+        enabled: false,
+        config: {},
+        seats: [],
+        prerequisites: { ready: true, missing: [] },
+      },
+    };
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/plugins")) {
+        return { ok: true, status: 200, json: async () => ({ plugins: [mockPlugin] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          initialized: true,
+          rosterHash: "hash-1",
+          subcliClis: ["opencode"],
+          members: [{ name: "leader", position: "leader", hcTerm: "t1" }],
+          subcliConfig: {},
+          subclis: [],
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(TeamConfigModal, {
+          open: true,
+          workspace: WS_CHILD,
+          livePanes: [fakePane("t1", WS_CHILD.dir)],
+          onClose: () => {},
+          onSaved: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    const toggle = bodyEl().querySelector<HTMLInputElement>('[data-external-plugin-toggle="ready-ext"]')!;
+    expect(toggle.checked).toBe(false);
+    await act(async () => { toggle.click(); });
+    await flush();
+    expect(toggle.checked).toBe(true);
+    expect(bodyEl().querySelector('[data-external-prereq-alert="ready-ext"]')).toBeNull();
+  });
+
+  it("I-358: switch-agent rotate default confirm sends only minimal payload and never silently sends model/effort/profile", async () => {
+    const { triggerPayloads } = installRotateFetchMock();
+    await renderRotateMemberRow();
+    await openRowMenu();
+    await clickRowMenuItem("Rotate (switch agent)");
+    await flush();
+
+    const modelSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-model="1"]')!;
+    const effortSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!;
+    const profileSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-profile="1"]')!;
+    expect(modelSelect.value).toBe("");
+    expect(effortSelect.value).toBe("");
+    expect(profileSelect.value).toBe("");
+    // C932：claude 环境下拉 = 固定「API 专用环境」一项（本夹具未挂载→禁用哨兵值）+
+    // 非 API 订阅副本（prof-claude-1/2）；面板中的 api_key 卡不再逐张列出，宿主默认仍剔除
+    expect([...profileSelect.options].map((o) => o.value)).toEqual(["", "native", "__api_env_unmounted__", "prof-claude-1", "prof-claude-2"]);
+    expect([...modelSelect.options].map((o) => o.value)).toEqual(["", "claude-sonnet-4", "claude opus (max)"]);
+    expect([...effortSelect.options].map((o) => o.value)).toEqual(["", "low", "high"]);
+
+    await act(async () => { bodyEl().querySelector<HTMLButtonElement>('[data-rotate-confirm="1"]')!.click(); });
+    await flush();
+
+    expect(triggerPayloads.length).toBe(1);
+    expect(triggerPayloads[0]).toEqual({
+      dir: WS_CHILD.dir,
+      role: "leader",
+      mode: "auto",
+      targetEngine: "claude",
+    });
+    expect(Object.keys(triggerPayloads[0]!).sort()).toEqual(["dir", "mode", "role", "targetEngine"]);
+  });
+
+  it("switch-agent rotate passes chosen model/effort/profile and resets + refetches when engine changes", async () => {
+    const { triggerPayloads, profileRequests } = installRotateFetchMock();
+    await renderRotateMemberRow();
+    await openRowMenu();
+    await clickRowMenuItem("Rotate (switch agent)");
+    await flush();
+
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-model="1"]')!, "claude opus (max)");
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!, "high");
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-profile="1"]')!, "prof-claude-1");
+
+    await act(async () => { bodyEl().querySelector<HTMLButtonElement>('[data-rotate-confirm="1"]')!.click(); });
+    await flush();
+
+    expect(triggerPayloads.length).toBe(1);
+    expect(triggerPayloads[0]).toEqual({
+      dir: WS_CHILD.dir,
+      role: "leader",
+      mode: "auto",
+      targetEngine: "claude",
+      targetModel: "claude opus (max)",
+      targetEffort: "high",
+      targetProfile: "prof-claude-1",
+    });
+
+    // Reopen and switch engine: model/effort/profile reset, profiles refetched for the new engine,
+    // and the effort select disappears for an engine with no efforts.
+    await openRowMenu();
+    await clickRowMenuItem("Rotate (switch agent)");
+    await flush();
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-model="1"]')!, "claude-sonnet-4");
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!, "low");
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-profile="1"]')!, "prof-claude-2");
+
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-engine="1"]')!, "codex");
+    await flush();
+
+    const modelAfter = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-model="1"]')!;
+    const profileAfter = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-profile="1"]')!;
+    expect(modelAfter.value).toBe("");
+    expect(profileAfter.value).toBe("");
+    expect(bodyEl().querySelector('[data-rotate-effort="1"]')).toBeNull();
+    expect([...modelAfter.options].map((o) => o.value)).toEqual(["", "gpt-5"]);
+    // C932：codex 同理为固定 API 项（未挂载哨兵）+ 订阅副本
+    expect([...profileAfter.options].map((o) => o.value)).toEqual(["", "native", "__api_env_unmounted__", "prof-codex-1"]);
+    expect(profileRequests.some((url) => url.includes("agent=codex"))).toBe(true);
+
+    await setSelectValue(modelAfter, "gpt-5");
+    await setSelectValue(profileAfter, "native");
+    await act(async () => { bodyEl().querySelector<HTMLButtonElement>('[data-rotate-confirm="1"]')!.click(); });
+    await flush();
+
+    expect(triggerPayloads.length).toBe(2);
+    expect(triggerPayloads[1]).toEqual({
+      dir: WS_CHILD.dir,
+      role: "leader",
+      mode: "auto",
+      targetEngine: "codex",
+      targetModel: "gpt-5",
+      targetProfile: "native",
+    });
+    expect("targetEffort" in triggerPayloads[1]!).toBe(false);
+  });
+
+  it("force rotate opens confirm modal and default confirm sends minimal force payload", async () => {
+    const { triggerPayloads } = installRotateFetchMock();
+    await renderRotateMemberRow();
+    await openRowMenu();
+    await clickRowMenuItem("Force rotate");
+    await flush();
+
+    expect(bodyEl().querySelector('[data-rotate-modal="force_rotate"]')).not.toBeNull();
+    const engineSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-engine="1"]')!;
+    expect(engineSelect.value).toBe("");
+    expect([...engineSelect.options].map((o) => o.value)).toEqual(["", "claude", "codex"]);
+    const profileSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-profile="1"]')!;
+    expect(profileSelect.options[0]!.value).toBe("");
+    expect(profileSelect.options[0]!.textContent).toBe(en["session.rotate.keepCurrentProfile"]!);
+
+    await act(async () => { bodyEl().querySelector<HTMLButtonElement>('[data-rotate-confirm="1"]')!.click(); });
+    await flush();
+
+    expect(triggerPayloads.length).toBe(1);
+    expect(triggerPayloads[0]).toEqual({
+      dir: WS_CHILD.dir,
+      role: "leader",
+      mode: "force",
+    });
+    expect(Object.keys(triggerPayloads[0]!).sort()).toEqual(["dir", "mode", "role"]);
+  });
+
+  it("force rotate full options transmit engine/profile/model/effort/skipWait exactly", async () => {
+    const { triggerPayloads } = installRotateFetchMock();
+    await renderRotateMemberRow();
+    await openRowMenu();
+    await clickRowMenuItem("Force rotate");
+    await flush();
+
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-engine="1"]')!, "claude");
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-profile="1"]')!, "prof-claude-1");
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-model="1"]')!, "claude opus (max)");
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!, "high");
+    const skip = bodyEl().querySelector<HTMLInputElement>('[data-rotate-skip-wait="1"]')!;
+    await act(async () => { skip.click(); });
+    await flush();
+    expect(skip.checked).toBe(true);
+
+    await act(async () => { bodyEl().querySelector<HTMLButtonElement>('[data-rotate-confirm="1"]')!.click(); });
+    await flush();
+
+    expect(triggerPayloads.length).toBe(1);
+    expect(triggerPayloads[0]).toEqual({
+      dir: WS_CHILD.dir,
+      role: "leader",
+      mode: "force",
+      targetEngine: "claude",
+      targetProfile: "prof-claude-1",
+      targetModel: "claude opus (max)",
+      targetEffort: "high",
+      skipWait: true,
+    });
+  });
+
+  it("I-360: switch-agent rotate handles real object-model schema, renders labels, defaults effort, and transmits model id", async () => {
+    const { triggerPayloads } = installRealSchemaRotateFetchMock();
+    await renderRotateMemberRow();
+    await openRowMenu();
+    await clickRowMenuItem("Rotate (switch agent)");
+    await flush();
+
+    expect(bodyEl().querySelector('[data-rotate-modal="switch_agent"]')).not.toBeNull();
+    const engineSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-engine="1"]')!;
+    expect([...engineSelect.options].map((o) => o.value)).toEqual(["agy", "claude"]);
+
+    let modelSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-model="1"]')!;
+    expect([...modelSelect.options].map((o) => o.value)).toEqual([
+      "",
+      "gemini-4-neon",
+      "claude-sonnet-4-6",
+      "fast-no-effort",
+    ]);
+    const geminiOption = [...modelSelect.options].find((o) => o.value === "gemini-4-neon")!;
+    expect(geminiOption.textContent).toBe("Gemini 4 Neon");
+    expect([...modelSelect.options].some((o) => (o.textContent ?? "").includes("Missing Id"))).toBe(false);
+    expect([...modelSelect.options].some((o) => (o.textContent ?? "").includes("[object"))).toBe(false);
+
+    // 未选模型时按 defaultModel（gemini-4-neon）展示思考等级
+    let effortSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!;
+    expect(effortSelect).not.toBeNull();
+    expect([...effortSelect.options].map((o) => o.value)).toEqual(["", "low", "medium", "high", "xhigh"]);
+
+    // 已选 xhigh 切到仅支持 low/high 的模型：等级联动，effort 自动重置为 ""
+    await setSelectValue(effortSelect, "xhigh");
+    await setSelectValue(modelSelect, "claude-sonnet-4-6");
+    effortSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!;
+    expect(effortSelect).not.toBeNull();
+    expect(effortSelect.value).toBe("");
+    expect([...effortSelect.options].map((o) => o.value)).toEqual(["", "low", "high"]);
+
+    // 切到无 efforts 模型：不渲染思考等级；切回 gemini 后 effort 仍为 ""
+    await setSelectValue(effortSelect, "high");
+    await setSelectValue(modelSelect, "fast-no-effort");
+    expect(bodyEl().querySelector('[data-rotate-effort="1"]')).toBeNull();
+    await setSelectValue(modelSelect, "gemini-4-neon");
+    effortSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!;
+    expect(effortSelect).not.toBeNull();
+    expect(effortSelect.value).toBe("");
+    expect([...effortSelect.options].map((o) => o.value)).toEqual(["", "low", "medium", "high", "xhigh"]);
+
+    await setSelectValue(effortSelect, "xhigh");
+    await act(async () => { bodyEl().querySelector<HTMLButtonElement>('[data-rotate-confirm="1"]')!.click(); });
+    await flush();
+    expect(triggerPayloads.length).toBe(1);
+    expect(triggerPayloads[0]).toEqual({
+      dir: WS_CHILD.dir,
+      role: "leader",
+      mode: "auto",
+      targetEngine: "agy",
+      targetModel: "gemini-4-neon",
+      targetEffort: "xhigh",
+    });
+  });
+
+  it("I-360: force rotate handles real object-model schema, ignores dirty entries, and links effort on model change", async () => {
+    const { triggerPayloads } = installRealSchemaRotateFetchMock();
+    await renderRotateMemberRow();
+    await openRowMenu();
+    await clickRowMenuItem("Force rotate");
+    await flush();
+
+    expect(bodyEl().querySelector('[data-rotate-modal="force_rotate"]')).not.toBeNull();
+    // 未选引擎时回落当前 pane 引擎 claude：模型下拉展示 label
+    let modelSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-model="1"]')!;
+    expect([...modelSelect.options].map((o) => o.value)).toEqual(["", "claude-opus-4"]);
+    expect(modelSelect.options[1]!.textContent).toBe("Claude Opus 4");
+    expect(modelSelect.options[0]!.textContent).toBe(en["session.rotate.defaultOption"]!);
+    let effortSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!;
+    expect([...effortSelect.options].map((o) => o.value)).toEqual(["", "low", "high"]);
+
+    await setSelectValue(bodyEl().querySelector<HTMLSelectElement>('[data-rotate-engine="1"]')!, "agy");
+    await flush();
+    modelSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-model="1"]')!;
+    expect([...modelSelect.options].map((o) => o.value)).toEqual([
+      "",
+      "gemini-4-neon",
+      "claude-sonnet-4-6",
+      "fast-no-effort",
+    ]);
+    effortSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!;
+    expect([...effortSelect.options].map((o) => o.value)).toEqual(["", "low", "medium", "high", "xhigh"]);
+
+    await setSelectValue(effortSelect, "xhigh");
+    await setSelectValue(modelSelect, "gemini-4-neon");
+    effortSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!;
+    expect(effortSelect.value).toBe("xhigh");
+
+    await setSelectValue(modelSelect, "claude-sonnet-4-6");
+    effortSelect = bodyEl().querySelector<HTMLSelectElement>('[data-rotate-effort="1"]')!;
+    expect(effortSelect.value).toBe("");
+    expect([...effortSelect.options].map((o) => o.value)).toEqual(["", "low", "high"]);
+
+    await setSelectValue(effortSelect, "high");
+    await act(async () => { bodyEl().querySelector<HTMLButtonElement>('[data-rotate-confirm="1"]')!.click(); });
+    await flush();
+    expect(triggerPayloads.length).toBe(1);
+    expect(triggerPayloads[0]).toMatchObject({
+      dir: WS_CHILD.dir,
+      role: "leader",
+      mode: "force",
+      targetEngine: "agy",
+      targetModel: "claude-sonnet-4-6",
+      targetEffort: "high",
+    });
+  });
+
+  it("plugin chat feeds: empty GET response renders no sidebar seat row DOM", async () => {
+    const fetchUrls: string[] = [];
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      fetchUrls.push(url);
+      if (url.startsWith("/_portal/api/plugins/chat-feeds")) {
+        return { ok: true, status: 200, json: async () => ({ feeds: [] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ workspaces: [WS_CHILD] }) };
+    }) as unknown as typeof fetch;
+    const mockActions = new Proxy({}, { get: () => () => {} }) as AppActions;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(CodingHubSidebar, {
+          machines: [],
+          selectedMachineId: "local",
+          selectedPaneId: null,
+          actions: mockActions,
+          onSelect: () => {},
+        }),
+      }),
+    );
+    await flush();
+    await flush();
+
+    expect(fetchUrls.some((url) => url.startsWith("/_portal/api/plugins/chat-feeds"))).toBe(true);
+    expect(bodyEl().querySelectorAll("[data-plugin-seat-row]").length).toBe(0);
+  });
+
+  it("I-401: sidebar close kills then DELETEs the instance and removes the row immediately", async () => {
+    const calls: Array<[string, string]> = [];
+    let changedCount = 0;
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      calls.push([init?.method ?? "GET", url]);
+      return { ok: true, status: 200, json: async () => ({ ok: true, deleted: true }) };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(SessionRow, {
+          pane: fakePane("p-other", WS_ROOT.dir),
+          workspace: WS_ROOT,
+          member: null,
+          specialState: "none",
+          selected: false,
+          onSelect: () => {},
+          onChanged: () => { changedCount += 1; },
+        }),
+      }),
+    );
+    await flush();
+    expect(bodyEl().querySelector('[data-session-row="p-other"]')).not.toBeNull();
+
+    const menuTrigger = bodyEl().querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+    await act(async () => { menuTrigger.click(); });
+    await flush();
+    const items = [...bodyEl().querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    const closeItem = items.find((b) => (b.textContent ?? "") === "Close session");
+    expect(closeItem).toBeDefined();
+    expect(closeItem!.disabled).toBe(false);
+    await act(async () => { closeItem!.click(); });
+    await flush();
+    await flush();
+
+    const instanceCalls = calls.filter(([, url]) => url.startsWith("/_panel/api/v1/instances/"));
+    expect(instanceCalls).toEqual([
+      ["POST", "/_panel/api/v1/instances/p-other/kill"],
+      ["DELETE", "/_panel/api/v1/instances/p-other?cleanupDir=false"],
+    ]);
+    // 行立即消失（不等刷新），且 onChanged 已通知父级
+    expect(bodyEl().querySelector('[data-session-row="p-other"]')).toBeNull();
+    expect(changedCount).toBe(1);
+  });
+
+  it("I-402: plugin seats stay under their own project when another project's pane is selected", async () => {
+    const fetchUrls: string[] = [];
+    const pluginFeed = {
+      name: "ext-plugin",
+      title: "Plugin",
+      ready: true,
+      connected: true,
+      hint: "",
+      seats: [
+        {
+          id: "ext-supervisor",
+          label: "ext-supervisor",
+          status: "online" as const,
+          capabilities: { canSend: true, canLoadOlder: true },
+        },
+        {
+          id: "ext-architect",
+          label: "ext-architect",
+          status: "online" as const,
+          capabilities: { canSend: true, canLoadOlder: true },
+        },
+      ],
+    };
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      fetchUrls.push(url);
+      if (url.startsWith("/_portal/api/plugins/chat-feeds")) {
+        const dir = new URL(url, "https://codinghub.example/").searchParams.get("dir");
+        return { ok: true, status: 200, json: async () => (dir === WS_CHILD.dir ? { feeds: [pluginFeed] } : { feeds: [] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ workspaces: [WS_CHILD, WS_ROOT] }) };
+    }) as unknown as typeof fetch;
+    const mockActions = new Proxy({}, { get: () => () => {} }) as AppActions;
+
+    // 选中 Root 项目(ws-root)的会话——codinghub 项目(ws-child)下的插件席位仍须显示在 ws-child 分区
+    const mockMachine = {
+      id: "local",
+      kind: "local",
+      name: "Local",
+      enabled: true,
+      state: "connected",
+      snapshot: {
+        panes: [
+          fakePane("p-leader", WS_CHILD.dir, { agent: "claude", display_agent: "claude" }),
+          fakePane("p-other", WS_ROOT.dir, { agent: null, display_agent: null }),
+        ],
+        workspaces: [],
+        tabs: [],
+      },
+    } as unknown as Machine;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(CodingHubSidebar, {
+          machines: [mockMachine],
+          selectedMachineId: "local",
+          selectedPaneId: "p-other",
+          actions: mockActions,
+          onSelect: () => {},
+        }),
+      }),
+    );
+    await flush();
+    await flush();
+
+    // 两个项目各拉了一次 feeds（按各自 dir）
+    expect(fetchUrls.some((url) => url.startsWith("/_portal/api/plugins/chat-feeds") && url.includes(`dir=${encodeURIComponent(WS_CHILD.dir)}`))).toBe(true);
+    expect(fetchUrls.some((url) => url.startsWith("/_portal/api/plugins/chat-feeds") && url.includes(`dir=${encodeURIComponent(WS_ROOT.dir)}`))).toBe(true);
+    // 插件两席位行挂在 ws-child 分区内
+    const childRows = bodyEl().querySelectorAll('[data-workspace-row="ws-child"] [data-plugin-seat-row]');
+    expect(childRows.length).toBe(2);
+    expect(bodyEl().textContent ?? "").toContain("ext-supervisor");
+    expect(bodyEl().textContent ?? "").toContain("ext-architect");
+  });
+
+  it("TeamConfigModal can enable and save an external plugin without an architect seat", async () => {
+    let savedPayload: Record<string, unknown> | null = null;
+    const mockPlugin = {
+      pluginName: "solo-ext",
+      title: "Solo Extension",
+      description: "Seats without an architect",
+      fields: [{ key: "mode", label: "Mode", type: "text", default: "auto" }],
+      seats: [],
+      seatColumns: [],
+    };
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_init/api/plugins")) {
+        return { ok: true, status: 200, json: async () => ({ plugins: [mockPlugin] }) };
+      }
+      if (url.startsWith("/_init/api/save")) {
+        savedPayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return { ok: true, status: 200, json: async () => ({ ok: true, rosterHash: "hash-2" }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          initialized: true,
+          rosterHash: "hash-1",
+          subcliClis: ["opencode"],
+          members: [{ name: "leader", position: "leader", hcTerm: "t1" }],
+          subcliConfig: {},
+          subclis: [],
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(TeamConfigModal, {
+          open: true,
+          workspace: WS_CHILD,
+          livePanes: [fakePane("t1", WS_CHILD.dir)],
+          onClose: () => {},
+          onSaved: () => {},
+        }),
+      }),
+    );
+    await flush();
+
+    expect(bodyEl().querySelector('[data-seat-meta="architect"]')).toBeNull();
+    expect(bodyEl().querySelector('[data-external-plugins-section="1"]')).not.toBeNull();
+    const toggle = bodyEl().querySelector<HTMLInputElement>('[data-external-plugin-toggle="solo-ext"]')!;
+    expect(toggle).not.toBeNull();
+    expect(toggle.checked).toBe(false);
+    await act(async () => { toggle.click(); });
+    await flush();
+    expect(toggle.checked).toBe(true);
+
+    const saveBtn = [...bodyEl().querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent === en["team.action.save"]!,
+    )!;
+    expect(saveBtn).not.toBeUndefined();
+    await act(async () => { saveBtn.click(); });
+    await flush();
+
+    expect(savedPayload).not.toBeNull();
+    const payload = savedPayload! as {
+      members: Array<Record<string, unknown>>;
+      externalPlugins?: Array<Record<string, unknown>>;
+    };
+    expect(payload.members.some((member) => member.position === "architect")).toBe(false);
+    expect(payload.members.map((member) => member.name)).toEqual(["leader"]);
+    expect(payload.externalPlugins).toEqual([
+      { pluginName: "solo-ext", enabled: true, config: { mode: "auto" }, externalSeats: [] },
+    ]);
+  });
+
+  it("sidebar plugin seat rows render 15x15 SVG icons with distinct id/url prefixes", async () => {
+    const repeatedIcon = '<svg viewBox="0 0 16 16"><defs><linearGradient id="g1"><stop offset="0" stop-color="#fff"/></linearGradient></defs><rect width="16" height="16" fill="url(#g1)"/><use href="#g1"/></svg>';
+    const mockFeed = {
+      name: "icon-feed",
+      title: "Icon Feed",
+      ready: true,
+      connected: true,
+      hint: "",
+      seats: [
+        {
+          id: "seat-a",
+          label: "Alpha",
+          iconSvg: repeatedIcon,
+          status: "online",
+          capabilities: { canSend: false, canLoadOlder: true },
+        },
+        {
+          id: "seat-b",
+          label: "Beta",
+          iconSvg: repeatedIcon,
+          status: "idle",
+          capabilities: { canSend: false, canLoadOlder: true },
+        },
+      ],
+    };
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_portal/api/plugins/chat-feeds")) {
+        return { ok: true, status: 200, json: async () => ({ feeds: [mockFeed] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ workspaces: [WS_CHILD] }) };
+    }) as unknown as typeof fetch;
+    const mockActions = new Proxy({}, { get: () => () => {} }) as AppActions;
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(CodingHubSidebar, {
+          machines: [],
+          selectedMachineId: "local",
+          selectedPaneId: null,
+          actions: mockActions,
+          onSelect: () => {},
+        }),
+      }),
+    );
+    await flush();
+    await flush();
+
+    const rowA = bodyEl().querySelector<HTMLElement>('[data-plugin-seat-row="icon-feed:seat-a"]');
+    const rowB = bodyEl().querySelector<HTMLElement>('[data-plugin-seat-row="icon-feed:seat-b"]');
+    expect(rowA).not.toBeNull();
+    expect(rowB).not.toBeNull();
+    expect(rowA!.textContent ?? "").toContain("Alpha");
+    expect(rowB!.textContent ?? "").toContain("Beta");
+    expect(rowA!.querySelector(".ch-sb-plugin-seat-dot.is-online")).not.toBeNull();
+    expect(rowB!.querySelector(".ch-sb-plugin-seat-dot.is-offline")).not.toBeNull();
+
+    const iconA = rowA!.querySelector<HTMLElement>('[data-plugin-seat-icon="1"]')!;
+    const iconB = rowB!.querySelector<HTMLElement>('[data-plugin-seat-icon="1"]')!;
+    expect(iconA).not.toBeNull();
+    expect(iconB).not.toBeNull();
+    expect(iconA.style.width).toBe("15px");
+    expect(iconA.style.height).toBe("15px");
+    expect(iconB.style.width).toBe("15px");
+    expect(iconB.style.height).toBe("15px");
+
+    const prefixOf = (icon: HTMLElement): string | undefined => /id="([\w-]+)-g1"/.exec(icon.innerHTML)?.[1];
+    const prefixA = prefixOf(iconA);
+    const prefixB = prefixOf(iconB);
+    expect(prefixA).toBeTruthy();
+    expect(prefixB).toBeTruthy();
+    expect(prefixA).not.toBe(prefixB);
+    expect(iconA.innerHTML).not.toContain('id="g1"');
+    expect(iconB.innerHTML).not.toContain('id="g1"');
+    expect(iconA.innerHTML).toContain(`url(#${prefixA}-g1)`);
+    expect(iconB.innerHTML).toContain(`url(#${prefixB}-g1)`);
+    expect(iconA.innerHTML).toContain(`href="#${prefixA}-g1"`);
+    expect(iconB.innerHTML).toContain(`href="#${prefixB}-g1"`);
+  });
+
+  it("plugin chat view: selecting seat renders read-only ChatTurn timeline, triggers load_older, and clears on local session click", async () => {
+    const mockFeed = {
+      name: "demo-feed",
+      title: "Demo Feed",
+      ready: true,
+      connected: true,
+      hint: "",
+      seats: [
+        {
+          id: "seat-main",
+          label: "Remote Seat",
+          status: "online" as const,
+          capabilities: { canSend: false, canLoadOlder: true },
+        },
+      ],
+    };
+    const actionRequests: Array<Record<string, unknown>> = [];
+    const localSelections: Array<{ machineId: string; paneId: string | null }> = [];
+    const baseMessages = [
+      { id: "m-1", role: "user", ts: "2026-12-16T08:00:00Z", text: "Hello **world**" },
+      { id: "m-2", role: "assistant", ts: "2026-12-16T08:00:05Z", text: "Reply with `inlineCode`" },
+    ];
+    const olderMessages = [
+      { id: "m-0", role: "user", ts: "2026-12-16T07:55:00Z", text: "Earlier prompt" },
+      ...baseMessages,
+    ];
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-feed/messages")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            feed: {
+              seatId: "seat-main",
+              connected: true,
+              hasMore: true,
+              loadingOlder: false,
+              updatedAt: "2026-12-16T08:00:05Z",
+              messages: baseMessages,
+            },
+          }),
+        };
+      }
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-feed/action")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        actionRequests.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              ok: true,
+              action: body.action,
+              seatId: "seat-main",
+              loadedMore: true,
+              feed: {
+                seatId: "seat-main",
+                connected: true,
+                hasMore: false,
+                loadingOlder: false,
+                updatedAt: "2026-12-16T08:01:00Z",
+                messages: olderMessages,
+              },
+            },
+          }),
+        };
+      }
+      if (url.startsWith("/_portal/api/plugins/chat-feeds")) {
+        return { ok: true, status: 200, json: async () => ({ feeds: [mockFeed] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ workspaces: [WS_CHILD] }) };
+    }) as unknown as typeof fetch;
+
+    const mockActions = new Proxy({}, { get: () => () => {} }) as AppActions;
+    const localPane = fakePane("pane-1", WS_CHILD.dir, { title: "Local Leader" });
+    const mockMachine: Machine = {
+      id: "local",
+      name: "Local",
+      kind: "local",
+      state: "connected",
+      snapshot: { workspaces: [], panes: [localPane] },
+    } as unknown as Machine;
+
+    let selectedSeat: SelectedPluginSeat | null = null;
+    const rerender = async () => {
+      await page.render(
+        createElement(SettingsProvider, {
+          children: createElement(
+            PluginChatSelectionContext.Provider,
+            {
+              value: {
+                selectedSeat,
+                selectSeat: (next: SelectedPluginSeat | null) => {
+                  selectedSeat = next;
+                },
+              },
+            },
+            createElement(
+              "div",
+              null,
+              createElement(CodingHubSidebar, {
+                machines: [mockMachine],
+                selectedMachineId: "local",
+                selectedPaneId: "pane-1",
+                actions: mockActions,
+                onSelect: (machineId: string, paneId: string | null) => {
+                  localSelections.push({ machineId, paneId });
+                },
+              }),
+              selectedSeat !== null
+                ? createElement(PluginChatView, {
+                    selection: selectedSeat,
+                    pollMs: 0,
+                  })
+                : null,
+            ),
+          ),
+        }),
+      );
+      await flush();
+      await flush();
+    };
+
+    await rerender();
+
+    const seatBtn = bodyEl().querySelector<HTMLButtonElement>('[data-plugin-seat-row="demo-feed:seat-main"]');
+    expect(seatBtn).not.toBeNull();
+    await act(async () => { seatBtn!.click(); });
+    expect(selectedSeat).not.toBeNull();
+    expect(selectedSeat!.seat.id).toBe("seat-main");
+
+    await rerender();
+
+    const chatView = bodyEl().querySelector<HTMLElement>('[data-plugin-chat-view="demo-feed"]');
+    expect(chatView).not.toBeNull();
+    expect(chatView!.querySelector('[data-plugin-chat-readonly="1"]')?.textContent).toBe(en["pluginChat.readOnlyBadge"]!);
+    expect(chatView!.querySelector("textarea")).toBeNull();
+    expect(chatView!.querySelector(".view-switch")).toBeNull();
+    expect(chatView!.querySelector('[data-plugin-chat-timeline="1"]')).not.toBeNull();
+    expect(chatView!.textContent).toContain("Hello");
+    expect(chatView!.textContent).toContain("inlineCode");
+    expect(chatView!.querySelector("strong")?.textContent).toBe("world");
+    expect(chatView!.querySelector("code")?.textContent).toBe("inlineCode");
+
+    const loadOlderBtn = chatView!.querySelector<HTMLButtonElement>('[data-plugin-chat-load-older="1"]');
+    expect(loadOlderBtn).not.toBeNull();
+    await act(async () => { loadOlderBtn!.click(); });
+    await flush();
+
+    expect(actionRequests.length).toBe(1);
+    expect(actionRequests[0]!.action).toBe("load_older");
+    expect(actionRequests[0]!.seatId).toBe("seat-main");
+    expect(chatView!.textContent).toContain("Earlier prompt");
+
+    const localRow = bodyEl().querySelector<HTMLButtonElement>('[data-session-row="pane-1"] button.ch-sb-pane-main');
+    expect(localRow).not.toBeNull();
+    await act(async () => { localRow!.click(); });
+    expect(selectedSeat).toBeNull();
+    expect(localSelections).toEqual([{ machineId: "local", paneId: "pane-1" }]);
+  });
+
+  it("plugin chat view: disconnected state shows start bridge CTA and triggers start action", async () => {
+    const actionRequests: Array<Record<string, unknown>> = [];
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-feed/action")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        actionRequests.push(body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: { ok: true, action: "start", running: true } }) };
+      }
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-feed/messages")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            feed: {
+              seatId: "seat-main",
+              connected: false,
+              hasMore: false,
+              loadingOlder: false,
+              updatedAt: null,
+              messages: [],
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ feeds: [] }) };
+    }) as unknown as typeof fetch;
+
+    const selection: SelectedPluginSeat = {
+      pluginName: "demo-feed",
+      feedTitle: "Demo Feed",
+      feedReady: true,
+      feedConnected: false,
+      feedHint: "Start the local bridge service first.",
+      seat: {
+        id: "seat-main",
+        label: "Remote Seat",
+        status: "offline",
+        capabilities: { canSend: false, canLoadOlder: true },
+      },
+      dir: WS_CHILD.dir,
+    };
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(PluginChatView, {
+          selection,
+          pollMs: 0,
+        }),
+      }),
+    );
+    await flush();
+    await flush();
+
+    expect(bodyEl().querySelector('[data-plugin-chat-status="disconnected"]')).not.toBeNull();
+    expect(bodyEl().querySelector('[data-plugin-chat-disconnected="1"]')).not.toBeNull();
+    expect(bodyEl().querySelector('[data-plugin-chat-hint="1"]')?.textContent).toContain("Start the local bridge service first.");
+
+    const startBtn = bodyEl().querySelector<HTMLButtonElement>('[data-plugin-chat-start="1"]')!;
+    expect(startBtn.textContent).toBe(en["pluginChat.startBridge"]!);
+    await act(async () => { startBtn.click(); });
+    await flush();
+
+    expect(actionRequests.length).toBe(1);
+    expect(actionRequests[0]!.action).toBe("start");
+  });
+
+  it("stage152: initial load scrolls to bottom, intercepts https links into resource modal, and supports unsupported fallback", async () => {
+    const resourceRequests: string[] = [];
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    let resolveMessages!: () => void;
+    const messagesGate = new Promise<void>((r) => { resolveMessages = r; });
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-feed/messages")) {
+        await messagesGate;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            feed: {
+              seatId: "seat-main",
+              connected: true,
+              hasMore: false,
+              loadingOlder: false,
+              updatedAt: "2026-12-16T06:00:00Z",
+              messages: [
+                {
+                  id: "m1",
+                  role: "assistant",
+                  ts: "2026-12-16T06:00:00Z",
+                  text: "See [Design Doc](https://files.example.org/doc/readme) and [Archive](https://files.example.org/bin.zip)",
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-feed/resource")) {
+        resourceRequests.push(url);
+        if (url.includes("readme")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              resource: {
+                supported: true,
+                title: "Design Doc.md",
+                mimeType: "text/markdown",
+                kind: "markdown",
+                content: "# Preview Heading\n\nPreview **body**",
+                truncated: false,
+                url: "https://files.example.org/doc/readme",
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            resource: {
+              supported: false,
+              title: "bin.zip",
+              mimeType: "application/zip",
+              kind: "unsupported",
+              content: "",
+              truncated: false,
+              url: "https://files.example.org/bin.zip",
+              reason: "Binary archive cannot be previewed",
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+
+    const selection: SelectedPluginSeat = {
+      pluginName: "demo-feed",
+      feedTitle: "Demo Feed",
+      feedReady: true,
+      feedConnected: true,
+      feedHint: "",
+      seat: {
+        id: "seat-main",
+        label: "Remote Seat",
+        status: "online",
+        capabilities: { canSend: false, canLoadOlder: true },
+      },
+      dir: WS_CHILD.dir,
+    };
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(PluginChatView, {
+          selection,
+          pollMs: 0,
+        }),
+      }),
+    );
+
+    const scrollEl = bodyEl().querySelector<HTMLDivElement>('[data-plugin-chat-scroll="1"]')!;
+    Object.defineProperty(scrollEl, "scrollHeight", { value: 920, configurable: true });
+    resolveMessages();
+    await flush();
+    await flush();
+
+    // 1. Initial load scrolls to bottom and hides composer when canSend === false
+    expect(scrollEl.scrollTop).toBe(920);
+    expect(bodyEl().querySelector('[data-plugin-chat-composer="1"]')).toBeNull();
+    expect(bodyEl().querySelector('[data-plugin-chat-readonly="1"]')).not.toBeNull();
+
+    // 2. Click markdown link -> intercepts default navigation and opens PluginResourceModal
+    const links = Array.from(bodyEl().querySelectorAll<HTMLAnchorElement>('[data-plugin-chat-timeline="1"] a[href]'));
+    expect(links.length).toBeGreaterThanOrEqual(2);
+    const mdLink = links.find((a) => a.getAttribute("href")?.includes("readme"))!;
+    const clickEv = new window.MouseEvent("click", { bubbles: true, cancelable: true });
+    await act(async () => { mdLink.dispatchEvent(clickEv); });
+    await flush();
+    await flush();
+
+    expect(clickEv.defaultPrevented).toBe(true);
+    expect(resourceRequests.length).toBe(1);
+    const modal = document.body.querySelector('[data-plugin-resource-modal="1"]');
+    expect(modal).not.toBeNull();
+    expect(modal!.querySelector('[data-plugin-resource-markdown="1"]')?.textContent).toContain("Preview Heading");
+    expect(modal!.querySelector('[data-plugin-resource-open-external="1"]')?.getAttribute("href")).toBe("https://files.example.org/doc/readme");
+
+    // Close modal then open unsupported link
+    const closeBtn = modal!.querySelector<HTMLButtonElement>('[data-plugin-resource-close="1"]')!;
+    await act(async () => { closeBtn.click(); });
+    await flush();
+    expect(document.body.querySelector('[data-plugin-resource-modal="1"]')).toBeNull();
+
+    const zipLink = links.find((a) => a.getAttribute("href")?.includes("bin.zip"))!;
+    await act(async () => { zipLink.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true })); });
+    await flush();
+    await flush();
+
+    const modal2 = document.body.querySelector('[data-plugin-resource-modal="1"]');
+    expect(modal2).not.toBeNull();
+    expect(modal2!.querySelector('[data-plugin-resource-unsupported="1"]')?.textContent).toContain("Binary archive cannot be previewed");
+    expect(modal2!.querySelector('[data-plugin-resource-fallback-open="1"]')?.getAttribute("href")).toBe("https://files.example.org/bin.zip");
+  });
+
+  it("stage152: canSend composer sends on Enter, clears draft on success, preserves draft on error, and hides in watching mode", async () => {
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    let shouldFail = false;
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-feed/action")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        sentPayloads.push(body);
+        if (shouldFail) {
+          return { ok: false, status: 500, json: async () => ({ ok: false, error: "tab_offline" }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              ok: true,
+              action: "send_message",
+              sent: true,
+              seatId: "seat-main",
+            },
+          }),
+        };
+      }
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-feed/messages")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            feed: {
+              seatId: "seat-main",
+              connected: true,
+              hasMore: false,
+              loadingOlder: false,
+              updatedAt: "2026-12-16T06:00:00Z",
+              messages: [{ id: "m1", role: "user", ts: null, text: "Existing" }],
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+
+    const selection: SelectedPluginSeat = {
+      pluginName: "demo-feed",
+      feedTitle: "Demo Feed",
+      feedReady: true,
+      feedConnected: true,
+      feedHint: "",
+      seat: {
+        id: "seat-main",
+        label: "Duplex Seat",
+        status: "online",
+        capabilities: { canSend: true, canLoadOlder: true },
+      },
+      dir: WS_CHILD.dir,
+    };
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(PluginChatView, {
+          selection,
+          pollMs: 0,
+        }),
+      }),
+    );
+    await flush();
+    await flush();
+
+    const textarea = bodyEl().querySelector<HTMLTextAreaElement>('[data-plugin-chat-input="1"]')!;
+    expect(textarea).not.toBeNull();
+    expect(bodyEl().querySelector('[data-plugin-chat-readonly="1"]')).toBeNull();
+
+    // Enter sends and clears draft on success
+    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      nativeSetter.call(textarea, "Hello from composer");
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      textarea.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await flush();
+    await flush();
+
+    expect(sentPayloads.length).toBe(1);
+    expect(sentPayloads[0]!.action).toBe("send_message");
+    expect(sentPayloads[0]!.text).toBe("Hello from composer");
+    expect(textarea.value).toBe("");
+
+    // Failure preserves draft and shows error alert
+    shouldFail = true;
+    await act(async () => {
+      nativeSetter.call(textarea, "Retry me");
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    const sendBtn = bodyEl().querySelector<HTMLButtonElement>('[data-plugin-chat-send="1"]')!;
+    await act(async () => { sendBtn.click(); });
+    await flush();
+    await flush();
+
+    expect(textarea.value).toBe("Retry me");
+    expect(bodyEl().querySelector('[data-plugin-chat-error="1"]')?.textContent).toContain("tab_offline");
+
+    // Watching mode hides composer even when canSend is true
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(PluginChatView, {
+          selection,
+          watching: true,
+          pollMs: 0,
+        }),
+      }),
+    );
+    await flush();
+    expect(bodyEl().querySelector('[data-plugin-chat-composer="1"]')).toBeNull();
+  });
+
+  // Stage 160 S1b: PluginResourceModal opaque modal class and PluginSeatRow copyActions menu
+  it("(a) PluginResourceModal mounts with both ch-modal and ch-pchat-resource-modal classes", async () => {
+    const mockFetch = async () =>
+      new Response(
+        JSON.stringify({
+          supported: true,
+          title: "spec.md",
+          mimeType: "text/markdown",
+          kind: "markdown",
+          content: "# Spec\nHello",
+          truncated: false,
+          url: "https://example.test/doc/1",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(PluginResourceModal, {
+          pluginName: "demo-chat",
+          url: "https://example.test/doc/1",
+          onClose: () => {},
+          fetchImpl: mockFetch as unknown as typeof fetch,
+        }),
+      }),
+    );
+    await flush();
+    await flush();
+
+    const modalEl = bodyEl().querySelector('[data-plugin-resource-modal="1"]');
+    expect(modalEl).not.toBeNull();
+    expect(modalEl!.classList.contains("ch-modal")).toBe(true);
+    expect(modalEl!.classList.contains("ch-pchat-resource-modal")).toBe(true);
+  });
+
+  it("(b) PluginSeatRow renders copyActions in menu, copies text on click, closes menu, and omits when absent", async () => {
+    const copiedTexts: string[] = [];
+    const origClipboard = Object.getOwnPropertyDescriptor(window.navigator, "clipboard");
+    Object.defineProperty(window.navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copiedTexts.push(text);
+        },
+      },
+    });
+
+    const feed = {
+      name: "demo-chat",
+      title: "External Chat",
+      ready: true,
+      connected: true,
+      bridgeRunning: true,
+      extensionConnected: true,
+      hint: "",
+      seats: [],
+    };
+    const seatWithCopy = {
+      id: "seat-with-copy",
+      label: "Seat Alpha",
+      engine: "ext-web",
+      status: "online" as const,
+      capabilities: { canSend: true, canLoadOlder: true },
+      copyActions: [
+        { id: "init-prompt", label: "Copy Setup Prompt", text: "Step 1: init seat alpha" },
+      ],
+    };
+    const seatNoCopy = {
+      id: "seat-no-copy",
+      label: "Seat Beta",
+      engine: "ext-web",
+      status: "online" as const,
+      capabilities: { canSend: true, canLoadOlder: true },
+    };
+
+    try {
+      await page.render(
+        createElement(SettingsProvider, {
+          children: createElement(
+            "div",
+            null,
+            createElement(PluginSeatRow, {
+              feed,
+              seat: seatWithCopy,
+              selected: false,
+              dir: "/tmp/demo-160",
+              onOpen: () => {},
+            }),
+            createElement(PluginSeatRow, {
+              feed,
+              seat: seatNoCopy,
+              selected: false,
+              dir: "/tmp/demo-160",
+              onOpen: () => {},
+            }),
+          ),
+        }),
+      );
+      await flush();
+
+      // Open menu on seat-with-copy
+      const rowA = bodyEl().querySelector('[data-plugin-seat-row="demo-chat:seat-with-copy"]')!;
+      expect(rowA).not.toBeNull();
+      const menuBtnA = rowA.querySelector<HTMLButtonElement>("[data-plugin-seat-menu-btn]")!;
+      await act(async () => { menuBtnA.click(); });
+      await flush();
+
+      const copyBtn = bodyEl().querySelector<HTMLButtonElement>('[data-plugin-seat-copy-action="init-prompt"]');
+      expect(copyBtn).not.toBeNull();
+      expect(copyBtn!.textContent).toContain("Copy Setup Prompt");
+
+      await act(async () => { copyBtn!.click(); });
+      await flush();
+
+      expect(copiedTexts).toEqual(["Step 1: init seat alpha"]);
+      expect(bodyEl().querySelector('[data-plugin-seat-menu="demo-chat:seat-with-copy"]')).toBeNull();
+      expect(rowA.querySelector('[data-plugin-seat-copied-toast="1"]')).not.toBeNull();
+
+      // Open menu on seat-no-copy -> must NOT render any copyAction item
+      const rowB = bodyEl().querySelector('[data-plugin-seat-row="demo-chat:seat-no-copy"]')!;
+      expect(rowB).not.toBeNull();
+      const menuBtnB = rowB.querySelector<HTMLButtonElement>("[data-plugin-seat-menu-btn]")!;
+      await act(async () => { menuBtnB.click(); });
+      await flush();
+
+      expect(bodyEl().querySelector('[data-plugin-seat-menu="demo-chat:seat-no-copy"]')).not.toBeNull();
+      expect(bodyEl().querySelector("[data-plugin-seat-copy-action]")).toBeNull();
+    } finally {
+      if (origClipboard) {
+        Object.defineProperty(window.navigator, "clipboard", origClipboard);
+      } else {
+        delete (window.navigator as unknown as Record<string, unknown>).clipboard;
+      }
+    }
+  });
+
+  it("(c) PluginSeatRow mode:send sends via send_message, shows sent notice, and mode:copy still copies", async () => {
+    page.window.localStorage.setItem("ovis:settings", JSON.stringify({ language: "zh" }));
+    const copiedTexts: string[] = [];
+    const origClipboard = Object.getOwnPropertyDescriptor(window.navigator, "clipboard");
+    Object.defineProperty(window.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (text: string) => { copiedTexts.push(text); } },
+    });
+    const actionRequests: Array<Record<string, unknown>> = [];
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-chat/action")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        actionRequests.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, result: { ok: true, action: "send_message", seatId: body.seatId, sent: true } }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+
+    const feed = { name: "demo-chat", title: "External Chat", ready: true, connected: true, hint: "", seats: [] };
+    const seat = {
+      id: "seat-send",
+      label: "Seat Send",
+      engine: "ext-web",
+      status: "online" as const,
+      capabilities: { canSend: true, canLoadOlder: true },
+      copyActions: [
+        { id: "send-prompt", label: "Send Setup Prompt", text: "Please init seat", mode: "send" as const },
+        { id: "copy-prompt", label: "Copy Setup Prompt", text: "copy this text", mode: "copy" as const },
+        { id: "plain-copy", label: "Plain Copy", text: "plain text" },
+      ],
+    };
+
+    try {
+      await page.render(
+        createElement(SettingsProvider, {
+          children: createElement(PluginSeatRow, { feed, seat, selected: false, dir: "/tmp/demo-172", onOpen: () => {} }),
+        }),
+      );
+      await flush();
+
+      const row = bodyEl().querySelector('[data-plugin-seat-row="demo-chat:seat-send"]')!;
+      await act(async () => { row.querySelector<HTMLButtonElement>("[data-plugin-seat-menu-btn]")!.click(); });
+      await flush();
+
+      const sendBtn = bodyEl().querySelector<HTMLButtonElement>('[data-plugin-seat-send-action="send-prompt"]');
+      expect(sendBtn).not.toBeNull();
+      expect(sendBtn!.textContent).toContain("Send Setup Prompt");
+      expect(sendBtn!.disabled).toBe(false);
+      expect(bodyEl().querySelector('[data-plugin-seat-copy-action="copy-prompt"]')).not.toBeNull();
+      expect(bodyEl().querySelector('[data-plugin-seat-copy-action="plain-copy"]')).not.toBeNull();
+      expect(bodyEl().querySelector('[data-plugin-seat-copy-action="send-prompt"]')).toBeNull();
+
+      await act(async () => { sendBtn!.click(); });
+      await flush();
+      await flush();
+
+      expect(actionRequests).toEqual([
+        { action: "send_message", seatId: "seat-send", text: "Please init seat", dir: "/tmp/demo-172" },
+      ]);
+      expect(bodyEl().querySelector('[data-plugin-seat-menu="demo-chat:seat-send"]')).toBeNull();
+      expect(bodyEl().querySelector('[data-plugin-seat-copied-toast="1"]')?.textContent).toBe(zh["sidebar.pluginSeatPromptSent"]);
+      expect(copiedTexts).toEqual([]);
+
+      // mode:"copy" still uses clipboard and does not call the action endpoint
+      const row2 = bodyEl().querySelector('[data-plugin-seat-row="demo-chat:seat-send"]')!;
+      await act(async () => { row2.querySelector<HTMLButtonElement>("[data-plugin-seat-menu-btn]")!.click(); });
+      await flush();
+      const copyBtn = bodyEl().querySelector<HTMLButtonElement>('[data-plugin-seat-copy-action="copy-prompt"]')!;
+      await act(async () => { copyBtn.click(); });
+      await flush();
+      expect(copiedTexts).toEqual(["copy this text"]);
+      expect(actionRequests.length).toBe(1);
+    } finally {
+      if (origClipboard) {
+        Object.defineProperty(window.navigator, "clipboard", origClipboard);
+      } else {
+        delete (window.navigator as unknown as Record<string, unknown>).clipboard;
+      }
+    }
+  });
+
+  it("(d) PluginSeatRow mode:send shows send-failed notice on rejection", async () => {
+    page.window.localStorage.setItem("ovis:settings", JSON.stringify({ language: "zh" }));
+    const actionRequests: Array<Record<string, unknown>> = [];
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-chat/action")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        actionRequests.push(body);
+        return { ok: false, status: 500, json: async () => ({ ok: false, code: "send_not_supported", error: "boom" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+
+    const feed = { name: "demo-chat", title: "External Chat", ready: true, connected: true, hint: "", seats: [] };
+    const seat = {
+      id: "seat-send-fail",
+      label: "Seat Send Fail",
+      engine: "ext-web",
+      status: "online" as const,
+      capabilities: { canSend: true, canLoadOlder: true },
+      copyActions: [{ id: "send-prompt", label: "Send Setup Prompt", text: "Please init", mode: "send" as const }],
+    };
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(PluginSeatRow, { feed, seat, selected: false, dir: "/tmp/demo-172", onOpen: () => {} }),
+      }),
+    );
+    await flush();
+    const row = bodyEl().querySelector('[data-plugin-seat-row="demo-chat:seat-send-fail"]')!;
+    await act(async () => { row.querySelector<HTMLButtonElement>("[data-plugin-seat-menu-btn]")!.click(); });
+    await flush();
+    const sendBtn = bodyEl().querySelector<HTMLButtonElement>('[data-plugin-seat-send-action="send-prompt"]')!;
+    expect(sendBtn).not.toBeNull();
+    await act(async () => { sendBtn.click(); });
+    await flush();
+    await flush();
+    expect(actionRequests).toEqual([
+      { action: "send_message", seatId: "seat-send-fail", text: "Please init", dir: "/tmp/demo-172" },
+    ]);
+    expect(bodyEl().querySelector('[data-plugin-seat-copied-toast="1"]')?.textContent).toContain(zh["sidebar.pluginSeatPromptSendFailed"]);
+    expect(bodyEl().querySelector('[data-plugin-seat-copied-toast="1"]')?.textContent).toContain("boom");
+  });
+
+  it("(e) PluginSeatRow mode:send is disabled when canSend is false", async () => {
+    const actionRequests: Array<Record<string, unknown>> = [];
+    descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/_portal/api/plugins/chat-feeds/demo-chat/action")) {
+        actionRequests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: { ok: true, sent: true } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }) as unknown as typeof fetch;
+
+    const feed = { name: "demo-chat", title: "External Chat", ready: true, connected: true, hint: "", seats: [] };
+    const seat = {
+      id: "seat-readonly",
+      label: "Seat Readonly",
+      engine: "ext-web",
+      status: "online" as const,
+      capabilities: { canSend: false, canLoadOlder: true },
+      copyActions: [
+        { id: "send-prompt", label: "Send Setup Prompt", text: "Please init", mode: "send" as const },
+        { id: "copy-prompt", label: "Copy Prompt", text: "copy me" },
+      ],
+    };
+
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(PluginSeatRow, { feed, seat, selected: false, dir: "/tmp/demo-172", onOpen: () => {} }),
+      }),
+    );
+    await flush();
+    const row = bodyEl().querySelector('[data-plugin-seat-row="demo-chat:seat-readonly"]')!;
+    await act(async () => { row.querySelector<HTMLButtonElement>("[data-plugin-seat-menu-btn]")!.click(); });
+    await flush();
+    const sendBtn = bodyEl().querySelector<HTMLButtonElement>('[data-plugin-seat-send-action="send-prompt"]');
+    expect(sendBtn).not.toBeNull();
+    expect(sendBtn!.disabled).toBe(true);
+    const copyBtn = bodyEl().querySelector<HTMLButtonElement>('[data-plugin-seat-copy-action="copy-prompt"]');
+    expect(copyBtn).not.toBeNull();
+    expect(copyBtn!.disabled).toBe(false);
+    await act(async () => { sendBtn!.click(); });
+    await flush();
+    expect(actionRequests).toEqual([]);
+  });
+
+  it("(f) normalizePluginChatSeatCopyActions via fetchPluginChatFeeds handles send/copy/invalid modes", async () => {
+    const feeds = await fetchPluginChatFeeds(
+      undefined,
+      (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          feeds: [
+            {
+              name: "demo-chat",
+              title: "External Chat",
+              ready: true,
+              connected: true,
+              hint: "",
+              seats: [
+                {
+                  id: "seat-a",
+                  label: "Seat A",
+                  capabilities: { canSend: true, canLoadOlder: true },
+                  copyActions: [
+                    { id: "send-it", label: "Send", text: "hi", mode: "send" },
+                    { id: "copy-it", label: "Copy", text: "orig", mode: "copy" },
+                    { id: "plain", label: "Plain", text: "plain" },
+                    { id: "bad", label: "Bad", text: "x", mode: "exec" },
+                    { id: "bad2", label: "Bad2", text: "y", mode: 123 },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      })) as unknown as typeof fetch,
+    );
+    expect(feeds[0]?.seats[0]?.copyActions).toEqual([
+      { id: "send-it", label: "Send", text: "hi", mode: "send" },
+      { id: "copy-it", label: "Copy", text: "orig" },
+      { id: "plain", label: "Plain", text: "plain" },
+    ]);
+    expect(en["sidebar.pluginSeatPromptSent"]).toBe("Sent");
+    expect(en["sidebar.pluginSeatPromptSendFailed"]).toBe("Send failed");
   });
 });

@@ -5,7 +5,7 @@
 export const GUIDE_JA: Record<string, string> = {
   "Look again": "もう一度確認",
   "Use Tailscale or Wi-Fi instead": "代わりに Tailscale か Wi-Fi を使う",
-  "Set up Ovis": "Ovis のセットアップ",
+  "Set up CodingHub": "CodingHub のセットアップ",
   "Looking": "確認中",
   "Installed · v{version}": "インストール済み · v{version}",
   "Can't tell": "判別できません",
@@ -13,7 +13,7 @@ export const GUIDE_JA: Record<string, string> = {
   "Open the workspace": "ワークスペースを開く",
   "Open this address on your phone": "スマートフォンでこのアドレスを開いてください",
   "Close setup": "セットアップを閉じる",
-  "Ovis is ready": "準備ができました",
+  "CodingHub is ready": "準備ができました",
   "Starts in {folder}.": "{folder} で始まります。",
   "On your phone": "スマホで",
   "Pick a look": "見た目を選ぶ",

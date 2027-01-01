@@ -1,0 +1,22 @@
+{
+  "job": "subcliTiny-20260101-000000-00ff",
+  "subcli": "subcliTiny",
+  "parentName": "leaderA",
+  "parentTerm": "—",
+  "parentNativeId": "—",
+  "cli": "opencode",
+  "model": "demo-model",
+  "effort": "",
+  "role": "read",
+  "title": "合成对拍任务（最小字段）",
+  "cwd": "repo",
+  "repo": "repo",
+  "status": "done",
+  "attempts": 1,
+  "maxAttempts": 1,
+  "timeoutMinutes": 60,
+  "stallMinutes": 10,
+  "createdAt": "2026-01-01T00:00:00.000Z",
+  "notify": "none",
+  "diffStat": ""
+}

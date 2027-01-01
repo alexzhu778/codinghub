@@ -158,9 +158,9 @@ async function pressInMenu(keys: Parameters<typeof keyDown>[0], enterSends: bool
   let sends = 0;
   prevented = false;
   spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings: { ...settingsModule.DEFAULT_SETTINGS, showUsage: false, enterSends }, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
-  spyOn(commandsModule, "usePaneCommands").mockReturnValue([{ name: "review", description: "Review the changes", source: "user" }]);
-  const props: ComposerProps = { paneId: pane, agent: "claude", agentStatus: "working", connected: true, autoFocus: false, onSend: () => { sends += 1; return true; }, onAbort() {}, onUploadImage: async () => "" };
-  composerDrafts.set(draftKey, "/rev", "replace");
+  spyOn(commandsModule, "usePaneCommands").mockReturnValue([{ name: "review", description: "Review the changes", source: "skill", trigger: "$" }]);
+  const props: ComposerProps = { paneId: pane, agent: "codex", agentStatus: "working", connected: true, autoFocus: false, onSend: () => { sends += 1; return true; }, onAbort() {}, onUploadImage: async () => "" };
+  composerDrafts.set(draftKey, "$rev", "replace");
   await page.render(<Composer {...props} />);
   expect(page.container.querySelectorAll('[role="listbox"]').length).toBeGreaterThan(0);
   prevented = await keyDown(keys, key);
@@ -172,7 +172,7 @@ for (const enterSends of [false, true]) {
     ["Ctrl+Alt+Enter", { ctrlKey: true, altKey: true }],
     ["Cmd+Option+Enter", { metaKey: true, altKey: true }],
   ] as const)(`%s with the completion menu open picks nothing (Enter sends ${enterSends})`, async (_name, keys) => {
-    expect(await pressInMenu(keys, enterSends)).toEqual({ sends: 0, text: "/rev" });
+    expect(await pressInMenu(keys, enterSends)).toEqual({ sends: 0, text: "$rev" });
     expect(prevented).toBe(false);
   });
 
@@ -183,7 +183,7 @@ for (const enterSends of [false, true]) {
   ] as const)(`%s with the completion menu open still picks the highlighted command (Enter sends ${enterSends})`, async (_name, keys, key) => {
     const { sends, text } = await pressInMenu(keys, enterSends, key);
     expect(sends).toBe(0);
-    expect(text.startsWith("/review")).toBe(true);
+    expect(text.startsWith("$review")).toBe(true);
     expect(prevented).toBe(true);
   });
 }

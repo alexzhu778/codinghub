@@ -1,0 +1,24 @@
+[package]
+name = "codinghub-mail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodingHub mail office (Stage 185 1:1 port of scripts/mail, scripts/hc, scripts/input, scripts/input-row, scripts/pty-lock)"
+
+[dependencies]
+codinghub-engines.workspace = true
+codinghub-project.workspace = true
+codinghub-rpc-types.workspace = true
+chrono.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

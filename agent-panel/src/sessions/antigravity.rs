@@ -171,6 +171,9 @@ pub(crate) fn discover_antigravity_sessions_at(
                         lifecycle: None,
                         profile_name,
                         profile_id,
+                        resumable: true,
+                        unresumable_reason: None,
+                        resume_uses_native_account: false,
                     });
                     if out.len() >= limit {
                         break;
@@ -229,6 +232,9 @@ pub(crate) fn discover_antigravity_sessions_at(
                 lifecycle: None,
                 profile_name,
                 profile_id,
+                resumable: true,
+                unresumable_reason: None,
+                resume_uses_native_account: false,
             }
         })
         .collect()

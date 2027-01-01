@@ -43,3 +43,5 @@ external_dir_mode = "none"
 network_extension_package = "pi-web-access"
 network_extension_entries = ["dist/index.js", "index.ts"]
 network_retrieval_only = true
+model_extension_packages = ["command-code=pi-command-code"]
+model_extension_entries = ["dist/index.js", "index.ts"]

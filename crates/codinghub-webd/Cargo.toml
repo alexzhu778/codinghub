@@ -1,0 +1,47 @@
+[package]
+name = "codinghub-webd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodingHub Stage 186/187 front-door proxy, static web/dist, portal auth, and /_panel/* proxy"
+
+[[bin]]
+name = "codinghub-webd"
+path = "src/main.rs"
+
+[features]
+default = []
+test-no-auth = []
+
+[dependencies]
+agent-panel.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes = "1"
+chrono.workspace = true
+codinghub-ovisd.workspace = true
+codinghub-portal.workspace = true
+codinghub-rpc-types.workspace = true
+codinghub-scaffold.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+http = "1.5"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1.13", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+scrypt.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tower-service = "0.3"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+futures-util = "0.3"
+tempfile.workspace = true
+tokio-tungstenite = "0.29"

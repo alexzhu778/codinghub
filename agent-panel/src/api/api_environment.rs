@@ -124,19 +124,22 @@ async fn collect_api_environment_sessions(
         return Vec::new();
     }
 
+    let terminals = state.herdr.list_terminals(true).await.ok();
+    let live_terminals: Vec<crate::herdr::HerdrTerminal> = terminals
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|term| term.state.eq_ignore_ascii_case("live"))
+        .collect();
+    if !live_terminals.is_empty() {
+        let _ = crate::api::instances::reconcile_rotated_instances(&state.db, &live_terminals);
+    }
+
     let db_records: Vec<crate::models::StoredInstanceRecord> = state
         .db
         .list_instances()
         .unwrap_or_default()
         .into_iter()
         .filter(|rec| rec.agent == agent && eligible.contains_key(&rec.profile_id))
-        .collect();
-
-    let terminals = state.herdr.list_terminals(true).await.ok();
-    let live_terminals: Vec<crate::herdr::HerdrTerminal> = terminals
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|term| term.state.eq_ignore_ascii_case("live"))
         .collect();
 
     let mut out: Vec<ApiEnvironmentSessionEntry> = Vec::new();
@@ -263,18 +266,42 @@ async fn collect_api_environment_sessions(
     out
 }
 
+fn shared_api_dir_missing_core_files(agent: AgentKind, dir: &std::path::Path) -> bool {
+    match agent {
+        AgentKind::Claude => !dir.join("settings.json").is_file(),
+        AgentKind::Codex => !dir.join("auth.json").is_file() || !dir.join("config.toml").is_file(),
+        _ => false,
+    }
+}
+
 async fn build_api_environment_response(
     state: &AppState,
     agent: AgentKind,
 ) -> Result<ApiEnvironmentResponse, ApiError> {
     let mounted_profile_id = state.db.get_api_environment(agent.as_str())?;
-    let mounted_name = match mounted_profile_id.as_deref() {
-        Some(pid) => state
-            .db
-            .get_profile(pid)?
-            .map(|row| row.summary.name.clone()),
+    let mounted_row = match mounted_profile_id.as_deref() {
+        Some(pid) => state.db.get_profile(pid)?,
         None => None,
     };
+    // Stage 166 (M1-1): 若已挂载但 account-api/ 核心配置缺失，幂等补写一次。
+    if let Some(ref row) = mounted_row {
+        let shared_dir = state.config.agent_api_shared_dir(agent);
+        if shared_api_dir_missing_core_files(agent, &shared_dir)
+            && !row.encrypted_payload.is_empty()
+        {
+            if let Err(err) =
+                crate::api::profiles::sync_shared_api_replica_for_row(state, row).await
+            {
+                tracing::warn!(
+                    agent = %agent,
+                    profile_id = %row.summary.id,
+                    error = ?err,
+                    "failed to self-heal missing account-api/ replica on get_api_environment"
+                );
+            }
+        }
+    }
+    let mounted_name = mounted_row.as_ref().map(|row| row.summary.name.clone());
     // 悬空记录（profile 已删）按未挂载处理：mounted_name 为 null 时
     // mounted_profile_id 也应为 null（get_api_environment 已做此兜底，
     // 这里再防御一次）。
@@ -337,6 +364,18 @@ pub async fn mount_api_environment(
     state
         .db
         .set_api_environment(agent.as_str(), &profile_id, &Utc::now().to_rfc3339())?;
+    // Stage 166 (M1-1): 挂载立即原子写入 <data_dir>/<agent>-accounts/account-api/，
+    // 并刷新 env_models / env_providers 与 rotate-capabilities.json。
+    crate::api::profiles::sync_shared_api_replica_for_row(&state, &row).await?;
+    let _ = crate::api::system::refresh_env_for_profile(&state, agent, &profile_id).await;
+    if let Err(err) = crate::api::system::write_rotate_capabilities_snapshot(&state) {
+        tracing::warn!(
+            agent = %agent,
+            profile_id = %profile_id,
+            error = %err,
+            "failed to refresh rotate-capabilities snapshot after mount_api_environment"
+        );
+    }
     Ok(Json(build_api_environment_response(&state, agent).await?))
 }
 
@@ -415,7 +454,22 @@ mod tests {
             .db
             .insert_profile(&ProfileRow {
                 summary,
-                encrypted_payload: Vec::new(),
+                encrypted_payload: {
+                    let payload = crate::models::SecretPayload {
+                        api_key: Some("sk-ant-test-mount-key-123456".to_string()),
+                        base_url: Some("https://api.example.com".to_string()),
+                        model: Some(match agent {
+                            AgentKind::Codex => "gpt-5.4".to_string(),
+                            _ => "claude-sonnet-4-6".to_string(),
+                        }),
+                        ..Default::default()
+                    };
+                    state
+                        .crypto
+                        .encrypt(&serde_json::to_vec(&payload).unwrap())
+                        .unwrap()
+                        .into_bytes()
+                },
             })
             .unwrap();
         id
@@ -540,5 +594,58 @@ mod tests {
         // clear 已挂载后可重新挂载其它卡。
         assert!(state.db.clear_api_environment("codex").unwrap());
         assert_eq!(state.db.get_api_environment("codex").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn stage166_t1_mount_immediately_syncs_account_api_env_models_and_rotate_snapshot() {
+        let tmp = tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let claude_id = insert_profile(&state, AgentKind::Claude, AuthKind::ApiKey, vec![]);
+        let codex_id = insert_profile(&state, AgentKind::Codex, AuthKind::ApiKey, vec![]);
+
+        // Mount Claude API card -> immediately writes claude-accounts/account-api/settings.json,
+        // env_models, env_providers, and rotate-capabilities.json.
+        let Json(resp) = mount_api_environment(
+            State(state.clone()),
+            Path("claude".into()),
+            Json(MountApiEnvironmentRequest {
+                profile_id: claude_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.mounted_profile_id.as_deref(), Some(claude_id.as_str()));
+        let claude_api_dir = state.config.agent_api_shared_dir(AgentKind::Claude);
+        let claude_settings = std::fs::read_to_string(claude_api_dir.join("settings.json")).unwrap();
+        assert!(claude_settings.contains("claude-sonnet-4-6"), "{claude_settings}");
+        let claude_env = state.db.get_env_model("claude", &claude_id).unwrap().expect("claude env_models row");
+        assert_eq!(claude_env.env_dir, claude_api_dir.display().to_string());
+        assert_eq!(claude_env.source_kind, "panel_api");
+        assert!(state.config.data_dir.join("rotate-capabilities.json").is_file());
+
+        // Mount Codex API card -> immediately writes codex-accounts/account-api/{auth.json,config.toml}
+        let Json(resp_codex) = mount_api_environment(
+            State(state.clone()),
+            Path("codex".into()),
+            Json(MountApiEnvironmentRequest {
+                profile_id: codex_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_codex.mounted_profile_id.as_deref(), Some(codex_id.as_str()));
+        let codex_api_dir = state.config.agent_api_shared_dir(AgentKind::Codex);
+        assert!(codex_api_dir.join("auth.json").is_file());
+        assert!(codex_api_dir.join("config.toml").is_file());
+        let codex_env = state.db.get_env_model("codex", &codex_id).unwrap().expect("codex env_models row");
+        assert_eq!(codex_env.env_dir, codex_api_dir.display().to_string());
+        assert_eq!(codex_env.source_kind, "panel_api");
+
+        // Self-heal on GET if account-api/settings.json was removed externally.
+        std::fs::remove_file(claude_api_dir.join("settings.json")).unwrap();
+        let Json(_) = get_api_environment(State(state.clone()), Path("claude".into()))
+            .await
+            .unwrap();
+        assert!(claude_api_dir.join("settings.json").is_file());
     }
 }

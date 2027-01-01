@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { PaneView } from "../../lib/actions.ts";
 import { useT } from "../../lib/i18n.ts";
 import { QuickKeysBar } from "../keys/QuickKeysBar.tsx";
+import { cancelRotate, fetchWorkspaces } from "../sidebar/api.ts";
+import { extractRotateRoleLabel, normalizeDirPath } from "../sidebar/logic.ts";
 import { useCodingHubStatus } from "../status/context.tsx";
 import {
   clearRescuedDraft,
@@ -14,6 +16,19 @@ import {
   shouldShowRotateFloatingBanner,
 } from "../status/locks.ts";
 import { MailWidgets } from "../status/MailWidgets.tsx";
+
+/** 键盘/输入类锁事件额外兼容以 document.activeElement 判定窗格归属。 */
+const CH_PTY_LOCK_ACTIVE_ELEMENT_EVENTS = new Set<string>([
+  "keydown",
+  "keypress",
+  "keyup",
+  "beforeinput",
+  "input",
+  "paste",
+  "compositionstart",
+  "compositionupdate",
+  "compositionend",
+]);
 
 export function CodingHubPaneOverlay({
   paneId,
@@ -29,21 +44,83 @@ export function CodingHubPaneOverlay({
   labels?: Record<string, string> | null;
 }) {
   const t = useT();
-  const { activeRotates, activeMailState, lockedTerms, refreshMailState } =
+  const { activeRotates, activeMailState, lockedTerms, refreshMailState, refreshRotates } =
     useCodingHubStatus();
   const markerRef = useRef<HTMLSpanElement | null>(null);
   const [rescuedNow, setRescuedNow] = useState(false);
+  const [cancellingRotate, setCancellingRotate] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
 
   const lockInfo = lockedTerms.get(paneId) ?? null;
   const mailLocked = isMailLock(lockInfo);
   const mailState = activeMailState[paneId];
+  const paneRoleLabel = extractRotateRoleLabel({ labels });
+  const paneDir = normalizeDirPath(labels?.["codinghub.dir"] || labels?.["codinghub.project_root"] || labels?.["ovis.workspace_dir"] || "");
+  const paneProj = (labels?.["codinghub.project"] || labels?.["ovis.workspace"] || labels?.project || "").trim();
+  const isSameProject = (rot: { dir?: string | null; project?: string | null }): boolean => {
+    const rotDir = normalizeDirPath(rot.dir || "");
+    const rotProj = (rot.project || "").trim();
+    if (paneDir && rotDir) return paneDir === rotDir;
+    return Boolean(paneProj && ((rotProj && rotProj === paneProj) || (rotDir && rotDir.split("/").filter(Boolean).pop() === paneProj)));
+  };
+  // C1680 #5: real address present -> match ONLY by address; absent -> hcTerm or same-project role fallback.
   const rotateMine =
-    activeRotates.find((a) => (a.address || a.hcTerm) === paneId) ?? null;
+    activeRotates.find((a) => {
+      const addr = (a.address || "").trim();
+      if (addr) return addr === paneId;
+      const term = (a.hcTerm || "").trim();
+      return (term && term === paneId) || (Boolean(paneRoleLabel) && a.role === paneRoleLabel && isSameProject(a));
+    }) ?? null;
   const showRotateBanner = shouldShowRotateFloatingBanner(
     active,
     rotateMine,
     lockInfo,
   );
+
+  const handleBannerCancelRotate = async () => {
+    if (!rotateMine || cancellingRotate) return;
+    const role = (rotateMine.role || paneRoleLabel || "").trim();
+    if (!role) {
+      setCancelError(t("session.error.cancelRotateFailed"));
+      return;
+    }
+    setCancellingRotate(true);
+    setCancelError(null);
+    try {
+      let workspaceId =
+        typeof (rotateMine as { workspaceId?: unknown }).workspaceId === "string"
+          ? ((rotateMine as { workspaceId?: string }).workspaceId ?? "").trim()
+          : "";
+      if (!workspaceId) {
+        const wsRes = await fetchWorkspaces();
+        if (!wsRes.ok) {
+          setCancelError(wsRes.error || t("session.error.cancelRotateFailed"));
+          return;
+        }
+        const list = wsRes.data?.workspaces ?? [];
+        const rotDir = normalizeDirPath(rotateMine.dir || "");
+        const rotProj = (rotateMine.project || "").trim();
+        const hit = rotDir
+          ? list.find((w) => normalizeDirPath(w.dir) === rotDir)
+          : rotProj
+            ? list.find((w) => w.name === rotProj)
+            : undefined;
+        workspaceId = hit?.id ?? "";
+      }
+      if (!workspaceId) {
+        setCancelError(t("session.error.cancelRotateFailed"));
+        return;
+      }
+      const res = await cancelRotate(workspaceId, role);
+      if (!res.ok) {
+        setCancelError(res.error || t("session.error.cancelRotateFailed"));
+        return;
+      }
+      await refreshRotates();
+    } finally {
+      setCancellingRotate(false);
+    }
+  };
   // 阶段 134 S1b（I-271）：带 kind=subcli 标签的任务窗格只读——顶部横幅提示并复用锁事件拦截器。
   const isSubcliReadOnly = labels?.kind === "subcli";
   const subcliJobId =
@@ -94,15 +171,23 @@ export function CodingHubPaneOverlay({
     }
 
     const guard = (ev: Event) => {
+      const targetInside =
+        ev.target instanceof Node && paneEl.contains(ev.target);
+      const activeInside =
+        CH_PTY_LOCK_ACTIVE_ELEMENT_EVENTS.has(ev.type) &&
+        document.activeElement instanceof Node &&
+        paneEl.contains(document.activeElement);
+      if (!targetInside && !activeInside) return;
+      ev.stopImmediatePropagation();
       ev.stopPropagation();
       ev.preventDefault();
     };
     for (const type of CH_PTY_LOCK_EVENTS) {
-      paneEl.addEventListener(type, guard, true);
+      document.addEventListener(type, guard, true);
     }
     return () => {
       for (const type of CH_PTY_LOCK_EVENTS) {
-        paneEl.removeEventListener(type, guard, true);
+        document.removeEventListener(type, guard, true);
       }
       if (isSubcliReadOnly && paneEl.hasAttribute("data-ch-subcli-readonly")) {
         paneEl.removeAttribute("data-ch-subcli-readonly");
@@ -170,12 +255,47 @@ export function CodingHubPaneOverlay({
                 .filter(Boolean)
                 .join(" · ")}
             </div>
+            {cancelError ? (
+              <div className="rot-stage-err" role="alert">
+                {cancelError}
+              </div>
+            ) : null}
           </div>
+          {rotateMine.lifecycle === "rotating_blocked" ? (
+            <button
+              type="button"
+              className="ch-rotate-cancel-btn"
+              data-ch-rotate-cancel-btn="1"
+              disabled={cancellingRotate}
+              onClick={() => void handleBannerCancelRotate()}
+            >
+              {t("session.menu.cancelRotate")}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
       {lockInfo ? (
-        <div className="ch-pty-lock-overlay" data-ch-pty-lock-overlay="1">
+        <div
+          className="ch-pty-lock-overlay"
+          data-ch-pty-lock-overlay="1"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onAuxClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
           <div className="ch-pty-card">
             <div className="ch-pty-icon">
               {isRotateLock ? "🔄" : mailLocked ? "✉️" : "🔒"}

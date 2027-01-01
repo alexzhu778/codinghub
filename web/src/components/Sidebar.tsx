@@ -45,6 +45,7 @@ import { PANE_DRAG_TYPE, paneDragData } from "../lib/split.ts";
 import { paneDrag } from "../lib/paneDrag.ts";
 import { publishWorkspaceRows, workspaceRows } from "../lib/adjacentTarget.ts";
 import { currentSidebarPins, pinnedGroupIds, pinnedWorkspaceIds, pruneWorkspacePins, reorderWorkspacePins, setSidebarPins, splitPinnedGroups, subscribeSidebarPins, toggleSidebarPin, workspacePinKey, type WorkspaceGroup } from "../lib/sidebarPins.ts";
+import { isBackendCapabilitySupported } from "../codinghub/capabilities.ts";
 import { HIDE_UPSTREAM } from "../codinghub/config.ts";
 
 const ERROR_NOTE_MS = 5000;
@@ -553,7 +554,7 @@ export function Sidebar({ snapshot, online, selectedPaneId, actions, watching = 
   };
   // where an agent row's tab can move, as its tab row offers it: a one-pane tab, on a PC whose layout moves tabs
   const agentMoveTargets = (pane: PaneInfo): WorkspaceInfo[] => {
-    if (snapshot === null || !moveOffered || snapshot.panes.filter((candidate) => candidate.tab_id === pane.tab_id).length !== 1) return [];
+    if (!snapshot || !Array.isArray(snapshot.panes) || !moveOffered || snapshot.panes.filter((candidate) => candidate.tab_id === pane.tab_id).length !== 1) return [];
     return moveDestinations(snapshot.workspaces, pane, pane.workspace_id);
   };
 
@@ -611,6 +612,7 @@ export function Sidebar({ snapshot, online, selectedPaneId, actions, watching = 
         : t(paneCount === 1 ? "{n} pane closes with it, and the agent in it stops." : "{n} panes close with it, and the agents in them stop.", { n: paneCount }))
         + (otherHeads ? ` ${t("The other workspaces open on this repository's main checkout close too.")}` : ""),
       run: () => leave(() => closeWorkspace(workspace.workspace_id, sameRepo.length > 0)),
+      escalation: { label: t("Close anyway"), code: "seat_active_confirm_required", run: () => leave(() => closeWorkspace(workspace.workspace_id, sameRepo.length > 0, true)) },
     }) };
     // the fold the row's click works: its worktrees' while it draws them, else its agents' (a group pinned apart, or
     // one the filter keeps without its worktrees, draws none)
@@ -634,7 +636,7 @@ export function Sidebar({ snapshot, online, selectedPaneId, actions, watching = 
         actions.openNewTab({ machineId, workspaceId: workspace.workspace_id });
       } }] : []),
       ...(!renameOffered || !renamesWorkspace(workspace.workspace_id) ? [] : [{ id: "rename-workspace", label: t("Rename workspace"), icon: Pencil, run: () => beginWorkspaceRename(workspace) }]),
-      ...(historyOffered && !watching ? [{ id: "session-history", label: t("Earlier sessions…"), icon: History, run: () => actions.openSessionHistory({ machineId, workspaceId: workspace.workspace_id, agent: (panes.length > 0 ? currentPane(workspace, panes) : null)?.agent ?? null }) }] : []),
+      ...(historyOffered && !watching && isBackendCapabilitySupported("session_history") ? [{ id: "session-history", label: t("Earlier sessions…"), icon: History, run: () => actions.openSessionHistory({ machineId, workspaceId: workspace.workspace_id, agent: (panes.length > 0 ? currentPane(workspace, panes) : null)?.agent ?? null }) }] : []),
       ...(holdsLock(closes) ? [] : [{ ...closeItem, label: t(sameRepo.length > 0 ? "Close group" : "Close workspace"), divider: false }]),
       ...worktreeItems, ...deleteItems,
       ...(repoFold ? [{ id: "fold", label: t(folded ? "Expand" : "Collapse"), icon: folded ? ChevronRight : ChevronDown, run: () => toggleWorktrees(repoKey, folded) }] : []),

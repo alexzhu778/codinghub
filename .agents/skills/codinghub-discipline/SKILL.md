@@ -1,84 +1,70 @@
 ---
 name: codinghub-discipline
-description: CodingHub 工作纪律：单活跃阶段与单写者、问题台账四态与发布门禁、产物双向防线、会话新生、禁越级直问、subcli 隔离与状态并发纪律；工程偏好细则按需查阅。
+description: CodingHub 核心工作纪律：单活跃阶段与单写者物理分区、问题台账四态与发布门禁、平台与业务双向防线、会话新生、禁越级直问、subcli 强制委派隔离以及鲜活实证与防假绿底线。
 ---
 
 # CodingHub 工作纪律
 
-> 两大板块按需定位：第一部分为配合必需设定（与脚本、看门狗硬耦合，请勿删除）；第二部分为推荐工程纪律与个人偏好（可按习惯替换，不影响平台运行）。
+> 第一部分为平台运行硬契约（与脚本、看门狗及打包门禁强耦合，请勿删除，任何工作流只可收紧不可削弱）；第二部分为工程实证纪律（验证与防假绿底线不可放宽）；恢复与清单按需查阅单层参考。
 
 # 第一部分：CodingHub 配合必需设定
 
-## 一、单活跃阶段与单写者
+## 一、单活跃阶段、单写者、按代号分区与优先级底线
 
-- **单活跃阶段防错读**：`work/stages/` 只立当前唯一活跃阶段；未来阶段长线规划先记 `ledger/decisions.md`，上一阶段验收后再建下一文件夹，防新会话读串契约。
-- **永远单写者**：`ledger/` 与 `work/stages/*/contract.md` 仅 `leader` 写；`execution.md`/`submission.md` 归对应 `supervisor`，其余角色只读、改账走请示，各角色写边界互不越界。
+- **单活跃上线阶段防错读**：`work/stages/` 同一时刻仅允许一个活跃上线阶段（后续阶段可分独立分支并行写码，按顺序逐个合入上线）；历史归档，未来规划记 `ledger/decisions.md`。
+- **单写者与按代号落位**：`ledger/`（`decisions.md` 在有独立 `architect` 时受锁共写）与 `work/stages/*/contract.md` 仅 `leader` 写；`supervisor` 各写 `execution-<名字>.md`/`submission-<名字>.md`（仅施工席位发 `stage_done`；独奏仅 `leader` 写 `execution.md`、不写 `submission*.md`；归档只读兼容裸名）；`work/architecture/` 归 `architect`（无则 `leader` 兜底）；`work/verification/` 归 `verifier`（三态物理分离）；状态与交接落 `work/status/<名字>.md` 与 `work/handoffs/<名字>/`。
+- **五级优先级与单向收紧底线**：高到低为 `human` 本轮指令、`AGENTS.md` 与纪律第一部分、在途合同、个人工作流、职位默认。工作流只调分工节奏，**可收紧、绝不可放宽委派强制性、角色权限、白名单、沙盒上限、凭据隔离、真入口与失败用例、鲜活实证、独立初审、高风险验收及发布门禁**；已锁合同不随偏好追改，报错或冲突停派报 `human`。
 
 ## 二、`issues.md` 四态
 
-- 发现未决问题只许落 `ledger/issues.md`，状态只有四种：🔴 开·阻塞 ｜ 🟡 开·不阻塞 ｜ ✅ 已修 ｜ ❌ 不修，无第五态。
-- 🟡 写明为何不阻塞，✅ 写提交号，❌ 写理由与复活条件；准备动手修复时升级为 `T###` 入 `ledger/tasks.md` 并在原行标指针。
-- 问题默认先修后记：低风险且属本轮范围本轮修完，未修完必落四态条目，不许既不修也不记。
+- 未决问题只落 `ledger/issues.md`：🔴 开·阻塞 ｜ 🟡 开·不阻塞（写理由）｜ ✅ 已修（写提交号）｜ ❌ 不修（写理由与复活条件），无第五态；动手修升 `T###` 入 `tasks.md` 标指针；**在途阶段/批次执行期无关或新发现 bug 只记 🟡 留待下轮统一设计，禁中途插单或顺手修**。
 
 ## 三、`| I-### |` 精确扫描门禁
 
-- **精确扫描**：打包前只扫 `ledger/issues.md` 数据行 `| I-### |` 内的 🔴，说明头图例不误计，禁止整文件全文扫 🔴。
-- 数据行 🔴 未清零不得打包，打包脚本前置自检负责中止。
+- **精确扫描**：打包前只扫 `ledger/issues.md` 数据行 `| I-### |` 内的 🔴（头图例不误计）；数据行 🔴 未清零不得打包，打包前置自检发现红项立即非零退出。
 
 ## 四、业务本体归 `repo/`
 
-- **业务本体统一归 `repo/`**：项目根为工作台壳严禁 `git init`；单仓 `repo/.git`、多仓 `repo/<name>/.git`，业务代码与发布内容全入 `repo/`，所有 `git` 命令在 `repo/` 内执行。
-- 兼容：存量老项目根 `.git` 保持原位，用根 `.gitignore` 隔离块隔离治理层与辅助层。
+- **业务本体统一归 `repo/`**：项目根严禁 `git init`；单仓 `repo/.git`、多仓 `repo/<name>/.git`，业务 `git` 在 `repo/` 内执行；老根 `.git` 用 `.gitignore` 隔离块兼容。
 
-## 五、治理层与辅助隔离层严禁进业务 Git
+## 五、治理层、临时区与凭据隔离
 
-- **治理层与辅助隔离层严禁进入目标项目 Git 仓库或发行产物**：治理层 `AGENTS.md`/`CLAUDE.md`/`.agents/skills/`/`ledger/`/`work/` 与辅助隔离层 `ref/`/`download/`/`tmp/`/`release/`/`.ovis/` 只留工作台，靠 `repo/` 物理隔离。
-- `tmp/` 禁存凭据与令牌，只作非敏感临时中转；存量根 `.git` 项目必须把上述目录留在 `.gitignore` 隔离块内。
+- **治理层与临时区严禁进目标仓或发行包**：`AGENTS.md`/`CLAUDE.md`/`.agents/skills/`/`ledger/`/`work/` 与 `ref/`/`download/`/`tmp/`/`release/`/`.ovis/` 只留工作台。
+- **凭据与隔离红线**：测试临时副本一律放项目 `tmp/`（独立 `HOME`、随机端口、合成数据，禁碰正式配置）；**鉴权凭据不得放进项目目录**（含 `tmp/` 与 `work/`），禁复制官方登录凭据到测试目录防互踢吊销，确需授权凭据仅放项目外系统临时区并用毕即删。
 
-## 六、平台产物 vs 项目私有（注册资金 vs 经营盈利）双向防线
+## 六、平台产物 vs 项目私有双向防线与发布门禁
 
-- 心智：平台产物是注册资金（通用、随包分发），项目私有是经营盈利（现场路径、账号、终端、内部编号），两者永不混流，以双向防线互锁。
-- **项目私货不得流进平台产物**：具体路径、终端地址、会话标识、内部编号与测试入口不得写入模板、skill 与交付脚本；示例用 `<名字>`、`<项目根>` 等占位符，现场数据只留 `ledger/`/`work/`。
-- **平台脚手架不得进入目标项目发布包**：发布只取 `repo/` 业务本体；打包脚本在选单与净度门禁两层拦截脚手架、测试入口、个人路径、私有标识与双副本分叉。
-- **工具箱自身特例**：脚手架即产品本身，真身在 `repo/`、工作台根仅开发副本；先改真身再同步，核对以真身为准，双副本逐字节一致。
+- **项目私货不得流进平台产物**：具体路径、终端标识、会话号、内部编号与测试入口不得写入模板、skill 与交付脚本，统一用 `<名字>`、`<项目根>` 占位。
+- **平台脚手架不得进目标发布包**：打包前核主仓及依赖已提交且干净，只用打包脚本按批准清单组装；选单与净度门禁两关均拦截脚手架、测试入口、短名命令、个人路径、私有标识、明文凭据与双副本分叉（命中即中止）。工具箱自身以 `repo/` 为真身、工作台根为副本，**先改 `repo/` 真身再同步工作台并逐字节核对**。`release/` 只放分发成品与校验清单，至少留一版可回退，清理须先问 `human`，公开发布仅 `human` 操作。
 
 ## 七、会话新生（Rotate）纪律
 
-- 收到 `rotate_warn` 且本轮告一段落后：调 `codinghub rotate <名字> --prepare` 并在对话窗大字喊话 `# 🔄 正在进行会话新生，请稍候约 1 分钟` → 写 `work/handoffs/<职位>/.pending-handoff.md`（目标与精确断点、未落账偏好、已改文件与验证现状、死胡同、硬护栏）→ 调 `codinghub rotate <名字> --exec`，质检不过补写重交、绝不停旧进程。
-- 新会话开局恒定只读 `LATEST.md`（`archive/` 按需检索、不整篇加载），核对漂移后喊话 `# ✅ 会话新生完成，已接棒就绪` 并调 `codinghub rotate <名字> --complete`。
-- 来信一律进邮局 `work/mail/<职位>/`，新生期间留局不丢信，解标后由投递员投递；正常 `rotating` 期间他人不打断，仅新会话完工自调 `--complete` 或 `human` 可解标；异常卡锁（`rotating_blocked`）与强切/取消仅 `leader`/`human` 可介入。
-- `LATEST.md` 硬护栏须标明适用引擎/环境，防跨引擎误导；手术失败可能遗留 `.pending-handoff.md`，下次 `--prepare` 前先核查清理，防误吸收旧稿。
-- 异常卡锁交 `leader` 或 `human` 按 [references/engineering-prefs.md](references/engineering-prefs.md) 或角色运行法介入恢复。
+- 收看门狗两档超限信（兼容旧 `rotate_warn`）：`rotate_advise`（超限 100% 提醒）当前手头单步动作收尾即刻准备新生（等他人或 `human` 回复亦算收尾）；`rotate_require`（超限 10% 硬性停派红线）收到后**严禁新派任何阶段单、`query` 或开启下一子任务**，必须在当前回合内执行 `codinghub rotate <名字> --prepare`（提示 `# 🔄 正在进行会话新生，请稍候约 1 分钟`）→ 写 `work/handoffs/<名字>/.pending-handoff.md`（断点、已授权未落账项目约束、已改文件与验证现状、死胡同、标明适用引擎与环境的硬护栏；**禁抄私人偏好或 `workflow.md`**）→ 调 `codinghub rotate <名字> --exec`，不过补写重交、绝不停旧进程（`leader` 绝不用脚本强踢）。
+- 新会话开局只读 `LATEST.md`（核硬护栏适用引擎与环境；`archive/` 按需查片段、**禁整篇加载**），核漂移后喊 `# ✅ 会话新生完成，已接棒就绪` 并自调 `codinghub rotate <名字> --complete` 解标。
+- 来信一律进邮局 `work/mail/<名字>/`，按名册首列落箱，新生留局不丢信，解标后投递；正常 `rotating` 他人不打断，仅新会话自调 `--complete` 或宿主机 `human` 可解标；异常 `rotating_blocked` 按 [references/engineering-prefs.md](references/engineering-prefs.md) 权限介入；下次 `--prepare` 前清理作废 `.pending-handoff.md`。
 
-## 八、禁越级直问收敛边界
+## 八、禁越级直问与原子领号
 
-- 仅 `leader`（含 0 位 `supervisor` 独奏阵容的唯一出口）可面向 `human` 弹窗或请求拍板；`supervisor`/`verifier` 在 `leader` 尚在/可达时严禁直接弹窗或提问 `human`。
-- 请示一律走：写 `work/coordination/C###-request.md`，经 `codinghub send leader --type ask --id C###` 报 `leader` 汇总转请，确认失联才例外直问。
-- **原子领号**：写协调文件前必调 `codinghub send --next-id` 原子领号；撞号绝不删他人文件，后来者改号重交。
+- 默认 `leader` 统筹请示 `human`（独立 `architect` 按约定收敛需求与结案）；`leader` 可达时其余席位禁主动越级（仅确认 `leader` 失联，或 `human` 主动面谈 `architect` 时例外，结论同步 `leader`）。新请示或知会先 `codinghub send --next-id` 原子领号（撞号改号重交，禁删改他人文件）：`ask` 配 `C###-request.md`，`notify` 配 `C###-notify.md`，`response` 配原号 `C###-response.md`。同职位可互发 `--type notify --id C###` 知会（抄送 `leader`），禁派活或发 `query`。
 
 ## 九、subcli 隔离与 `work/subcli/` 纪律
 
-- **派活与隔离**：启用后侦察与施工优先 `codinghub subcli spawn` / `codinghub subcli run`；任务单头写明 `files` 与 `verify`，正文原样附需求/契约不意译。`work/subcli/` 只由 `codinghub subcli`（底层 `subcli.mjs`）读写，agent 与 human 严禁手工改动或混入业务 Git。
-- **分波并行**：改动文件互不重叠才可并行写，派单前按文件集分波；同一波至多 `max_write`（缺省 3）个未收口 `write` 任务、至多 1 个 Rust 任务，热点文件每波只许一个任务动；`read` 可并行，总在跑不超过 `max_running`。多 supervisor 分轨施工时各自写 `execution*.md` 与 `work/status/<名字>.md`，并各自发送 `stage_done`，单轨照旧。
-- **合入与全量**：`write` 任务在独立 `worktree` 内只跑单项 `verify`；逐个审 `git diff`、逐个 `codinghub subcli merge`（每任务一个提交，不揉成一个），每合一个跑本项测试与合同点名的相关测试。全量至多 3 次：交付前 1 次必跑、过程中 1～2 次，双轨合计，由 `leader` 终验复跑不计入；其余合入不跑全量。全量在主树复跑，失败逐个 `git revert` 定位，问题任务在新 HEAD 上 `resume` 或重派。
-- **打回与异常**：审 diff 不过用 `resume --message-file` 打回并写明违规点与合同条款，同一任务至多打回 2 次，仍不过则 `discard` 拆小重派；只差几行的小修可合并后自补并在执行记录注明，`needs_context` 续接不计入打回次数。同一任务自动失败后改原生子代理或拆小任务；遇 `quota_exhausted` 立即停派并上报；新生或复活后用 `codinghub subcli status` 核查在跑任务。子任务内严禁调用 `codinghub send`/`codinghub read`/`codinghub mail`/`codinghub rotate` 等宿主协作命令。
-- **前后端与 Rust**：前后端并行拆分时接口字段以合同为准，前端任务不跑 `cargo`；凡跑 `cargo` 或改动 Rust 文件的任务按 Rust 任务计。
-- **回滚与能力策略**：合并后主树回归失败优先 `codinghub subcli rollback <job> [--dry-run]` 无损回滚，替代粗暴改历史；必要时亦可 `git revert`。单源能力策略：`repo`/`ref`/`download`/`tmp`/`release` 五目录只读，写任务只在 `worktree` 内改、不直写主 `repo/`；按职位分级联网，开关边界 `network` 只按任务单授权放行。每 `worktree` 分配动态端口 `CODINGHUB_WORKTREE_PORT`，并用 `.worktreeinclude` 带入白名单文件；可选生命周期钩子仅在任务单明示时启用。
+- **六级子代理与强制委派**：适用于施工与调查（审阅、合入复跑、终验与验收仍由本人执行）。按序判定：① 在 `roster.md` 启用了 `subcli` 的席位（含 `leader` 与 Orchestrator）**一律派 `codinghub subcli spawn/run`，严禁主会话代做或用自带子代理**（满额等、故障停派 `ask leader`；非独奏 `leader` 只放开 `role: read`，写任务退码 4；`claude`/`codex` 改配置下次启动生效）；② 未启用 `subcli` 才用自带子代理：非独奏 `leader` 只许只读调查（`codex` 例外：无 `subcli` 仍禁用自带子代理），其余 Orchestrator 或面板「默认」不填模型，普通模式非「默认」按配置填模型。YAML 填 `files`/`verify`，钩子写正文，禁增键，原样附契约；`work/subcli/` 只由 `codinghub subcli` 读写，子任务禁调宿主命令。
+- **读写边界**：`role: read` 无 `bash`、不建 `worktree`，禁跑测试或 shell（计总并行、占 0 写名额）；跑命令、跑测或改码（含纯跑测）必派 `role: write`（纯跑测毕 `discard`）。
+- **分波并行**：仅 `[P]`、依赖满足且改文件零重叠才并派；同波至多 `max_write`（缺省 2）个未收口 `write`、至多 1 个 Rust 任务（跑 `cargo` 或改 Rust 均计；接口以合同为准，前端不跑 `cargo`），热点文件每波唯一；`read` 可并行，总在跑不超 `max_running`（缺省 6）。
+- **初审、合入与全量**：`write` 在 `worktree` 跑单项 `verify`；**合入前须非作者独立初审通过**，再逐个审 `git diff`、逐个 `codinghub subcli merge`（每任务一提交），每合一个在主树复跑本项与关联测。子单只跑改动包 `-p`，全轨合完只跑 1 次受影响范围或整仓收口测试（禁无故重复全仓重编）；主树回归失败优先 `codinghub subcli rollback <job> [--dry-run]` 或 `git revert` 定位后基于新 `HEAD` 重派。
+- **打回与能力策略**：未合入审不过用 `codinghub subcli resume <job> --message-file <文件>` 附违规条款（至多 2 次，仍不过或耗尽尝试停派 `ask` 获批拆小；`needs_context` 不计）；遇 `quota_exhausted` 停派上报；新生/复活后跑 `codinghub subcli status`。`repo`/`ref`/`download`/`tmp`/`release` 只读，写任务断网且只在 `worktree` 改；按职位分级联网（取交集）；每 `worktree` 配 `CODINGHUB_WORKTREE_PORT` 并由 `.worktreeinclude` 带入白名单。
 
-## 十、状态刷新、排队等待与并发纪律
+## 十、状态刷新、非阻塞守望与部署纪律
 
-- **状态刷新**：废除运行期高频主动自刷；切忙/切闲与结束本轮前更新 `work/status/<名字>.md`，收到 `watchdog` 质询第一动作刷新状态文件时间后继续。
-- **等待声明**：等长任务、解锁或答复前一次性写清 `⏳等待：<事项>` 与 `waiting_until: YYYY-MM-DD HH:MM`，一次写满、不反复追更。
-- **并发与排队**：多轨共用主树按合同顺序串行合入、跑全量互斥排队；遇 `429` 限流主动停并行改串行重派并知会 `leader`；服务部署/重启期间严禁并发调 `codinghub send`。
-- **挂邮局守望**：后台挂邮局一次性守望务必以守护/不阻塞回合结束的方式运行（如 `IsDaemon=true`），防引擎长期误报忙态。
+- **状态与守望**：废除高频自刷，切忙/切闲与结束本轮前更新 `work/status/<名字>.md`；收 `watchdog` 质询首动作刷状态时间；长等待一次写满 `⏳等待：<事项>` 与 `waiting_until: YYYY-MM-DD HH:MM`；一次性邮局守望后台非阻塞运行（如 `IsDaemon=true`）。
+- **并发、授权与部署**：多轨主树串行合入、全量互斥排队；遇 `429` 停并行改串行知会 `leader`；改契约、停服、部署、删历史或改外部共享状态前必核**本次明确授权**；部署/重启期间严禁并发调 `codinghub send`，部署脚本须「先停净旧进程、启动后等真实应答再探活检查、失败只自动回滚一次」。
 
 # 第二部分：推荐工程纪律与个人偏好
 
-1. **单一权威与引用前搜作废**：结论、参数与方案保持单一权威源只在一处定稿全文，他处只写指针；引用历史结论前先检索作废/勘误/推翻标记并记来源，翻案只改权威条目。
-2. **规范先行与打断动作先问**：改契约、删历史产物、停服务、部署或改外部共享状态前先获确认；疑问不等于批准，一次授权不覆盖下一次。
-3. **测试/探针会话模型硬纪律**：验证、探针与隔离测试会话一律强制最便宜模型 + 最低思考档并读屏核对生效，不符立即关闭重起；参数示例：`claude --model haiku --effort low`、`codex --model gpt-6-luna -c model_reasoning_effort=low`、`agy --settings '{"model":"Gemini 4 Hydrogen (Low)"}'`（含 `haiku`、`gpt-6-luna`、`Gemini 4 Hydrogen (Low)`），绝不拿主力旗舰模型跑探针。
-4. **凭据隔离红线**：鉴权凭据不得放进项目目录（含 `tmp/` 与 `work/`），严禁复制官方登录凭据/令牌到临时测试目录，防 OAuth 刷新令牌互踢吊销；凭据只放项目外系统临时区，用完即删。
-5. **调研取证四级标注**：调研与核查结论逐条标注【实测】/【源码】/【官方文档】/【推断】，先读真实日志与源码，不把推断包装成事实。
-6. **发布前净度与 `release/` 退路**：打包前清零 🔴 并排查隐私、短名命令与测试入口渗漏；`release/` 永远至少保留一版可回退产物，清理前必问 `human`。
+1. **鲜活实证与受影响结果作废**：修改**交付输入、源码、脚本或被验文件**（含注释格式）后，受影响的既有结果立即作废；须先改完再识别命令、本轮执行、核原始输出与退出码并对照完整差异（单纯写证据、交卷表或状态心跳不使原验证失效，除非其本身是被测对象）。
+2. **先真跑后补测与防假绿**：① 子单元推进前必先真入口实跑（人工代点信任/补软链/催看门狗均算**没过**；换语言实现或升引擎旧真跑作废；动 `rotate`/`revive`/引擎启动参数必跑在用各引擎切换、同引擎重生与强杀自愈全格矩阵，未跑标没过）；② 补测优先并入既有集成测试合集（如 `tests/it/`），禁每单新建独立集成测试二进制（窄修零新测合法）；③ 禁同义断言与内部 Mock，必走真入口真载荷含拒绝用例，结案分记写码与测验耗时。
+3. **单一权威与四级标注**：结论、方案与参数只在单一权威源定稿，他处写指针，翻案先搜作废/勘误注来源；排查先读日志源码，逐条标【实测】/【源码】/【官方文档】/【推断】。
+4. **独立 `.md` 落盘禁刷屏**：长稿与多文件成品拆为独立 `.md` 落盘对应 `work/` 分区，仅回传相对路径与摘要；严禁整篇贴对话或调富文本预览刷屏。
 
-详细工程细则、测量三问、动手前七问、收尾六查、会话新生异常恢复指引与本机环境陷阱，按需查阅 [references/engineering-prefs.md](references/engineering-prefs.md)。
+恢复指引、环境陷阱与测量/改前/收尾清单，按需查阅 [references/engineering-prefs.md](references/engineering-prefs.md)。

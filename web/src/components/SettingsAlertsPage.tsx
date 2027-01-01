@@ -7,12 +7,9 @@ import { ChipToggles, SettingsBare, SettingsGroup, SettingsRow, Toggle } from ".
 import { pcAlertKey, type Machine } from "../../shared/machines.ts";
 import { alertFiltersChanged, updateAlertFilters, useAlertFilters } from "../lib/alertFilters.ts";
 import { alertMeWhenChips } from "./AlertChips.tsx";
-import type { PushActionResult } from "../lib/pushHealth.ts";
-import { PushTestControls } from "./PushTestControls.tsx";
-import { AlertWebhookGroup } from "./AlertWebhookGroup.tsx";
 import { previewAlertSound, unlockAlertSound } from "../lib/alertSound.ts";
 
-export function AlertsPage({ onEnableNotifications, machines }: { onEnableNotifications: () => Promise<PushActionResult>; machines: readonly Machine[] }) {
+export function AlertsPage({ machines }: { machines: readonly Machine[] }) {
   const { settings, update } = useSettings();
   const t = useT();
   const filters = useAlertFilters();
@@ -21,7 +18,6 @@ export function AlertsPage({ onEnableNotifications, machines }: { onEnableNotifi
   return (
     <SettingsBare.Provider value={true}>
     <SettingsGroup section="alerts">
-      <PushTestControls onEnable={onEnableNotifications} />
       {/* the rows these chips replaced are still found by their words */}
       <SettingsRow label={t("Alert me when")} description={t("Which events alert this device: an agent waits for your answer or your permission, a turn finishes, or a turn stops on an error. An alert waits a moment first and is not sent if the pane changes meanwhile, as when you answer at the PC.")} icon={Bell} wide
         resetAlso={{ changed: alertFiltersChanged(filters, settings.alertInput) > 0, restore: () => updateAlertFilters({ permission: undefined, error: undefined }) }}
@@ -39,8 +35,6 @@ export function AlertsPage({ onEnableNotifications, machines }: { onEnableNotifi
       </SettingsRow>
     </SettingsGroup>
     <AlertPcsGroup machines={machines} />
-    {/* a destination's last failed post is said in its group, so the group stays in sight */}
-    <AlertWebhookGroup />
     </SettingsBare.Provider>
   );
 }

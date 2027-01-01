@@ -93,12 +93,35 @@ pub(crate) fn resolve_profile_available_models_with_data_dir(
         return Ok(models);
     }
     if agent == AgentKind::Kimi {
-        // 062 S4：零拷贝副号优先读自身绑定账号目录 config.toml 的 `[models]`
-        // 表；目录缺 config.toml（或表为空）再走既有宿主链（宿主 live dir →
-        // cached_models_json → payload 快照），旧快照卡零回归。
-        if let Some(options) = kimi_account_dir_models(crypto, row, user_home) {
-            if !options.is_empty() {
-                return Ok(options);
+        // Stage 165 (B2): 严格按 `(agent, env_dir)` 读模型，彻底移除向宿主
+        // `~/.kimi-code` 的回落分支；空副本目录必须返回 `[]`，严禁填充推荐表。
+        if let Ok(payload) = decrypt_row_payload_with(crypto, row) {
+            if let Some(resolved) = resolve_account_dir(AgentKind::Kimi, &payload, user_home) {
+            let (dir, is_host_default) = resolved.unwrap_or_else(|_| {
+                (
+                    crate::providers::kimi::KimiProvider::resolve_live_dir(user_home),
+                    true,
+                )
+            });
+            let dir_models = std::fs::read_to_string(
+                dir.join(crate::providers::kimi::CONFIG_FILE_KEY),
+            )
+            .ok()
+            .map(|toml_str| {
+                kimi_models_from_config_toml(&toml_str)
+                    .into_iter()
+                    .map(|cfg| cfg.option)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+            if !is_host_default {
+                // 非原生副本目录严格隔离：只认该目录自身 config.toml，绝不回落宿主或内置表。
+                return Ok(dir_models);
+            }
+            if !dir_models.is_empty() {
+                return Ok(dir_models);
+            }
+                return Ok(Vec::new());
             }
         }
         let from_config = kimi_host_config_models(user_home);
@@ -119,6 +142,31 @@ pub(crate) fn resolve_profile_available_models_with_data_dir(
                     .collect()
             })
             .unwrap_or_default());
+    }
+    if agent == AgentKind::Grok {
+        // Stage 165 (B2): 严格按 `(agent, env_dir)` 读取 Grok 目录自身
+        // `config.toml`，非原生空副本必须返回 `[]`，严禁回落宿主 `~/.grok` 或内置表。
+        if let Ok(payload) = decrypt_row_payload_with(crypto, row) {
+            if let Some(resolved) = resolve_account_dir(AgentKind::Grok, &payload, user_home) {
+            let (dir, is_host_default) = resolved.unwrap_or_else(|_| (user_home.join(".grok"), true));
+            let dir_models = grok_dir_config_models(&dir);
+            if !is_host_default {
+                return Ok(dir_models);
+            }
+            if !dir_models.is_empty() {
+                return Ok(dir_models);
+            }
+            if !crate::providers::grok::GrokProvider::account_dir_is_configured(&dir) {
+                return Ok(Vec::new());
+            }
+                return Ok(persisted.unwrap_or_default());
+            }
+        }
+        let from_host = grok_dir_config_models(&user_home.join(".grok"));
+        if !from_host.is_empty() {
+            return Ok(from_host);
+        }
+        return Ok(persisted.unwrap_or_default());
     }
     if agent == AgentKind::Codex {
         // D2.3: Codex official cards prefer their own account-dir
@@ -173,6 +221,7 @@ pub(crate) fn resolve_profile_available_models_with_data_dir(
 /// 062 S4：零拷贝 Kimi 副号绑定账号目录的 config.toml `[models]` 只读解析。
 /// 无目录指针（旧快照卡）回落 `None`；解密失败/目录缺 config.toml/坏 TOML
 /// 亦回落 `None`，由调用方按既有宿主链回退。零写入、零网络、凭据零触碰。
+#[allow(dead_code)]
 pub(super) fn kimi_account_dir_models(
     crypto: &CryptoService,
     row: &ProfileRow,
@@ -181,8 +230,11 @@ pub(super) fn kimi_account_dir_models(
     let payload = decrypt_row_payload_with(crypto, row).ok()?;
     let resolved = resolve_account_dir(AgentKind::Kimi, &payload, user_home)?;
     let (dir, _is_host_default) = resolved.ok()?;
-    let toml_str =
-        std::fs::read_to_string(dir.join(crate::providers::kimi::CONFIG_FILE_KEY)).ok()?;
+    let Ok(toml_str) =
+        std::fs::read_to_string(dir.join(crate::providers::kimi::CONFIG_FILE_KEY))
+    else {
+        return Some(Vec::new());
+    };
     Some(
         kimi_models_from_config_toml(&toml_str)
             .into_iter()
@@ -236,7 +288,7 @@ pub fn decrypt_row_payload(state: &AppState, row: &ProfileRow) -> Result<SecretP
 
 /// Crypto-only decryption (no `AppState` needed) shared by
 /// `decrypt_row_payload` and the I-051 model resolution chain.
-pub(super) fn decrypt_row_payload_with(
+pub(crate) fn decrypt_row_payload_with(
     crypto: &CryptoService,
     row: &ProfileRow,
 ) -> Result<SecretPayload, ApiError> {
@@ -506,10 +558,9 @@ pub(super) fn resolve_probe_input(
 }
 
 
-pub async fn fetch_models(
-    State(state): State<AppState>,
-    Json(req): Json<TestEndpointRequest>,
-) -> Result<Json<FetchModelsResponse>, ApiError> {
+pub(crate) async fn fetch_models_unfiltered(State(state): State<AppState>, Json(req): Json<TestEndpointRequest>) -> Result<Json<FetchModelsResponse>, ApiError> { fetch_models_inner(state, req, false).await }
+pub async fn fetch_models(State(state): State<AppState>, Json(req): Json<TestEndpointRequest>) -> Result<Json<FetchModelsResponse>, ApiError> { fetch_models_inner(state, req, true).await }
+async fn fetch_models_inner(state: AppState, req: TestEndpointRequest, filter_by_agent: bool) -> Result<Json<FetchModelsResponse>, ApiError> {
     let resolved = resolve_probe_input(&state, &req)?;
     let models_override = req
         .models_url_override
@@ -550,8 +601,8 @@ pub async fn fetch_models(
                 let body_bytes = read_probe_body_limited(resp).await?;
                 let latency_ms = started.elapsed().as_millis() as u64;
                 if (200..300).contains(&code) {
-                    let (models, model_details) =
-                        extract_all_models_with_details(&body_bytes, true);
+                    let (raw_models, raw_details) = extract_all_models_with_details(&body_bytes, true);
+                    let (models, model_details): (Vec<String>, Vec<FetchedModelDetail>) = if filter_by_agent { raw_models.into_iter().zip(raw_details).filter(|(_, d)| crate::vendor_query::model_supports_agent(req.agent, &d.supported_endpoints)).unzip() } else { (raw_models, raw_details) };
                     if !models.is_empty() {
                         return Ok(Json(FetchModelsResponse {
                             ok: true,
@@ -572,16 +623,8 @@ pub async fn fetch_models(
                     continue;
                 }
                 if code == 401 || code == 403 {
-                    return Ok(Json(FetchModelsResponse {
-                        ok: false,
-                        status_code: Some(code),
-                        latency_ms,
-                        endpoint_url: safe_url,
-                        message: "鉴权被拒绝（HTTP 401/403），请检查 API Key 或鉴权方式"
-                            .to_string(),
-                        models: Vec::new(),
-                        model_details: Vec::new(),
-                    }));
+                    let message = if crate::vendor_query::is_model_not_in_plan_error(code, &body_bytes) { crate::vendor_query::MODEL_NOT_IN_PLAN_MESSAGE } else { "鉴权被拒绝（HTTP 401/403），请检查 API Key 或鉴权方式" }.to_string();
+                    return Ok(Json(FetchModelsResponse { ok: false, status_code: Some(code), latency_ms, endpoint_url: safe_url, message, models: Vec::new(), model_details: Vec::new() }));
                 }
                 last_status = Some(code);
                 last_url = safe_url;
@@ -693,15 +736,8 @@ pub async fn test_endpoint(
             models,
         }
     } else if code == 401 || code == 403 {
-        TestEndpointResponse {
-            ok: false,
-            status_code: Some(code),
-            latency_ms,
-            endpoint_url: safe_endpoint_url,
-            message: "端点可达但鉴权被拒绝（HTTP 401/403），请检查 API Key 或鉴权模式".to_string(),
-            models_sample: Vec::new(),
-            models: Vec::new(),
-        }
+        let message = if crate::vendor_query::is_model_not_in_plan_error(code, &body_bytes) { crate::vendor_query::MODEL_NOT_IN_PLAN_MESSAGE } else { "端点可达但鉴权被拒绝（HTTP 401/403），请检查 API Key 或鉴权模式" }.to_string();
+        TestEndpointResponse { ok: false, status_code: Some(code), latency_ms, endpoint_url: safe_endpoint_url, message, models_sample: Vec::new(), models: Vec::new() }
     } else if code == 404 || code == 405 {
         TestEndpointResponse {
             ok: false,

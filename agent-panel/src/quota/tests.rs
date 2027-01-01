@@ -842,7 +842,7 @@ fn parse_moonshot_balance_quota_reports_error_code_payload() {
     let snap = parse_moonshot_balance_quota(&val, "2026-11-24T10:00:00Z".to_string());
     assert!(snap.supported);
     assert!(snap.windows.is_empty());
-    assert_eq!(snap.error.as_deref(), Some("Invalid API key provided"));
+    assert_eq!(snap.error.as_deref(), Some("余额接口返回错误"));
 }
 
 #[test]
@@ -1003,9 +1003,8 @@ fn parse_kimi_code_usage_quota_degrades_partial_payloads() {
 
     let empty = json!({"usages": {}});
     let snap = parse_kimi_code_usage_quota(&empty, None, "t".into());
-    assert!(snap.supported);
-    assert!(snap.windows.is_empty());
-    assert_eq!(snap.plan_tier, None);
+    assert!(snap.supported && snap.windows.is_empty() && snap.plan_tier.is_none());
+    assert_eq!(snap.error.as_deref(), Some("读不到额度（接口返回为空）"));
 }
 
 /// Legacy fallback: top-level limits[] entries when the usages map is
@@ -2691,9 +2690,8 @@ async fn fetch_opencode_go_vendor_quota_loopback_ok_rate_limited_errors_and_reda
     assert!(!unauth.is_forbidden);
     assert!(unauth.windows.is_empty());
     let unauth_err = unauth.error.as_deref().unwrap();
-    assert!(unauth_err.contains("401"), "err: {unauth_err}");
+    assert_eq!(unauth_err, "查额度失败（HTTP 401）");
     assert!(!unauth_err.contains(secret), "secret leaked: {unauth_err}");
-    assert!(unauth_err.contains("[REDACTED]"), "err: {unauth_err}");
 
     let forbidden = fetch_opencode_go_vendor_quota_at(&http, &url, secret, "t".into())
         .await
@@ -2701,7 +2699,7 @@ async fn fetch_opencode_go_vendor_quota_loopback_ok_rate_limited_errors_and_reda
     assert!(forbidden.supported);
     assert!(forbidden.is_forbidden);
     assert!(forbidden.windows.is_empty());
-    assert!(forbidden.error.as_deref().unwrap().contains("403"));
+    assert_eq!(forbidden.error.as_deref(), Some("查额度失败（HTTP 403）"));
 
     let err500 = fetch_opencode_go_vendor_quota_at(&http, &url, secret, "t".into())
         .await
@@ -2709,7 +2707,7 @@ async fn fetch_opencode_go_vendor_quota_loopback_ok_rate_limited_errors_and_reda
     assert!(err500.supported);
     assert!(!err500.is_forbidden);
     assert!(err500.windows.is_empty());
-    assert!(err500.error.as_deref().unwrap().contains("500"));
+    assert_eq!(err500.error.as_deref(), Some("查额度失败（HTTP 500）"));
 
     let bad_json = fetch_opencode_go_vendor_quota_at(&http, &url, secret, "t".into())
         .await
@@ -2717,7 +2715,7 @@ async fn fetch_opencode_go_vendor_quota_loopback_ok_rate_limited_errors_and_reda
     assert!(bad_json.supported);
     assert!(bad_json.windows.is_empty());
     let bad_json_err = bad_json.error.as_deref().unwrap();
-    assert!(bad_json_err.contains("解析失败"), "err: {bad_json_err}");
+    assert_eq!(bad_json_err, "查额度失败（返回看不懂）");
     assert!(!bad_json_err.contains(secret), "secret leaked: {bad_json_err}");
 
     // Closed port -> HTTP send error handled gracefully without panic or leak
@@ -2735,7 +2733,7 @@ async fn fetch_opencode_go_vendor_quota_loopback_ok_rate_limited_errors_and_reda
     assert!(net_err.supported);
     assert!(net_err.windows.is_empty());
     let net_msg = net_err.error.as_deref().unwrap();
-    assert!(net_msg.contains("请求失败"), "err: {net_msg}");
+    assert_eq!(net_msg, "查额度失败（连不上）");
     assert!(!net_msg.contains(secret), "secret leaked: {net_msg}");
 }
 
@@ -2899,11 +2897,12 @@ async fn fetch_profile_quota_routes_opencode_go_across_agents_and_rejects_non_go
     );
     let snap = fetch_profile_quota(&state, &non_go_live).await.unwrap();
     assert!(!snap.supported);
+    // Stage 165 (C2): AuthKind::LiveSnapshot 已废弃屏蔽。
     assert!(snap
         .error
         .as_deref()
         .unwrap()
-        .contains("该平台主要使用 API Key"));
+        .contains("live_snapshot"));
 
     assert_eq!(hits.load(Ordering::SeqCst), positive_cases.len());
 }
@@ -3043,17 +3042,14 @@ async fn opencode_live_snapshot_reuses_sibling_opencode_go_profile_quota() {
     let snap = fetch_quota_for_profile_with_overrides(&state, &live_row, Some(&mock_url))
         .await
         .unwrap();
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert!(snap.supported);
-    assert!(snap.error.is_none(), "error: {:?}", snap.error);
-    assert_eq!(snap.plan_tier.as_deref(), Some("Go"));
-    assert_eq!(snap.windows.len(), 3);
-    let labels: Vec<&str> = snap.windows.iter().map(|w| w.label.as_str()).collect();
-    assert_eq!(labels, ["5 小时额度", "7 天额度", "月度额度"]);
-    assert_eq!(snap.windows[0].remaining_percent, 80);
-    assert_eq!(snap.windows[1].remaining_percent, 60);
-    assert_eq!(snap.windows[2].remaining_percent, 90);
-    assert!(snap.account_email.is_none());
+    // Stage 165 (C2): LiveSnapshot 幽灵卡已废弃屏蔽，不再发网络请求或复用同库 Go key。
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(!snap.supported);
+    assert!(snap
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("live_snapshot"));
 
     let wire = serde_json::to_string(&snap).unwrap();
     assert!(!wire.contains(go_key), "response must not leak the Go key");
@@ -3119,8 +3115,9 @@ async fn opencode_live_snapshot_without_sibling_go_profile_reports_unsupported()
     assert!(snap.windows.is_empty());
     assert!(!snap.is_forbidden);
     let err = snap.error.as_deref().unwrap();
+    // Stage 165 (C2): LiveSnapshot 已废弃屏蔽，返回明确退役引导。
     assert!(
-        err.contains("未在面板中找到可用的 OpenCode Go API 档案"),
+        err.contains("live_snapshot") && err.contains("builtin-host-opencode"),
         "error: {err}"
     );
 }

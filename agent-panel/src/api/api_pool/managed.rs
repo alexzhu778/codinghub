@@ -251,21 +251,34 @@ pub(super) async fn create_managed_card(
     if cached_ids.is_empty() {
         cached_ids = dedup_models(resolved.binding.models.clone().unwrap_or_default());
     }
-    if !cached_ids.is_empty() {
-        // 阶段 137 S1：cached_models 同步保留逐模型 reasoning_levels
-        // （池条目已存明细优先，缺失时走 vendor 兜底表）。
-        let entry_details: HashMap<String, Option<Vec<String>>> = entry_model_details(entry, presets)
-            .into_iter()
-            .map(|d| (d.id, d.reasoning_levels))
-            .collect();
-        let options: Vec<RuntimeModelOption> = cached_ids
-            .iter()
-            .map(|id| RuntimeModelOption {
+    let detail_map: HashMap<String, ModelDetailView> = entry_model_details(entry, presets)
+        .into_iter()
+        .map(|d| (d.id.clone(), d))
+        .collect();
+    let candidate_details: Vec<ModelDetailView> = cached_ids
+        .iter()
+        .map(|id| {
+            detail_map.get(id).cloned().unwrap_or_else(|| ModelDetailView {
                 id: id.clone(),
-                reasoning_levels: entry_details
-                    .get(id)
-                    .and_then(|levels| levels.clone())
-                    .or_else(|| vendor_reasoning_levels(&entry.vendor_id, id, presets)),
+                reasoning_levels: vendor_reasoning_levels(&entry.vendor_id, id, presets),
+                supported_endpoints: Vec::new(),
+            })
+        })
+        .collect();
+    let filtered = filter_models_for_agent(
+        &entry.vendor_id,
+        agent,
+        &candidate_details,
+        Some(resolved.default_model.as_str()),
+    );
+    if !filtered.is_empty() {
+        let options: Vec<RuntimeModelOption> = filtered
+            .into_iter()
+            .map(|d| RuntimeModelOption {
+                reasoning_levels: d
+                    .reasoning_levels
+                    .or_else(|| vendor_reasoning_levels(&entry.vendor_id, &d.id, presets)),
+                id: d.id,
                 ..Default::default()
             })
             .collect();
@@ -342,7 +355,7 @@ pub async fn bind_api_pool(
             pool_ids.push(p);
         }
     }
-    if agent != AgentKind::Pi && pool_ids.len() > 1 {
+    if pool_ids.len() > 1 {
         return Err(ApiError::bad_request(
             "单选 agent 一次只能绑定一个 API 账号池条目",
         ));
@@ -355,40 +368,10 @@ pub async fn bind_api_pool(
     let existing = existing_managed_cards(&state, agent)?;
 
     let mut attached: Vec<String> = Vec::new();
-    let mut detached: Vec<String> = Vec::new();
+    let detached: Vec<String> = Vec::new();
     let mut result_profiles: Vec<ProfileSummary> = Vec::new();
 
-    if agent == AgentKind::Pi {
-        for pid in &pool_ids {
-            if let Some(cards) = existing.get(pid) {
-                if let Some(first) = cards.first() {
-                    result_profiles.push(first.clone());
-                }
-                continue;
-            }
-            let entry = &entries[pid];
-            let summary =
-                create_managed_card(&state, agent, entry, None, &presets).await?;
-            // 新增受管卡走 pi_attach_profile 接入宿主共存通道。
-            let _ = profiles::pi_attach_profile(State(state.clone()), Path(summary.id.clone()))
-                .await?;
-            attached.push(summary.id.clone());
-            result_profiles.push(summary);
-        }
-        let desired: BTreeSet<&str> = pool_ids.iter().map(String::as_str).collect();
-        for (pid, cards) in &existing {
-            if desired.contains(pid.as_str()) {
-                continue;
-            }
-            for card in cards {
-                let _ =
-                    profiles::pi_detach_profile(State(state.clone()), Path(card.id.clone()))
-                        .await?;
-                state.db.delete_profile(&card.id)?;
-                detached.push(card.id.clone());
-            }
-        }
-    } else if !pool_ids.is_empty() {
+    if !pool_ids.is_empty() {
         let pid = &pool_ids[0];
         if let Some(cards) = existing.get(pid) {
             if let Some(first) = cards.first() {

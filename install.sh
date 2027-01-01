@@ -14,9 +14,94 @@ SHARE_DIR="$PREFIX/share/codinghub"
 SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
 SKIP_SYSTEMD="${CODINGHUB_SKIP_SYSTEMD:-${MULTI_CLI_SKIP_SYSTEMD:-0}}"
 
+# Stage 184 (C1351 Item 5): codinghub-core.service has a single source of
+# truth — the deploy/codinghub-core.service template (owned by Track A1).
+# This renderer substitutes the core binary path / home placeholders, pins
+# Restart=always + RestartSec=1 + StartLimitIntervalSec=0, strips any
+# PartOf=codinghub.service binding, and appends herdr-core.service to
+# After=/Wants=/WantedBy= only when the caller says that unit exists on
+# this host. It is also reachable standalone for tests:
+#   bash install.sh --render-codinghub-core-service OUT [--with-herdr-core]
+# with CODINGHUB_CORE_SERVICE_TEMPLATE / CODINGHUB_CORE_BIN env overrides.
+render_codinghub_core_service() {
+  local template_path="$1" out_path="$2" core_bin_path="$3" with_herdr="${4:-0}" home_dir="${5:-$HOME}"
+  local service_path_value="${SERVICE_PATH:-$PATH}"
+  local tmp_path="${out_path}.tmp.$$"
+  sed -e "s|%h/.local/bin/codinghub-core|${core_bin_path}|g" \
+      -e "s|__CODINGHUB_CORE_BIN__|${core_bin_path}|g" \
+      -e "s|\${CODINGHUB_CORE_BIN}|${core_bin_path}|g" \
+      -e "s|\$CODINGHUB_CORE_BIN|${core_bin_path}|g" \
+      -e "s|\$BIN_DIR/codinghub-core|${core_bin_path}|g" \
+      -e "s|\$HOME/.local/bin/codinghub-core|${core_bin_path}|g" \
+      -e "s|~/\.local/bin/codinghub-core|${core_bin_path}|g" \
+      -e "s|__SERVICE_PATH__|${service_path_value}|g" \
+      -e "s|\$SERVICE_PATH|${service_path_value}|g" \
+      -e "s|__HOME__|${home_dir}|g" \
+      -e "s|%h|${home_dir}|g" \
+      -e "s|\$HOME|${home_dir}|g" \
+      "$template_path" > "$tmp_path"
+  # The core daemon restarts independently: never bind it to codinghub.service.
+  sed -i -E '/^[[:space:]]*PartOf=.*codinghub\.service/d' "$tmp_path"
+  if grep -qE '^[[:space:]]*Restart=' "$tmp_path"; then
+    sed -i -E 's|^[[:space:]]*Restart=.*|Restart=always|' "$tmp_path"
+  elif grep -qE '^[[:space:]]*ExecStart=' "$tmp_path"; then
+    sed -i -E '/^[[:space:]]*ExecStart=/a Restart=always' "$tmp_path"
+  fi
+  if grep -qE '^[[:space:]]*RestartSec=' "$tmp_path"; then
+    sed -i -E 's|^[[:space:]]*RestartSec=.*|RestartSec=1|' "$tmp_path"
+  elif grep -qE '^[[:space:]]*Restart=' "$tmp_path"; then
+    sed -i -E '/^[[:space:]]*Restart=/a RestartSec=1' "$tmp_path"
+  fi
+  if grep -qE '^[[:space:]]*StartLimitIntervalSec=' "$tmp_path"; then
+    sed -i -E 's|^[[:space:]]*StartLimitIntervalSec=.*|StartLimitIntervalSec=0|' "$tmp_path"
+  elif grep -qE '^\[Unit\]' "$tmp_path"; then
+    sed -i -E '/^\[Unit\]/a StartLimitIntervalSec=0' "$tmp_path"
+  fi
+  if [[ "$with_herdr" == "1" ]]; then
+    if grep -qE '^[[:space:]]*After=' "$tmp_path"; then
+      grep -E '^[[:space:]]*After=' "$tmp_path" | grep -q 'herdr-core\.service' \
+        || sed -i -E 's|^[[:space:]]*After=.*|& herdr-core.service|' "$tmp_path"
+    fi
+    if grep -qE '^[[:space:]]*Wants=' "$tmp_path"; then
+      grep -E '^[[:space:]]*Wants=' "$tmp_path" | grep -q 'herdr-core\.service' \
+        || sed -i -E 's|^[[:space:]]*Wants=.*|& herdr-core.service|' "$tmp_path"
+    elif grep -qE '^[[:space:]]*After=' "$tmp_path"; then
+      sed -i -E '/^[[:space:]]*After=/a Wants=herdr-core.service' "$tmp_path"
+    fi
+    if grep -qE '^[[:space:]]*WantedBy=' "$tmp_path"; then
+      grep -E '^[[:space:]]*WantedBy=' "$tmp_path" | grep -q 'herdr-core\.service' \
+        || sed -i -E 's|^[[:space:]]*WantedBy=.*|& herdr-core.service|' "$tmp_path"
+    elif grep -qE '^\[Install\]' "$tmp_path"; then
+      sed -i -E '/^\[Install\]/a WantedBy=herdr-core.service' "$tmp_path"
+    fi
+  fi
+  mv -f "$tmp_path" "$out_path"
+}
+
+if [[ "${1:-}" == "--render-codinghub-core-service" ]]; then
+  _render_out="${2:-}"
+  if [[ -z "$_render_out" ]]; then
+    echo "error: --render-codinghub-core-service needs an output path" >&2
+    exit 2
+  fi
+  _render_with_herdr=0
+  if [[ "${3:-}" == "--with-herdr-core" || "${CODINGHUB_CORE_WITH_HERDR:-0}" == "1" ]]; then
+    _render_with_herdr=1
+  fi
+  _render_template="${CODINGHUB_CORE_SERVICE_TEMPLATE:-$SCRIPT_DIR/deploy/codinghub-core.service}"
+  _render_bin="${CODINGHUB_CORE_BIN:-$BIN_DIR/codinghub-core}"
+  if [[ ! -f "$_render_template" ]]; then
+    echo "error: codinghub-core.service template not found: $_render_template (set CODINGHUB_CORE_SERVICE_TEMPLATE=/path/to/codinghub-core.service)" >&2
+    exit 1
+  fi
+  render_codinghub_core_service "$_render_template" "$_render_out" "$_render_bin" "$_render_with_herdr" "$HOME"
+  exit 0
+fi
+
 YES_APT=0
 NO_APT=0
 NO_DEPS=0
+NO_OVIS=0
 AUTOSTART="auto"   # auto | systemd | none
 IN_PLACE=0
 START_NOW=0
@@ -39,7 +124,8 @@ usage() {
 Usage: install.sh [OPTIONS]
 
 User-level installer for CodingHub (deploys unified :7320 server, web/dist UI,
-bundled agent-panel binary, scripts/, core/, cli/, and skills under
+bundled codinghub-webd/codinghub-core/codinghub binaries with codinghub-ovisd
+compatibility symlink, scripts/, and skills under
 ~/.local/share/codinghub & ~/.local/bin).
 
 Options:
@@ -47,19 +133,23 @@ Options:
                          and missing runtime bases (herdr-core 0.1.21, Ovis v0.5.16)
                          without prompting (and offer linger setup)
   --no-apt               Never invoke sudo apt-get; report missing system packages and exit
-  --no-deps              Never auto-install herdr-core (hc) or ovis-server; abort with
-                         copy-pasteable install commands if either is missing
+  --no-deps              Never auto-install herdr-core (hc) or ovis-server; abort only
+                         if required herdr-core is missing (missing Ovis only warns)
+  --no-ovis              Skip installing optional Ovis mobile backend (sets plugin_ovis=0)
   --prefix=DIR           Install prefix (default: ~/.local)
   --port=PORT            Unified listen port (default: 7320)
   --autostart=MODE       Autostart mode: auto (default: systemd --user if live),
                          systemd, or none
   --in-place             Keep unit/wrappers pointing at current checkout directory
                          instead of copying into PREFIX/share/codinghub
-  --build-panel          Build bundled web/dist (Bun) and agent-panel (Vite + Cargo)
-                         from source checkout before installing
-  --skip-panel           Skip installing or building the agent-panel binary
+  --build-panel          Build bundled web/dist (Bun) and Rust binaries
+                         (codinghub-webd, codinghub-core, codinghub) from source
+  --skip-panel           Legacy compatibility flag (no-op; agent-panel is embedded in codinghub-webd)
   --start                Start CodingHub unified service immediately and run self-checks
   --skip-runtime-checks  Skip live systemd/linger/hc/ovis checks (for isolated tests)
+  --render-codinghub-core-service OUT [--with-herdr-core]
+                         Render codinghub-core.service from its template
+                         (CODINGHUB_CORE_SERVICE_TEMPLATE) to OUT and exit
   --help, -h             Show this help
 EOF
 }
@@ -69,6 +159,7 @@ for arg in "$@"; do
     -y|--yes) YES_APT=1 ;;
     --no-apt) NO_APT=1 ;;
     --no-deps) NO_DEPS=1 ;;
+    --no-ovis) NO_OVIS=1 ;;
     --prefix=*)
       PREFIX="${arg#*=}"
       BIN_DIR="$PREFIX/bin"
@@ -106,9 +197,54 @@ case "$AUTOSTART" in
     ;;
 esac
 
-if [[ ! -f "$SCRIPT_DIR/initializer/src/server.mjs" || ! -f "$SCRIPT_DIR/scripts/send.mjs" ]]; then
+if [[ ! -d "$SCRIPT_DIR/initializer/templates" || ! -f "$SCRIPT_DIR/scripts/engines.json" ]]; then
   echo "error: invalid CodingHub bundle/checkout at $SCRIPT_DIR" >&2
   exit 1
+fi
+
+# C756 硬拦截：从 Git 工作树运行且目标是本机真实账号（按 uid 查，不看 $HOME）已有安装时直接拒退，
+# 防止测试误覆盖现网；正式发布包不含 .git，安装/升级不受影响。
+_codinghub_real_home_by_uid() {
+  local uid h=""
+  uid="$(id -u 2>/dev/null || true)"
+  [[ -n "$uid" ]] || return 1
+  if command -v getent >/dev/null 2>&1; then
+    h="$(getent passwd "$uid" 2>/dev/null | awk -F: 'NR==1{print $6}')"
+  fi
+  if [[ -z "$h" && -r /etc/passwd ]]; then
+    h="$(awk -F: -v u="$uid" '$3 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)"
+  fi
+  [[ -n "$h" ]] && printf '%s\n' "${h%/}"
+}
+_codinghub_norm_path() {
+  local p="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m "$p" 2>/dev/null || printf '%s\n' "${p%/}"
+  else
+    printf '%s\n' "${p%/}"
+  fi
+}
+if [[ "${CODINGHUB_ALLOW_LIVE:-0}" != "1" && -e "$SCRIPT_DIR/.git" ]]; then
+  _REAL_HOME="$(_codinghub_real_home_by_uid || true)"
+  if [[ -n "$_REAL_HOME" ]]; then
+    _NORM_REAL_HOME="$(_codinghub_norm_path "$_REAL_HOME")"
+    _NORM_LIVE_SHARE="$_NORM_REAL_HOME/.local/share/codinghub"
+    _NORM_SHARE="$(_codinghub_norm_path "$SHARE_DIR")"
+    _NORM_BIN="$(_codinghub_norm_path "$BIN_DIR")"
+    _NORM_SYSTEMD="$(_codinghub_norm_path "$SYSTEMD_USER_DIR")"
+    _HIT_LIVE=0
+    if [[ "$_NORM_SHARE" == "$_NORM_REAL_HOME"/* && -e "$_NORM_SHARE" ]]; then
+      _HIT_LIVE=1
+    elif [[ "$SKIP_SYSTEMD" != "1" && "$_NORM_SYSTEMD" == "$_NORM_REAL_HOME"/* ]] && [[ -e "$_NORM_LIVE_SHARE" || -e "$_NORM_SYSTEMD/codinghub.service" ]]; then
+      _HIT_LIVE=1
+    elif [[ "$IN_PLACE" -eq 1 && -e "$_NORM_LIVE_SHARE" && "$_NORM_BIN" == "$_NORM_REAL_HOME"/* ]]; then
+      _HIT_LIVE=1
+    fi
+    if [[ "$_HIT_LIVE" -eq 1 ]]; then
+      echo "error: [CODINGHUB_INSTALL_GUARD] refusing to run install.sh from a Git worktree ($SCRIPT_DIR) against an existing installation under real account home ($_NORM_REAL_HOME). Set CODINGHUB_ALLOW_LIVE=1 only if you explicitly intend to modify the live installation." >&2
+      exit 1
+    fi
+  fi
 fi
 
 HOST_ARCH="${CODINGHUB_ARCH_OVERRIDE:-$(uname -m 2>/dev/null || echo "${HOSTTYPE:-unknown}")}"
@@ -145,14 +281,6 @@ check_req() {
 }
 
 echo "[1/4] Checking runtime system dependencies..."
-if ! command -v node >/dev/null 2>&1; then
-  echo "  [MISSING] Node.js >= 22.13 (with built-in node:sqlite) is required; do NOT install old Node via distro apt." >&2
-  echo "  Install Node.js 22 LTS first, e.g.:" >&2
-  echo "    curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs" >&2
-  echo "    # or via nvm: curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash && nvm install 22" >&2
-  exit 1
-fi
-echo "  [OK] Node.js CLI (node)"
 check_req "curl CLI (health checks)" curl command -v curl >/dev/null 2>&1
 check_req "ss CLI (port diagnostics)" iproute2 command -v ss >/dev/null 2>&1
 check_req "tar archiver" tar command -v tar >/dev/null 2>&1
@@ -187,7 +315,7 @@ if [[ "${#MISSING_PKGS[@]}" -gt 0 ]]; then
   if [[ "$DO_INSTALL" -eq 1 ]]; then
     sudo apt-get update
     sudo apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
-    for req_cmd in node curl ss tar; do
+    for req_cmd in curl ss tar; do
       if ! command -v "$req_cmd" >/dev/null 2>&1; then
         echo "error: required command '$req_cmd' is still missing after apt install." >&2
         exit 1
@@ -198,31 +326,6 @@ if [[ "${#MISSING_PKGS[@]}" -gt 0 ]]; then
     exit 1
   fi
 fi
-
-NODE_BIN="$(command -v node)"
-NODE_VER="$("$NODE_BIN" -v 2>/dev/null || echo "v0.0.0")"
-NODE_CLEAN="${NODE_VER#v}"
-IFS=. read -r NODE_MAJ NODE_MIN _ <<< "${NODE_CLEAN%%-*}"
-NODE_MAJ="${NODE_MAJ:-0}"
-NODE_MIN="${NODE_MIN:-0}"
-if ! [[ "$NODE_MAJ" =~ ^[0-9]+$ ]]; then
-  NODE_MAJ=0
-fi
-if ! [[ "$NODE_MIN" =~ ^[0-9]+$ ]]; then
-  NODE_MIN=0
-fi
-if [[ "$NODE_MAJ" -lt 22 ]] || [[ "$NODE_MAJ" -eq 22 && "$NODE_MIN" -lt 13 ]]; then
-  echo "error: Node.js >= 22.13 with built-in node:sqlite is required (found $NODE_VER at $NODE_BIN)." >&2
-  echo "Upgrade Node.js 22 LTS first (do not use Debian/Ubuntu default apt nodejs), e.g.:" >&2
-  echo "  curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs" >&2
-  echo "  # or via nvm: nvm install 22 && nvm use 22" >&2
-  exit 1
-fi
-if ! "$NODE_BIN" -e "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(':memory:'); db.close();" >/dev/null 2>&1; then
-  echo "error: Node.js at $NODE_BIN ($NODE_VER) does not have usable built-in node:sqlite (Node.js >= 22.13 with node:sqlite enabled is required)." >&2
-  exit 1
-fi
-echo "  [OK] Node.js version $NODE_VER (>= 22.13, node:sqlite verified)"
 
 echo "[2/4] Checking CodingHub runtime bases (herdr-core & ovis-server)..."
 find_hc_bin() {
@@ -349,13 +452,66 @@ install_pinned_ovis() {
   echo "  [OK] Installed Ovis $PINNED_OVIS_VERSION -> $rel_dir (linked at $ovis_home/bin)"
 }
 
+plugins_conf_path() {
+  local pdir="${CODINGHUB_PLUGINS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/codinghub/plugins}"
+  printf '%s/plugins.conf\n' "$pdir"
+}
+
+read_plugin_ovis_conf() {
+  local cf
+  cf="$(plugins_conf_path)"
+  [[ -f "$cf" ]] || return 0
+  awk -F= '
+    { sub(/#.*/, "", $0); gsub(/^[ \t]+|[ \t]+$/, "", $0) }
+    $0 == "" { next }
+    {
+      k = $1; sub(/^[ \t]+|[ \t]+$/, "", k)
+      v = $2; sub(/^[ \t]+|[ \t]+$/, "", v)
+      if (k == "plugin_ovis") {
+        lv = tolower(v)
+        if (lv == "1" || lv == "true") val = "1"
+        else if (lv == "0" || lv == "false") val = "0"
+      }
+    }
+    END { if (val != "") print val }
+  ' "$cf"
+}
+
+set_plugin_ovis_conf() {
+  local val="$1" cf pdir tmp
+  cf="$(plugins_conf_path)"
+  pdir="$(dirname "$cf")"
+  mkdir -p -m 0700 "$pdir"
+  tmp="${cf}.tmp.$$"
+  if [[ -f "$cf" ]]; then
+    awk -v val="$val" '
+      BEGIN { done = 0 }
+      /^[[:space:]]*plugin_ovis[[:space:]]*=/ {
+        if (!done) { print "plugin_ovis=" val; done = 1 }
+        next
+      }
+      { print }
+      END { if (!done) print "plugin_ovis=" val }
+    ' "$cf" > "$tmp"
+  else
+    printf 'plugin_ovis=%s\n' "$val" > "$tmp"
+  fi
+  chmod 0600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$cf"
+}
+
 HC_BIN_FOUND="$(find_hc_bin || true)"
 OVIS_BIN_FOUND="$(find_ovis_bin || true)"
+CHOSE_INSTALL_OVIS=0
+CHOSE_SKIP_OVIS=0
+if [[ "$NO_OVIS" -eq 1 ]]; then
+  CHOSE_SKIP_OVIS=1
+fi
 if [[ "$SKIP_RUNTIME_CHECKS" -eq 1 ]]; then
   if [[ -n "$HC_BIN_FOUND" ]]; then echo "  [OK] herdr-core ($HC_BIN_FOUND)"; else echo "  [INFO] hc check skipped (--skip-runtime-checks)"; fi
   if [[ -n "$OVIS_BIN_FOUND" ]]; then echo "  [OK] ovis-server ($OVIS_BIN_FOUND)"; else echo "  [INFO] ovis-server check skipped (--skip-runtime-checks)"; fi
 else
-  MISSING_BASES=()
+  # 1) herdr-core (required, asked separately)
   if [[ -n "$HC_BIN_FOUND" ]]; then
     HC_FOUND_VER="$("$HC_BIN_FOUND" --version 2>/dev/null || echo "unknown")"
     if [[ "$HC_FOUND_VER" != *"$PINNED_HC_VERSION"* ]]; then
@@ -365,73 +521,81 @@ else
     fi
   else
     echo "  [MISSING] herdr-core (hc $PINNED_HC_VERSION)"
-    MISSING_BASES+=("hc")
-  fi
-
-  if [[ -n "$OVIS_BIN_FOUND" ]]; then
-    echo "  [OK] ovis-server found ($OVIS_BIN_FOUND; tested with $PINNED_OVIS_VERSION — keeping existing installation)"
-  else
-    echo "  [MISSING] ovis-server ($PINNED_OVIS_VERSION)"
-    MISSING_BASES+=("ovis-server")
-  fi
-
-  if [[ "${#MISSING_BASES[@]}" -gt 0 ]]; then
-    print_missing_bases_help() {
+    print_missing_hc_help() {
       echo >&2
-      echo "Missing required CodingHub runtime bases: ${MISSING_BASES[*]}" >&2
-      echo "Install them manually with:" >&2
-      for b in "${MISSING_BASES[@]}"; do
-        if [[ "$b" == "hc" ]]; then
-          echo "  curl -fsSL https://releases.herdr.dev/core/install.sh | HC_VERSION=$PINNED_HC_VERSION HC_INSTALL_DIR=\"$BIN_DIR\" sh" >&2
-        elif [[ "$b" == "ovis-server" ]]; then
-          echo "  # Re-run ./install.sh --yes to download and verify the full Ovis $PINNED_OVIS_VERSION release (ovis-server + pty-sidecar + acp-keeper + dist)" >&2
-        fi
-      done
-      echo "(or re-run install.sh with '--yes' to install the pinned versions automatically)" >&2
+      echo "Missing required CodingHub runtime base: hc" >&2
+      echo "Install it manually with:" >&2
+      echo "  curl -fsSL https://releases.herdr.dev/core/install.sh | HC_VERSION=$PINNED_HC_VERSION HC_INSTALL_DIR=\"$BIN_DIR\" sh" >&2
+      echo "(or re-run install.sh with '--yes' to install automatically)" >&2
     }
     if [[ "$NO_DEPS" -eq 1 ]]; then
-      print_missing_bases_help
+      print_missing_hc_help
       exit 1
     fi
-    DO_INSTALL_BASES=0
+    DO_INSTALL_HC=0
     if [[ "$YES_APT" -eq 1 ]]; then
-      DO_INSTALL_BASES=1
+      DO_INSTALL_HC=1
     elif [[ -t 0 ]]; then
-      read -r -p "Install missing pinned bases (${MISSING_BASES[*]}: hc $PINNED_HC_VERSION, Ovis $PINNED_OVIS_VERSION)? [Y/n] " breply
-      breply="${breply:-Y}"
-      [[ "$breply" =~ ^[Yy]$ ]] && DO_INSTALL_BASES=1
+      read -r -p "Install required herdr-core (hc $PINNED_HC_VERSION)? [Y/n] " hreply || hreply=""
+      hreply="${hreply:-Y}"
+      [[ "$hreply" =~ ^[Yy]$ ]] && DO_INSTALL_HC=1
     else
-      print_missing_bases_help
+      print_missing_hc_help
       exit 1
     fi
-    if [[ "$DO_INSTALL_BASES" -ne 1 ]]; then
-      print_missing_bases_help
+    if [[ "$DO_INSTALL_HC" -ne 1 ]]; then
+      print_missing_hc_help
       exit 1
     fi
-    for b in "${MISSING_BASES[@]}"; do
-      if [[ "$b" == "hc" ]]; then
-        install_pinned_hc
-        HC_BIN_FOUND="$(find_hc_bin || true)"
-      elif [[ "$b" == "ovis-server" ]]; then
-        install_pinned_ovis
-        OVIS_BIN_FOUND="$(find_ovis_bin || true)"
-      fi
-    done
+    install_pinned_hc
+    HC_BIN_FOUND="$(find_hc_bin || true)"
+  fi
+
+  # 2) ovis-server (optional mobile backend; default install, asked separately; untouched on upgrade)
+  if [[ "$NO_OVIS" -eq 1 ]]; then
+    echo "  [INFO] Skipping Ovis (--no-ovis); setting plugin_ovis=0 (web UI and watchdog work normally)"
+    CHOSE_SKIP_OVIS=1
+  elif [[ -n "$OVIS_BIN_FOUND" ]]; then
+    echo "  [OK] ovis-server found ($OVIS_BIN_FOUND; tested with $PINNED_OVIS_VERSION — keeping existing installation)"
+  elif [[ "$NO_DEPS" -eq 1 ]]; then
+    echo "  [WARN] ovis-server ($PINNED_OVIS_VERSION) not installed (--no-deps); continuing without Ovis (enable later in Settings -> Plugins or re-run install.sh)"
+  else
+    echo "  [MISSING] ovis-server ($PINNED_OVIS_VERSION, optional mobile backend)"
+    DO_INSTALL_OVIS=0
+    if [[ "$YES_APT" -eq 1 ]]; then
+      DO_INSTALL_OVIS=1
+    elif [[ -t 0 ]]; then
+      read -r -p "Install optional Ovis mobile backend (Ovis $PINNED_OVIS_VERSION)? [Y/n] " oreply || oreply=""
+      oreply="${oreply:-Y}"
+      [[ "$oreply" =~ ^[Yy]$ ]] && DO_INSTALL_OVIS=1
+    else
+      echo "  [INFO] Non-interactive shell without --yes; skipping optional Ovis (re-run with '--yes' to install)"
+      CHOSE_SKIP_OVIS=1
+    fi
+    if [[ "$DO_INSTALL_OVIS" -eq 1 ]]; then
+      install_pinned_ovis
+      OVIS_BIN_FOUND="$(find_ovis_bin || true)"
+      CHOSE_INSTALL_OVIS=1
+    else
+      CHOSE_SKIP_OVIS=1
+    fi
   fi
 fi
 
-if [[ "$SKIP_PANEL" -eq 1 ]]; then
-  echo "  [INFO] agent-panel installation skipped (--skip-panel)"
-elif [[ -x "$SCRIPT_DIR/bin/agent-panel" ]]; then
-  echo "  [OK] bundled agent-panel binary found in package (will deploy to $SHARE_DIR/bin/agent-panel)"
-elif [[ -x "$SCRIPT_DIR/agent-panel/target/release/agent-panel" && "$BUILD_PANEL" -eq 0 ]]; then
-  echo "  [OK] pre-built agent-panel binary found in monorepo checkout"
-elif [[ -f "$SCRIPT_DIR/agent-panel/Cargo.toml" ]]; then
-  echo "  [OK] agent-panel source found in monorepo checkout"
-elif command -v agent-panel >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/agent-panel" ]]; then
-  echo "  [OK] host agent-panel binary found (CodingHub will manage it via Unix socket, no separate TCP port)"
-else
-  echo "  [WARN] agent-panel binary not found (/_panel/ will activate once agent-panel is installed)."
+if [[ "$CHOSE_INSTALL_OVIS" -eq 1 ]]; then
+  set_plugin_ovis_conf 1
+elif [[ "$CHOSE_SKIP_OVIS" -eq 1 ]]; then
+  set_plugin_ovis_conf 0
+fi
+
+if [[ -x "$SCRIPT_DIR/bin/codinghub-webd" ]]; then
+  echo "  [OK] bundled codinghub-webd binary found in package (will deploy to $SHARE_DIR/bin/codinghub-webd)"
+elif [[ -x "$SCRIPT_DIR/crates/target/release/codinghub-webd" && "$BUILD_PANEL" -eq 0 ]]; then
+  echo "  [OK] pre-built codinghub-webd binary found in monorepo checkout"
+elif [[ -f "$SCRIPT_DIR/crates/codinghub-webd/Cargo.toml" ]]; then
+  echo "  [OK] codinghub-webd source found in monorepo checkout"
+elif command -v codinghub-webd >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/codinghub-webd" ]]; then
+  echo "  [OK] host codinghub-webd binary found (unified browser backend)"
 fi
 
 RESOLVED_AUTOSTART="$AUTOSTART"
@@ -442,6 +606,15 @@ if [[ "$RESOLVED_AUTOSTART" == "auto" ]]; then
   else
     RESOLVED_AUTOSTART="none"
   fi
+fi
+
+# I-343 ②：经 `su -` 等无用户会话总线方式安装时，systemctl --user status 会失败并降级
+# AUTOSTART=none；只要宿主机存在 loginctl 且未跳过运行时检查，仍给出明确的 linger 提示。
+if [[ "$AUTOSTART" == "auto" && "$RESOLVED_AUTOSTART" == "none" \
+      && "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SKIP_SYSTEMD" != "1" ]] \
+   && command -v loginctl >/dev/null 2>&1; then
+  USER_NAME="${USER:-$(id -un)}"
+  echo "  [WARN] systemd user session bus unavailable (e.g. installed via 'su -'); autostart skipped. Enable lingering so user services can start without an active login session: sudo loginctl enable-linger $USER_NAME"
 fi
 
 if [[ "$RESOLVED_AUTOSTART" == "systemd" && "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SKIP_SYSTEMD" != "1" ]]; then
@@ -521,62 +694,86 @@ if [[ "$IN_PLACE" -eq 0 ]]; then
   fi
 fi
 
-PANEL_BIN_SRC=""
-if [[ "$SKIP_PANEL" -eq 0 ]]; then
-  if [[ "$BUILD_PANEL" -eq 1 ]]; then
-    if [[ ! -f "$SCRIPT_DIR/agent-panel/Cargo.toml" ]]; then
-      echo "error: --build-panel requires monorepo source at $SCRIPT_DIR/agent-panel/Cargo.toml" >&2
-      exit 1
-    fi
-    if ! command -v cargo >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-      echo "error: --build-panel requires both 'cargo' and 'npm' in PATH" >&2
-      exit 1
-    fi
-    echo "  [BUILD] Compiling agent-panel frontend & release binary..."
-    (
-      cd "$SCRIPT_DIR/agent-panel/web"
-      if [[ ! -d node_modules ]]; then
-        npm ci
-      fi
-      npm run build
-    )
-    (
-      cd "$SCRIPT_DIR/agent-panel"
-      cargo build --release
-    )
-    PANEL_BIN_SRC="$SCRIPT_DIR/agent-panel/target/release/agent-panel"
-  elif [[ -x "$SCRIPT_DIR/bin/agent-panel" ]]; then
-    PANEL_BIN_SRC="$SCRIPT_DIR/bin/agent-panel"
-  elif [[ -x "$SCRIPT_DIR/agent-panel/target/release/agent-panel" ]]; then
-    PANEL_BIN_SRC="$SCRIPT_DIR/agent-panel/target/release/agent-panel"
-  elif [[ -f "$SCRIPT_DIR/agent-panel/Cargo.toml" && "$SKIP_RUNTIME_CHECKS" -eq 0 ]] \
-       && command -v cargo >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
-    echo "  [BUILD] No pre-built agent-panel found; compiling from monorepo source..."
-    (
-      cd "$SCRIPT_DIR/agent-panel/web"
-      if [[ ! -d node_modules ]]; then
-        npm ci
-      fi
-      npm run build
-    )
-    (
-      cd "$SCRIPT_DIR/agent-panel"
-      cargo build --release
-    )
-    PANEL_BIN_SRC="$SCRIPT_DIR/agent-panel/target/release/agent-panel"
-  fi
+WEBD_BIN_SRC=""
+if [[ "$BUILD_PANEL" -eq 1 && -f "$SCRIPT_DIR/crates/codinghub-webd/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+  echo "  [BUILD] Compiling codinghub-webd release binary..."
+  (
+    cd "$SCRIPT_DIR"
+    cargo build --release --manifest-path crates/Cargo.toml -p codinghub-webd --locked
+  )
+  WEBD_BIN_SRC="$SCRIPT_DIR/crates/target/release/codinghub-webd"
+elif [[ -x "$SCRIPT_DIR/bin/codinghub-webd" ]]; then
+  WEBD_BIN_SRC="$SCRIPT_DIR/bin/codinghub-webd"
+elif [[ -x "$SCRIPT_DIR/crates/target/release/codinghub-webd" ]]; then
+  WEBD_BIN_SRC="$SCRIPT_DIR/crates/target/release/codinghub-webd"
+elif [[ -f "$SCRIPT_DIR/crates/codinghub-webd/Cargo.toml" && "$SKIP_RUNTIME_CHECKS" -eq 0 ]] \
+     && command -v cargo >/dev/null 2>&1; then
+  echo "  [BUILD] No pre-built codinghub-webd found; compiling from monorepo source..."
+  (
+    cd "$SCRIPT_DIR"
+    cargo build --release --manifest-path crates/Cargo.toml -p codinghub-webd --locked
+  )
+  WEBD_BIN_SRC="$SCRIPT_DIR/crates/target/release/codinghub-webd"
 fi
+
+CORE_BIN_SRC=""
+if [[ "$BUILD_PANEL" -eq 1 && -f "$SCRIPT_DIR/crates/codinghub-core/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+  echo "  [BUILD] Compiling codinghub-core release binary..."
+  (
+    cd "$SCRIPT_DIR"
+    cargo build --release --manifest-path crates/Cargo.toml -p codinghub-core --locked
+  )
+  CORE_BIN_SRC="$SCRIPT_DIR/crates/target/release/codinghub-core"
+elif [[ -x "$SCRIPT_DIR/bin/codinghub-core" ]]; then
+  CORE_BIN_SRC="$SCRIPT_DIR/bin/codinghub-core"
+elif [[ -x "$SCRIPT_DIR/crates/target/release/codinghub-core" ]]; then
+  CORE_BIN_SRC="$SCRIPT_DIR/crates/target/release/codinghub-core"
+elif [[ -f "$SCRIPT_DIR/crates/codinghub-core/Cargo.toml" && "$SKIP_RUNTIME_CHECKS" -eq 0 ]] \
+     && command -v cargo >/dev/null 2>&1; then
+  echo "  [BUILD] No pre-built codinghub-core found; compiling from monorepo source..."
+  (
+    cd "$SCRIPT_DIR"
+    cargo build --release --manifest-path crates/Cargo.toml -p codinghub-core --locked
+  )
+  CORE_BIN_SRC="$SCRIPT_DIR/crates/target/release/codinghub-core"
+fi
+if [[ -z "$CORE_BIN_SRC" && "$SKIP_RUNTIME_CHECKS" -eq 0 ]]; then
+  echo "error: missing codinghub-core binary (no prebuilt bin/codinghub-core and source build unavailable)" >&2
+  exit 1
+fi
+CORE_BIN_PATH="$BIN_DIR/codinghub-core"
+
+CLI_BIN_SRC=""
+if [[ "$BUILD_PANEL" -eq 1 && -f "$SCRIPT_DIR/crates/codinghub-cli/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+  echo "  [BUILD] Compiling codinghub CLI release binary..."
+  (
+    cd "$SCRIPT_DIR"
+    cargo build --release --manifest-path crates/Cargo.toml -p codinghub-cli --locked
+  )
+  CLI_BIN_SRC="$SCRIPT_DIR/crates/target/release/codinghub"
+elif [[ -x "$SCRIPT_DIR/bin/codinghub" ]]; then
+  CLI_BIN_SRC="$SCRIPT_DIR/bin/codinghub"
+elif [[ -x "$SCRIPT_DIR/crates/target/release/codinghub" ]]; then
+  CLI_BIN_SRC="$SCRIPT_DIR/crates/target/release/codinghub"
+elif [[ -f "$SCRIPT_DIR/crates/codinghub-cli/Cargo.toml" && "$SKIP_RUNTIME_CHECKS" -eq 0 ]] \
+     && command -v cargo >/dev/null 2>&1; then
+  echo "  [BUILD] No pre-built codinghub CLI found; compiling from monorepo source..."
+  (
+    cd "$SCRIPT_DIR"
+    cargo build --release --manifest-path crates/Cargo.toml -p codinghub-cli --locked
+  )
+  CLI_BIN_SRC="$SCRIPT_DIR/crates/target/release/codinghub"
+fi
+if [[ -z "$CLI_BIN_SRC" && "$SKIP_RUNTIME_CHECKS" -eq 0 ]]; then
+  echo "error: missing codinghub CLI binary (no prebuilt bin/codinghub and source build unavailable)" >&2
+  exit 1
+fi
+CLI_BIN_PATH=""
 
 mkdir -p "$BIN_DIR"
 if [[ "$IN_PLACE" -eq 1 ]]; then
   DEPLOY_ROOT="$SCRIPT_DIR"
   mkdir -p "$DEPLOY_ROOT/initializer/logs"
-  if [[ -f "$DEPLOY_ROOT/cli/chub.mjs" ]]; then
-    chmod 0755 "$DEPLOY_ROOT/cli/chub.mjs"
-  fi
-  if [[ -f "$DEPLOY_ROOT/cli/mcp-server.mjs" ]]; then
-    chmod 0755 "$DEPLOY_ROOT/cli/mcp-server.mjs"
-  fi
 else
   DEPLOY_ROOT="$SHARE_DIR"
   rm -rf "$DEPLOY_ROOT/initializer" "$DEPLOY_ROOT/scripts" "$DEPLOY_ROOT/.agents" "$DEPLOY_ROOT/config" "$DEPLOY_ROOT/core" "$DEPLOY_ROOT/cli" "$DEPLOY_ROOT/web"
@@ -589,18 +786,6 @@ else
   cp -a "$SCRIPT_DIR/config" "$DEPLOY_ROOT/config"
   echo "  [OK] Deployed agent definitions -> $DEPLOY_ROOT/config/agents ($config_toml_count TOMLs)"
   cp -a "$SCRIPT_DIR/.agents/." "$DEPLOY_ROOT/.agents/"
-  if [[ -d "$SCRIPT_DIR/core" ]]; then
-    cp -a "$SCRIPT_DIR/core" "$DEPLOY_ROOT/core"
-  fi
-  if [[ -d "$SCRIPT_DIR/cli" ]]; then
-    cp -a "$SCRIPT_DIR/cli" "$DEPLOY_ROOT/cli"
-    if [[ -f "$DEPLOY_ROOT/cli/chub.mjs" ]]; then
-      chmod 0755 "$DEPLOY_ROOT/cli/chub.mjs"
-    fi
-    if [[ -f "$DEPLOY_ROOT/cli/mcp-server.mjs" ]]; then
-      chmod 0755 "$DEPLOY_ROOT/cli/mcp-server.mjs"
-    fi
-  fi
   if [[ -f "$SCRIPT_DIR/web/dist/index.html" ]]; then
     mkdir -p "$DEPLOY_ROOT/web"
     cp -a "$SCRIPT_DIR/web/dist" "$DEPLOY_ROOT/web/dist"
@@ -627,7 +812,6 @@ else
     install -m 0755 "$SCRIPT_DIR/uninstall.sh" "$DEPLOY_ROOT/uninstall.sh"
   fi
   cat > "$DEPLOY_ROOT/initializer/.install-env" <<EOF
-CODINGHUB_NODE_BIN="\${CODINGHUB_NODE_BIN:-$NODE_BIN}"
 CODINGHUB_BIN_DIR="\${CODINGHUB_BIN_DIR:-$BIN_DIR}"
 EOF
   chmod 0644 "$DEPLOY_ROOT/initializer/.install-env"
@@ -714,18 +898,76 @@ if [[ -f "$HOME/.profile" ]]; then
   ensure_agy_shim_rc_block "$HOME/.profile"
 fi
 
-if [[ "$SKIP_PANEL" -eq 0 && -n "$PANEL_BIN_SRC" && -x "$PANEL_BIN_SRC" ]]; then
+# Stage 191: agent-panel and codinghub-ovisd are embedded in codinghub-webd.
+# Clean up legacy standalone agent-panel payload/managed symlink on upgrade,
+# deploy codinghub-webd, and point bin/codinghub-ovisd -> codinghub-webd.
+if [[ "$IN_PLACE" -eq 0 ]]; then
+  rm -f "$DEPLOY_ROOT/bin/agent-panel"
+fi
+if [[ -L "$BIN_DIR/agent-panel" ]]; then
+  _OLD_PANEL_TARGET="$(readlink "$BIN_DIR/agent-panel" 2>/dev/null || true)"
+  _OLD_PANEL_ABS="$_OLD_PANEL_TARGET"
+  [[ "$_OLD_PANEL_ABS" == /* ]] || _OLD_PANEL_ABS="$BIN_DIR/$_OLD_PANEL_ABS"
+  _OLD_PANEL_NORM="$(_codinghub_norm_path "$_OLD_PANEL_ABS")"
+  _SHARE_NORM="$(_codinghub_norm_path "$SHARE_DIR")"
+  _DEPLOY_NORM="$(_codinghub_norm_path "$DEPLOY_ROOT")"
+  if [[ "$_OLD_PANEL_NORM" == "$_SHARE_NORM"/* || "$_OLD_PANEL_NORM" == "$_DEPLOY_NORM"/* ]]; then
+    rm -f "$BIN_DIR/agent-panel"
+    echo "  [OK] Removed legacy managed agent-panel symlink: $BIN_DIR/agent-panel"
+  fi
+fi
+
+if [[ -n "$WEBD_BIN_SRC" && -x "$WEBD_BIN_SRC" ]]; then
   if [[ "$IN_PLACE" -eq 1 ]]; then
-    ln -sfn "$PANEL_BIN_SRC" "$BIN_DIR/agent-panel.new"
-    mv -f "$BIN_DIR/agent-panel.new" "$BIN_DIR/agent-panel"
-    echo "  [OK] Linked agent-panel -> $PANEL_BIN_SRC"
+    ln -sfn "$WEBD_BIN_SRC" "$BIN_DIR/codinghub-webd.new"
+    mv -f "$BIN_DIR/codinghub-webd.new" "$BIN_DIR/codinghub-webd"
+    echo "  [OK] Linked codinghub-webd -> $WEBD_BIN_SRC"
   else
     mkdir -p "$DEPLOY_ROOT/bin"
-    install -m 0755 "$PANEL_BIN_SRC" "$DEPLOY_ROOT/bin/agent-panel.new"
-    mv -f "$DEPLOY_ROOT/bin/agent-panel.new" "$DEPLOY_ROOT/bin/agent-panel"
-    ln -sfn "$DEPLOY_ROOT/bin/agent-panel" "$BIN_DIR/agent-panel.new"
-    mv -f "$BIN_DIR/agent-panel.new" "$BIN_DIR/agent-panel"
-    echo "  [OK] Deployed agent-panel -> $DEPLOY_ROOT/bin/agent-panel (linked at $BIN_DIR/agent-panel)"
+    install -m 0755 "$WEBD_BIN_SRC" "$DEPLOY_ROOT/bin/codinghub-webd.new"
+    mv -f "$DEPLOY_ROOT/bin/codinghub-webd.new" "$DEPLOY_ROOT/bin/codinghub-webd"
+    ln -sfn codinghub-webd "$DEPLOY_ROOT/bin/codinghub-ovisd.new"
+    mv -f "$DEPLOY_ROOT/bin/codinghub-ovisd.new" "$DEPLOY_ROOT/bin/codinghub-ovisd"
+    ln -sfn "$DEPLOY_ROOT/bin/codinghub-webd" "$BIN_DIR/codinghub-webd.new"
+    mv -f "$BIN_DIR/codinghub-webd.new" "$BIN_DIR/codinghub-webd"
+    echo "  [OK] Deployed codinghub-webd -> $DEPLOY_ROOT/bin/codinghub-webd (linked at $BIN_DIR/codinghub-webd)"
+  fi
+  ln -sfn codinghub-webd "$BIN_DIR/codinghub-ovisd.new"
+  mv -f "$BIN_DIR/codinghub-ovisd.new" "$BIN_DIR/codinghub-ovisd"
+  echo "  [OK] Linked codinghub-ovisd -> codinghub-webd (at $BIN_DIR/codinghub-ovisd)"
+fi
+
+if [[ -n "$CORE_BIN_SRC" && -x "$CORE_BIN_SRC" ]]; then
+  if [[ "$IN_PLACE" -eq 1 ]]; then
+    ln -sfn "$CORE_BIN_SRC" "$BIN_DIR/codinghub-core.new"
+    mv -f "$BIN_DIR/codinghub-core.new" "$BIN_DIR/codinghub-core"
+    CORE_BIN_PATH="$BIN_DIR/codinghub-core"
+    echo "  [OK] Linked codinghub-core -> $CORE_BIN_SRC"
+  else
+    mkdir -p "$DEPLOY_ROOT/bin"
+    install -m 0755 "$CORE_BIN_SRC" "$DEPLOY_ROOT/bin/codinghub-core.new"
+    mv -f "$DEPLOY_ROOT/bin/codinghub-core.new" "$DEPLOY_ROOT/bin/codinghub-core"
+    ln -sfn "$DEPLOY_ROOT/bin/codinghub-core" "$BIN_DIR/codinghub-core.new"
+    mv -f "$BIN_DIR/codinghub-core.new" "$BIN_DIR/codinghub-core"
+    CORE_BIN_PATH="$DEPLOY_ROOT/bin/codinghub-core"
+    echo "  [OK] Deployed codinghub-core -> $DEPLOY_ROOT/bin/codinghub-core (linked at $BIN_DIR/codinghub-core)"
+  fi
+fi
+
+if [[ -n "$CLI_BIN_SRC" && -x "$CLI_BIN_SRC" ]]; then
+  if [[ "$IN_PLACE" -eq 1 ]]; then
+    CLI_BIN_PATH="$CLI_BIN_SRC"
+    ln -sfn "$CLI_BIN_SRC" "$BIN_DIR/codinghub.new"
+    mv -f "$BIN_DIR/codinghub.new" "$BIN_DIR/codinghub"
+    echo "  [OK] Linked codinghub CLI -> $CLI_BIN_SRC"
+  else
+    mkdir -p "$DEPLOY_ROOT/bin"
+    install -m 0755 "$CLI_BIN_SRC" "$DEPLOY_ROOT/bin/codinghub.new"
+    mv -f "$DEPLOY_ROOT/bin/codinghub.new" "$DEPLOY_ROOT/bin/codinghub"
+    CLI_BIN_PATH="$DEPLOY_ROOT/bin/codinghub"
+    ln -sfn "$DEPLOY_ROOT/bin/codinghub" "$BIN_DIR/codinghub.new"
+    mv -f "$BIN_DIR/codinghub.new" "$BIN_DIR/codinghub"
+    echo "  [OK] Deployed codinghub CLI -> $DEPLOY_ROOT/bin/codinghub (linked at $BIN_DIR/codinghub)"
   fi
 fi
 
@@ -733,50 +975,59 @@ cat > "$BIN_DIR/codinghub-start" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export INITIALIZER_PORT="\${INITIALIZER_PORT:-$PORT}"
-export CODINGHUB_NODE_BIN="\${CODINGHUB_NODE_BIN:-$NODE_BIN}"
+export CODINGHUB_DEPLOY_ROOT="\${CODINGHUB_DEPLOY_ROOT:-$DEPLOY_ROOT}"
 export CODINGHUB_BIN_DIR="\${CODINGHUB_BIN_DIR:-$BIN_DIR}"
-exec "$DEPLOY_ROOT/initializer/start.sh" "\$@"
+exec "$DEPLOY_ROOT/scripts/codinghub-start.sh" "\$@"
 EOF
 chmod 0755 "$BIN_DIR/codinghub-start"
+sync_ch_build_tools() {
+  local src_scripts="$1" deploy_root="$2" bin_dir="$3" in_place="${4:-0}" ch_tool
+  mkdir -p "$bin_dir"
+  for ch_tool in ch-build ch-test; do
+    if [[ -f "$src_scripts/$ch_tool" ]]; then
+      if [[ "$in_place" -eq 1 ]]; then
+        chmod 0755 "$src_scripts/$ch_tool"
+      else
+        mkdir -p "$deploy_root/scripts"
+        install -m 0755 "$src_scripts/$ch_tool" "$deploy_root/scripts/$ch_tool"
+      fi
+      ln -sfn "$deploy_root/scripts/$ch_tool" "$bin_dir/$ch_tool.new"
+      mv -f "$bin_dir/$ch_tool.new" "$bin_dir/$ch_tool"
+    fi
+  done
+}
+sync_ch_build_tools "$SCRIPT_DIR/scripts" "$DEPLOY_ROOT" "$BIN_DIR" "$IN_PLACE"
 
 cat > "$BIN_DIR/codinghub-scaffold" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-NODE_EXEC="\$(command -v node 2>/dev/null || echo "$NODE_BIN")"
-exec "\$NODE_EXEC" "$DEPLOY_ROOT/initializer/src/scaffold.mjs" "\$@"
+CLI_EXEC="${CLI_BIN_PATH:-$DEPLOY_ROOT/bin/codinghub}"
+[[ -x "\$CLI_EXEC" ]] || CLI_EXEC="$BIN_DIR/codinghub"
+exec "\$CLI_EXEC" scaffold "\$@"
 EOF
 chmod 0755 "$BIN_DIR/codinghub-scaffold"
 
-cat > "$BIN_DIR/codinghub-auth" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-NODE_EXEC="\$(command -v node 2>/dev/null || echo "$NODE_BIN")"
-exec "\$NODE_EXEC" "$DEPLOY_ROOT/scripts/auth-cli.mjs" "\$@"
-EOF
-chmod 0755 "$BIN_DIR/codinghub-auth"
-
-if [[ -f "$DEPLOY_ROOT/cli/chub.mjs" ]]; then
-  # Write primary CLI wrapper atomically so upgrading from a prior codinghub -> chub
-  # symlink never follows the link and overwrites $BIN_DIR/chub.
-  cat > "$BIN_DIR/codinghub.new" <<EOF
+if [[ -n "$CLI_BIN_PATH" ]]; then
+  cat > "$BIN_DIR/codinghub-auth.new" <<EOF
 #!/usr/bin/env bash
 # codinghub-managed
 set -euo pipefail
-NODE_EXEC="\$(command -v node 2>/dev/null || echo "$NODE_BIN")"
-exec "\$NODE_EXEC" "$DEPLOY_ROOT/cli/chub.mjs" "\$@"
+exec "$CLI_BIN_PATH" auth "\$@"
 EOF
-  chmod 0755 "$BIN_DIR/codinghub.new"
-  mv -f "$BIN_DIR/codinghub.new" "$BIN_DIR/codinghub"
+  chmod 0755 "$BIN_DIR/codinghub-auth.new"
+  mv -f "$BIN_DIR/codinghub-auth.new" "$BIN_DIR/codinghub-auth"
+fi
 
+if [[ -n "$CLI_BIN_PATH" ]]; then
   CHUB_ALIAS_OWNED=0
   if [[ ! -e "$BIN_DIR/chub" && ! -L "$BIN_DIR/chub" ]]; then
     CHUB_ALIAS_OWNED=1
   elif [[ -L "$BIN_DIR/chub" ]]; then
     CHUB_LINK_TARGET="$(readlink "$BIN_DIR/chub" 2>/dev/null || true)"
-    if [[ "$CHUB_LINK_TARGET" == "codinghub" || "$CHUB_LINK_TARGET" == "$BIN_DIR/codinghub" ]]; then
+    if [[ "$CHUB_LINK_TARGET" == "codinghub" || "$CHUB_LINK_TARGET" == "$BIN_DIR/codinghub" || "$CHUB_LINK_TARGET" == */bin/codinghub ]]; then
       CHUB_ALIAS_OWNED=1
     fi
-  elif [[ -f "$BIN_DIR/chub" ]] && grep -qE 'cli/chub\.mjs|# codinghub-managed' "$BIN_DIR/chub" 2>/dev/null; then
+  elif [[ -f "$BIN_DIR/chub" ]] && grep -qE 'cli/chub\.mjs|bin/codinghub|# codinghub-managed' "$BIN_DIR/chub" 2>/dev/null; then
     CHUB_ALIAS_OWNED=1
   fi
 
@@ -795,6 +1046,25 @@ export CODINGHUB_PREFIX="\${CODINGHUB_PREFIX:-$PREFIX}"
 exec "$DEPLOY_ROOT/uninstall.sh" "\$@"
 EOF
   chmod 0755 "$BIN_DIR/codinghub-uninstall"
+fi
+
+# Seed user workflow preference only when absent (never overwrite existing file or symlink).
+_CH_CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/codinghub"
+if [[ ! -e "$_CH_CFG_DIR/workflow.md" && ! -L "$_CH_CFG_DIR/workflow.md" && -f "$SCRIPT_DIR/config/defaults/workflow.md" ]]; then
+  if mkdir -p -m 0700 "$_CH_CFG_DIR" 2>/dev/null && install -m 0600 "$SCRIPT_DIR/config/defaults/workflow.md" "$_CH_CFG_DIR/workflow.md" 2>/dev/null; then
+    echo "  [OK] Seeded default workflow -> $_CH_CFG_DIR/workflow.md"
+  else
+    echo "  [WARN] Skipped seeding default workflow (directory not writable): $_CH_CFG_DIR" >&2
+  fi
+fi
+
+# Seed editable system prompts only when absent (never overwrite existing file or symlink).
+if [[ ! -e "$_CH_CFG_DIR/system-prompts.md" && ! -L "$_CH_CFG_DIR/system-prompts.md" && -f "$SCRIPT_DIR/config/defaults/system-prompts.md" ]]; then
+  if mkdir -p -m 0700 "$_CH_CFG_DIR" 2>/dev/null && install -m 0600 "$SCRIPT_DIR/config/defaults/system-prompts.md" "$_CH_CFG_DIR/system-prompts.md" 2>/dev/null; then
+    echo "  [OK] Seeded default system prompts -> $_CH_CFG_DIR/system-prompts.md"
+  else
+    echo "  [WARN] Skipped seeding default system prompts (directory not writable): $_CH_CFG_DIR" >&2
+  fi
 fi
 
 echo "[4/4] Finalizing systemd autostart..."
@@ -821,12 +1091,18 @@ build_service_path() {
       d="$rest"
       rest=""
     fi
-    if [[ -n "$d" && -d "$d" && "$d" == "$HOME/"* ]]; then
+    # G-045: never leak isolated-account private shim/bin dirs into the global unit.
+    if [[ -n "$d" && -d "$d" && "$d" == "$HOME/"* \
+          && "$d" != *"/.agent-panel/antigravity-accounts/"* \
+          && "$d" != *"/plugin_cli_shims/"* ]]; then
       items+=("$d")
     fi
   done
   for d in "${items[@]:-}" /usr/local/bin /usr/bin /bin; do
-    if [[ -n "$d" && ":$out:" != *":$d:"* ]]; then
+    if [[ -n "$d" \
+          && "$d" != *"/.agent-panel/antigravity-accounts/"* \
+          && "$d" != *"/plugin_cli_shims/"* \
+          && ":$out:" != *":$d:"* ]]; then
       out="${out:+$out:}$d"
     fi
   done
@@ -837,40 +1113,90 @@ SYSTEMD_DAEMON_RELOADED=0
 if [[ "$RESOLVED_AUTOSTART" == "systemd" ]]; then
   mkdir -p "$SYSTEMD_USER_DIR" "$DEPLOY_ROOT/initializer/logs"
   if [[ "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SKIP_SYSTEMD" != "1" ]]; then
-    for legacy_unit in multi-cli-portal.service multi-cli-initializer.service; do
+    for legacy_unit in multi-cli-portal.service multi-cli-initializer.service codinghub-node.service; do
       if systemctl --user list-unit-files "$legacy_unit" --no-legend 2>/dev/null | grep -q "${legacy_unit%%.service}"; then
         systemctl --user disable --now "$legacy_unit" >/dev/null 2>&1 || true
       fi
     done
   fi
-  rm -f "$SYSTEMD_USER_DIR/multi-cli-portal.service" "$SYSTEMD_USER_DIR/multi-cli-initializer.service"
+  rm -f "$SYSTEMD_USER_DIR/multi-cli-portal.service" "$SYSTEMD_USER_DIR/multi-cli-initializer.service" "$SYSTEMD_USER_DIR/codinghub-node.service"
 
-  NODE_BIN_DIR="$(dirname "$NODE_BIN")"
   HC_BIN_DIR="${HC_BIN_FOUND:+$(dirname "$HC_BIN_FOUND")}"
-  SERVICE_PATH="$(build_service_path "$DEPLOY_ROOT/shims" "$BIN_DIR" "$HOME/.local/bin" "$NODE_BIN_DIR" ${HC_BIN_DIR:+"$HC_BIN_DIR"})"
-  cat > "$SYSTEMD_USER_DIR/codinghub.service" <<EOF
+  SERVICE_PATH="$(build_service_path "$DEPLOY_ROOT/shims" "$BIN_DIR" "$HOME/.local/bin" ${HC_BIN_DIR:+"$HC_BIN_DIR"})"
+  # G-045: preserve user-customized Environment= lines across upgrades so a
+  # re-run of install.sh never silently drops auth/device/root/plugin settings.
+  EXISTING_CODINGHUB_UNIT="$SYSTEMD_USER_DIR/codinghub.service"
+  OLD_UNIT_WANTED_OVIS=0
+  if [[ -f "$EXISTING_CODINGHUB_UNIT" ]] && grep -qE '^[[:space:]]*Wants=.*\bovis\.service\b' "$EXISTING_CODINGHUB_UNIT" 2>/dev/null; then
+    OLD_UNIT_WANTED_OVIS=1
+  fi
+  PRESERVED_ENV_LINES=()
+  PORTAL_AUTH_SCOPE_ENV="Environment=CODINGHUB_PORTAL_AUTH_SCOPE=web"
+  if [[ -f "$EXISTING_CODINGHUB_UNIT" ]]; then
+    _PERSIST_ENV_RE="^[[:space:]]*Environment=[\"']?(CODINGHUB_AUTH_FILE|CODINGHUB_DEVICES_FILE|INITIALIZER_ALLOWED_ROOTS|CODINGHUB_PROJECTS_FILE|CODINGHUB_WORKSPACES_FILE|CODINGHUB_WEB_ONLY|CODINGHUB_OVISD_MANAGED|AGENT_PANEL_MANAGED)="
+    _ENV_KEY_RE="^[[:space:]]*Environment=[\"']?([A-Za-z0-9_]+)="
+    _PORTAL_SCOPE_RE="^[[:space:]]*Environment=[\"']?CODINGHUB_PORTAL_AUTH_SCOPE="
+    _SEEN_ENV_KEYS=":"
+    while IFS= read -r _prev_env_line; do
+      [[ -n "$_prev_env_line" ]] || continue
+      _prev_env_key=""
+      if [[ "$_prev_env_line" =~ $_ENV_KEY_RE ]]; then
+        _prev_env_key="${BASH_REMATCH[1]}"
+      fi
+      if [[ -n "$_prev_env_key" && "$_SEEN_ENV_KEYS" != *":$_prev_env_key:"* ]]; then
+        _SEEN_ENV_KEYS="${_SEEN_ENV_KEYS}${_prev_env_key}:"
+        PRESERVED_ENV_LINES+=("$_prev_env_line")
+      fi
+    done < <(grep -E "$_PERSIST_ENV_RE" "$EXISTING_CODINGHUB_UNIT" || true)
+    _prev_portal_line="$(grep -E "$_PORTAL_SCOPE_RE" "$EXISTING_CODINGHUB_UNIT" | head -n 1 || true)"
+    if [[ -n "$_prev_portal_line" ]]; then
+      PORTAL_AUTH_SCOPE_ENV="$_prev_portal_line"
+    fi
+  fi
+  # Stage 191: single web unit — codinghub.service runs codinghub-webd (:PORT)
+  # directly without codinghub-node.service.
+  _codinghub_env_lines() {
+    printf 'Environment=HOME=%s\n' "$HOME"
+    printf 'Environment=PATH=%s\n' "$SERVICE_PATH"
+    printf 'Environment=INITIALIZER_PORT=%s\n' "$PORT"
+    printf 'Environment=CODINGHUB_WEB_DIST_DIR=%s\n' "$DEPLOY_ROOT/web/dist"
+    printf '%s\n' "$PORTAL_AUTH_SCOPE_ENV"
+    local _l
+    for _l in "${PRESERVED_ENV_LINES[@]:-}"; do
+      [[ -n "$_l" ]] && printf '%s\n' "$_l"
+    done
+    return 0
+  }
+  CODINGHUB_UNIT_TMP="$SYSTEMD_USER_DIR/codinghub.service.new.$$"
+  {
+    cat <<EOF
 [Unit]
-Description=CodingHub unified service (:$PORT)
-After=network-online.target ovis.service
-Wants=ovis.service
+Description=CodingHub web front door (:$PORT)
+After=network-online.target codinghub-core.service
+Wants=codinghub-core.service
 
 [Service]
 Type=simple
 WorkingDirectory=$DEPLOY_ROOT/initializer
-Environment=HOME=$HOME
-Environment=PATH=$SERVICE_PATH
+EOF
+    _codinghub_env_lines
+    cat <<EOF
+Environment=INITIALIZER_HOST=0.0.0.0
 Environment=INITIALIZER_PORT=$PORT
 Environment=CODINGHUB_WEB_DIST_DIR=$DEPLOY_ROOT/web/dist
-Environment=CODINGHUB_PORTAL_AUTH_SCOPE=web
-ExecStart=$NODE_BIN $DEPLOY_ROOT/initializer/src/server.mjs
+Environment=CODINGHUB_WEBD_STATIC=rust
+ExecStart=$BIN_DIR/codinghub-webd
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=5
 StandardOutput=append:$DEPLOY_ROOT/initializer/logs/server.log
 StandardError=append:$DEPLOY_ROOT/initializer/logs/server.log
 
 [Install]
 WantedBy=default.target
 EOF
+  } > "$CODINGHUB_UNIT_TMP"
+  mv -f "$CODINGHUB_UNIT_TMP" "$SYSTEMD_USER_DIR/codinghub.service"
   EXISTING_OVIS_7317_OK=0
   if [[ "$SKIP_RUNTIME_CHECKS" -eq 0 ]]; then
     existing_ovis_health="$(curl -sf "http://127.0.0.1:7317/api/health" 2>/dev/null || true)"
@@ -889,6 +1215,15 @@ EOF
   fi
   if [[ "$EXISTING_OVIS_7317_OK" -eq 0 && -n "$OVIS_BIN_FOUND" && ! -f "$SYSTEMD_USER_DIR/ovis.service" ]]; then
     mkdir -p "$HOME/.config/ovis" "$HOME/.local/state/ovis"
+    # C760 #1：仅在新装创建 ovis.service 时生成并启用 OVIS_TOKEN（已有安装的令牌和配置不动）
+    OVIS_ENV_FILE="$HOME/.config/ovis/env"
+    if [[ ! -f "$OVIS_ENV_FILE" ]] || ! grep -qE '^\s*OVIS_TOKEN=.+' "$OVIS_ENV_FILE" 2>/dev/null; then
+      _new_ovis_token="$(openssl rand -hex 32 2>/dev/null || od -An -N32 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+      if [[ -n "$_new_ovis_token" ]]; then
+        (umask 077; printf 'OVIS_TOKEN=%s\n' "$_new_ovis_token" >> "$OVIS_ENV_FILE")
+        chmod 600 "$OVIS_ENV_FILE" 2>/dev/null || true
+      fi
+    fi
     cat > "$SYSTEMD_USER_DIR/ovis.service" <<EOF
 [Unit]
 Description=Ovis loopback backend for CodingHub (127.0.0.1:7317)
@@ -904,6 +1239,7 @@ Environment=OVIS_RUNTIME=herdr-core
 Environment=OVIS_NO_OPEN=1
 Environment=HERDR_PLUGIN_CONFIG_DIR=$HOME/.config/ovis
 Environment=HERDR_PLUGIN_STATE_DIR=$HOME/.local/state/ovis
+EnvironmentFile=-$HOME/.config/ovis/env
 ExecStart=$OVIS_BIN_FOUND serve
 Restart=on-failure
 RestartSec=3
@@ -912,16 +1248,64 @@ RestartSec=3
 WantedBy=default.target
 EOF
   fi
+  # Stage 184 (C1351 Item 5): codinghub-core.service is rendered from the
+  # single-source template deploy/codinghub-core.service (Track A1 owns
+  # that file; CODINGHUB_CORE_SERVICE_TEMPLATE overrides its path). It
+  # follows herdr-core.service only when that unit already exists on this
+  # host, and is never bound to codinghub.service, so the core daemon can
+  # restart independently. When the template has not landed yet, skip the
+  # write with a clear note instead of embedding a second copy here.
+  CORE_UNIT_TEMPLATE="${CODINGHUB_CORE_SERVICE_TEMPLATE:-$SCRIPT_DIR/deploy/codinghub-core.service}"
+  CORE_UNIT_WITH_HERDR=0
+  if [[ -f "$SYSTEMD_USER_DIR/herdr-core.service" ]]; then
+    CORE_UNIT_WITH_HERDR=1
+  fi
+  CORE_UNIT_WRITTEN=0
+  if [[ -f "$CORE_UNIT_TEMPLATE" ]]; then
+    render_codinghub_core_service "$CORE_UNIT_TEMPLATE" "$SYSTEMD_USER_DIR/codinghub-core.service" "$CORE_BIN_PATH" "$CORE_UNIT_WITH_HERDR" "$HOME"
+    CORE_UNIT_WRITTEN=1
+  else
+    echo "  [NOTE] codinghub-core.service template not found at $CORE_UNIT_TEMPLATE; skipping codinghub-core.service write (set CODINGHUB_CORE_SERVICE_TEMPLATE=/path/to/codinghub-core.service to provide one)."
+  fi
+  # S2 Erratum 4 (Blocker 3): backfill plugin_ovis=1 if Ovis was in use on this host
+  # (legacy codinghub.service Wants=ovis.service, live :7317 herdr-core Ovis, or enabled/active ovis.service)
+  # and plugins.conf has no explicit plugin_ovis= line (explicit plugin_ovis=0 is always respected).
+  _OVIS_IN_USE=0
+  if [[ "$OLD_UNIT_WANTED_OVIS" -eq 1 || "$EXISTING_OVIS_7317_OK" -eq 1 || -L "$SYSTEMD_USER_DIR/default.target.wants/ovis.service" ]]; then
+    _OVIS_IN_USE=1
+  fi
   if [[ "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SKIP_SYSTEMD" != "1" ]]; then
     systemctl --user daemon-reload
     SYSTEMD_DAEMON_RELOADED=1
-    if [[ -f "$SYSTEMD_USER_DIR/ovis.service" ]]; then
-      systemctl --user enable ovis.service >/dev/null 2>&1 || true
+    _OVIS_WAS_ENABLED=0
+    if [[ -L "$SYSTEMD_USER_DIR/default.target.wants/ovis.service" ]] \
+       || [[ "$(systemctl --user is-enabled ovis.service 2>/dev/null || true)" == "enabled" ]]; then
+      _OVIS_WAS_ENABLED=1
+      _OVIS_IN_USE=1
+    fi
+    if systemctl --user is-active --quiet ovis.service 2>/dev/null; then
+      _OVIS_IN_USE=1
+    fi
+    if [[ "$_OVIS_IN_USE" -eq 1 && -z "$(read_plugin_ovis_conf)" ]]; then
+      set_plugin_ovis_conf 1
+    fi
+    if [[ "$_OVIS_WAS_ENABLED" -eq 1 ]]; then
+      systemctl --user disable ovis.service >/dev/null 2>&1 || true
+    fi
+    if [[ "$CORE_UNIT_WRITTEN" -eq 1 ]]; then
+      systemctl --user enable codinghub-core.service >/dev/null 2>&1 || true
+      echo "  [OK] Enabled systemd user service: $SYSTEMD_USER_DIR/codinghub-core.service"
     fi
     systemctl --user enable codinghub.service >/dev/null
     echo "  [OK] Enabled systemd user service: $SYSTEMD_USER_DIR/codinghub.service"
   else
+    if [[ "$_OVIS_IN_USE" -eq 1 && -z "$(read_plugin_ovis_conf)" ]]; then
+      set_plugin_ovis_conf 1
+    fi
     echo "  [OK] Wrote systemd user unit (enable skipped in test mode): $SYSTEMD_USER_DIR/codinghub.service"
+    if [[ "$CORE_UNIT_WRITTEN" -eq 1 ]]; then
+      echo "  [OK] Wrote systemd user unit (enable skipped in test mode): $SYSTEMD_USER_DIR/codinghub-core.service"
+    fi
   fi
 else
   echo "  [OK] Systemd autostart skipped (mode=$RESOLVED_AUTOSTART)"
@@ -935,10 +1319,19 @@ fi
 if [[ "$RESOLVED_AUTOSTART" == "systemd" ]] \
    || [[ ( -d "$SYSTEMD_USER_DIR" || -d "$HOME/.config/systemd" ) && -f "$SYSTEMD_USER_DIR/codinghub.service" ]]; then
   mkdir -p "$SYSTEMD_USER_DIR"
-  NODE_BIN_DIR="$(dirname "$NODE_BIN")"
   HC_BIN_DIR="${HC_BIN_FOUND:+$(dirname "$HC_BIN_FOUND")}"
-  SERVICE_PATH="$(build_service_path "$DEPLOY_ROOT/shims" "$BIN_DIR" "$HOME/.local/bin" "$NODE_BIN_DIR" ${HC_BIN_DIR:+"$HC_BIN_DIR"})"
-  cat > "$SYSTEMD_USER_DIR/codinghub-health.service" <<EOF
+  SERVICE_PATH="$(build_service_path "$DEPLOY_ROOT/shims" "$BIN_DIR" "$HOME/.local/bin" ${HC_BIN_DIR:+"$HC_BIN_DIR"})"
+  HEALTH_EXEC_START=""
+  if [[ -n "$CLI_BIN_PATH" ]]; then
+    HEALTH_EXEC_START="$CLI_BIN_PATH health-probe"
+  fi
+  # C1482 section 1: codinghub-health.service and codinghub-health.timer
+  # advance and retreat together. Without the Rust CLI (CLI_BIN_PATH empty,
+  # so HEALTH_EXEC_START is empty) neither unit is written and the systemd
+  # enable step below is skipped, so the timer cannot fire empty or run a
+  # stale unit.
+  if [[ -n "$HEALTH_EXEC_START" ]]; then
+    cat > "$SYSTEMD_USER_DIR/codinghub-health.service" <<EOF
 [Unit]
 Description=CodingHub external health probe (oneshot, :$PORT)
 
@@ -947,9 +1340,9 @@ Type=oneshot
 Environment=HOME=$HOME
 Environment=PATH=$SERVICE_PATH
 Environment=INITIALIZER_PORT=$PORT
-ExecStart=$NODE_BIN $DEPLOY_ROOT/scripts/health-probe.mjs
+ExecStart=$HEALTH_EXEC_START
 EOF
-  cat > "$SYSTEMD_USER_DIR/codinghub-health.timer" <<EOF
+    cat > "$SYSTEMD_USER_DIR/codinghub-health.timer" <<EOF
 [Unit]
 Description=CodingHub external health probe timer (every 2 minutes)
 
@@ -961,25 +1354,36 @@ Unit=codinghub-health.service
 [Install]
 WantedBy=timers.target
 EOF
-  if [[ "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SKIP_SYSTEMD" != "1" ]] \
-     && command -v systemctl >/dev/null 2>&1; then
-    if [[ "$SYSTEMD_DAEMON_RELOADED" -eq 0 ]]; then
-      systemctl --user daemon-reload
-      SYSTEMD_DAEMON_RELOADED=1
+    if [[ "$SKIP_RUNTIME_CHECKS" -eq 0 && "$SKIP_SYSTEMD" != "1" ]] \
+       && command -v systemctl >/dev/null 2>&1; then
+      if [[ "$SYSTEMD_DAEMON_RELOADED" -eq 0 ]]; then
+        systemctl --user daemon-reload
+        SYSTEMD_DAEMON_RELOADED=1
+      fi
+      systemctl --user enable --now codinghub-health.timer || true
+      echo "  [OK] Enabled systemd user health timer: $SYSTEMD_USER_DIR/codinghub-health.timer"
+    else
+      echo "  [OK] Wrote systemd user health timer (enable skipped in test mode): $SYSTEMD_USER_DIR/codinghub-health.timer"
     fi
-    systemctl --user enable --now codinghub-health.timer || true
-    echo "  [OK] Enabled systemd user health timer: $SYSTEMD_USER_DIR/codinghub-health.timer"
   else
-    echo "  [OK] Wrote systemd user health timer (enable skipped in test mode): $SYSTEMD_USER_DIR/codinghub-health.timer"
+    echo "  [OK] Health probe service/timer skipped (no Rust codinghub CLI; codinghub-health.service and codinghub-health.timer not written, enable skipped)"
   fi
 else
   echo "  [OK] Health probe timer skipped (mode=$RESOLVED_AUTOSTART, no codinghub.service)"
 fi
 
 if [[ "$START_NOW" -eq 1 && "$SKIP_RUNTIME_CHECKS" -eq 0 ]]; then
-  INITIALIZER_PORT="$PORT" "$DEPLOY_ROOT/initializer/start.sh" --restart
+  INITIALIZER_PORT="$PORT" CODINGHUB_DEPLOY_ROOT="$DEPLOY_ROOT" CODINGHUB_BIN_DIR="$BIN_DIR" "$DEPLOY_ROOT/scripts/codinghub-start.sh" restart
   echo "[Self-Check] Verifying CodingHub :$PORT, unified UI, hc, and Ovis :7317..."
-  health_json="$(curl -sf "http://127.0.0.1:$PORT/_portal/health" || true)"
+  _sc_max="${CODINGHUB_SELFCHECK_WAIT_SECS:-15}"
+  health_json=""
+  for ((_i = 0; _i < _sc_max; _i++)); do
+    health_json="$(curl -sf "http://127.0.0.1:$PORT/_portal/health" 2>/dev/null || true)"
+    if echo "$health_json" | grep -q '"ok":true' && echo "$health_json" | grep -q '"webDistActive":true'; then
+      break
+    fi
+    sleep 1
+  done
   if ! echo "$health_json" | grep -q '"ok":true' || ! echo "$health_json" | grep -q '"webDistActive":true'; then
     echo "error: self-check failed — CodingHub :$PORT/_portal/health did not report ok+webDistActive (got: ${health_json:-empty})" >&2
     exit 1
@@ -987,6 +1391,19 @@ if [[ "$START_NOW" -eq 1 && "$SKIP_RUNTIME_CHECKS" -eq 0 ]]; then
   root_html="$(curl -sf "http://127.0.0.1:$PORT/" || true)"
   if ! echo "$root_html" | grep -qi '<!doctype html\|<html'; then
     echo "error: self-check failed — CodingHub :$PORT/ did not return unified HTML UI" >&2
+    exit 1
+  fi
+  _self_cli="${CLI_BIN_PATH:-$DEPLOY_ROOT/bin/codinghub}"
+  _core_ok=0
+  for ((_i = 0; _i < _sc_max; _i++)); do
+    if env -u CODINGHUB_CORE_SOCK "$_self_cli" status >/dev/null 2>&1; then
+      _core_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$_core_ok" -ne 1 ]]; then
+    echo "error: self-check failed — codinghub-core is not responding (codinghub status)" >&2
     exit 1
   fi
   if [[ -n "$HC_BIN_FOUND" ]]; then
@@ -998,11 +1415,23 @@ if [[ "$START_NOW" -eq 1 && "$SKIP_RUNTIME_CHECKS" -eq 0 ]]; then
     echo "error: self-check failed — hc / herdr-core not found" >&2
     exit 1
   fi
-  if ! curl -sf "http://127.0.0.1:7317/api/health" >/dev/null 2>&1; then
-    echo "error: self-check failed — Ovis backend on http://127.0.0.1:7317/api/health is not reachable" >&2
-    exit 1
+  if [[ "$(read_plugin_ovis_conf)" == "1" ]]; then
+    _ovis_ok=0
+    for ((_i = 0; _i < _sc_max; _i++)); do
+      if curl -sf "http://127.0.0.1:7317/api/health" >/dev/null 2>&1; then
+        _ovis_ok=1
+        break
+      fi
+      sleep 1
+    done
+    if [[ "$_ovis_ok" -ne 1 ]]; then
+      echo "error: self-check failed — Ovis backend on http://127.0.0.1:7317/api/health is not reachable" >&2
+      exit 1
+    fi
+    echo "  [OK] Self-check passed (CodingHub :$PORT + unified UI + core + hc + Ovis 127.0.0.1:7317)"
+  else
+    echo "  [OK] Self-check passed (CodingHub :$PORT + unified UI + core + hc; Ovis plugin disabled)"
   fi
-  echo "  [OK] Self-check passed (CodingHub :$PORT + unified UI + hc + Ovis 127.0.0.1:7317)"
 fi
 
 echo

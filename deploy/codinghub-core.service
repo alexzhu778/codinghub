@@ -1,0 +1,16 @@
+[Unit]
+Description=CodingHub Core Daemon (UDS RPC & Seat State Service)
+After=network.target
+
+[Service]
+Type=simple
+Environment=HOME=%h
+Environment=PATH=__SERVICE_PATH__:%h/.local/bin
+ExecStart=%h/.local/bin/codinghub-core
+Restart=always
+RestartSec=1
+KillMode=process
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

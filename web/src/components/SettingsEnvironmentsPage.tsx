@@ -5,8 +5,7 @@ import { RuntimeFacts } from "./SettingsAboutPage.tsx";
 import { SettingsBare } from "./SettingsControls.tsx";
 
 /**
- * Settings → Runtime, as T3 Code's "This app": this PC's two terminal runtimes, herdr-core (the default) and herdr TUI,
- * one row each with the one in use, the switch where both are installed, and the move to herdr-core.
+ * Settings → Runtime: read-only status for codinghub-core (/_portal/api/runtime-status) and herdr-core (/api/health).
  */
 export function ThisPcRuntime(facts: ComponentProps<typeof RuntimeFacts>) {
   const t = useT();

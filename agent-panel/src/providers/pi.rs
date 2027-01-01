@@ -1897,17 +1897,9 @@ pub fn apply_runtime_settings_to_settings_path(
         }
     }
 
-    // I-071 (C038 R1a): `enabledModels` is a global-scope key (Pi 1.6 scoped
-    // `/model` view). The channel fires only for the panel's global runtime
-    // config (`!is_third_party_api && provider_id.is_none()` — the PUT
-    // global-runtime-settings path is the only such caller); every single-card
-    // context (official or third-party API) binds a provider id, keeps the
-    // stage-028 models.json catalog sync instead, and never touches this
-    // shared key. Three states: a list that is non-empty after dropping blank
-    // ids writes the order-preserving, de-duplicated, provider-qualified
-    // array; a list that filters to empty (incl. `[]`) removes the key so Pi
-    // falls back to its full catalog — an empty array is never written;
-    // `None` leaves any existing key untouched.
+    // I-071 (C038 R1a): `enabledModels` is a global-scope key (OMP still uses
+    // this channel; Pi callers go through `apply_pi_runtime_settings_to_settings_path`
+    // which strips `enabled_models` so Pi's `/scoped-models` list is never touched).
     if ctx.allows_enabled_models() && !ctx.is_third_party_api && ctx.provider_id.is_none() {
         if let Some(enabled) = settings.enabled_models.as_ref() {
             let mut qualified: Vec<String> = Vec::with_capacity(enabled.len());
@@ -2453,19 +2445,12 @@ impl AgentProvider for PiProvider {
         settings: &ProfileRuntimeSettings,
         ctx: &RuntimeApplyContext,
     ) -> Result<Vec<PathBuf>> {
-        let agent_dir = user_home.join(".pi").join("agent");
-        let settings_path = agent_dir.join("settings.json");
+        let settings_path = user_home.join(".pi").join("agent").join("settings.json");
         let mut touched = Vec::new();
-        if apply_runtime_settings_to_settings_path(&settings_path, settings, ctx)? {
+        if apply_pi_runtime_settings_to_settings_path(&settings_path, settings, ctx)? {
             touched.push(settings_path);
         }
-        // Stage-028 S1: in-place models.json sync; strictly no-op (no read,
-        // no write, no create) unless enabled_models + third-party + an
-        // existing providers[provider_id] node all line up.
-        let models_path = agent_dir.join("models.json");
-        if sync_enabled_models_json(&models_path, settings, ctx)? {
-            touched.push(models_path);
-        }
+        // T890 invariant: PiProvider never modifies `~/.pi/agent/models.json`.
         Ok(touched)
     }
 
@@ -2475,12 +2460,9 @@ impl AgentProvider for PiProvider {
         settings: &ProfileRuntimeSettings,
         ctx: &RuntimeApplyContext,
     ) -> Result<()> {
-        // prepare_isolated_dir keeps Pi state in `<instance_dir>/agent`.
-        let agent_dir = instance_dir.join("agent");
-        let settings_path = agent_dir.join("settings.json");
-        apply_runtime_settings_to_settings_path(&settings_path, settings, ctx)?;
-        let models_path = agent_dir.join("models.json");
-        sync_enabled_models_json(&models_path, settings, ctx)?;
+        // T890 invariant: PiProvider never modifies `<instance_dir>/agent/models.json` or `enabledModels`.
+        let settings_path = instance_dir.join("agent").join("settings.json");
+        apply_pi_runtime_settings_to_settings_path(&settings_path, settings, ctx)?;
         Ok(())
     }
 }
@@ -2501,6 +2483,14 @@ impl AgentProvider for PiProvider {
 /// the snapshot are removed, order follows the snapshot. `apiKey` /
 /// `baseUrl` / `api` siblings and `auth.json` are never touched; returns
 /// true when models.json was written.
+/// Pi-specific wrapper around [`apply_runtime_settings_to_settings_path`] that
+/// never touches `enabledModels` on disk (owned by Pi's `/scoped-models`).
+pub fn apply_pi_runtime_settings_to_settings_path(settings_path: &Path, settings: &ProfileRuntimeSettings, ctx: &RuntimeApplyContext) -> Result<bool> {
+    let mut pi_settings = settings.clone();
+    pi_settings.enabled_models = None;
+    apply_runtime_settings_to_settings_path(settings_path, &pi_settings, ctx)
+}
+
 pub fn sync_enabled_models_json(
     models_path: &Path,
     settings: &ProfileRuntimeSettings,

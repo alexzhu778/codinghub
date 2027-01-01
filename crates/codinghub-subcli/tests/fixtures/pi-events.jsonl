@@ -1,0 +1,3 @@
+{"type":"session","id":"pi_demo_1","timestamp":1766500000000}
+{"type":"message_end","timestamp":1766500000100,"message":{"role":"assistant","content":[{"type":"text","text":"Pi 结论：完成。"}],"usage":{"input":10,"output":5,"cacheRead":2,"cacheWrite":1,"reasoning":3,"totalTokens":21,"cost":{"total":0.1}},"stopReason":"stop"}}
+{"type":"agent_end","aborted":false}

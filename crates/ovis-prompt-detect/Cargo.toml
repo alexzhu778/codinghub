@@ -1,0 +1,36 @@
+[package]
+name = "ovis-prompt-detect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+sha2.workspace = true
+
+js-blank.workspace = true
+ovis-approvals-hub.workspace = true
+ovis-agent-rules.workspace = true
+ovis-claude-history-artifacts.workspace = true
+ovis-conv-aux.workspace = true
+ovis-conversation-and-ledgers.workspace = true
+ovis-copilot-reader.workspace = true
+ovis-devin-muse-pack.workspace = true
+ovis-dialogs-core.workspace = true
+ovis-dialogs-omp.workspace = true
+ovis-dialogs-omp-form.workspace = true
+ovis-dialogs-pi.workspace = true
+ovis-dialogs-registry-records.workspace = true
+ovis-herdr-client.workspace = true
+ovis-launch-process-utils.workspace = true
+ovis-opencode-core.workspace = true
+ovis-outcome.workspace = true
+ovis-pane-state.workspace = true
+ovis-pi-codex-readers.workspace = true
+ovis-pi-omp-stores.workspace = true
+ovis-workspace-readers.workspace = true

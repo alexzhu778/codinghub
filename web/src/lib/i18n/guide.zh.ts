@@ -5,7 +5,7 @@
 export const GUIDE_ZH: Record<string, string> = {
   "Look again": "重新检查",
   "Use Tailscale or Wi-Fi instead": "改用 Tailscale 或 Wi-Fi",
-  "Set up Ovis": "设置 Ovis",
+  "Set up CodingHub": "设置 CodingHub",
   "Looking": "查找中",
   "Installed · v{version}": "已安装 · v{version}",
   "Can't tell": "无法判断",
@@ -13,7 +13,7 @@ export const GUIDE_ZH: Record<string, string> = {
   "Open the workspace": "打开工作区",
   "Open this address on your phone": "在手机上打开此地址",
   "Close setup": "关闭设置",
-  "Ovis is ready": "准备好了",
+  "CodingHub is ready": "准备好了",
   "Starts in {folder}.": "在 {folder} 中启动。",
   "On your phone": "在手机上",
   "Pick a look": "选择外观",

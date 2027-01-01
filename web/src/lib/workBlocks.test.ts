@@ -8,11 +8,11 @@ const text = (value: string): Extract<ConversationPart, { kind: "text" }> => ({ 
 const thinking = (value: string): Extract<ConversationPart, { kind: "thinking" }> => ({ kind: "thinking", text: value });
 
 describe("splitTurn", () => {
-  it("folds actions and explicit narration into work while every assistant response stays in the answer", () => {
+  it("folds actions into work while every assistant prose reply including commentary stays in the answer", () => {
     const narration = { ...text("looking…"), phase: "commentary" as const };
     const split = splitTurn([thinking("hm"), tool("read"), narration, tool("edit"), text("done"), text("really")]);
-    expect(split.work).toEqual([thinking("hm"), tool("read"), narration, tool("edit")]);
-    expect(split.answer).toEqual([text("done"), text("really")]);
+    expect(split.work).toEqual([thinking("hm"), tool("read"), tool("edit")]);
+    expect(split.answer).toEqual([narration, text("done"), text("really")]);
   });
 
   it("is all answer when the agent only spoke, and drops whitespace-only prose", () => {
@@ -23,10 +23,10 @@ describe("splitTurn", () => {
     expect(splitTurn([text("The substantive answer"), tool("bash")])).toEqual({ work: [tool("bash")], answer: [text("The substantive answer")] });
   });
 
-  it("keeps Codex commentary inside work even after the last tool or with no tools", () => {
+  it("keeps Codex commentary in the answer even after the last tool or with no tools", () => {
     const narration = { ...text("Still investigating"), phase: "commentary" as const };
-    expect(splitTurn([tool("exec_command"), narration]).answer).toEqual([]);
-    expect(splitTurn([narration])).toEqual({ work: [narration], answer: [] });
+    expect(splitTurn([tool("exec_command"), narration])).toEqual({ work: [tool("exec_command")], answer: [narration] });
+    expect(splitTurn([narration])).toEqual({ work: [], answer: [narration] });
   });
 
   it("honors an explicit final answer even if a later record contains an action", () => {
@@ -66,10 +66,12 @@ describe("turnSegments", () => {
     expect(runs(after)).toEqual([0, 2, 4]);
   });
 
-  it("keeps commentary inside its run of work and a tools-then-answer turn as one run", () => {
+  it("keeps commentary as an answer segment in order between surrounding work runs", () => {
     const narration = { ...text("looking\u2026"), phase: "commentary" as const };
     expect(turnSegments([tool("read"), narration, tool("edit"), text("done")])).toEqual([
-      { kind: "work", start: 0, parts: [tool("read"), narration, tool("edit")] },
+      { kind: "work", start: 0, parts: [tool("read")] },
+      { kind: "answer", start: 1, parts: [narration] },
+      { kind: "work", start: 2, parts: [tool("edit")] },
       { kind: "answer", start: 3, parts: [text("done")] },
     ]);
     expect(turnSegments([])).toEqual([]);
@@ -140,15 +142,15 @@ describe("workStartsOpen", () => {
     expect(workStartsOpen(false, [tool("read"), text("Here is the full answer."), tool("TodoWrite")])).toBe(false);
   });
 
-  it("keeps a settled turn open when it ends in Codex commentary: folding would hide its last text", () => {
-    expect(workStartsOpen(false, [tool("exec_command"), commentary("Still investigating")])).toBe(true);
-    expect(workStartsOpen(false, [commentary("Checking the second request.")])).toBe(true);
-    expect(workStartsOpen(false, [tool("exec_command"), commentary("Still investigating"), thinking("hm")])).toBe(true);
+  it("folds a settled turn even when it ends in Codex commentary because commentary stays visible outside the fold", () => {
+    expect(workStartsOpen(false, [tool("exec_command"), commentary("Still investigating")])).toBe(false);
+    expect(workStartsOpen(false, [commentary("Checking the second request.")])).toBe(false);
+    expect(workStartsOpen(false, [tool("exec_command"), commentary("Still investigating"), thinking("hm")])).toBe(false);
   });
 
-  it("keeps a settled turn open when commentary comes after its final answer: the answer is not the end", () => {
-    expect(workStartsOpen(false, [tool("exec_command"), final("Done."), commentary("Resumed: still looking")])).toBe(true);
-    expect(workStartsOpen(false, [tool("exec_command"), final("Done."), commentary("Resumed"), tool("exec_command")])).toBe(true);
+  it("folds a settled turn when commentary follows its final answer because both remain outside the fold", () => {
+    expect(workStartsOpen(false, [tool("exec_command"), final("Done."), commentary("Resumed: still looking")])).toBe(false);
+    expect(workStartsOpen(false, [tool("exec_command"), final("Done."), commentary("Resumed"), tool("exec_command")])).toBe(false);
   });
 
   it("stays folded when the turn did nothing readable", () => {
@@ -168,7 +170,7 @@ describe("workBlockStartsOpen", () => {
     expect(workBlockStartsOpen(running, [tool("bash")], false)).toBe(true);
     expect(workBlockStartsOpen({ ...running, waiting: true }, [tool("bash")], false)).toBe(true);
     expect(workBlockStartsOpen(settled, [tool("read"), text("done")], false)).toBe(false);
-    expect(workBlockStartsOpen(settled, endsInWords, false)).toBe(true);
+    expect(workBlockStartsOpen(settled, endsInWords, false)).toBe(false);
     expect(workBlockStartsOpen({ ...settled, last: false }, endsInWords, false)).toBe(false);
     expect(workBlockStartsOpen({ ...running, live: false, last: false }, [tool("bash")], false)).toBe(false);
   });

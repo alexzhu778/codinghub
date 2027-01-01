@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { LOCAL_MACHINE } from "../../shared/machines.ts";
 import { paneLifetimes } from "./paneLifetime.ts";
 import { fetchHealth, type HealthInfo } from "./api.ts";
+import { setBackendCapabilities, type BackendCapabilities } from "../codinghub/capabilities.ts";
 import { applyHealthRead, healthFreshness, machineHealth, type HealthBook } from "./healthPresentation.ts";
 import { sameData } from "./useMachineRoster.ts";
 import { CarrierDownError } from "./transport.ts";
@@ -23,6 +24,7 @@ export function useLocalHealth() {
     if (book === healthBook.current) return;
     healthBook.current = book;
     const { confirmed, failures } = machineHealth(book, "local");
+    setBackendCapabilities((confirmed as (HealthInfo & { capabilities?: BackendCapabilities }) | null)?.capabilities);
     setLocalHealth((previous) => sameData(previous, { confirmed, failures }) ? previous : { confirmed, failures });
   }, []);
 

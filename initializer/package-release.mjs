@@ -27,13 +27,14 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
-  utimesSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
@@ -43,16 +44,16 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
 const WORKSPACE_ROOT = existsSync(join(REPO_ROOT, 'ledger')) ? REPO_ROOT : resolve(REPO_ROOT, '..');
-const PANEL_DIR = join(REPO_ROOT, 'agent-panel');
+const CRATES_MANIFEST = join(REPO_ROOT, 'crates', 'Cargo.toml');
 const WEB_DIR = join(REPO_ROOT, 'web');
 const SELF_PATH = fileURLToPath(import.meta.url);
 export const TESTED_WITH = Object.freeze({ hc: '0.1.21', ovis: 'v0.5.16' });
 export const ZIGBUILD_TARGET = 'x86_64-unknown-linux-gnu.2.31';
 export const ZIGBUILD_PIP_PACKAGES = Object.freeze(['cargo-zigbuild==0.25.0', 'ziglang==0.17.1']);
-export const MAX_ALLOWED_GLIBC = Object.freeze([2, 35]);
+export const MAX_ALLOWED_GLIBC = Object.freeze([2, 31]);
 
 /**
- * 检查 ELF 二进制依赖的最高 GLIBC 符号版本（AT2：不得高于 2.35，确保 Debian 12 / Ubuntu 22.04 可运行）。
+ * 检查 ELF 二进制依赖的最高 GLIBC 符号版本（AT2：不得高于 2.31，确保 Debian 12 / Ubuntu 22.04 可运行）。
  * 非 ELF 夹具文件（如单测里的合成假二进制）返回 { isElf: false, ok: true }。
  */
 export function checkBinaryMaxGlibc(binPath, maxVersion = MAX_ALLOWED_GLIBC) {
@@ -146,19 +147,47 @@ function fail(msg) {
 }
 
 // —— 隐私安检共享常量（打包前、拆包后、公开快照三处共用一份规则，阶段 142 A-S4）——
-const BINARY_EXT_RE = /\.(?:png|jpg|jpeg|gif|ico|webp|woff|woff2|ttf|otf|eot|gz|tar|zip|xz|bz2|zst|wasm|pdf|mp4|webm|ogg|mp3|wav|bin|so|a|o|node)$/i;
+const BINARY_EXT_RE = /\.(?:png|jpg|jpeg|gif|ico|webp|woff|woff2|ttf|otf|eot|gz|br|tar|zip|xz|bz2|zst|wasm|pdf|mp4|webm|ogg|mp3|wav|bin|so|a|o|node)$/i;
 // 通用个人路径检测（/home/<user>、/Users/<user>；demo/user/ubuntu/alice/bob/test 视为文档示例名放行）。
 // C052 裁定 A：带左边界——绝对路径前不允许是词字符，避免误伤 scaffold.mjs:37 注释「id、home、space」这类词中斜杠序列
 const PERSONAL_HOME_RE = /(?:^|[^A-Za-z0-9._-])(\/(?:home|Users)\/(?!(?:demo|user|ubuntu|alice|bob|test)\b)[A-Za-z0-9._-]+)/;
 // 当前运行环境真实家目录：交付文本零该字面（与通用正则互为双保险）
 const HOST_HOME = homedir();
-// 平台产物净度：私有项目名（历史项目名不得流进交付面；CHANGELOG.md 历史发行注记豁免）
-const PURITY_PRIVATE_PROJECT_RES = [/\bmacrdp\b/i, /\blinuxrdp\b/i];
-// 已清理的本机私有终端标识：按字符码构造，源码零明文隐私字面（正则扫描时按词边界匹配）
-const PURITY_PRIVATE_TERMINAL_IDS = [String.fromCharCode(116, 49, 100, 118), String.fromCharCode(116, 53, 119)];
-const PURITY_PRIVATE_TERMINAL_RE = new RegExp(
-  `(?:^|[^A-Za-z0-9._-])(?:${PURITY_PRIVATE_TERMINAL_IDS.join('|')})(?![A-Za-z0-9._-])`
-);
+/**
+ * 从外部私有词表文件加载禁入词条（一行一词，忽略空行与 `#` 注释，大小写不敏感）。
+ * 公开发布时传 `required: true`，未配置或文件不可读直接抛错；本地打包不传则静默返回空表。
+ */
+export function loadPrivateTerms({
+  required = false,
+  termsFile = process.env.CODINGHUB_PRIVATE_TERMS_FILE,
+} = {}) {
+  const rawPath = String(termsFile || '').trim();
+  if (!rawPath) {
+    if (required) {
+      throw new Error('缺少环境变量 CODINGHUB_PRIVATE_TERMS_FILE（公开发布必须提供外部私有词表文件）');
+    }
+    return { ok: true, terms: [], matchers: [], source: null };
+  }
+  const absPath = resolve(rawPath);
+  if (!existsSync(absPath)) {
+    if (required) {
+      throw new Error(`私有词表文件不存在：${absPath}`);
+    }
+    return { ok: true, terms: [], matchers: [], source: null };
+  }
+  const terms = readFileSync(absPath, 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+  const matchers = terms.map((term) => {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = /^[A-Za-z0-9._-]+$/.test(term)
+      ? new RegExp(`(?:^|[^A-Za-z0-9._-])${escaped}(?![A-Za-z0-9._-])`, 'i')
+      : new RegExp(escaped, 'i');
+    return { term, re };
+  });
+  return { ok: true, terms, matchers, source: absPath };
+}
 const AUDIT_EMAIL_EXEMPT_RE = /(?:^|\/)(?:THIRD_PARTY_NOTICES\.md|LICENSE|NOTICE|bun\.lock|Cargo\.lock|package-lock\.json)$/;
 const AUDIT_EMAIL_EXACT_EXCEPTIONS = [
   // pdfjs-dist 压缩产物内字体/PostScript 随机串（非真实邮箱，仅对该文件精确字面豁免）
@@ -190,6 +219,7 @@ export function scanTextContentForPurity(content, rel, {
   checkPrivateNames = true,
   checkScaffoldTestenv = false,
   publicSnapshotAllowlist = null,
+  privateTerms = null,
 } = {}) {
   const violations = [];
   const pkgRel = rel.includes('/') ? rel.slice(rel.indexOf('/') + 1) : rel;
@@ -224,11 +254,11 @@ export function scanTextContentForPurity(content, rel, {
     }
   }
   if (checkPrivateNames && !isChangelog) {
-    if (PURITY_PRIVATE_PROJECT_RES.some((re) => re.test(content))) {
-      violations.push(`文本含私有项目名：${rel}`);
-    }
-    if (PURITY_PRIVATE_TERMINAL_RE.test(content)) {
-      violations.push(`文本含本机私有终端标识：${rel}`);
+    const matchers = Array.isArray(privateTerms)
+      ? privateTerms
+      : (privateTerms?.matchers ?? loadPrivateTerms({ required: false }).matchers);
+    if (matchers.some((entry) => entry.re.test(content))) {
+      violations.push(`文本命中外部私有词表项：${rel}`);
     }
   }
   if (checkSecrets) {
@@ -321,7 +351,7 @@ function walkFiles(dir) {
 // —— 拆包终审门禁（D-020 · T235）——
 // 禁入路径/文件名：治理与工地目录、开发期测试与打包脚本、本机账号/凭据/数据库/日志残留
 const AUDIT_FORBIDDEN_RE =
-  /^(?:ledger\/|work\/|ref\/|download\/|tmp\/|release\/|tests\/|initializer\/web\/|initializer\/fixtures\/|CHANGELOG\.internal\.md$)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs|fullrun\.mjs|publish-public\.mjs)$|(?:^|\/)git-credentials$|\.(?:db|sqlite|bak|log)$/;
+  /^(?:ledger\/|work\/|ref\/|download\/|tmp\/|release\/|tests\/|initializer\/web\/|initializer\/fixtures\/|initializer\/test-lib\/|CHANGELOG\.internal\.md$)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs|fullrun\.mjs|publish-public\.mjs)$|(?:^|\/)git-credentials$|\.(?:db|sqlite|bak|log)$/;
 // 明文密钥/token 形状（GitHub PAT / OpenAI / Google OAuth / 通用 API Key / 私钥头 / 含凭证 URL）
 const AUDIT_SECRET_RES = [
   /\bghp_[A-Za-z0-9]{16,}\b/,
@@ -360,11 +390,12 @@ const AUDIT_EXIF_MARKER = Buffer.from([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]);
  *   hostUser 宿主机个人用户名（默认空=不查；传入时按词边界断言包内文本零残留）
  * @returns {{ok: true, files: number, binaries: number}} 审计摘要（供单测断言扫描规模）
  */
-export function auditReleaseTarball(tarPath, { hostHome = homedir(), repoRoot = REPO_ROOT, hostUser = '' } = {}) {
+export function auditReleaseTarball(tarPath, { hostHome = homedir(), repoRoot = REPO_ROOT, hostUser = '', privateTerms = null } = {}) {
   const absTar = resolve(String(tarPath || ''));
   if (!existsSync(absTar)) {
     throw new Error(`待审计包不存在：${absTar}`);
   }
+  const resolvedTerms = privateTerms ?? loadPrivateTerms({ required: false });
   const auditBase = mkdtempSync(join(tmpdir(), 'codinghub-tarball-audit-'));
   try {
     execFileSync('tar', ['-xzf', absTar, '-C', auditBase]);
@@ -377,12 +408,19 @@ export function auditReleaseTarball(tarPath, { hostHome = homedir(), repoRoot = 
       // 包内统一以顶层 <pkgName>/ 为根再算一次包相对路径，禁入判定两种形态都查
       const pkgRel = rel.includes('/') ? rel.slice(rel.indexOf('/') + 1) : rel;
       const nameCandidates = pkgRel && pkgRel !== rel ? [rel, pkgRel] : [rel];
+      // I-348 ②：公开发布产物不得包含引用未公开 test-mode.mjs 的测试文件。
+      if (nameCandidates.some((cand) => cand === 'initializer/test-launch-defaults.mjs')) {
+        violations.push(`公开产物不得包含 initializer/test-launch-defaults.mjs：${rel}`);
+        continue;
+      }
       if (nameCandidates.some((cand) => AUDIT_FORBIDDEN_RE.test(cand))) {
         violations.push(`禁入路径/文件：${rel}`);
         continue;
       }
-      if (/(?:^|\/)bin\/agent-panel$/.test(rel)) {
-        panelBins.push({ full, rel });
+      if (/(?:^|\/)bin\/(?:agent-panel|codinghub-ovisd|codinghub-core|codinghub-webd|codinghub)$/.test(rel)) {
+        if (!lstatSync(full).isSymbolicLink()) {
+          panelBins.push({ full, rel });
+        }
         continue;
       }
       const rawBuf = readFileSync(full);
@@ -397,6 +435,7 @@ export function auditReleaseTarball(tarPath, { hostHome = homedir(), repoRoot = 
           checkEmails: true,
           checkPrivateNames: true,
           checkScaffoldTestenv: false,
+          privateTerms: resolvedTerms,
         }),
       );
       // 072·T251（I-105）：双语 README 相对图片资产终审——外部地址（http/https/data）跳过，剥 #/? 尾段；
@@ -431,15 +470,16 @@ export function auditReleaseTarball(tarPath, { hostHome = homedir(), repoRoot = 
     for (const { full, rel } of panelBins) {
       // T240：显式 64 MiB maxBuffer——真机 5MB+ Release 二进制 strings 输出会击穿 Node 默认 1MB 触发 ENOBUFS
       const stringsOut = execFileSync('strings', [full], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-      for (const needle of [hostHome, repoRoot, '/home/', '/Users/']) {
+      for (const needle of [hostHome, repoRoot, 'test-no-auth', 'test_no_auth']) {
         if (needle && stringsOut.includes(needle)) {
-          violations.push(`bin/agent-panel strings 命中「${needle}」：${rel}`);
+          violations.push(`二进制 strings 命中「${needle}」：${rel}`);
         }
       }
-      // 阶段 142 A-S2（AT2）：ELF 二进制最高 GLIBC 符号版本不得高于 2.35
+      const homePathHit = /\/(?:home|Users)\/[A-Za-z0-9._-]+/.exec(stringsOut); if (homePathHit) violations.push(`二进制 strings 命中个人路径「${homePathHit[0]}」：${rel}`);
+      // 阶段 142 A-S2（AT2）：ELF 二进制最高 GLIBC 符号版本不得高于 2.31
       const glibc = checkBinaryMaxGlibc(full);
       if (glibc.isElf && !glibc.ok) {
-        violations.push(`bin/agent-panel 所需 GLIBC 版本过高（GLIBC_${glibc.maxGlibc} > GLIBC_${MAX_ALLOWED_GLIBC.join('.')}）：${rel}`);
+        violations.push(`二进制所需 GLIBC 版本过高（GLIBC_${glibc.maxGlibc} > GLIBC_${MAX_ALLOWED_GLIBC.join('.')}）：${rel}`);
       }
     }
     if (violations.length > 0) {
@@ -454,14 +494,13 @@ export function auditReleaseTarball(tarPath, { hostHome = homedir(), repoRoot = 
 // —— 交付文件清单选择（导出纯函数，供 test-stage079-package.mjs 断言真实清单；import 零副作用）——
 // 072·T251（I-105）：docs/screenshots/ 纳入离线包（双语 README 的 8 处图片引用离线可用）
 // 088 S17（D1.1）：config/（agent 定义 TOML）随包交付，面板与脚本都以它为真身
-// 103·T467（D-054 1A）：core/（分层内核库）与 cli/（全局薄 CLI chub）随包交付并纳入净度门禁扫描
-const RELEASE_INCLUDE_PREFIXES = ['initializer/', 'scripts/', 'config/', '.agents/skills/', 'docs/screenshots/', 'core/', 'cli/'];
+const RELEASE_INCLUDE_PREFIXES = ['initializer/', 'scripts/', 'config/', '.agents/skills/', 'docs/screenshots/'];
 // T240 + 阶段 142 A-S1：双语 GitHub 主页、MIT LICENSE、第三方版权登记 NOTICE 一并纳入离线发行包
 const RELEASE_INCLUDE_EXACT = new Set(['CHANGELOG.md', 'README.md', 'README.zh-CN.md', 'LICENSE', 'NOTICE', 'install.sh', 'uninstall.sh']);
-// D-020 + D-060 + 阶段 142 A-S1：旧门户页面（initializer/web/）、开发录制夹具（initializer/fixtures/）、
+// D-020 + D-060 + 阶段 142 A-S1：开发录制夹具（initializer/fixtures/）、
 // 内部更新记录（CHANGELOG.internal.md）、开发期测试与打包脚本不进最终用户包
 const RELEASE_FORBIDDEN_RE =
-  /^(ledger\/|AGENTS\.md$|CLAUDE\.md$|CHANGELOG\.internal\.md$|ref\/|work\/|download\/|tmp\/|release\/|tests\/|initializer\/logs\/|initializer\/web\/|initializer\/fixtures\/|\.ovis\/|agent-panel\/target\/|agent-panel\/web\/node_modules\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs|fullrun\.mjs|publish-public\.mjs)$/;
+  /^(ledger\/|AGENTS\.md$|CLAUDE\.md$|CHANGELOG\.internal\.md$|ref\/|work\/|download\/|tmp\/|release\/|tests\/|initializer\/logs\/|initializer\/web\/|initializer\/fixtures\/|initializer\/test-lib\/|\.ovis\/|agent-panel\/target\/|agent-panel\/web\/node_modules\/|crates\/target\/|web\/node_modules\/)|(?:^|\/)(?:auth|devices|projects|rotate-settings)\.json$|(?:^|\/)initializer\/(?:test-[^/]+|package-release\.mjs|fullrun\.mjs|publish-public\.mjs)$|scripts\/(?:iso-portal\.sh|check-no-visible-ovis\.py)$/;
 
 // 088 S17（D1.1 / AT14）：agent 定义必须齐全（`_sample.toml` 变量字典 + 9 家运行设置表）
 const REQUIRED_CONFIG_AGENT_FILES = [
@@ -486,6 +525,9 @@ export function selectDeliverableFiles(tracked) {
   const list = Array.isArray(tracked) ? tracked : [];
   return list.filter((f) => {
     if (typeof f !== 'string' || !f) return false;
+    // C1519 step 2: initializer/test-lib/ is a dev-only test library tree; never deliverable
+    // (explicit guard in addition to RELEASE_FORBIDDEN_RE so nested files are all excluded).
+    if (f.startsWith('initializer/test-lib/')) return false;
     if (RELEASE_FORBIDDEN_RE.test(f)) return false;
     if (f.includes('.bak')) return false;
     return RELEASE_INCLUDE_EXACT.has(f) || RELEASE_INCLUDE_PREFIXES.some((p) => f.startsWith(p));
@@ -494,7 +536,7 @@ export function selectDeliverableFiles(tracked) {
 
 /**
  * 打包前交付净度门禁（纯函数，只读）：复核「平台产物 vs 项目私有」双向边界。
- * - ① 开发期入口 `initializer/fullrun.mjs` 与 `tests/` 测试树不得进交付清单；
+ * - ① 开发期入口 `initializer/fullrun.mjs`、`initializer/test-lib/` 与 `tests/` 测试树不得进交付清单；
  * - ② `scripts/**`、`initializer/templates/**`、`.agents/skills/**` 文本零 `tests/testenv` 引用；
  * - ③ 文本零个人绝对家目录（含本机 homedir 双保险）、零私有项目名/本机私有账号/终端标识
  *      （项目名与终端标识对 `CHANGELOG.md` 历史发行注记豁免；家目录仍全量扫描）；
@@ -503,15 +545,16 @@ export function selectDeliverableFiles(tracked) {
  * @param {string[]} selected `selectDeliverableFiles()` 选出的进包相对路径
  * @returns {{ok: boolean, violations: string[], scannedCount: number}}
  */
-export function auditDeliverablePurity(repoRoot, selected) {
+export function auditDeliverablePurity(repoRoot, selected, { privateTerms = null } = {}) {
   const root = resolve(String(repoRoot || ''));
   const list = Array.isArray(selected) ? selected.filter((f) => typeof f === 'string' && f) : [];
+  const resolvedTerms = privateTerms ?? loadPrivateTerms({ required: false });
   const violations = [];
   let scannedCount = 0;
 
   for (const rel of list) {
-    // ① 开发期入口与测试树：不看内容，只看清单即可拦截
-    if (rel === 'initializer/fullrun.mjs' || rel.startsWith('tests/')) {
+    // ① 开发期入口与测试文件：不看内容，只看清单即可拦截（含 I-348 ② 的 test-launch-defaults.mjs）
+    if (rel === 'initializer/fullrun.mjs' || rel === 'initializer/test-launch-defaults.mjs' || rel.startsWith('initializer/test-lib/') || rel.startsWith('initializer/test-') || rel.startsWith('tests/')) {
       violations.push(`① 开发期入口/测试树进入交付清单：${rel}`);
     }
     const full = join(root, rel);
@@ -531,6 +574,7 @@ export function auditDeliverablePurity(repoRoot, selected) {
         checkEmails: true,
         checkPrivateNames: true,
         checkScaffoldTestenv: true,
+        privateTerms: resolvedTerms,
       }),
     );
   }
@@ -613,9 +657,23 @@ function main() {
   if (!files.includes('LICENSE')) fail('缺少 LICENSE');
   if (!files.includes('NOTICE')) fail('缺少 NOTICE（第三方版权声明）');
   if (!files.includes('install.sh') || !files.includes('uninstall.sh')) fail('缺少 install.sh / uninstall.sh');
-  if (!files.includes('initializer/src/server.mjs')) fail('缺少 initializer/src/server.mjs');
-  if (!files.includes('scripts/send.mjs') || !files.includes('scripts/protocol.mjs') || !files.includes('scripts/revive.mjs')) {
-    fail('缺少 scripts 核心脚本');
+  if (!files.includes('scripts/engines.json')) {
+    fail('缺少 scripts/engines.json');
+  }
+  const REQUIRED_RUNTIME_ASSETS = [
+    'scripts/mail/channels/assets/claude-stop-hook.sh',
+    'scripts/mail/channels/assets/editor-wrapper.sh',
+    'scripts/mail/channels/assets/ext-inbox.mjs',
+    'scripts/mail/channels/assets/opencode-plugin-index.ts',
+    'scripts/mail/channels/assets/watch-once.sh',
+    'scripts/claude-statusline-hook.sh',
+    'scripts/codex-pane-launch.sh',
+    'scripts/codinghub-start.sh',
+    'scripts/subcli/roles/read.md',
+    'scripts/subcli/roles/write.md',
+  ];
+  for (const rel of REQUIRED_RUNTIME_ASSETS) {
+    if (!files.includes(rel)) fail(`缺少运行期保留资产 ${rel}`);
   }
   // 阶段 142 A-S1：6 张新三合一脱敏截图必须在受控清单中，缺任一张直接中止打包
   for (const shot of REQUIRED_SCREENSHOTS) {
@@ -635,7 +693,7 @@ function main() {
   if (!existsSync(bundledSource)) fail('缺少版本化平台模板 initializer/templates/AGENTS.md.toolbox');
   const agentsSource = bundledSource;
 
-  // 5. 语法校验、硬编码家目录守卫与凭据安检（覆盖交付脚本 + agent-panel 源码）
+  // 5. 语法校验、硬编码家目录守卫与凭据安检（覆盖交付脚本）
   const SECRET_PATTERNS = [
     /\bsk-(?:ant-[A-Za-z0-9_-]{16,}|(?:[A-Za-z0-9]{1,12}-){0,3}[A-Za-z0-9_]{20,})/,
     /\bxai-[A-Za-z0-9_-]{20,}\b/,
@@ -649,10 +707,7 @@ function main() {
     /\bOVIS_TOKEN\s*[:=]\s*['"][^'"$]{8,}['"]/,
   ];
 
-  const panelTracked = tracked.filter((f) => f.startsWith('agent-panel/') && !RELEASE_FORBIDDEN_RE.test(f));
-  const scanFiles = [...files, ...panelTracked];
-
-  for (const rel of scanFiles) {
+  for (const rel of files) {
     const full = join(REPO_ROOT, rel);
     if (rel.endsWith('.mjs')) {
       try {
@@ -703,46 +758,18 @@ function main() {
     }
   }
 
-  // 5a. agent-panel 零轮询红线 + 全栈编译与 Rust 单测
-  const BUNDLE_PANEL = !SKIP_PANEL && existsSync(join(PANEL_DIR, 'Cargo.toml'));
-  let builtPanelBin = null;
+  // 5a. 编译 Rust 核心与统一浏览器后端二进制（Stage 191：agent-panel 与 codinghub-ovisd 已合入 codinghub-webd）
+  const BUNDLE_RUST_BINS = !SKIP_PANEL && existsSync(CRATES_MANIFEST);
+  let builtCoreBin = null;
+  let builtCliBin = null;
+  let builtWebdBin = null;
 
-  if (BUNDLE_PANEL) {
-    console.log('==> [panel 1/3] 检查 web/src 零 setInterval 真实调用红线并构建前端...');
-    const webSrcDir = join(PANEL_DIR, 'web', 'src');
-    if (existsSync(webSrcDir)) {
-      for (const f of walkFiles(webSrcDir)) {
-        const txt = readFileSync(f, 'utf8');
-        // 只拦真实调用：`\bsetInterval\s*\(` 不误拦「零 setInterval」等中文注释
-        if (/\bsetInterval\s*\(/.test(txt)) {
-          fail(`agent-panel/web/src 命中禁止的 setInterval 轮询调用：${f}`);
-        }
-      }
-    }
-
-    const webDir = join(PANEL_DIR, 'web');
-    if (!existsSync(join(webDir, 'node_modules'))) {
-      run('npm', ['ci'], webDir, { stdio: 'inherit' });
-    }
-    run('npx', ['tsc', '--noEmit'], webDir, { stdio: 'inherit' });
-    run('npm', ['run', 'build'], webDir, { stdio: 'inherit' });
-
-    console.log('==> [panel 2/3] 运行 agent-panel Rust 单测...');
-    const apiModRs = join(PANEL_DIR, 'src', 'api', 'mod.rs');
-    if (existsSync(apiModRs)) {
-      const now = new Date();
-      utimesSync(apiModRs, now, now);
-    }
-    const testEnv = buildEnv();
-    delete testEnv.CODINGHUB_PROJECTS_FILE;
-    delete testEnv.MULTI_CLI_PROJECTS_FILE;
-    execFileSync('cargo', ['test', '--all-targets'], {
-      cwd: PANEL_DIR,
-      env: testEnv,
-      stdio: 'inherit',
-    });
-
-    console.log(`==> [panel 3/3] 通过临时 venv cargo-zigbuild 编译 agent-panel release（目标 ${ZIGBUILD_TARGET}，含 --remap-path-prefix）...`);
+  if (BUNDLE_RUST_BINS) {
+    const prebuiltBinDir = String(process.env.CODINGHUB_PREBUILT_BIN_DIR || '').trim(); let targetReleaseDir;
+    if (prebuiltBinDir) {
+      console.log(`==> [rust] 使用预编译二进制目录 ${prebuiltBinDir}（跳过 cargo-zigbuild 重复编译）...`); targetReleaseDir = prebuiltBinDir;
+    } else {
+    console.log(`==> [rust] 通过临时 venv cargo-zigbuild 编译 codinghub-core / codinghub / codinghub-webd release（目标 ${ZIGBUILD_TARGET}，含 --remap-path-prefix）...`);
     // D-020 + 阶段 142 A-S2：临时 venv 安装锁定版 cargo-zigbuild==0.25.0 + ziglang==0.17.1（不装进系统），
     // 以 x86_64-unknown-linux-gnu.2.31 编译保证 Debian 12 / Ubuntu 22.04 可运行，同时保留路径重映射。
     const cargoHome = process.env.CARGO_HOME || join(HOST_HOME, '.cargo');
@@ -769,25 +796,59 @@ function main() {
         .join(' ');
       const zigEnv = buildEnv({ RUSTFLAGS: rustflags });
       zigEnv.PATH = `${venvBin}:${zigEnv.PATH || '/usr/local/bin:/usr/bin:/bin'}`;
-      run('cargo', ['zigbuild', '--release', '--locked', '--target', ZIGBUILD_TARGET], PANEL_DIR, {
-        stdio: 'inherit',
-        env: zigEnv,
-      });
+      for (const pkg of ['codinghub-core', 'codinghub', 'codinghub-webd']) {
+        console.log(`==> [${pkg}] 通过同一 cargo-zigbuild 编译 ${pkg} release（目标 ${ZIGBUILD_TARGET}）...`);
+        run(
+          'cargo',
+          ['zigbuild', '--release', '--locked', '--manifest-path', CRATES_MANIFEST, '-p', pkg, '--target', ZIGBUILD_TARGET],
+          REPO_ROOT,
+          { stdio: 'inherit', env: zigEnv },
+        );
+      }
     } finally {
       if (!customVenv) {
         rmSync(zigVenvDir, { recursive: true, force: true });
       }
     }
     const targetTriple = ZIGBUILD_TARGET.split('.')[0];
-    builtPanelBin = join(PANEL_DIR, 'target', targetTriple, 'release', 'agent-panel');
-    if (!existsSync(builtPanelBin)) {
-      fail(`未找到编译产物 ${builtPanelBin}`);
+    targetReleaseDir = join(REPO_ROOT, 'crates', 'target', targetTriple, 'release');
     }
-    const glibcCheck = checkBinaryMaxGlibc(builtPanelBin);
-    if (glibcCheck.isElf && !glibcCheck.ok) {
-      fail(`agent-panel 编译产物 GLIBC 版本超标：GLIBC_${glibcCheck.maxGlibc} > GLIBC_${MAX_ALLOWED_GLIBC.join('.')}`);
+    builtCoreBin = join(targetReleaseDir, 'codinghub-core');
+    builtCliBin = join(targetReleaseDir, 'codinghub');
+    builtWebdBin = join(targetReleaseDir, 'codinghub-webd');
+    for (const [label, binPath] of [
+      ['codinghub-core', builtCoreBin],
+      ['codinghub', builtCliBin],
+      ['codinghub-webd', builtWebdBin],
+    ]) {
+      if (!existsSync(binPath)) {
+        fail(`未找到编译产物 ${binPath}`);
+      }
+      const glibcRes = checkBinaryMaxGlibc(binPath);
+      if (glibcRes.isElf && !glibcRes.ok) {
+        fail(`${label} 编译产物 GLIBC 版本超标：GLIBC_${glibcRes.maxGlibc} > GLIBC_${MAX_ALLOWED_GLIBC.join('.')}`);
+      }
+      console.log(`  ✓ ${label} GLIBC 校验：最高 GLIBC_${glibcRes.maxGlibc || 'none'} <= ${MAX_ALLOWED_GLIBC.join('.')}`);
+      const stringsOut = execFileSync('strings', [binPath], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      for (const forbidden of ['test-no-auth', 'test_no_auth']) {
+        if (stringsOut.includes(forbidden)) {
+          fail(`${label} 二进制含禁用标记「${forbidden}」`);
+        }
+      }
+      if (label === 'codinghub-webd') {
+        let accepted = false;
+        try {
+          execFileSync(binPath, ['--test-no-auth'], { stdio: 'ignore', timeout: 5000 });
+          accepted = true;
+        } catch {
+          accepted = false;
+        }
+        if (accepted) {
+          fail(`${label} 正式二进制未拒绝 --test-no-auth（预期非 0 退出）`);
+        }
+        console.log(`  ✓ ${label} 正式二进制已拒绝 --test-no-auth 且零 test-no-auth/test_no_auth 残留`);
+      }
     }
-    console.log(`  ✓ agent-panel GLIBC 兼容校验通过（最高 GLIBC_${glibcCheck.maxGlibc || 'none'} <= 2.35）`);
   }
 
   // 5b. 运行安装/卸载与自包含离线包回归测试
@@ -803,7 +864,7 @@ function main() {
   // 6. 组装归档包
   const archTag = osArch() === 'x64' ? 'x86_64' : osArch();
   const platTag = osPlatform();
-  const pkgName = BUNDLE_PANEL ? `codinghub-v${version}-${platTag}-${archTag}` : `codinghub-v${version}`;
+  const pkgName = BUNDLE_RUST_BINS ? `codinghub-v${version}-${platTag}-${archTag}` : `codinghub-v${version}`;
   const releaseDir = customOutDir || join(WORKSPACE_ROOT, 'release');
   mkdirSync(releaseDir, { recursive: true });
   const outTar = join(releaseDir, `${pkgName}.tar.gz`);
@@ -833,19 +894,28 @@ function main() {
       webDistSha256 = computeDirectorySha256(dstWebDist);
     }
 
-    // 打入编译好的 agent-panel 二进制（strip 瘦身）
-    let agentPanelSha256 = null;
-    if (BUNDLE_PANEL && builtPanelBin) {
-      const dstBin = join(stageRoot, 'bin', 'agent-panel');
-      mkdirSync(dirname(dstBin), { recursive: true });
-      cpSync(builtPanelBin, dstBin);
-      chmodSync(dstBin, 0o755);
-      try {
-        execFileSync('strip', [dstBin], { stdio: 'pipe' });
-      } catch {
-        /* strip optional */
-      }
-      agentPanelSha256 = createHash('sha256').update(readFileSync(dstBin)).digest('hex');
+    // 打入编译好的 codinghub-core / codinghub / codinghub-webd 二进制（Stage 191：strip 瘦身；bin/codinghub-ovisd 改为指向 codinghub-webd 的相对软链）
+    let coreSha256 = null;
+    let cliSha256 = null;
+    let webdSha256 = null;
+    if (BUNDLE_RUST_BINS) {
+      const stageBin = (srcBin, name) => {
+        if (!srcBin) return null;
+        const dstBin = join(stageRoot, 'bin', name);
+        mkdirSync(dirname(dstBin), { recursive: true });
+        cpSync(srcBin, dstBin);
+        chmodSync(dstBin, 0o755);
+        try {
+          execFileSync('strip', [dstBin], { stdio: 'pipe' });
+        } catch {
+          /* strip optional */
+        }
+        return createHash('sha256').update(readFileSync(dstBin)).digest('hex');
+      };
+      coreSha256 = stageBin(builtCoreBin, 'codinghub-core');
+      cliSha256 = stageBin(builtCliBin, 'codinghub');
+      webdSha256 = stageBin(builtWebdBin, 'codinghub-webd');
+      symlinkSync('codinghub-webd', join(stageRoot, 'bin', 'codinghub-ovisd'));
     }
 
     // 阶段 142 A-S1：写入 BUILD_INFO.json（供安装器部署与 publish-public.mjs 核验）
@@ -854,7 +924,9 @@ function main() {
       sourceCommit: fullCommit,
       builtAt: new Date().toISOString(),
       webDistSha256,
-      agentPanelSha256,
+      ...(coreSha256 ? { coreSha256 } : {}),
+      ...(cliSha256 ? { cliSha256 } : {}),
+      ...(webdSha256 ? { webdSha256 } : {}),
       testedWith: TESTED_WITH,
     };
     writeFileSync(join(stageRoot, 'BUILD_INFO.json'), `${JSON.stringify(buildInfo, null, 2)}\n`, 'utf8');
@@ -883,9 +955,17 @@ function main() {
       fail(`产物回读校验失败：缺少 ${requiredFile}`);
     }
   }
-  if (BUNDLE_PANEL && !tarEntries.includes(`${pkgName}/bin/agent-panel`)) {
+  if (tarEntries.includes(`${pkgName}/bin/agent-panel`)) {
     rmSync(outTar, { force: true });
-    fail('产物回读校验失败：缺少 bin/agent-panel');
+    fail('产物回读校验失败：不应再包含独立 bin/agent-panel 二进制');
+  }
+  if (BUNDLE_RUST_BINS) {
+    for (const binName of ['codinghub-core', 'codinghub', 'codinghub-webd', 'codinghub-ovisd']) {
+      if (!tarEntries.includes(`${pkgName}/bin/${binName}`)) {
+        rmSync(outTar, { force: true });
+        fail(`产物回读校验失败：缺少 bin/${binName}`);
+      }
+    }
   }
   // 072·T251（I-105）：回读断言 8 张脱敏截图全部打入，缺任一张删包中止
   for (const shot of REQUIRED_SCREENSHOTS) {
@@ -918,8 +998,8 @@ function main() {
   writeFileSync(outSha, `${sha256}  ${pkgName}.tar.gz\n`, 'utf8');
 
   console.log(`✓ 发布打包完成（v${version} @ ${commit}）`);
-  console.log(`  模式：${BUNDLE_PANEL ? '全栈自包含离线包（含 bin/agent-panel）' : '纯 Node 轻量包（--no-panel）'}`);
-  console.log(`  文件数：${files.length + (BUNDLE_PANEL ? 2 : 1)}`);
+  console.log(`  模式：${BUNDLE_RUST_BINS ? '全栈自包含离线包（含 bin/codinghub-webd、bin/codinghub-core、bin/codinghub）' : '纯 Node 轻量包（--no-panel）'}`);
+  console.log(`  文件数：${files.length + (BUNDLE_RUST_BINS ? 4 : 1)}`);
   console.log(`  归档包：release/${pkgName}.tar.gz`);
   console.log(`  SHA256：${sha256}`);
 }

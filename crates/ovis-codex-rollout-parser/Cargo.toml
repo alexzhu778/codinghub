@@ -1,0 +1,22 @@
+[package]
+name = "ovis-codex-rollout-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+indexmap.workspace = true
+js-blank.workspace = true
+libc.workspace = true
+ovis-agent-rules.workspace = true
+ovis-claude-transcript.workspace = true
+ovis-conversation-and-ledgers.workspace = true
+ovis-pane-state.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

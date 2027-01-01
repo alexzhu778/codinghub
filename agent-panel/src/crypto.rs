@@ -17,7 +17,18 @@ pub struct CryptoService {
     key: [u8; KEY_LEN],
 }
 
+impl Drop for CryptoService {
+    fn drop(&mut self) {
+        self.zeroize_key();
+    }
+}
+
 impl CryptoService {
+    fn zeroize_key(&mut self) {
+        self.key.fill(0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn load_or_create(data_dir: &Path) -> Result<Self> {
         fs::create_dir_all(data_dir)
             .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
@@ -160,5 +171,19 @@ mod tests {
         assert_eq!(dec.api_key.as_deref(), Some("sk-ant-test-123456"));
         assert_eq!(dec.extra_env.get("FOO").map(String::as_str), Some("bar"));
         assert!(crypto2.decrypt("not-valid-base64!").is_err());
+    }
+
+    #[test]
+    fn crypto_service_zeroizes_key_on_drop() {
+        let mut crypto = CryptoService { key: [0xA5; KEY_LEN] };
+        assert!(crypto.key.iter().all(|&b| b == 0xA5));
+        crypto.zeroize_key();
+        assert!(crypto.key.iter().all(|&b| b == 0));
+
+        // Ensure normal Drop runs cleanly for a live instance loaded from disk.
+        let tmp = tempdir().unwrap();
+        let loaded = CryptoService::load_or_create(tmp.path()).unwrap();
+        assert!(loaded.key.iter().any(|&b| b != 0));
+        drop(loaded);
     }
 }

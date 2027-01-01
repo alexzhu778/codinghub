@@ -13,6 +13,7 @@ import { VendorBadge, agentMarkId } from "../settings/ui/index.ts";
 import { translate } from "../../lib/i18n.ts";
 import { useT } from "../../lib/i18n.ts";
 import "./usage.css";
+import { balanceColorTone, balanceToneClass, isBalanceWindow, resolveBalanceText } from "./balance.ts";
 import {
   buildUsageRows,
   displayPercentValue,
@@ -21,6 +22,7 @@ import {
   homeWindowPair,
   isWindowResetPassed,
   normalizeUsageCount,
+  quotaStatusLabel,
   resolvePinnedRows,
   swapPinnedKeys,
   windowBucketLabel,
@@ -70,11 +72,20 @@ function RowIcon({ row, copyIndex }: { row: UsageRow; copyIndex: number | null }
   );
 }
 
-function WindowCell({ win, count, now, t }: { win: NormalizedQuotaWindow | null; count: ReturnType<typeof normalizeUsageCount>; now: number; t: UsageTranslator }) {
+function WindowCell({ win, count, now, t, hideWhenEmpty }: { win: NormalizedQuotaWindow | null; count: ReturnType<typeof normalizeUsageCount>; now: number; t: UsageTranslator; hideWhenEmpty?: boolean }) {
   if (!win) {
+    if (hideWhenEmpty) return <span className="ch-usage-win ch-usage-win-blank" data-usage-window="blank" aria-hidden="true" />;
     return (
       <span className="ch-usage-win" data-usage-window="empty">
         <strong>—</strong>
+      </span>
+    );
+  }
+  const balance = resolveBalanceText(win);
+  if (balance !== null) {
+    return (
+      <span className={`ch-usage-win ch-usage-win-balance${balanceToneClass(win)}`} data-usage-window="balance" data-balance-tone={balanceColorTone(win)}>
+        <strong>{balance}</strong>
       </span>
     );
   }
@@ -115,7 +126,7 @@ export function CodingHubUsageBar(props: CodingHubUsageBarProps) {
   // 用量数据来自本机后端面板：只在本机（local）的侧栏显示，切到其他机器不渲染也不拉取。
   const isLocalMachine = !props.selectedMachineId || props.selectedMachineId === "local";
   const count = normalizeUsageCount(settings.usageCount);
-  const { data, profiles, apiPool, refreshing, manualError, refreshAll, refreshItems, vendorLabels } = useCodingHubUsage({
+  const { data, profiles, apiPool, refreshing, error, manualError, refreshAll, refreshItems, vendorLabels } = useCodingHubUsage({
     enabled: showUsage && isLocalMachine,
     fetchImpl: props.fetchImpl,
     refreshStatusPollMs: props.refreshStatusPollMs,
@@ -224,8 +235,8 @@ export function CodingHubUsageBar(props: CodingHubUsageBarProps) {
         <em>{row.groupLabel ? `${row.name} · ${row.groupLabel}` : row.name}</em>
         <small>
           {row.windows.map((w, idx) => (
-            <span key={`${w.bucket}|${w.group ?? ""}|${idx}`} className={w.isLow && !isWindowResetPassed(w, now) ? "is-low" : undefined}>
-              {windowBucketLabel(w)} {formatWindowCell(w, count, now, t).split(" ")[0]}
+            <span key={`${w.bucket}|${w.group ?? ""}|${idx}`} className={isBalanceWindow(w) ? (balanceToneClass(w).trim() || undefined) : (w.isLow && !isWindowResetPassed(w, now) ? "is-low" : undefined)} data-balance-tone={isBalanceWindow(w) ? balanceColorTone(w) : undefined}>
+              {windowBucketLabel(w)} {resolveBalanceText(w) ?? formatWindowCell(w, count, now, t).split(" ")[0]}
               {idx < row.windows.length - 1 ? " " : ""}
             </span>
           ))}
@@ -291,12 +302,31 @@ export function CodingHubUsageBar(props: CodingHubUsageBarProps) {
       </div>
 
       <div className={`ch-usage-rows${busy ? " is-busy" : ""}`}>
+        {pinnedRows.length === 0 && error ? (
+          <div className="ch-usage-load-error" role="alert" data-usage-load-error="1" title={error}>
+            <span>{t("usage.loadFailed")}</span>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              className="ch-usage-retry-btn"
+              data-usage-action="retry-load"
+              disabled={busy}
+              onClick={() => void refreshAll()}
+            >
+              {t("usage.retry")}
+            </button>
+          </div>
+        ) : null}
         {pinnedRows.map((row, i) => {
           const pair = homeWindowPair(row.windows);
           const owner = row.kind === "auth" ? row.agent : row.provider;
           const titleParts = [`${owner} · ${row.name}${row.groupLabel ? ` · ${row.groupLabel}` : ""}`];
           if (row.staleError) {
-            const bits = [row.quota?.error ?? null, row.quota?.updatedAt ? formatLocalTime(row.quota.updatedAt) : null].filter(Boolean);
+            const bits = [
+              quotaStatusLabel("stale", t),
+              row.quota?.error ?? null,
+              row.quota?.updatedAt ? formatLocalTime(row.quota.updatedAt) : null,
+            ].filter(Boolean);
             if (bits.length > 0) titleParts.push(bits.join(" · "));
           }
           return (
@@ -314,7 +344,7 @@ export function CodingHubUsageBar(props: CodingHubUsageBarProps) {
             >
               <RowIcon row={row} copyIndex={row.kind === "auth" ? row.copyIndex : null} />
               <WindowCell win={pair[0]} count={count} now={now} t={t} />
-              <WindowCell win={pair[1]} count={count} now={now} t={t} />
+              <WindowCell win={pair[1]} count={count} now={now} t={t} hideWhenEmpty={isBalanceWindow(pair[0]) || pair[0]?.bucket === "other"} />
             </button>
           );
         })}

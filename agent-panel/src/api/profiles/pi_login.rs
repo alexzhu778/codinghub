@@ -443,11 +443,7 @@ pub async fn opencode_login_terminal(
     let term = state
         .herdr
         .run_terminal(RunTerminalParams {
-            argv: vec![
-                opencode_login_binary(),
-                "auth".to_string(),
-                "login".to_string(),
-            ],
+            argv: vec![opencode_login_binary()],
             cwd: state.config.user_home.display().to_string(),
             name: Some(term_name),
             env: BTreeMap::new(),

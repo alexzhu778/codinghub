@@ -216,6 +216,11 @@ function normalizeProfile(raw: unknown): AgentProfile | null {
   if (!isRecord(raw)) return null;
   const id = stringField(raw, ["id", "profileId"]);
   if (id === "") return null;
+  const name = stringField(raw, ["name", "label", "displayName"]) || id;
+  // Stage 165 C2 (I-378): 彻底屏蔽历史 OpenCode-live 幽灵快照卡
+  if (id.toLowerCase() === "opencode-live" || name.toLowerCase() === "opencode-live") {
+    return null;
+  }
   const authKind = stringField(raw, ["authKind", "auth_kind"]);
   const isHostDefault = boolField(raw, ["isHostDefault", "is_host_default"]);
   const isActiveDefault = boolField(raw, ["isActiveDefault", "is_active_default"]);
@@ -223,7 +228,7 @@ function normalizeProfile(raw: unknown): AgentProfile | null {
     ...(raw as AgentProfile),
     id,
     agent: stringField(raw, ["agent", "agentId", "engine"]),
-    name: stringField(raw, ["name", "label", "displayName"]) || id,
+    name,
     authKind: authKind || undefined,
   };
   if (isHostDefault !== undefined) normalized.isHostDefault = isHostDefault;
@@ -467,8 +472,9 @@ export async function fetchOmpProviders(
   const res = await requestJson("/_panel/api/v1/agents/omp/providers", undefined, fetchImpl);
   return { ...res, providers: res.ok ? parseOmpProviders(res.body) : [] };
 }
-export const listOmpProviders = fetchOmpProviders;
-export const getOmpProviders = fetchOmpProviders;
+export const listOmpProviders = fetchOmpProviders; export const getOmpProviders = fetchOmpProviders;
+
+export async function fetchPiProviders(fetchImpl?: typeof fetch): Promise<ApiResult<unknown> & { providers: OmpProviderEntry[] }> { const res = await requestJson("/_panel/api/v1/agents/pi/providers", undefined, fetchImpl); return { ...res, providers: res.ok ? parseOmpProviders(res.body) : [] }; }
 
 export interface CreateAccountPayload {
   agent: string;
@@ -910,12 +916,22 @@ export async function pollPiAuthCheck(
   }
 }
 
-export async function startOpencodeLoginTerminal(
+/** Stage 165 C1: 泛化 TUI 登录终端启动端点（兼容 opencode/gemini/copilot/zcode/devin/muse/kimi/grok）。 */
+export async function startAgentLoginTerminal(
+  agent: string,
+  profileId?: string,
   fetchImpl?: typeof fetch,
 ): Promise<ApiResult<unknown> & { paneId: string; reused: boolean }> {
+  const init: RequestInit = profileId
+    ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId }),
+      }
+    : { method: "POST" };
   const res = await requestJson(
-    "/_panel/api/v1/agents/opencode/login-terminal",
-    { method: "POST" },
+    `/_panel/api/v1/agents/${encodeURIComponent(agent)}/login-terminal`,
+    init,
     fetchImpl,
   );
   const body = isRecord(res.body) ? res.body : {};
@@ -924,5 +940,182 @@ export async function startOpencodeLoginTerminal(
     paneId: paneIdFromLoginBody(res.body),
     reused: body["reused"] === true,
   };
+}
+
+export interface EnvSummaryModel {
+  id: string;
+  label?: string;
+  efforts?: string[];
+}
+
+export interface EnvSummaryProvider {
+  kind: "auth" | "api" | string;
+  displayLabel: string;
+  rawProvider: string;
+  matchedApiPoolId: string | null;
+  matchedApiPoolName: string | null;
+}
+
+export interface EnvSummaryItem {
+  profileId: string;
+  envDir: string;
+  isNative: boolean;
+  configured: boolean;
+  sourceKind: "auth" | "panel_api" | "readonly_api" | "mixed" | "unconfigured" | string;
+  modelCount: number;
+  models: EnvSummaryModel[];
+  providers: EnvSummaryProvider[];
+  scannedAt: string;
+}
+
+export interface AgentEnvSummary {
+  agent: string;
+  envs: EnvSummaryItem[];
+}
+
+export function emptyAgentEnvSummary(agent: string): AgentEnvSummary {
+  return { agent, envs: [] };
+}
+
+/**
+ * Leader D-103 供应商展示口径：
+ * - matchedApiPoolId 非空 -> 显示 displayLabel（即 matchedApiPoolName）
+ * - kind === "api" 且未命中池 -> rawProvider + i18n 后缀（「（TUI 自配）」 / " (TUI custom)"）
+ * - kind === "auth" -> displayLabel（rawProvider）
+ */
+export function formatEnvProviderLabel(
+  provider: EnvSummaryProvider,
+  tuiCustomSuffix: string,
+): string {
+  const poolId = typeof provider.matchedApiPoolId === "string" ? provider.matchedApiPoolId.trim() : "";
+  if (poolId !== "") {
+    return (provider.displayLabel || provider.matchedApiPoolName || provider.rawProvider || "").trim();
+  }
+  const base = (provider.rawProvider || provider.displayLabel || "").trim();
+  if (provider.kind === "api") {
+    return base !== "" ? `${base}${tuiCustomSuffix}` : "";
+  }
+  return (provider.displayLabel || provider.rawProvider || "").trim();
+}
+
+export function parseAgentEnvSummary(
+  body: unknown,
+  fallbackAgent: string,
+): { summary: AgentEnvSummary; hasEnvs: boolean } {
+  if (!isRecord(body) || !Array.isArray(body.envs)) {
+    return { summary: emptyAgentEnvSummary(fallbackAgent), hasEnvs: false };
+  }
+  const agent = stringField(body, ["agent"]) || fallbackAgent;
+  const envs: EnvSummaryItem[] = [];
+  for (const rawItem of body.envs) {
+    if (!isRecord(rawItem)) continue;
+    const profileId = stringField(rawItem, ["profileId", "profile_id"]);
+    if (profileId === "") continue;
+    const envDir = stringField(rawItem, ["envDir", "env_dir"]);
+    const isNative = boolField(rawItem, ["isNative", "is_native"]) ?? profileId.startsWith("builtin-host-");
+    const configured = boolField(rawItem, ["configured"]) ?? false;
+    const sourceKind = stringField(rawItem, ["sourceKind", "source_kind"]) || (configured ? "auth" : "unconfigured");
+    const models: EnvSummaryModel[] = [];
+    if (Array.isArray(rawItem.models)) {
+      for (const m of rawItem.models) {
+        if (typeof m === "string" && m.trim() !== "") {
+          models.push({ id: m.trim() });
+        } else if (isRecord(m)) {
+          const id = stringField(m, ["id", "name"]);
+          if (id === "") continue;
+          const label = stringField(m, ["label"]) || undefined;
+          const efforts = Array.isArray(m.efforts)
+            ? m.efforts.filter((e): e is string => typeof e === "string" && e.trim() !== "")
+            : undefined;
+          models.push({ id, ...(label ? { label } : {}), ...(efforts ? { efforts } : {}) });
+        }
+      }
+    }
+    const rawCount = rawItem.modelCount ?? rawItem.model_count;
+    const modelCount =
+      typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount >= 0
+        ? Math.trunc(rawCount)
+        : models.length;
+    const providers: EnvSummaryProvider[] = [];
+    if (Array.isArray(rawItem.providers)) {
+      for (const pr of rawItem.providers) {
+        if (!isRecord(pr)) continue;
+        const kind = stringField(pr, ["kind"]) || "auth";
+        const rawProvider = stringField(pr, ["rawProvider", "raw_provider", "providerLabel", "provider_label"]);
+        const matchedApiPoolIdRaw = stringField(pr, ["matchedApiPoolId", "matched_api_pool_id"]);
+        const matchedApiPoolNameRaw = stringField(pr, ["matchedApiPoolName", "matched_api_pool_name"]);
+        const displayLabel =
+          stringField(pr, ["displayLabel", "display_label"]) ||
+          (matchedApiPoolIdRaw !== "" ? matchedApiPoolNameRaw : "") ||
+          rawProvider;
+        providers.push({
+          kind,
+          displayLabel,
+          rawProvider: rawProvider || displayLabel,
+          matchedApiPoolId: matchedApiPoolIdRaw !== "" ? matchedApiPoolIdRaw : null,
+          matchedApiPoolName: matchedApiPoolNameRaw !== "" ? matchedApiPoolNameRaw : null,
+        });
+      }
+    }
+    const scannedAt = stringField(rawItem, ["scannedAt", "scanned_at"]);
+    envs.push({
+      profileId,
+      envDir,
+      isNative,
+      configured,
+      sourceKind,
+      modelCount,
+      models,
+      providers,
+      scannedAt,
+    });
+  }
+  return { summary: { agent, envs }, hasEnvs: true };
+}
+
+/** Stage 166 D-105: 读取指定 Agent 各环境目录的模型与供应商摘要（只读 env_models / env_providers）。 */
+export async function fetchAgentEnvSummary(
+  agent: string,
+  fetchImpl?: typeof fetch,
+): Promise<ApiResult<unknown> & { summary: AgentEnvSummary; hasEnvs: boolean }> {
+  const res = await requestJson(
+    `/_panel/api/v1/agents/${encodeURIComponent(agent)}/env-summary`,
+    undefined,
+    fetchImpl,
+  );
+  const parsed = res.ok
+    ? parseAgentEnvSummary(res.body, agent)
+    : { summary: emptyAgentEnvSummary(agent), hasEnvs: false };
+  return { ...res, ...parsed };
+}
+
+/** Stage 165 C3 / Stage 166 D-105: 手动触发只读刷新指定引擎（或指定 profileId）环境，返回与 env-summary 同构结果。 */
+export async function refreshAgentEnv(
+  agent: string,
+  profileId?: string,
+  fetchImpl?: typeof fetch,
+): Promise<ApiResult<unknown> & { summary: AgentEnvSummary; hasEnvs: boolean }> {
+  const init: RequestInit = profileId
+    ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId }),
+      }
+    : { method: "POST" };
+  const res = await requestJson(
+    `/_panel/api/v1/agents/${encodeURIComponent(agent)}/refresh-env`,
+    init,
+    fetchImpl,
+  );
+  const parsed = res.ok
+    ? parseAgentEnvSummary(res.body, agent)
+    : { summary: emptyAgentEnvSummary(agent), hasEnvs: false };
+  return { ...res, ...parsed };
+}
+
+export async function startOpencodeLoginTerminal(
+  fetchImpl?: typeof fetch,
+): Promise<ApiResult<unknown> & { paneId: string; reused: boolean }> {
+  return startAgentLoginTerminal("opencode", undefined, fetchImpl);
 }
 export const postOpencodeLoginTerminal = startOpencodeLoginTerminal;

@@ -393,23 +393,10 @@ pub(super) async fn fetch_grok_quota(
         }
         Ok(r) => {
             let st = r.status();
-            let body = read_response_text_limited(r, ERROR_RESPONSE_MAX_BYTES)
-                .await
-                .unwrap_or_default();
-            let safe_body = sanitize_vendor_error_text(&body, &access_token);
-            first_err = Some((
-                st.as_u16() == 403,
-                format!("Grok 配额查询失败 ({st}): {safe_body}"),
-            ));
+            first_err = Some((st.as_u16() == 403, quota_http_error("grok", st)));
         }
-        Err(e) => {
-            first_err = Some((
-                false,
-                format!(
-                    "Grok 配额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), &access_token)
-                ),
-            ));
+        Err(_) => {
+            first_err = Some((false, quota_connect_error("grok")));
         }
     }
 
@@ -422,30 +409,17 @@ pub(super) async fn fetch_grok_quota(
         }
         Ok(r) if first_err.is_none() => {
             let st = r.status();
-            let body = read_response_text_limited(r, ERROR_RESPONSE_MAX_BYTES)
-                .await
-                .unwrap_or_default();
-            let safe_body = sanitize_vendor_error_text(&body, &access_token);
-            first_err = Some((
-                st.as_u16() == 403,
-                format!("Grok 用户信息查询失败 ({st}): {safe_body}"),
-            ));
+            first_err = Some((st.as_u16() == 403, quota_http_error("grok", st)));
         }
-        Err(e) if first_err.is_none() => {
-            first_err = Some((
-                false,
-                format!(
-                    "Grok 用户信息请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), &access_token)
-                ),
-            ));
+        Err(_) if first_err.is_none() => {
+            first_err = Some((false, quota_connect_error("grok")));
         }
         _ => {}
     }
 
     if billing_json.is_none() && user_json.is_none() {
         let (is_forbidden, err_msg) =
-            first_err.unwrap_or_else(|| (false, "Grok 配额查询失败".to_string()));
+            first_err.unwrap_or_else(|| (false, quota_parse_error("grok")));
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
@@ -605,7 +579,7 @@ pub fn parse_grok_quota_response(
                 group: None,
                 remaining_percent: (100.0 - used_pct).round().clamp(0.0, 100.0) as i32,
                 reset_at: reset_at.clone(),
-                detail,
+                detail, balance_text: None,
             });
         }
 
@@ -631,7 +605,7 @@ pub fn parse_grok_quota_response(
                         group: Some("products".to_string()),
                         remaining_percent: (100.0 - used_pct).round().clamp(0.0, 100.0) as i32,
                         reset_at: reset_at.clone(),
-                        detail: None,
+                        detail: None, balance_text: None,
                     });
                 }
             }

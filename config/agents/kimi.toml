@@ -15,7 +15,7 @@ panel_config = true
 # [engine] 整节 1:1 映射 engines.json 的同名条目（键名与 engines.json 完全相同，供 gen-engines.mjs 原样搬运）。
 [engine]
 kind = "herdrNative"
-seat = true
+seat = false
 hcAgent = "kimi-code"
 hcAgentAliases = ["kimi"]
 matchArgv = '(?:^|[\s/])kimi(?:-code)?(?:\s|$)'
@@ -24,6 +24,13 @@ modelFlag = "--model"
 argvIdRegex = '(?:^|\s)(?:--session(?:=|\s+)|-S\s+)((?:session_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
 binary = "kimi"
 fullAccessFlags = ["--auto"]
+
+[engine.activityProbe]
+tier = "degraded"
+
+[engine.launchPrompt]
+mode = "no"
+flag = ""
 
 [engine.sessionStore]
 type = "kimiWire"
@@ -215,8 +222,8 @@ live_parser = "openai-models-api"
 
 # 阶段 092 S5：会话内 /new 后从屏显广告新原生会话 id。
 [engine.rotate]
-supportsInPlaceNew = true
-newSessionCommand = "/new"
+supportsInPlaceNew = false
+newSessionCommand = ""
 postNewCommandTemplate = ""
 newIdSource = "screen_regex"
 newIdScreenRegex = 'Started a new session \(([^)\s]+)\)'

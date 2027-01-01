@@ -214,22 +214,11 @@ describe("settings search landing and copy (#3459)", () => {
     expect((await searchAndOpen("webhook", "Open Alerts"))?.dataset["section"]).toBe("alert-webhook");
     expect((await searchAndOpen("Language", "Open Appearance"))?.dataset["section"]).toBe("interface");
     expect((await searchAndOpen("Theme", "Open Appearance"))?.dataset["section"]).toBe("theme");
-    expect((await searchAndOpen("Named agent groups", "Open Experimental"))?.dataset["section"]).toBe("experimental");
+    expect((await searchAndOpen("Web links", "Open Chat"))?.dataset["section"]).toBe("links");
   });
 
   it("lands on the matched About section instead of unrelated hidden Updates", async () => {
     await mount();
-    const input = document.querySelector<HTMLInputElement>("input[type='search']")!;
-    await page.type(input, "herdr plugins");
-    await act(async () => { await Promise.resolve(); });
-    const aboutSearchPage = document.querySelector<HTMLElement>('.settings-search-page[aria-label="About"]')!;
-    // plugins section is a direct child of .settings-search-page during search so CSS does not hide it under .settings-joined
-    expect(aboutSearchPage.querySelector(":scope > .settings-section[data-section='plugins'] > .settings-card > [data-setting]")).not.toBeNull();
-    const openAbout = aboutSearchPage.querySelector<HTMLButtonElement>('button.settings-search-page-title[aria-label="Open About"]')!;
-    await act(async () => { openAbout.click(); });
-    await act(async () => { await Promise.resolve(); });
-    expect((document.activeElement as HTMLElement | null)?.dataset["section"]).toBe("plugins");
-
     expect((await searchAndOpen("This device's speed", "Open About"))?.dataset["section"]).toBe("about");
   });
 

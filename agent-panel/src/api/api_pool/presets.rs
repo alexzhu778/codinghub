@@ -4,10 +4,18 @@ use super::*;
 // A. config/vendors/*.toml 预设加载
 // ===========================================================================
 
-/// 六个供应商的预设 id（与前端 `vendorRegistry.ts` 一一对应）。
-pub const VENDOR_IDS: [&str; 6] = ["glm", "kimi", "deepseek", "opencode", "volcengine", "custom"];
+/// 内置供应商预设 id（与前端 `vendorRegistry.ts` 一一对应）。
+pub const VENDOR_IDS: [&str; 7] = [
+    "glm",
+    "kimi",
+    "deepseek",
+    "opencode",
+    "volcengine",
+    "commandcode",
+    "custom",
+];
 
-pub(super) const EMBEDDED_VENDOR_CONFIGS: [(&str, &str); 6] = [
+pub(super) const EMBEDDED_VENDOR_CONFIGS: [(&str, &str); 7] = [
     ("glm", include_str!("../../../../config/vendors/glm.toml")),
     ("kimi", include_str!("../../../../config/vendors/kimi.toml")),
     (
@@ -21,6 +29,10 @@ pub(super) const EMBEDDED_VENDOR_CONFIGS: [(&str, &str); 6] = [
     (
         "volcengine",
         include_str!("../../../../config/vendors/volcengine.toml"),
+    ),
+    (
+        "commandcode",
+        include_str!("../../../../config/vendors/commandcode.toml"),
     ),
     ("custom", include_str!("../../../../config/vendors/custom.toml")),
 ];
@@ -447,5 +459,115 @@ pub(crate) fn vendor_to_view(
                 generic: v.generic.as_ref().map(binding_to_view),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod t890_preset_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+#[test]
+fn commandcode_preset_shape_and_probe_urls() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config/vendors");
+    let presets = load_builtin_vendor_presets_with_dir(Some(&dir));
+    let cc = presets
+        .iter()
+        .find(|v| v.id == "commandcode")
+        .expect("commandcode preset must exist");
+    assert_eq!(cc.variants.len(), 1);
+    let goat = &cc.variants[0];
+    assert_eq!(goat.label, "GOAT 及以上");
+    assert_eq!(goat.label_en.as_deref(), Some("GOAT & above"));
+    assert!(
+        !goat.label.contains("Go ") && goat.label != "Go",
+        "must not mention Go plan"
+    );
+    assert!(goat.pi.is_none(), "commandcode must have no pi variant");
+
+    let claude = goat.claude.as_ref().expect("claude binding");
+    assert_eq!(claude.base_url, "https://api.commandcode.ai/provider");
+    assert_eq!(claude.claude_auth_mode.as_deref(), Some("auth_token"));
+    assert_eq!(claude.default_model, "deepseek/deepseek-v4.1-flash");
+
+    let codex = goat.codex.as_ref().expect("codex binding");
+    assert_eq!(codex.base_url, "https://api.commandcode.ai/provider/v1");
+    assert_eq!(codex.codex_wire_api.as_deref(), Some("responses"));
+    assert_eq!(claude.default_subagent_model.as_deref(), Some("deepseek/deepseek-v4.1-flash"));
+    assert_eq!(claude.claude_model_slot.as_deref(), Some("deepseek/deepseek-v4.1-flash"));
+    assert_eq!(claude.claude_sonnet_model.as_deref(), Some("deepseek/deepseek-v4.1-flash"));
+    assert_eq!(claude.claude_fable_model.as_deref(), Some("deepseek/deepseek-v4.1-flash"));
+    assert_eq!(claude.models.as_deref(), Some(&["deepseek/deepseek-v4.1-flash".to_string()][..]));
+    assert_eq!(codex.default_model, "deepseek/deepseek-v4.1-flash");
+    assert_eq!(codex.default_subagent_model.as_deref(), Some("deepseek/deepseek-v4.1-flash"));
+    assert_eq!(codex.models.as_deref(), Some(&["deepseek/deepseek-v4.1-flash".to_string()][..]));
+    assert!(cc.reasoning_levels.is_none(), "commandcode has no reasoning levels");
+
+    // Both claude (/provider) and codex (/provider/v1) probe /provider/v1/models
+    let empty_opts = HashMap::new();
+    assert_eq!(
+        crate::vendor_query::build_endpoint_probe_url(
+            AgentKind::Claude,
+            &claude.base_url,
+            &empty_opts
+        ),
+        "https://api.commandcode.ai/provider/v1/models"
+    );
+    assert_eq!(
+        crate::vendor_query::build_endpoint_probe_url(
+            AgentKind::Codex,
+            &codex.base_url,
+            &empty_opts
+        ),
+        "https://api.commandcode.ai/provider/v1/models"
+    );
+}
+
+    #[test]
+    fn c1962_commandcode_claude_all_slots_filled_and_no_claude_prefix() {
+        let mut opts = HashMap::new();
+        opts.insert("presetId".to_string(), "commandcode".to_string());
+        let keys = [
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+        ];
+        // Case 1: all unchanged -> all 7 slots default to deepseek/deepseek-v4.1-flash
+        let p_default = crate::models::SecretPayload {
+            base_url: Some("https://api.commandcode.ai/provider".to_string()),
+            api_key: Some("fixture-cc-key".to_string()),
+            model: None,
+            provider_options: opts.clone(),
+            ..Default::default()
+        };
+        let env_d: HashMap<String, String> = crate::providers::claude::ClaudeProvider::collect_claude_env_pairs(&p_default).into_iter().collect();
+        for k in keys {
+            let v = env_d.get(k).map(String::as_str).unwrap_or("");
+            assert_eq!(v, "deepseek/deepseek-v4.1-flash", "default key={k}");
+            assert!(!v.to_ascii_lowercase().starts_with("claude-"));
+        }
+        // Case 2: only main model changed -> main keeps user model, other 6 slots filled non-empty non-claude-*
+        let p_main = crate::models::SecretPayload {
+            model: Some("deepseek/deepseek-v4-pro".to_string()),
+            provider_options: opts.clone(),
+            ..Default::default()
+        };
+        let env_m: HashMap<String, String> = crate::providers::claude::ClaudeProvider::collect_claude_env_pairs(&p_main).into_iter().collect();
+        assert_eq!(env_m.get("ANTHROPIC_MODEL").map(String::as_str), Some("deepseek/deepseek-v4-pro"));
+        for k in &keys[1..] {
+            let v = env_m.get(*k).map(String::as_str).unwrap_or("");
+            assert_eq!(v, "deepseek/deepseek-v4.1-flash", "main-only key={k}");
+            assert!(!v.to_ascii_lowercase().starts_with("claude-"));
+        }
+        // Case 3: claude-* prefix explicitly passed -> overridden with default
+        opts.insert("claudeOpusModel".to_string(), "claude-opus-4".to_string());
+        let p_bad = crate::models::SecretPayload { model: Some("claude-sonnet-4".to_string()), provider_options: opts, ..Default::default() };
+        let env_b: HashMap<String, String> = crate::providers::claude::ClaudeProvider::collect_claude_env_pairs(&p_bad).into_iter().collect();
+        for k in keys { assert_eq!(env_b.get(k).map(String::as_str), Some("deepseek/deepseek-v4.1-flash"), "bad key={k}"); }
     }
 }

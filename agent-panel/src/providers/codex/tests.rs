@@ -2180,6 +2180,99 @@ fn codex_i299_host_without_trusted_hooks_adds_nothing() {
     assert!(!text.contains("trusted_hash"), "{text}");
 }
 
+// D-110/I-405：共享副本 config.toml 的 hooks.state 经原地改写助手指向副本自身路径；
+// 改写后再次同步（apply_to_dir）不冲掉副本自有条目（项目信任），hooks 键保持副本路径。
+#[test]
+fn codex_d110_replica_hooks_keys_rewritten_and_own_entries_survive_resync() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let host_codex = home.join(".codex");
+    fs::create_dir_all(&host_codex).unwrap();
+    let host_prefix = host_codex.display().to_string();
+    let replica = tmp.path().join("account-api");
+    fs::create_dir_all(&replica).unwrap();
+    fs::write(
+        replica.join("config.toml"),
+        format!(
+            "[hooks.state.\"{host_prefix}/hooks.json:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:host-aaa\"\n\n[projects.\"/tmp/c941-own\"]\ntrust_level = \"trusted\"\n"
+        ),
+    )
+    .unwrap();
+    let changed = CodexProvider::rewrite_hooks_state_in_config_file(
+        &replica.join("config.toml"),
+        &host_codex,
+        &replica,
+    )
+    .unwrap();
+    assert!(changed, "host-prefix hooks keys must be rewritten");
+    let text = fs::read_to_string(replica.join("config.toml")).unwrap();
+    let replica_prefix = replica.display().to_string();
+    assert!(
+        text.contains(&format!(
+            "[hooks.state.\"{replica_prefix}/hooks.json:pre_tool_use:0:0\"]"
+        )),
+        "hooks key must point at replica itself: {text}"
+    );
+    assert!(text.contains("sha256:host-aaa"), "trusted_hash preserved: {text}");
+    assert!(!text.contains(&format!("hooks.state.\"{host_prefix}/")), "host key gone: {text}");
+    let bytes_after_rewrite = fs::read(replica.join("config.toml")).unwrap();
+    let changed2 = CodexProvider::rewrite_hooks_state_in_config_file(
+        &replica.join("config.toml"),
+        &host_codex,
+        &replica,
+    )
+    .unwrap();
+    assert!(!changed2, "second rewrite must be a no-op");
+    assert_eq!(fs::read(replica.join("config.toml")).unwrap(), bytes_after_rewrite);
+
+    // 再次同步（apply_to_dir，如切卡/改模型）：自有项目信任不被冲掉，hooks 键不回退宿主路径。
+    let payload = SecretPayload {
+        api_key: Some("sk-codex-d110".to_string()),
+        model: Some("gpt-c941".to_string()),
+        ..Default::default()
+    };
+    CodexProvider
+        .apply_to_dir(&replica, &payload, Path::new(""))
+        .unwrap();
+    let text2 = fs::read_to_string(replica.join("config.toml")).unwrap();
+    assert!(text2.contains("[projects.\"/tmp/c941-own\"]"), "own project trust survives resync: {text2}");
+    assert!(text2.contains("gpt-c941"), "panel model key applied: {text2}");
+    assert!(
+        text2.contains(&format!(
+            "[hooks.state.\"{replica_prefix}/hooks.json:pre_tool_use:0:0\"]"
+        )),
+        "hooks key stays replica-prefixed after resync: {text2}"
+    );
+    assert!(!text2.contains(&format!("hooks.state.\"{host_prefix}/")), "host key must not return: {text2}");
+}
+
+// C943/D-110 测试③：面板改模型后副本 config.toml 除负责键（model）外字节不变
+// （注释与自有项目信任段逐字节保留）。
+#[test]
+fn codex_d110_model_change_preserves_unrelated_bytes() {
+    let tmp = tempdir().unwrap();
+    let replica = tmp.path().join("account-api");
+    fs::create_dir_all(&replica).unwrap();
+    let before = "# c941-marker-comment keep-me\nmodel = \"old-model\"\n\n[projects.\"/tmp/c941-own\"]\ntrust_level = \"trusted\"\n";
+    fs::write(replica.join("config.toml"), before).unwrap();
+    let payload = SecretPayload {
+        api_key: Some("sk-codex-bytes".to_string()),
+        model: Some("new-model".to_string()),
+        ..Default::default()
+    };
+    CodexProvider
+        .apply_to_dir(&replica, &payload, Path::new(""))
+        .unwrap();
+    let after = fs::read_to_string(replica.join("config.toml")).unwrap();
+    assert!(after.contains("# c941-marker-comment keep-me"), "comment byte-preserved: {after}");
+    assert!(
+        after.contains("[projects.\"/tmp/c941-own\"]\ntrust_level = \"trusted\""),
+        "own project block byte-preserved: {after}"
+    );
+    assert!(after.contains("model = \"new-model\""), "panel model key applied: {after}");
+    assert!(!after.contains("old-model"), "old model replaced: {after}");
+}
+
 // I-299 纯函数：路径边界（.codex2 不误命中）、原样保留表格值。
 #[test]
 fn codex_i299_rewrite_respects_path_boundary() {

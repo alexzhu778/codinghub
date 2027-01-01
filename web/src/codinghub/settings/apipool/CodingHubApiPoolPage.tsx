@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import "./apipool.css";
+import { buildEditablePoolModels, deselectAllPoolModels, mergeFetchedPoolModels, selectAllPoolModels, togglePoolModelSelection } from "./poolModelSelection.ts";
 
 import { useLocale, useT } from "../../../lib/i18n.ts";
 import {
@@ -55,6 +56,7 @@ interface FormDraft {
   vendorName: string;
   availableModels: string[];
   selectedModels: string[];
+  staleModels: string[];
 }
 
 function findVendor(presets: readonly VendorPreset[], vendorId: string): VendorPreset | undefined {
@@ -308,6 +310,7 @@ export function CodingHubApiPoolPage(props: {
       vendorName: "",
       availableModels: [],
       selectedModels: [],
+      staleModels: [],
     });
   };
 
@@ -325,8 +328,9 @@ export function CodingHubApiPoolPage(props: {
       openaiUrl: entry.customUrls?.openai ?? "",
       piUrl: entry.customUrls?.openai ?? "",
       vendorName: "",
-      availableModels: [...entry.models],
+      availableModels: buildEditablePoolModels(entry.models, entry.modelDetails),
       selectedModels: [...entry.models],
+      staleModels: [],
     });
   };
 
@@ -356,6 +360,7 @@ export function CodingHubApiPoolPage(props: {
       piUrl: "",
       availableModels: [],
       selectedModels: [],
+      staleModels: [],
     });
   };
 
@@ -365,6 +370,7 @@ export function CodingHubApiPoolPage(props: {
       piUrl: "",
       availableModels: [],
       selectedModels: [],
+      staleModels: [],
     });
   };
 
@@ -390,17 +396,8 @@ export function CodingHubApiPoolPage(props: {
     );
   };
 
-  const toggleModel = (model: string, checked: boolean) => {
-    setForm((prev) => {
-      if (!prev) return prev;
-      const selected = checked
-        ? prev.selectedModels.includes(model)
-          ? prev.selectedModels
-          : [...prev.selectedModels, model]
-        : prev.selectedModels.filter((item) => item !== model);
-      return { ...prev, selectedModels: selected };
-    });
-  };
+  const toggleModel = (model: string, checked: boolean) =>
+    setForm((prev) => (prev ? { ...prev, selectedModels: togglePoolModelSelection(prev.selectedModels, model, checked) } : prev));
 
   const onFetchModels = async () => {
     if (watching || fetchingModels || !form) return;
@@ -425,14 +422,7 @@ export function CodingHubApiPoolPage(props: {
         setFormError(t("apiPool.fetchModelsFailed", { err: result.error ?? `HTTP ${result.status}` }));
         return;
       }
-      setForm((prev) => {
-        if (!prev) return prev;
-        const merged = [...result.models];
-        for (const model of prev.selectedModels) {
-          if (!merged.includes(model)) merged.push(model);
-        }
-        return { ...prev, availableModels: merged };
-      });
+      setForm((prev) => (prev ? { ...prev, ...mergeFetchedPoolModels(result.models, prev.selectedModels) } : prev));
     } catch (err) {
       setFormError(
         t("apiPool.fetchModelsFailed", { err: err instanceof Error ? err.message : String(err) }),
@@ -1396,19 +1386,22 @@ export function CodingHubApiPoolPage(props: {
           </div>
           {form.availableModels.length > 0 && (
             <div data-apipool-models="1">
-              <p>{t("apiPool.models")}</p>
-              {form.availableModels.map((model) => (
-                <label key={model}>
-                  <input
-                    type="checkbox"
-                    data-apipool-model-option={model}
-                    checked={form.selectedModels.includes(model)}
-                    disabled={watching || busy}
-                    onChange={(event) => toggleModel(model, event.target.checked)}
-                  />{" "}
-                  {model}
-                </label>
-              ))}
+              <div className="ch-apipool-models-header">
+                <p>{t("apiPool.models")}</p>
+                <div className="ch-apipool-models-actions">
+                  <ActionButton data-apipool-action="select-all-models" disabled={watching || busy} onClick={() => setForm((prev) => (prev ? { ...prev, selectedModels: selectAllPoolModels(prev.availableModels) } : prev))}>{t("apiPool.selectAllModels")}</ActionButton>
+                  <ActionButton data-apipool-action="deselect-all-models" disabled={watching || busy} onClick={() => setForm((prev) => (prev ? { ...prev, selectedModels: deselectAllPoolModels() } : prev))}>{t("apiPool.deselectAllModels")}</ActionButton>
+                </div>
+              </div>
+              {form.availableModels.map((model) => {
+                const isStale = form.staleModels.includes(model);
+                return (
+                  <label key={model}>
+                    <input type="checkbox" data-apipool-model-option={model} checked={form.selectedModels.includes(model)} disabled={watching || busy} onChange={(event) => toggleModel(model, event.target.checked)} />
+                    <span>{model}{isStale && <span className="ch-apipool-model-stale" data-apipool-model-stale={model}>{" "}（{t("apiPool.modelNotReturned")}）</span>}</span>
+                  </label>
+                );
+              })}
             </div>
           )}
 

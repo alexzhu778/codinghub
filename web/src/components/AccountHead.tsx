@@ -142,7 +142,7 @@ function HostedManageSheet({ signIn, watching, pcHere, onClose }: { signIn: Host
         {everywhereError !== null && <p className="settings-condition" role="alert">{everywhereError}</p>}
       </div>}
       {signIn !== null && settling === null && <div className="settings-item account-delete">
-        {deleting === "asked" && <p className="settings-description" role="status" data-testid="delete-account-says">{t("This deletes your Ovis account for good: your sign-in methods, your list of PCs and your plan. It cannot be undone. Devices stay paired with your PCs until you revoke them on each PC. A subscription that still renews has to be cancelled first.")}</p>}
+        {deleting === "asked" && <p className="settings-description" role="status" data-testid="delete-account-says">{t("This deletes your CodingHub account for good: your sign-in methods, your list of PCs and your plan. It cannot be undone. Devices stay paired with your PCs until you revoke them on each PC. A subscription that still renews has to be cancelled first.")}</p>}
         <div className="account-delete-actions">
           <button type="button" className={deleting === "asked" ? "btn btn-danger" : "account-delete-link"} data-action="delete-account" data-confirm={deleting === "asked" ? "delete-account" : undefined}
             disabled={deleting === "out"} aria-busy={deleting === "out" ? "true" : undefined} onClick={() => remove(signIn)}>{deleting === "asked" ? t("Delete account for good?") : t("Delete account")}</button>

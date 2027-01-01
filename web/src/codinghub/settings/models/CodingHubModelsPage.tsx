@@ -70,6 +70,41 @@ interface Draft {
 
 type PiEnabledEntry = Record<string, unknown> & { id: string };
 
+const AGY_TIER_SUFFIX_RE = /\s+\((?:Low|Medium|High|XHigh|Max)\)$/i;
+
+export function deriveAgySubagentModels(
+  candidates: Array<string | RuntimeModelOptionLike>,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const opt of candidates) {
+    const raw = (
+      typeof opt === "string"
+        ? opt
+        : typeof opt.label === "string" && opt.label !== ""
+          ? opt.label
+          : opt.id
+    ).trim();
+    const base = raw.replace(AGY_TIER_SUFFIX_RE, "").trim();
+    const low = base.toLowerCase();
+    if (
+      !low.startsWith("gemini") ||
+      low.includes("neon") ||
+      low.includes("carbon") ||
+      low.includes("orchestrator") ||
+      low.includes("claude") ||
+      low.includes("gpt-oss")
+    ) {
+      continue;
+    }
+    if (!seen.has(low)) {
+      seen.add(low);
+      out.push(base);
+    }
+  }
+  return out;
+}
+
 interface AgentState {
   draft: Draft;
   /** 加载时基线（用于只提交改动字段、改回原值即无改动）。 */
@@ -84,6 +119,7 @@ interface AgentState {
   loadError: string | null;
   piEffective: PiEffectiveRuntime | null;
   modelsUpdatedAt: string | null;
+  nativeConfigured?: boolean;
   /** pi 逐模型条目草稿（已启用模型对象，保留原额外字段）。 */
   piEnabledModels: PiEnabledEntry[];
   piBaselineEnabledModels: PiEnabledEntry[];
@@ -160,10 +196,6 @@ function buildPiThinkingMap(state: AgentState): Record<string, string> {
     if (typeof level === "string" && level.trim() !== "") out[id] = level;
   }
   return out;
-}
-
-function sameEnabled(a: PiEnabledEntry[], b: PiEnabledEntry[]): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function sameThinking(a: Record<string, string>, b: Record<string, string>): boolean {
@@ -292,20 +324,6 @@ function resolveCapabilities(caps: AgentRuntimeCapabilitiesLike | null) {
   };
 }
 
-/** 后端给出的上限（无则 null=无上限）；标题计数按此展示，达到上限的判定另见 maxEnabledFor。 */
-function rawMaxEnabledFor(state: AgentState): number | null {
-  const fromCaps = state.capabilities?.maxEnabledModels;
-  if (typeof fromCaps === "number" && Number.isFinite(fromCaps) && fromCaps > 0) {
-    return Math.trunc(fromCaps);
-  }
-  if (state.maxEnabledModels && state.maxEnabledModels > 0) return state.maxEnabledModels;
-  return null;
-}
-
-function maxEnabledFor(state: AgentState): number {
-  return rawMaxEnabledFor(state) ?? 10;
-}
-
 /** 构建补丁请求体：只含相对基线改动过的键（默认/Subagent 成对提交）。 */
 function buildPatch(
   agent: string,
@@ -345,15 +363,6 @@ function buildPatch(
     }
   }
   if (agent === "pi") {
-    const enabledDraft = buildPiEnabledList(state);
-    const enabledBaseline = buildPiEnabledList({
-      ...state,
-      piEnabledModels: state.piBaselineEnabledModels,
-      piModelThinkingLevels: state.piBaselineModelThinkingLevels,
-    });
-    if (!sameEnabled(enabledDraft, enabledBaseline)) {
-      settings.enabledModels = enabledDraft;
-    }
     const thinkingDraft = buildPiThinkingMap(state);
     if (!sameThinking(thinkingDraft, state.piBaselineModelThinkingLevels)) {
       settings.modelThinkingLevels = thinkingDraft;
@@ -486,6 +495,7 @@ function stateFromResult(
     loadError: null,
     piEffective: result.piEffective ?? null,
     modelsUpdatedAt: result.modelsUpdatedAt ?? result.updatedAt ?? null,
+    nativeConfigured: result.nativeConfigured,
     piEnabledModels: cloneEnabled(enabled),
     piBaselineEnabledModels: cloneEnabled(enabled),
     piModelThinkingLevels: cloneThinking(thinking),
@@ -690,10 +700,6 @@ function CodingHubModelsPageInner({
     }));
   }, []);
 
-  const updatePiState = useCallback((agent: string, patch: Partial<AgentState>) => {
-    setStates((prev) => ({ ...prev, [agent]: { ...prev[agent]!, ...patch } }));
-  }, []);
-
   const updatePiStateWith = useCallback(
     (agent: string, fn: (state: AgentState) => Partial<AgentState>) => {
       setStates((prev) => {
@@ -841,21 +847,6 @@ function CodingHubModelsPageInner({
               </>
             );
           };
-          const piEntryIdList =
-            agent === "pi"
-              ? piEntryIds(state.piEnabledModels, state.piModelThinkingLevels)
-              : [];
-          const piMax = maxEnabledFor(state);
-          const piTitleMax = rawMaxEnabledFor(state);
-          const piAtMax = agent === "pi" && piEntryIdList.length >= piMax;
-          const piAddCandidates =
-            agent === "pi" ? candidates.filter((id) => !piEntryIdList.includes(id)) : [];
-          // pi「添加」合并为单个 ModelCombobox（allowCustom=false）：打字只搜索，
-          // 必须从候选里选中模型才回传 piAddSelection；手填文本不入选。
-          const piEffectiveAddId =
-            state.piAddSelection && piAddCandidates.includes(state.piAddSelection)
-              ? state.piAddSelection
-              : "";
           const piLevelsFor = (modelId: string): { levels: string[]; generic: boolean } => {
             const direct =
               state.reasoningLevelsByModel[modelId] ??
@@ -930,6 +921,15 @@ function CodingHubModelsPageInner({
                         {t("models.updatedAt", { time: opencodeUpdatedLocal })}
                       </p>
                     ) : null
+                  ) : null}
+                  {state.loaded && !state.loadError && state.nativeConfigured === false && candidates.length === 0 ? (
+                    <p
+                      data-model-native-unconfigured={agent}
+                      role="status"
+                      className="ch-models-message"
+                    >
+                      {t("models.nativeUnconfigured")}
+                    </p>
                   ) : null}
                   {state.loadError ? (
                     <div data-model-load-error={agent} role="alert" className="ch-models-message">
@@ -1044,50 +1044,103 @@ function CodingHubModelsPageInner({
                     </select>
                   </SettingsRow>
 
-                  <SettingsRow
-                    label={t("models.subagentModel")}
-                    htmlFor={`ch-model-subagent-model-${agent}`}
-                    description={fieldDescription("subagentModel")}
-                  >
-                    <ModelCombobox
-                      id={`ch-model-subagent-model-${agent}`}
-                      className="ch-settings-text-input"
-                      inputProps={{
-                        "data-model-subagent-model": agent,
-                        "data-model-field": "subagentModel",
-                      }}
-                      value={draft.subagentModel}
-                      options={candidates}
-                      commitPolicy="strict"
-                      disabled={cardDisabled || !caps.supportsSubagentModel}
-                      onChange={(next) => updateDraft(agent, { subagentModel: next })}
-                    />
-                  </SettingsRow>
-                  <SettingsRow
-                    label={t("models.subagentThinking")}
-                    htmlFor={`ch-model-subagent-thinking-${agent}`}
-                    description={fieldDescription(
-                      "subagentThinkingLevel",
-                      !caps.supportsSubagentModel || !caps.supportsSubagentThinking
-                        ? t("models.subagentUnsupported")
-                        : undefined,
-                    )}
-                  >
-                    <select
-                      id={`ch-model-subagent-thinking-${agent}`}
-                      className="ch-settings-select"
-                      data-model-subagent-thinking={agent}
-                      data-model-field="subagentThinkingLevel"
-                      value={draft.subagentThinkingLevel}
-                      disabled={cardDisabled || !caps.supportsSubagentModel || !caps.supportsSubagentThinking}
-                      onChange={(event) => updateDraft(agent, { subagentThinkingLevel: event.target.value })}
-                    >
-                      <option value="">{t("models.defaultOption")}</option>
-                      {thinkingOptions(caps.subagentThinkingLevels, draft.subagentThinkingLevel).map((level) => (
-                        <option key={level} value={level}>{level}</option>
-                      ))}
-                    </select>
-                  </SettingsRow>
+                  {agent === "antigravity" ? (
+                    (() => {
+                      const agySubagentOptions = deriveAgySubagentModels(
+                        state.availableModelOptions.length > 0
+                          ? state.availableModelOptions
+                          : candidates,
+                      );
+                      const savedSub = draft.subagentModel.trim();
+                      const agyHasDelisted =
+                        savedSub !== "" &&
+                        !agySubagentOptions.some((m) => m.toLowerCase() === savedSub.toLowerCase());
+                      const agyIsOrchestrator = /orchestrator/i.test(
+                        draft.defaultModel || state.baselineDraft.defaultModel || "",
+                      );
+                      return (
+                        <SettingsRow
+                          label={t("models.agySubagentModel")}
+                          htmlFor={`ch-model-subagent-model-${agent}`}
+                          description={
+                            agyIsOrchestrator
+                              ? t("models.agySubagentOrchestratorDisabled")
+                              : fieldDescription("subagentModel", t("models.agySubagentHint"))
+                          }
+                        >
+                          <select
+                            id={`ch-model-subagent-model-${agent}`}
+                            className="ch-settings-select"
+                            data-model-subagent-model={agent}
+                            data-model-field="subagentModel"
+                            value={draft.subagentModel}
+                            disabled={cardDisabled || !caps.supportsSubagentModel || agyIsOrchestrator}
+                            onChange={(event) => updateDraft(agent, { subagentModel: event.target.value })}
+                          >
+                            <option value="">{t("models.defaultOption")}</option>
+                            {agySubagentOptions.map((model) => (
+                              <option key={model} value={model}>{model}</option>
+                            ))}
+                            {agyHasDelisted && (
+                              <option value={draft.subagentModel}>
+                                {`${draft.subagentModel}（${t("models.delisted")}）`}
+                              </option>
+                            )}
+                          </select>
+                        </SettingsRow>
+                      );
+                    })()
+                  ) : (
+                    <>
+                      <SettingsRow
+                        label={t("models.subagentModel")}
+                        htmlFor={`ch-model-subagent-model-${agent}`}
+                        description={fieldDescription(
+                          "subagentModel",
+                          caps.supportsSubagentModel ? t("models.subagentSubcliHint") : undefined,
+                        )}
+                      >
+                        <ModelCombobox
+                          id={`ch-model-subagent-model-${agent}`}
+                          className="ch-settings-text-input"
+                          inputProps={{
+                            "data-model-subagent-model": agent,
+                            "data-model-field": "subagentModel",
+                          }}
+                          value={draft.subagentModel}
+                          options={candidates}
+                          commitPolicy="strict"
+                          disabled={cardDisabled || !caps.supportsSubagentModel}
+                          onChange={(next) => updateDraft(agent, { subagentModel: next })}
+                        />
+                      </SettingsRow>
+                      <SettingsRow
+                        label={t("models.subagentThinking")}
+                        htmlFor={`ch-model-subagent-thinking-${agent}`}
+                        description={fieldDescription(
+                          "subagentThinkingLevel",
+                          !caps.supportsSubagentModel || !caps.supportsSubagentThinking
+                            ? t("models.subagentUnsupported")
+                            : undefined,
+                        )}
+                      >
+                        <select
+                          id={`ch-model-subagent-thinking-${agent}`}
+                          className="ch-settings-select"
+                          data-model-subagent-thinking={agent}
+                          data-model-field="subagentThinkingLevel"
+                          value={draft.subagentThinkingLevel}
+                          disabled={cardDisabled || !caps.supportsSubagentModel || !caps.supportsSubagentThinking}
+                          onChange={(event) => updateDraft(agent, { subagentThinkingLevel: event.target.value })}
+                        >
+                          <option value="">{t("models.defaultOption")}</option>
+                          {thinkingOptions(caps.subagentThinkingLevels, draft.subagentThinkingLevel).map((level) => (
+                            <option key={level} value={level}>{level}</option>
+                          ))}
+                        </select>
+                      </SettingsRow>
+                    </>
+                  )}
 
                   <SettingsRow
                     label={t("models.compactEnabled")}
@@ -1137,38 +1190,30 @@ function CodingHubModelsPageInner({
                         data-model-pi-per-model="pi"
                         data-pi-per-model-thinking="pi"
                       >
-                        <h4 data-pi-enabled-count="pi">
-                          {piTitleMax != null
-                            ? t("models.piPerModelTitle", { count: piEntryIdList.length, max: piTitleMax })
-                            : t("models.piPerModelTitleNoMax", { count: piEntryIdList.length })}
-                        </h4>
-                        <p className="ch-pi-per-model-hint">{t("models.piPerModelHint")}</p>
-                        {piAtMax ? (
-                          <p data-pi-max-reached="pi" data-model-pi-max-reached="pi">
-                            {t("models.piMaxReached", { count: piEntryIdList.length, max: piMax })}
+                        <p className="ch-pi-per-model-hint" data-pi-scoped-note="pi">
+                          {t("settings.models.piScopedNote")}
+                        </p>
+                        {candidates.length === 0 ? (
+                          <p className="ch-pi-per-model-hint" data-pi-scoped-empty="pi">
+                            {t("settings.models.piScopedEmpty")}
                           </p>
-                        ) : null}
+                        ) : (
+                          <>
+                            <h4 data-pi-enabled-count="pi">
+                              {t("models.piPerModelTitleNoMax", { count: candidates.length })}
+                            </h4>
+                            <p className="ch-pi-per-model-hint">{t("models.piPerModelHint")}</p>
+                          </>
+                        )}
                       </div>
-                      {piEntryIdList.map((modelId, entryIndex) => {
+                      {candidates.map((modelId, entryIndex) => {
                         const levelInfo = piLevelsFor(modelId);
                         const currentLevel = state.piModelThinkingLevels[modelId] ?? "";
-                        const unavailable = !candidates.includes(modelId);
-                        const entryNotes =
-                          unavailable || levelInfo.generic ? (
-                            <>
-                              {unavailable ? (
-                                <span data-pi-model-unavailable={modelId}>
-                                  {t("models.unavailable")}
-                                </span>
-                              ) : null}
-                              {unavailable && levelInfo.generic ? " " : null}
-                              {levelInfo.generic ? (
-                                <span data-pi-generic-levels={modelId}>
-                                  {t("models.genericLevelsNote")}
-                                </span>
-                              ) : null}
-                            </>
-                          ) : undefined;
+                        const entryNotes = levelInfo.generic ? (
+                          <span data-pi-generic-levels={modelId}>
+                            {t("models.genericLevelsNote")}
+                          </span>
+                        ) : undefined;
                         return (
                           <div
                             key={modelId}
@@ -1183,112 +1228,42 @@ function CodingHubModelsPageInner({
                               description={entryNotes}
                             >
                               <span className="ch-pi-model-controls">
-                            <select
-                              id={`ch-pi-model-thinking-${agent}-${entryIndex}`}
-                              className="ch-settings-select"
-                              aria-label={t("models.piModelLevelLabel", { model: modelId })}
-                              data-pi-model-thinking={modelId}
-                              data-model-pi-model-thinking={modelId}
-                              data-model-per-model-thinking={modelId}
-                              value={currentLevel}
-                              disabled={cardDisabled}
-                              onChange={(event) =>
-                                updatePiStateWith(agent, (current) => {
-                                  const next = { ...current.piModelThinkingLevels };
-                                  if (event.target.value === "") delete next[modelId];
-                                  else next[modelId] = event.target.value;
-                                  return { piModelThinkingLevels: next };
-                                })
-                              }
-                            >
-                              <option value="">
-                                {t("models.followGlobalCurrent", {
-                                  level:
-                                    draft.defaultThinkingLevel.trim() ||
-                                    t("models.defaultOption"),
-                                })}
-                              </option>
-                              {thinkingOptions(levelInfo.levels, currentLevel).map((level) => (
-                                <option key={level} value={level}>
-                                  {level}
-                                </option>
-                              ))}
-                            </select>
-                            <ActionButton
-                              aria-label={t("models.piRemoveModelLabel", { model: modelId })}
-                              data-pi-model-remove={modelId}
-                              data-model-pi-model-remove={modelId}
-                              disabled={cardDisabled}
-                              onClick={() =>
-                                updatePiStateWith(agent, (current) => {
-                                  const nextThinking = { ...current.piModelThinkingLevels };
-                                  delete nextThinking[modelId];
-                                  return {
-                                    piEnabledModels: current.piEnabledModels.filter(
-                                      (e) => e.id !== modelId,
-                                    ),
-                                    piModelThinkingLevels: nextThinking,
-                                  };
-                                })
-                              }
-                            >
-                              {t("models.remove")}
-                            </ActionButton>
+                                <select
+                                  id={`ch-pi-model-thinking-${agent}-${entryIndex}`}
+                                  className="ch-settings-select"
+                                  aria-label={t("models.piModelLevelLabel", { model: modelId })}
+                                  data-pi-model-thinking={modelId}
+                                  data-model-pi-model-thinking={modelId}
+                                  data-model-per-model-thinking={modelId}
+                                  value={currentLevel}
+                                  disabled={cardDisabled}
+                                  onChange={(event) =>
+                                    updatePiStateWith(agent, (current) => {
+                                      const next = { ...current.piModelThinkingLevels };
+                                      if (event.target.value === "") delete next[modelId];
+                                      else next[modelId] = event.target.value;
+                                      return { piModelThinkingLevels: next };
+                                    })
+                                  }
+                                >
+                                  <option value="">
+                                    {t("models.followGlobalCurrent", {
+                                      level:
+                                        draft.defaultThinkingLevel.trim() ||
+                                        t("models.defaultOption"),
+                                    })}
+                                  </option>
+                                  {thinkingOptions(levelInfo.levels, currentLevel).map((level) => (
+                                    <option key={level} value={level}>
+                                      {level}
+                                    </option>
+                                  ))}
+                                </select>
                               </span>
                             </SettingsRow>
                           </div>
                         );
                       })}
-                      <SettingsRow
-                        wide
-                        label={t("models.piAddModel")}
-                        htmlFor={`ch-pi-model-search-${agent}`}
-                      >
-                        <span className="ch-pi-model-add-controls">
-                        <ModelCombobox
-                          id={`ch-pi-model-search-${agent}`}
-                          className="ch-settings-text-input"
-                          placeholder={t("models.piSearchPlaceholder")}
-                          ariaLabel={t("models.piSearchPlaceholder")}
-                          inputProps={{
-                            "data-pi-model-search": "pi",
-                            "data-model-pi-model-search": "pi",
-                            "data-model-pi-search": "pi",
-                            "data-pi-model-add-select": "pi",
-                            "data-model-pi-model-add-select": "pi",
-                            "data-pi-add-select": "pi",
-                          }}
-                          value={piEffectiveAddId}
-                          options={piAddCandidates}
-                          allowCustom={false}
-                          disabled={cardDisabled || piAtMax}
-                          onChange={(next) =>
-                            updatePiState(agent, { piAddSelection: next, piAddSearch: "" })
-                          }
-                        />
-                        <ActionButton
-                          data-pi-model-add="pi"
-                          data-model-pi-model-add="pi"
-                          data-model-pi-add="pi"
-                          disabled={cardDisabled || piAtMax || !piEffectiveAddId}
-                          onClick={() =>
-                            updatePiStateWith(agent, (current) => {
-                              if (!piEffectiveAddId) return {};
-                              if (piEntryIds(current.piEnabledModels, current.piModelThinkingLevels).includes(piEffectiveAddId)) {
-                                return {};
-                              }
-                              return {
-                                piEnabledModels: [...current.piEnabledModels, { id: piEffectiveAddId }],
-                                piAddSearch: "",
-                                piAddSelection: "",
-                              };
-                            })
-                          }
-                        >
-                          {t("models.piAddModel")}
-                        </ActionButton>
-                        </span>
-                      </SettingsRow>
                     </>
                   ) : null}
 

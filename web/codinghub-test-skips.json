@@ -24,6 +24,10 @@
     "reason": "frontend subset missing ../server/output-zstd.ts (server/relay/site/app trees not included)"
   },
   {
+    "file": "src/App.linkLanding.test.tsx",
+    "reason": "CH-16 seam: imports live App.tsx; skipped whole-file because CH-16 replaced the upstream interface"
+  },
+  {
     "file": "src/App.moreMenu.test.tsx",
     "reason": "CH-16 seam: pcRows and agentList replaced by CodingHubSidebar"
   },
@@ -150,10 +154,6 @@
   {
     "file": "src/components/pcVocabulary.parity.test.tsx",
     "reason": "CH-01 brand rename: translate() now renders CodingHub where upstream expectations say Ovis"
-  },
-  {
-    "file": "src/conventions.test.ts",
-    "reason": "frontend subset missing DESIGN.md, and CH-04 brand asset replacement changes the favicon.svg icon hash"
   },
   {
     "file": "src/lib/account/desktopPairingFallback.test.ts",

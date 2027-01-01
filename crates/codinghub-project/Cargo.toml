@@ -1,0 +1,20 @@
+[package]
+name = "codinghub-project"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodingHub shared project library: roster, test guard, system prompts, rotate-overlimit (Stage 185 C1427)"
+
+[dependencies]
+codinghub-rpc-types.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

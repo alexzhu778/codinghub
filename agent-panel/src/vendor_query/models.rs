@@ -314,6 +314,58 @@ pub(crate) fn extract_default_reasoning_level(item: &Value) -> Option<String> {
 }
 
 
+/// Extract trimmed, de-duplicated `supported_endpoints` strings from an upstream
+/// model entry. Returns an empty Vec when absent (preserving baseline behavior).
+pub(crate) fn extract_supported_endpoints(item: &Value) -> Vec<String> {
+    let Some(arr) = item.get("supported_endpoints").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for v in arr {
+        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|existing| existing == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+
+/// Keep models compatible with `agent` when `supported_endpoints` is non-empty:
+/// - `Claude` keeps only models containing `"/messages"`
+/// - `Codex` keeps only models containing `"/responses"`
+/// Models with empty/absent `supported_endpoints` are always kept unchanged.
+pub fn model_supports_agent(agent: AgentKind, supported_endpoints: &[String]) -> bool {
+    if supported_endpoints.is_empty() {
+        return true;
+    }
+    match agent {
+        AgentKind::Claude => supported_endpoints.iter().any(|e| e.contains("/messages")),
+        AgentKind::Codex => supported_endpoints.iter().any(|e| e.contains("/responses")),
+        _ => true,
+    }
+}
+
+
+pub const MODEL_NOT_IN_PLAN_MESSAGE: &str = "当前套餐不含这个模型，换一个，或升级到 Pro";
+
+
+/// Detect Command Code's HTTP 403 `MODEL_NOT_IN_PLAN` permission error envelope.
+pub fn is_model_not_in_plan_error(status_code: u16, body: &[u8]) -> bool {
+    if status_code != 403 {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    val.get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.contains("MODEL_NOT_IN_PLAN"))
+}
+
+
 /// Parse an upstream `/models` listing into ordered model ids plus per-model
 /// metadata. `models` and `model_details` are index-aligned.
 pub fn extract_all_models_with_details(
@@ -384,6 +436,7 @@ pub fn extract_all_models_with_details(
                 ),
                 reasoning_levels: extract_reasoning_levels(item),
                 default_reasoning_level: extract_default_reasoning_level(item),
+                supported_endpoints: extract_supported_endpoints(item),
             });
             if models.len() >= 500 {
                 break;
@@ -436,4 +489,116 @@ pub(crate) fn attach_probe_headers(
         }
     }
     request
+}
+
+#[cfg(test)]
+mod t890_vendor_query_tests {
+    use crate::models::AgentKind;
+
+#[test]
+fn supported_endpoints_filtering_and_baseline_preservation() {
+    let body = serde_json::json!({
+        "data": [
+            { "id": "claude-sonnet-5-6", "supported_endpoints": ["/messages"] },
+            { "id": "deepseek/deepseek-v4.1-flash", "supported_endpoints": ["/chat/completions", "/responses", "/messages"] },
+            { "id": "gpt-5.4", "supported_endpoints": ["/chat/completions", "/responses"] },
+            { "id": "stealth/crux-alpha:free", "supported_endpoints": ["/chat/completions"] }
+        ]
+    });
+    let bytes = serde_json::to_vec(&body).unwrap();
+    let (models, details) =
+        crate::vendor_query::extract_all_models_with_details(&bytes, true);
+    assert_eq!(
+        models,
+        vec![
+            "claude-sonnet-5-6",
+            "deepseek/deepseek-v4.1-flash",
+            "gpt-5.4",
+            "stealth/crux-alpha:free",
+        ]
+    );
+    // Slash IDs preserved verbatim
+    assert!(models.contains(&"deepseek/deepseek-v4.1-flash".to_string()));
+    assert!(models.contains(&"stealth/crux-alpha:free".to_string()));
+
+    let claude_models: Vec<&str> = details
+        .iter()
+        .filter(|d| {
+            crate::vendor_query::model_supports_agent(
+                AgentKind::Claude,
+                &d.supported_endpoints,
+            )
+        })
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(
+        claude_models,
+        vec!["claude-sonnet-5-6", "deepseek/deepseek-v4.1-flash"]
+    );
+
+    let codex_models: Vec<&str> = details
+        .iter()
+        .filter(|d| {
+            crate::vendor_query::model_supports_agent(
+                AgentKind::Codex,
+                &d.supported_endpoints,
+            )
+        })
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(
+        codex_models,
+        vec!["deepseek/deepseek-v4.1-flash", "gpt-5.4"]
+    );
+
+    // Counterexample #4: other vendors without supported_endpoints keep 100% identical lists
+    let other_body = serde_json::json!({
+        "data": [
+            { "id": "glm-5" },
+            { "id": "deepseek-flash" }
+        ]
+    });
+    let (_, other_details) = crate::vendor_query::extract_all_models_with_details(
+        &serde_json::to_vec(&other_body).unwrap(),
+        true,
+    );
+    for agent in [AgentKind::Claude, AgentKind::Codex] {
+        let kept: Vec<&str> = other_details
+            .iter()
+            .filter(|d| {
+                crate::vendor_query::model_supports_agent(agent, &d.supported_endpoints)
+            })
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(kept, vec!["glm-5", "deepseek-flash"]);
+    }
+}
+
+#[test]
+fn model_not_in_plan_403_maps_cleanly_without_secret_leak() {
+    let secret = "cc-super-secret-token-98765";
+    let body = serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "permission_error",
+            "message": "MODEL_NOT_IN_PLAN: Claude Haiku 4.5 available in Pro and above plans or extra on demand usage"
+        }
+    });
+    let bytes = serde_json::to_vec(&body).unwrap();
+    assert!(crate::vendor_query::is_model_not_in_plan_error(
+        403, &bytes
+    ));
+    assert!(!crate::vendor_query::is_model_not_in_plan_error(
+        401, &bytes
+    ));
+    assert_eq!(
+        crate::vendor_query::MODEL_NOT_IN_PLAN_MESSAGE,
+        "当前套餐不含这个模型，换一个，或升级到 Pro"
+    );
+    assert!(!crate::vendor_query::MODEL_NOT_IN_PLAN_MESSAGE.contains(secret));
+    assert!(!crate::vendor_query::MODEL_NOT_IN_PLAN_MESSAGE.contains("API Key"));
+
+    // Counterexample #6: error message never leaks secret or API Key wording
+    assert!(!crate::vendor_query::MODEL_NOT_IN_PLAN_MESSAGE.contains("bearer"));
+}
 }

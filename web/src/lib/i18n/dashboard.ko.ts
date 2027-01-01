@@ -9,8 +9,6 @@ export const DASHBOARD_KO: Record<string, string> = {
   "Check that this number matches where you approve, then approve.": "승인하는 곳에서 이 숫자와 같은지 확인한 뒤 승인하세요.",
   "Approve it on {name}": "{name}에서 승인하세요",
   "Approve it if the PC shows the same number.": "PC에 같은 숫자가 보이면 승인하세요",
-  "In the PC's terminal: ovis pair --approve": "PC 터미널에서: ovis pair --approve",
-  "Another way": "다른 방법",
   "Nothing was added. Try again to compare a new number, and type the one {name} shows.": "아무것도 추가되지 않았습니다. 다시 시도해 새 숫자를 비교하고 {name} 화면에 나온 숫자를 입력하세요.",
   "{name} signed in": "{name} 로그인됨",
   "It asked to join your account": "계정에 참여를 요청했습니다",

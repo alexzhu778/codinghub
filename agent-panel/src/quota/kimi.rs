@@ -455,7 +455,7 @@ pub(super) async fn fetch_kimi_quota(
         "{}/usages",
         base_url.trim().trim_end_matches('/')
     );
-    let http = state.oauth.http_client();
+    let http = state.oauth.quota_http_client();
     let send_request = |token: String| {
         let usage_url = usage_url.clone();
         async move {
@@ -478,17 +478,14 @@ pub(super) async fn fetch_kimi_quota(
     };
     let mut resp = match send_request(access_token.clone()).await {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Kimi 配额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), &access_token)
-                )),
+                error: Some(quota_connect_error("kimi")),
                 updated_at,
             });
         }
@@ -499,17 +496,14 @@ pub(super) async fn fetch_kimi_quota(
     // 登录续期——跳过强制续期，直接落入下方 401 错误快照（形态 B），由调用方
     // 的保旧合并保留旧 windows 与旧 updatedAt。手动刷新保持既有行为不变。
     if allow_oauth_refresh && resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        if let Err(e) = ensure_fresh_oauth_payload(state, row, payload, true).await {
+        if let Err(err) = ensure_fresh_oauth_payload(state, row, payload, true).await {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Kimi token 已失效且自动刷新失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), &access_token)
-                )),
+                error: Some(classify_refresh_failure_error("kimi", &err)),
                 updated_at,
             });
         }
@@ -549,17 +543,14 @@ pub(super) async fn fetch_kimi_quota(
         };
         resp = match send_request(new_token).await {
             Ok(r) => r,
-            Err(e) => {
+            Err(_) => {
                 return Ok(QuotaSnapshot {
                     supported: true,
                     plan_tier: None,
                     account_email: email,
                     windows: Vec::new(),
                     is_forbidden: false,
-                    error: Some(format!(
-                        "Kimi 配额请求失败: {}",
-                        sanitize_vendor_error_text(&e.to_string(), &access_token)
-                    )),
+                    error: Some(quota_connect_error("kimi")),
                     updated_at,
                 });
             }
@@ -571,31 +562,27 @@ pub(super) async fn fetch_kimi_quota(
         .await
         .unwrap_or_default();
     if !status.is_success() {
-        let safe_body = sanitize_vendor_error_text(&body, &access_token);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: email,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("Kimi 配额查询失败 ({status}): {safe_body}")),
+            error: Some(quota_http_error("kimi", status)),
             updated_at,
         });
     }
 
     let usage_json: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Kimi 配额响应解析失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), &access_token)
-                )),
+                error: Some(quota_parse_error("kimi")),
                 updated_at,
             });
         }

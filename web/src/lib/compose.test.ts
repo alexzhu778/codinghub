@@ -2,16 +2,25 @@ import { describe, expect, it } from "bun:test";
 
 import { skillSyntax } from "../../shared/skill-syntax.ts";
 import { AGENT_INPUT_DRAFT_MESSAGE, CLAUDE_FOLDED_DRAFT_MESSAGE, GROK_SEND_UNCONFIRMED_MESSAGE } from "../../shared/submit-outcome.ts";
-import { agentDisplayLabel, claudeMainAtRest, composerDelivery, composerMessage, composerSendShown, composerPayload, composerModelDraw, composerStatusCompact, composerStatusHint, composerStatusWord, COMPOSER_STATUS_COMPACT_BELOW, contextLeftPercent, editBetween, followPlace, formatTokens, imageMention, insertMentionAt, insertNote, placedMention, removeMention, followMention, mentionWhole, MAX_COMPOSER_CHARS, QUEUE_READY_STATUS, rankSlashCommands, submitNote, submitNotTyped, submitRefusal, sameMessage, pendingActionUncertain, draftSendNote, endsWithTurn, stoppedTurn } from "./compose.ts";
+import { agentDisplayLabel, agyMainAtRest, claudeMainAtRest, composerDelivery, composerMessage, composerSendShown, composerPayload, composerModelDraw, composerStatusCompact, composerStatusHint, composerStatusWord, COMPOSER_STATUS_COMPACT_BELOW, contextLeftPercent, editBetween, followPlace, formatTokens, imageMention, insertMentionAt, insertNote, placedMention, removeMention, followMention, mentionWhole, MAX_COMPOSER_CHARS, QUEUE_READY_STATUS, rankSlashCommands, submitNote, submitNotTyped, submitRefusal, sameMessage, pendingActionUncertain, draftSendNote, endsWithTurn, stoppedTurn } from "./compose.ts";
 import { briefDescription, COMMAND_GROUPS, commandGroup, commandsForTrigger, namesHiddenCommand, sendsBarePick, slashCommandReplacement, terminalCommand, typedTerminalCommand } from "./compose.ts";
 import type { ConversationTurn, SlashCommand } from "../../shared/protocol.ts";
 import { activeTrigger, applyCompletion, type ActiveTrigger } from "./mentions.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { paneCommands } from "../../server/commands.ts";
 import { NO_AGENT_MESSAGE, PASTED_NOT_SENT_MESSAGE } from "../../shared/submit-outcome.ts";
 import { setCurrentLanguage, translate } from "./i18n.ts";
+import { agyInputRow, isAgyTrayInteractiveLine, screenFromAnsi } from "../../shared/input-row.ts";
+
+// The frontend-only subset ships without the server tree; the catalog tests run where it exists.
+// A computed specifier keeps the optional module out of static resolution.
+const SERVER_COMMANDS = "../../server/commands.ts";
+let paneCommands: ((agent: string | null | undefined, cwd: string | null | undefined, home?: string) => SlashCommand[]) | null = null;
+try {
+  const serverCommands = await import(SERVER_COMMANDS) as { paneCommands?: typeof paneCommands };
+  paneCommands = serverCommands.paneCommands ?? null;
+} catch {}
 
 describe("menu rows", () => {
   it("keeps a description's first sentence, without its full stop", () => {
@@ -60,8 +69,9 @@ describe("omo command completion", () => {
     }
   });
 
-  it("inserts omo slash and dollar skills with their namespace and trailing space", () => {
-    for (const text of ["/skill:mas", "$skill:mas", "use $skill:mas"]) {
+  it("inserts omo dollar skills with their namespace and trailing space while slash popup stays off (D-137)", () => {
+    expect(activeTrigger("/skill:mas", 10, { skills: true, namespaced: true })).toBeNull();
+    for (const text of ["$skill:mas", "use $skill:mas"]) {
       const trigger = activeTrigger(text, text.length, { skills: true, namespaced: true });
       if (trigger === null) throw new Error("Expected omo skill trigger");
       const replacement = slashCommandReplacement(skill, "omo", trigger);
@@ -102,35 +112,25 @@ describe("omo command completion", () => {
     expect(slashCommandReplacement(skill, "pi", slash)).toBe("/skill:mass-ulw ");
   });
 
-  it("keeps a Claude, Codex or pi menu open past the colon of a namespaced name", () => {
+  it("disables slash popup on namespaced names while keeping dollar-skill colon trigger and completion helper (D-137)", () => {
     const options = (agent: string) => ({ skills: skillSyntax(agent).skillTriggers.includes("$"), namespaced: skillSyntax(agent).namespaced });
-    expect(activeTrigger("/plugin:bra", 11, options("claude"))).toEqual({ kind: "slash", query: "plugin:bra", start: 0, end: 11 });
-    expect(activeTrigger("/prompts:rev", 12, options("codex"))).toEqual({ kind: "slash", query: "prompts:rev", start: 0, end: 12 });
-    expect(activeTrigger("/skill:pd", 9, options("pi"))).toEqual({ kind: "slash", query: "skill:pd", start: 0, end: 9 });
+    for (const [text, ag] of [["/plugin:bra", "claude"], ["/prompts:rev", "codex"], ["/skill:pd", "pi"]] as const) expect(activeTrigger(text, text.length, options(ag))).toBeNull();
+    expect(activeTrigger("$prompts:rev", 12, options("codex"))).toEqual({ kind: "slash", prefix: "$", query: "prompts:rev", start: 0, end: 12 });
     expect(activeTrigger("x $", 3, options("pi"))).toBeNull();
-    expect(applyCompletion("/skill:pd", activeTrigger("/skill:pd", 9, options("pi"))!, slashCommandReplacement(skill, "pi", slash))).toEqual({ text: "/skill:mass-ulw ", caret: 16 });
+    expect(applyCompletion("/skill:pd", { kind: "slash", query: "skill:pd", start: 0, end: 9 }, slashCommandReplacement(skill, "pi", slash))).toEqual({ text: "/skill:mass-ulw ", caret: 16 });
   });
 
-  it("keeps Command Code mode completion open after a colon", () => {
-    const syntax = skillSyntax("cmd");
-    const options = { skills: syntax.skillTriggers.includes("$"), namespaced: syntax.namespaced };
-    for (const text of ["/mode:", "/mode:pl"]) {
-      expect(activeTrigger(text, text.length, options)).toEqual({ kind: "slash", query: text.slice(1), start: 0, end: text.length });
-    }
+  it("disables Command Code slash mode popup while keeping namespaced syntax metadata (D-137)", () => {
+    const syntax = skillSyntax("cmd"), options = { skills: syntax.skillTriggers.includes("$"), namespaced: syntax.namespaced };
+    expect(syntax.namespaced).toBe(true);
+    for (const text of ["/mode:", "/mode:pl"]) expect(activeTrigger(text, text.length, options)).toBeNull();
   });
 
-  it("offers omp inline /skill: but not /model or dollar triggers", () => {
-    const syntax = skillSyntax("omp");
-    const options = { skills: syntax.skillTriggers.includes("$"), namespaced: syntax.namespaced };
-    const text = "please /skill:mas";
-    const trigger = activeTrigger(text, text.length, options);
-    if (trigger === null) throw new Error("Expected omp skill trigger");
-    expect(rankSlashCommands(commandsForTrigger(commands, "omp", trigger), trigger.query, {}, true)).toEqual([skill]);
-    const model = "please /model";
-    const modelTrigger = activeTrigger(model, model.length, options);
-    if (modelTrigger === null) throw new Error("Expected slash trigger");
-    expect(rankSlashCommands(commandsForTrigger(commands, "omp", modelTrigger), modelTrigger.query, {}, true)).toEqual([]);
-    expect(activeTrigger("x $", 3, options)).toBeNull();
+  it("disables omp inline slash popup while keeping commandsForTrigger skill vs model filtering and no dollar trigger (D-137)", () => {
+    const syntax = skillSyntax("omp"), options = { skills: syntax.skillTriggers.includes("$"), namespaced: syntax.namespaced };
+    for (const t of ["please /skill:mas", "please /model", "x $"]) expect(activeTrigger(t, t.length, options)).toBeNull();
+    expect(rankSlashCommands(commandsForTrigger(commands, "omp", { kind: "slash", query: "skill:mas", start: 7, end: 17 }), "skill:mas", {}, true)).toEqual([skill]);
+    expect(rankSlashCommands(commandsForTrigger(commands, "omp", { kind: "slash", query: "model", start: 7, end: 13 }), "model", {}, true)).toEqual([]);
   });
 });
 
@@ -218,11 +218,13 @@ describe("composerMessage and submitNote", () => {
 
   it("offers to send anyway only when the server showed the box and named no draft", () => {
     // a refusal over another agent's box keeps its note where herdr labels the pane Claude Code (an OmO with its SDK child)
-    expect(submitNote("input_draft", AGENT_INPUT_DRAFT_MESSAGE, "claude")).toBe(submitNote("input_draft", "x", "gjc"));
+    expect(submitNote("input_draft", AGENT_INPUT_DRAFT_MESSAGE, "claude")).toBe("Not sent: the agent's input box in the terminal holds text typed there. Send or clear it there, then send this message.");
     expect(submitNote("input_draft", "x", "claude")).not.toBe(submitNote("input_draft", "x", "gjc"));
     // Claude Code's box holding a folded paste has a note of its own, saying why nothing can be sent over it
     expect(submitNote("input_draft", CLAUDE_FOLDED_DRAFT_MESSAGE, "claude")).not.toBe(submitNote("input_draft", "x", "claude"));
     expect(submitRefusal("input_draft", "x", undefined, "! ls")).toEqual({ note: "Not sent: Claude Code's input box in the terminal may not be empty. It shows “! ls”.", anyway: true });
+    expect(submitRefusal("input_draft", "x", undefined, "drafti", "codex")).toEqual({ note: "Not sent: Codex's input box in the terminal may not be empty. It shows “drafti”.", anyway: true });
+    expect(submitRefusal("input_draft", "x", undefined, "drafti", "agy")).toEqual({ note: "Not sent: Agy's input box in the terminal may not be empty. It shows “drafti”.", anyway: true });
     expect(submitRefusal("input_draft", "x", undefined, "")).toBe(submitNote("input_draft", "x"));
     expect(submitRefusal("input_draft", "x", "ㅔ", "❯ ㅔ")).toEqual({ note: "Not sent: Claude Code's input box in the terminal already holds “ㅔ”.", draft: "ㅔ" });
     expect(submitRefusal("agent_blocked", "x", undefined, "! ls")).toBe(submitNote("agent_blocked", "x"));
@@ -503,14 +505,15 @@ describe("composer presentation helpers", () => {
     expect(composerStatusCompact(0)).toBe(false);
   });
 
-  it("uses one Stop or Send control and queues all agents' working-turn messages", () => {
+  it("uses one Stop or Send control, sends working-turn messages immediately, and holds blocked (D-137)", () => {
     expect(composerSendShown({ working: true, text: "" })).toBe(false);
     expect(composerSendShown({ working: true, text: " \n" })).toBe(false);
     expect(composerSendShown({ working: true, text: "check the tests" })).toBe(true);
     expect(composerSendShown({ working: false, text: "" })).toBe(true);
     for (const agent of ["codex", "claude", "pi", "omo"]) {
-      expect(composerDelivery(agent, "working")).toBe("queue");
-      for (const state of ["idle", "blocked", "done", "unknown"] as const) expect(composerDelivery(agent, state)).toBe("immediate");
+      expect(composerDelivery(agent, "working")).toBe("immediate");
+      expect(composerDelivery(agent, "blocked")).toBe("queue");
+      for (const state of ["idle", "done", "unknown"] as const) expect(composerDelivery(agent, state)).toBe("immediate");
     }
     expect(composerDelivery(null, "working")).toBe("immediate");
   });
@@ -691,13 +694,15 @@ describe("terminal commands", () => {
 
 });
 
+if (paneCommands !== null) {
+const serverPaneCommands = paneCommands;
 describe("the menu over a catalog the server built", () => {
   function codexRows(): SlashCommand[] {
     const home = mkdtempSync(join(tmpdir(), "compose-catalog-"));
     try {
       mkdirSync(join(home, ".codex", "skills", "deploy"), { recursive: true });
       writeFileSync(join(home, ".codex", "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Ship it\n---\n");
-      return JSON.parse(JSON.stringify(paneCommands("codex", null, home))) as SlashCommand[];
+      return JSON.parse(JSON.stringify(serverPaneCommands("codex", null, home))) as SlashCommand[];
     } finally { rmSync(home, { recursive: true, force: true }); }
   }
   const slash: ActiveTrigger = { kind: "slash", query: "", start: 0, end: 1 };
@@ -733,7 +738,7 @@ describe("the menu over a catalog the server built", () => {
   it("lists Claude's terminal screens apart and leaves out what Claude's own menu hides", () => {
     const home = mkdtempSync(join(tmpdir(), "compose-catalog-"));
     let rows: SlashCommand[];
-    try { rows = JSON.parse(JSON.stringify(paneCommands("claude", null, home))) as SlashCommand[]; }
+    try { rows = JSON.parse(JSON.stringify(serverPaneCommands("claude", null, home))) as SlashCommand[]; }
     finally { rmSync(home, { recursive: true, force: true }); }
     const listed = commandsForTrigger(rows, "claude", slash);
     const names = new Set(listed.map((row) => row.name));
@@ -757,6 +762,7 @@ describe("the menu over a catalog the server built", () => {
     expect(typedTerminalCommand(rows, "/compact")).toBeNull();
   });
 });
+}
 
 describe("claudeMainAtRest", () => {
   // the real shape of a Claude screen whose main turn ended while two subagents ran: herdr's claude
@@ -771,8 +777,8 @@ describe("claudeMainAtRest", () => {
     "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents",
   ];
 
-  it("accepts a message when the row is at rest, whatever herdr reports", () => {
-    expect(composerDelivery("claude", "working")).toBe("queue");
+  it("accepts a message when the row is at rest and sends immediately while working (D-137)", () => {
+    expect(composerDelivery("claude", "working")).toBe("immediate");
     expect(claudeMainAtRest("ready", restingWithSubagents)).toBe(true);
   });
 
@@ -792,6 +798,109 @@ describe("claudeMainAtRest", () => {
   it("does not read a row it cannot see as at rest", () => {
     expect(claudeMainAtRest("ready", ["  ⏵⏵ auto mode on · ← 2 agents"])).toBe(false);
     expect(claudeMainAtRest("ready", ["  ────────────────", "  ⏵⏵ auto mode on"])).toBe(false);
+  });
+});
+
+describe("agyMainAtRest", () => {
+  const RULE = "────────────────────────────────────────────────────────────────────";
+  const idleAgy = [
+    "  previous reply",
+    RULE,
+    ">",
+    RULE,
+    "? for shortcuts                                      Gemini 3.8 Flash · high",
+  ];
+  const trayAgy = [
+    RULE,
+    ">",
+    RULE,
+    '  ● [21:35:05] node "$CODINGHUB_WATCH_SCRIPT" running',
+    RULE,
+    "? for shortcuts    auto · Gemini 4 Neon · high · 1 task(s) · /tasks",
+  ];
+
+  it("accepts Agy's empty ready prompt with no turn in progress and sends immediately while working (D-137)", () => {
+    expect(composerDelivery("agy", "working")).toBe("immediate");
+    expect(agyMainAtRest(idleAgy)).toBe(true);
+  });
+
+  it("accepts Agy's background task tray above the footer as at rest", () => {
+    expect(agyInputRow(screenFromAnsi(trayAgy.join("\n")))).toBe("ready");
+    expect(agyMainAtRest(trayAgy)).toBe(true);
+  });
+
+  it("holds the message while Agy shows a turn in progress", () => {
+    expect(agyMainAtRest(["  esc to interrupt", ...idleAgy])).toBe(false);
+    expect(agyMainAtRest(["  Esc to Cancel", ...idleAgy])).toBe(false);
+    expect(agyMainAtRest(["  ⠋ Thinking", ...idleAgy])).toBe(false);
+    expect(agyMainAtRest(["  ⠋", ...idleAgy])).toBe(false);
+  });
+
+  it("does not mistake completed reply words for a turn in progress", () => {
+    for (const word of ["Thinking", "Working", "Running"]) {
+      expect(agyMainAtRest([`  I was ${word} through the last reply`, ...idleAgy])).toBe(true);
+    }
+    expect(agyMainAtRest(["  Working...", ...idleAgy])).toBe(true);
+    expect(agyMainAtRest(["  Running the tests", ...idleAgy])).toBe(true);
+    expect(agyMainAtRest(["  I was Thinking about it", RULE, ">", RULE, trayAgy[5]!])).toBe(true);
+  });
+
+  it("holds the message while Agy's input box holds a draft", () => {
+    expect(agyMainAtRest(idleAgy.map((line) => line === ">" ? "> draft text" : line))).toBe(false);
+    const draftWithTray = [RULE, "> hello draft", "  second line", RULE, trayAgy[3]!, RULE, trayAgy[5]!];
+    expect(agyInputRow(screenFromAnsi(draftWithTray.join("\n")))).toBe("draft");
+    expect(agyMainAtRest(draftWithTray)).toBe(false);
+  });
+
+  it("fails safe when Agy's input box or footer is covered by an overlay", () => {
+    const picker = [RULE, ">", RULE, "  ❯ 1. Allow once", "  ❯ 2. Allow always", "  ❯ 3. Reject", RULE, trayAgy[5]!];
+    expect(agyInputRow(screenFromAnsi(picker.join("\n")))).toBe("covered");
+    expect(agyMainAtRest(picker)).toBe(false);
+    const permission = [RULE, ">", RULE, "  Allow this command to run?", "  (y) allow  (n) deny", RULE, trayAgy[5]!];
+    expect(agyInputRow(screenFromAnsi(permission.join("\n")))).toBe("covered");
+    expect(agyMainAtRest(permission)).toBe(false);
+    const cancelled = [RULE, ">", RULE, trayAgy[3]!, RULE, "? for shortcuts    Esc to cancel"];
+    expect(agyInputRow(screenFromAnsi(cancelled.join("\n")))).toBe("covered");
+    expect(agyMainAtRest(cancelled)).toBe(false);
+  });
+
+  it("refuses interactive or approval prompt rows mixed into the task tray", () => {
+    const withTray = (middle: string[]) => [RULE, ">", RULE, ...middle, RULE, trayAgy[5]!];
+    const pickerTray = withTray([
+      trayAgy[3]!,
+      "  ❯ 1. Allow once",
+      "  ❯ 2. Reject",
+    ]);
+    expect(isAgyTrayInteractiveLine("  ❯ 1. Allow once")).toBe(true);
+    expect(agyInputRow(screenFromAnsi(pickerTray.join("\n")))).toBe("covered");
+    expect(agyMainAtRest(pickerTray)).toBe(false);
+
+    const approvalTray = withTray([
+      trayAgy[3]!,
+      "  Allow this command to run?",
+      "  (y) allow  (n) deny",
+    ]);
+    expect(agyInputRow(screenFromAnsi(approvalTray.join("\n")))).toBe("covered");
+    expect(agyMainAtRest(approvalTray)).toBe(false);
+
+    const cancelTray = withTray([trayAgy[3]!, "  Esc to cancel"]);
+    expect(agyInputRow(screenFromAnsi(cancelTray.join("\n")))).toBe("covered");
+    expect(agyMainAtRest(cancelTray)).toBe(false);
+
+    const contTray = withTray([
+      trayAgy[3]!,
+      "  ● [21:35:07] bun test running",
+      "  … +3 more",
+      "  continuation words",
+    ]);
+    expect(agyInputRow(screenFromAnsi(contTray.join("\n")))).toBe("ready");
+    expect(agyMainAtRest(contTray)).toBe(true);
+  });
+
+  it("does not read an empty or non-Agy screen as at rest", () => {
+    expect(agyMainAtRest([])).toBe(false);
+    expect(agyMainAtRest([RULE, "❯", RULE, "? for shortcuts"])).toBe(false);
+    expect(agyMainAtRest(["  >", "  ? for shortcuts"])).toBe(false);
   });
 });
 

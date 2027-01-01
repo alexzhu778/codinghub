@@ -9,8 +9,6 @@ export const DASHBOARD_JA: Record<string, string> = {
   "Check that this number matches where you approve, then approve.": "承認する画面でこの番号と同じか確かめてから、承認してください。",
   "Approve it on {name}": "{name} で承認してください",
   "Approve it if the PC shows the same number.": "PC に同じ数字が出たら承認してください",
-  "In the PC's terminal: ovis pair --approve": "PC のターミナルで: ovis pair --approve",
-  "Another way": "別の方法",
   "Nothing was added. Try again to compare a new number, and type the one {name} shows.": "何も追加されていません。もう一度試して新しい番号を比べ、{name} に表示された番号を入力してください。",
   "{name} signed in": "{name} がサインイン済み",
   "It asked to join your account": "アカウントへの参加を求めています",

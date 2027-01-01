@@ -20,6 +20,7 @@ export interface WaitingSend {
   after: WaitingBaseline | null;
   readonly timing?: ReturnType<typeof timingPaint>;
   unanswered?: true;
+  sendAnyway?: true;
   seen?: ReadonlySet<string>;
   /** the herdr (its lifetime) an unanswered send was kept under: a herdr that replaced it gives the pane id to another pane */
   herdr?: string;
@@ -99,7 +100,8 @@ const keySaid = (key: string): string => turnSaid((JSON.parse(key.slice(0, key.l
 function turnMatches(send: WaitingSend, turn: Turn, key: string, answeredAt: number, last: boolean, words: (text: string) => string): boolean {
   const at = turnTime(turn);
   if (turn.role !== "user" || !Number.isFinite(at) || !newerThanSend(send, at, key, answeredAt, last)) return false;
-  return turnSaid(turn.parts, words) === words(send.text);
+  const turnWords = turnSaid(turn.parts, words), sendWords = words(send.text);
+  return turnWords === sendWords || (send.sendAnyway === true && sendWords !== "" && turnWords.endsWith(sendWords));
 }
 
 interface WaitingPane {
@@ -168,13 +170,13 @@ export function stampedBaseline(after: WaitingBaseline | null, sendingAt: string
   return { keys: after.keys, latest: null, takenAt: after.takenAt, pcFloor: stamped };
 }
 
-export function rememberWaitingSend(key: string, text: string, at = Date.now(), after: WaitingBaseline | null = null, timing?: WaitingSend["timing"]): void {
+export function rememberWaitingSend(key: string, text: string, at = Date.now(), after: WaitingBaseline | null = null, timing?: WaitingSend["timing"], sendAnyway = false): void {
   restore();
   const typed = composerMessage(text);
   if (typed.trim() === "" || !becomesTurn(typed)) return;
   const pane = waiting.get(key) ?? { sends: empty, claimed: new Set<string>() };
   const id = ++nextId;
-  pane.sends = [...pane.sends, { id, pane: key, text: typed, at, after, timing, seen: new Set(shown.get(key)?.keys ?? []) }];
+  pane.sends = [...pane.sends, { id, pane: key, text: typed, at, after, timing, ...(sendAnyway ? { sendAnyway: true as const } : {}), seen: new Set(shown.get(key)?.keys ?? []) }];
   waiting.set(key, pane);
   announce();
 }
@@ -385,7 +387,7 @@ export function forgetMachineWaitingSends(machineId: string): void {
 
 export function pruneWaitingSends(machines: readonly Machine[]): void {
   for (const machine of machines) {
-    if (machine.state !== "connected" || machine.snapshot === null) continue;
+    if (machine.state !== "connected" || !machine.snapshot || !Array.isArray(machine.snapshot.panes)) continue;
     // a roster read from a herdr this page already left (paneLifetimes skipped it) proves no pane closed
     const lifetime = machine.snapshot.herdr_lifetime;
     if (lifetime !== undefined && lifetime !== paneLifetimes.generation(machine.id)) continue;

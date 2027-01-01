@@ -23,7 +23,14 @@ modelFlag = "--model"
 effortFlag = "--thinking"
 argvIdRegex = '--session(?:-id)?(?:=|\s+)([A-Za-z0-9._-]+)'
 binary = "pi"
-fullAccessFlags = ["--approve"]
+fullAccessFlags = []
+
+[engine.activityProbe]
+tier = "degraded"
+
+[engine.launchPrompt]
+mode = "no"
+flag = ""
 
 [engine.sessionStore]
 type = "piSessions"
@@ -362,9 +369,9 @@ live_parser = "openai-models-api"
 
 # 阶段 092 S5：会话内重生活参数（/new 后补投恢复思考等级、原生 id 读取方式、合法档位集合）。
 [engine.rotate]
-supportsInPlaceNew = true
-newSessionCommand = "/new"
-postNewCommandTemplate = "/thinking {effort}"
+supportsInPlaceNew = false
+newSessionCommand = ""
+postNewCommandTemplate = ""
 newIdSource = "session_jsonl_latest"
 allowedEfforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 # 阶段 093 S2：/new 后靠补投 /thinking {effort} 恢复档位，屏幕不可稳定读出，仅读数且不匹配时回退。

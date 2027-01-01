@@ -1,0 +1,24 @@
+[package]
+name = "ovis-copilot-ops-and-skills"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+indexmap.workspace = true
+js-blank.workspace = true
+libc.workspace = true
+ovis-agent-rules.workspace = true
+ovis-approvals-ext.workspace = true
+ovis-herdr-client.workspace = true
+ovis-herdr-env.workspace = true
+ovis-launch-process-utils.workspace = true
+ovis-skills-scanner.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,6 +1,8 @@
 import { useContext, useLayoutEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { HerdrSocket, markTyped } from "./ws.ts";
 import { sendInOrder } from "./sendInOrder.ts";
+import { createProbeInput, type ProbeTyped as Typed } from "./probeInput.ts";
+import { paneLifetimes } from "./paneLifetime.ts";
 import { MachineSession, type MachineSessionRegistry } from "./machineSession.ts";
 import { clipboardKey, controlCode, hasModifiers, physicalKey, terminalChord, navigationSequence, keyFromData, altOtherKeySequence, ctrlEnterSequence, mirroredCtrlEnterKey, modifyOtherKeysLevel, NO_STICKY_MODIFIERS, type StickyModifiers } from "./keys.ts";
 import { EMPTY_DRAFT, applyToDraft, draftIsEmpty, holdBefore, type InputDraft } from "./draft.ts";
@@ -61,7 +63,6 @@ declare const __HERDR_TEST_HOOKS__: boolean;
 
 /** `automatic`: xterm made the input itself (a query's answer), nobody typed it */
 /** `typedAt`: when it was captured (markTyped): what waited goes only over a link up since then (HerdrSocket.takesKey) */
-type Typed = { input: string; keys: string[] | null; chord: boolean; stop: boolean; secret: boolean; typedAt: number; arrowModeEpoch?: number | null; automatic?: boolean };
 
 export type TerminalSelectionOffer = { pane: string; text: string; range: { start: number; end: number } | null; action?: "copy" };
 
@@ -213,6 +214,28 @@ const USER_EVENTS = ["keydown", "beforeinput", "paste", "compositionstart", "com
 /** Non-typing control sequences (mouse reports, focus in/out) must never clear manual scroll pan. */
 const isNonTypingControlSequence = (data: string): boolean => data === "\x1b[I" || data === "\x1b[O" || /^\x1b\[(<|M)/.test(data);
 
+/** W0-7 (I-414): a pane's identity in a snapshot, used to tell real state evolution from a parked zombie. */
+function snapshotPaneSignature(snapshot: unknown, paneId: string): string | null {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const panes = (snapshot as { panes?: unknown }).panes;
+  if (!Array.isArray(panes)) return null;
+  for (const entry of panes) {
+    if (!entry || typeof entry !== "object") continue;
+    const pane = entry as Record<string, unknown>;
+    if (pane.pane_id !== paneId) continue;
+    const session = pane.agent_session && typeof pane.agent_session === "object"
+      ? pane.agent_session as Record<string, unknown>
+      : null;
+    return JSON.stringify([
+      pane.terminal_id ?? null,
+      session ? (session.value ?? session.id ?? null) : null,
+      pane.agent_status ?? null,
+      pane.revision ?? null,
+    ]);
+  }
+  return null;
+}
+
 export function useTerminalMount(deps: TerminalMountDeps): void {
   const { chatDeltaRef } = deps;
   const roster = useContext(MachineRosterContext);
@@ -272,7 +295,7 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         // Option+drag selects on macOS, as Shift+drag does elsewhere; a plain drag is forced below
         macOptionClickForcesSelection: true,
         // a commit at a masked prompt is not drawn while it waits for an echo that never comes
-        secretUp: () => secretNowRef.current() !== null,
+        secretUp: () => secretNowRef.current() !== null || paneRef.current === null || draftHeldForRef.current === paneRef.current || !socketRef.current?.canInput(paneRef.current),
       };
       const term = new GhosttyTerminal(termOptions);
       fitLineHeight(term);
@@ -1266,11 +1289,7 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
       let recoveringPane: string | null = null;
       let joinReplay = false;
       let rejoin = false;
-      const endRecovery = (): void => {
-        recoveringPane = null;
-        joinReplay = false;
-        rejoin = false;
-      };
+      const endRecovery = (): void => { recoveringPane = null; joinReplay = false; rejoin = false; };
       let deferredAttach = false;
       let viewBuffer: string[] | null = null;
       let viewBytes = 0;
@@ -1321,6 +1340,7 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         resumeInput = { pane, items: [], since };
         resumeTimer = window.setTimeout(() => { resumeTimer = null; failResume(); }, Math.max(0, RESUME_INPUT_WAIT_MS - (performance.now() - since)));
       };
+      const probeInput = createProbeInput({ socket, storage: paneLifetimes.paneStorage, machineId, currentPane: () => paneRef.current, isActive: () => activeRef.current && presentedRef.current && shownRef.current && !observeRef.current && !heldRef.current, isHeld: (p) => draftHeldForRef.current === p, secretNow: (p) => { promptReads.now(); return secretRef.current !== null || promptUnknownFor === p || watchedPrompt(p); }, send: (p, t) => sendTyped(p, t), retain: (p, t, s) => retainTyped(p, t, s), lockHeld: (p) => { draftHeldForRef.current = p; } });
       // What was typed for a new tab before it existed (lib/typeAhead.ts) waits with the keys typed here after it, as
       // a pane taken back does, and goes ahead of them: taken before the attach and before any key reaches this pane.
       // It is held for review instead, never sent by itself, when it holds a paste, when the user went elsewhere
@@ -1375,6 +1395,7 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         const pane = paneRef.current;
         if (!pane) return;
         const ready = socket.canInput(pane);
+        if (ready && probeInput.active(pane)) probeInput.flush();
         const resuming = resumeInput !== null && resumeInput.pane === pane;
         if (ready && !inputWasReady && !resuming) {
           holdPendingTextRef.current = true;
@@ -1385,7 +1406,7 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
           armIdle();
         }
         inputWasReady = ready;
-        setInputReady(ready);
+        setInputReady(ready || socket.probingInput(pane) !== null);
         if (ready && resuming) flushResume();
       };
       // A refusal shorter than the readiness poll (a liveness probe whose pong comes back within
@@ -1393,10 +1414,16 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
       // the frame that ends it (the pong) commits that text to the draft, not the next key to the pane.
       const noteRefusedText = () => {
         const pane = paneRef.current;
-        if (pane && !socket.canInput(pane)) inputWasReady = false;
+        if (pane && !socket.canInput(pane) && socket.probingInput(pane) === null) inputWasReady = false;
       };
       const editor = term.textarea;
       editor?.addEventListener("input", noteRefusedText, true);
+      // W0-7 (I-414): one-shot self-heal for a `pty-exit` followed by a snapshot that still lists
+      // the pane. `endedHealAttempts` + `endedSignature` gate the reattach so a parked zombie pane
+      // (pty-exit → snapshot → reattach → pty-exit) can never loop; a live stream resets the budget.
+      let lastPaneSnapshotSignature: string | null = null;
+      let endedSignature: string | null = null;
+      let endedHealAttempts = 0;
       const off = session.on((message, sent) => {
         onServerMessageRef.current?.(message);
         if (rereadHerdrUi) {
@@ -1406,6 +1433,17 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         pendingScopeRef.current = session.scope;
         pendingEpochRef.current = session.epoch;
         if ("pane_id" in message && message.pane_id !== undefined && message.pane_id !== paneRef.current) return;
+        // W0-7 (I-414): once the healed stream is really live again (output or input-ready), a
+        // later pty-exit is a fresh episode and gets its own single self-heal.
+        const liveSignal = message.type === "input-ready" ? message.ready !== false : message.type === "pty-data";
+        if (liveSignal && !endedRef.current) {
+          endedHealAttempts = 0;
+          endedSignature = null;
+        }
+        if (message.type === "snapshot") {
+          const paneId = paneRef.current;
+          if (paneId !== null) lastPaneSnapshotSignature = snapshotPaneSignature(message.snapshot, paneId);
+        }
         if ((message.type === "features" || message.type === "snapshot") && syncHistory() && inUse()) refit();
         if ((message.type === "features" || message.type === "snapshot") && paneRef.current !== null && secretRef.current !== null) showSecret(paneRef.current, secretRef.current);
         if (message.type === "snapshot" && stalledRef.current) {
@@ -1413,6 +1451,20 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
           setOutputError(null);
           setEnded(false);
           term.options.disableStdin = observeRef.current || heldRef.current;
+        }
+        // W0-7 (I-414): the server still lists the pane after a pty-exit: reattach once, or again
+        // only after the pane's identity has really evolved (bounded; never a reconnect storm).
+        if (message.type === "snapshot" && endedRef.current && !stalledRef.current && !releasedRef.current) {
+          const paneId = paneRef.current;
+          const signature = paneId !== null ? lastPaneSnapshotSignature : null;
+          if (signature !== null) {
+            const evolved = endedSignature !== null && signature !== endedSignature;
+            if (endedHealAttempts === 0 || (evolved && endedHealAttempts < 2)) {
+              endedHealAttempts += 1;
+              endedSignature = signature;
+              reattachRef.current();
+            }
+          }
         }
         // A provisional watch must not strand an initial/reconnected pane on an older bridge.
         if (message.type === "snapshot" && deferredAttach && !socket.canWatch()) resume();
@@ -1561,7 +1613,22 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
           // an ended pane takes no input: a file dropped on it must not upload and paste either
           // held input stays: the server also says pty-exit when herdr restarts or an attach fails,
           // and the same pane comes back; only the user sends or discards it
-          if (message.pane_id === paneRef.current) { setEnded(true); term.options.disableStdin = true; }
+          if (message.pane_id === paneRef.current) {
+            // W0-7 (I-414): a repeated pty-exit with an unchanged pane signature keeps the heal
+            // guard on, so a parked zombie stays ended instead of looping reattach → pty-exit.
+            const signatureNow = lastPaneSnapshotSignature;
+            const sameEpisode =
+              endedHealAttempts > 0 &&
+              endedSignature !== null &&
+              signatureNow !== null &&
+              signatureNow === endedSignature;
+            if (!sameEpisode) {
+              endedHealAttempts = 0;
+              endedSignature = signatureNow;
+            }
+            setEnded(true);
+            term.options.disableStdin = true;
+          }
         } else if (message.type === "role-ack") {
           // the server is the authority on the role; only after this ack may an
           // interact client reclaim the shared grid it stopped owning (a tab out of use
@@ -1674,7 +1741,7 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
             }
             return;
           }
-          writeOutput(`\r\n\u001b[31m[Ovis] ${message.code}: ${message.message}\u001b[0m\r\n`);
+          writeOutput(`\r\n\u001b[31m[CodingHub] ${message.code}: ${message.message}\u001b[0m\r\n`);
         }
         setConnected(socket.connected);
         setConversationPushes(socket.conversationPushes());
@@ -1705,7 +1772,7 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         setHeld(false);
         modifyOtherKeysRef.current = 0;
         // typing that waited for an idle pane's new attach is held for review, never sent after the reconnect
-        failResume();
+        failResume(); probeInput.fail();
         // typing the server never confirmed may not have reached the pane: held for review ahead of
         // anything typed since, never in a draft while a masked prompt is on screen (#2587)
         const current = paneRef.current;
@@ -1999,10 +2066,10 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         if (resumeInput !== null && /^\x1b\[(<|M)/.test(input)) return;
         if (resumeInput !== null && !secret) {
           if (genuineTypedInput) followTypedCursor();
-          resumeInput.items.push(typed);
+          resumeInput.items.push(typed); if (socket.canInput(current)) flushResume();
           return;
         }
-        if (sendTyped(current, typed) && genuineTypedInput) followTypedCursor();
+        if (!probeInput.enqueue(current, typed) && sendTyped(current, typed) && genuineTypedInput) followTypedCursor();
       };
       const onData = term.onData(typeData);
       // a click a program asked for without SGR (mode 1000 alone) is reported in X10 bytes, which go as typing does
@@ -2684,13 +2751,13 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
       };
       let releaseTimer: number | null = null;
       let queueHeld = false;
-      const cancelLeave = (): void => {
+      const cancelLeave = (keepResume = false, keepProbe = false): void => {
         if (releaseTimer !== null) window.clearTimeout(releaseTimer);
         releaseTimer = null;
         queueHeld = false;
         idleReleased = false;
         setIdleView(false);
-        failResume();
+        if (!keepResume) failResume(); if (!keepProbe) probeInput.fail();
       };
       cancelLeaveRef.current = cancelLeave;
       const release = (idle = false): void => {
@@ -2981,9 +3048,10 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         }
         // the key, click or paste that takes an idle pane back is held with what follows it until the attach
         // takes input; offline, typing is held for review as before (nothing goes by itself after a disconnect)
-        const resumeFor = idleReleased && releasedRef.current && socket.connected ? paneRef.current : null;
-        cancelLeave();
-        if (resumeFor !== null) startResume(resumeFor);
+        const current = paneRef.current;
+        const alreadyResuming = resumeInput !== null && current !== null && resumeInput.pane === current;
+        const resumeFor = releasedRef.current && !endedRef.current && socket.connected && current !== null ? current : null;
+        cancelLeave(alreadyResuming, true); if (resumeFor !== null && !alreadyResuming) startResume(resumeFor);
         // A pane that kept its attach while put away (a queued message, a mirror) stopped because its
         // frozen page sent no ACKs, not because this device is too slow: coming back attaches again,
         // once. A stop while the page stays in use is final (no reconnect loop).
@@ -3173,7 +3241,7 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         host.removeEventListener("dragover", onDragOver);
         host.removeEventListener("drop", onDrop);
         offDisconnect();
-        editor?.removeEventListener("input", noteRefusedText, true);
+        editor?.removeEventListener("input", noteRefusedText, true); probeInput.fail();
         outputFrames.length = 0;
         outputHead = 0;
         parsingReplay = false;

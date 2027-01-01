@@ -1,0 +1,37 @@
+[package]
+name = "codinghub-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodingHub standalone core daemon (UDS NDJSON RPC, herdr adapter, seat state machine, D-133, ops runner, claude-statusline)"
+
+[[bin]]
+name = "codinghub-core"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+codinghub-cli.workspace = true
+codinghub-engines.workspace = true
+codinghub-lifecycle.workspace = true
+codinghub-mail.workspace = true
+codinghub-project.workspace = true
+codinghub-rpc-types.workspace = true
+codinghub-scaffold.workspace = true
+codinghub-subcli.workspace = true
+libc.workspace = true
+ovis-herdr-client.workspace = true
+ovis-herdr-core-proto.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

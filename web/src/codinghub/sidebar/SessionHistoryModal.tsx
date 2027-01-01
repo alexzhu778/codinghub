@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useT } from "../../lib/i18n.ts";
-import { isNativeEnvAgent } from "../session/api.ts";
 import { fetchSessionPreviews, type SessionPreviews } from "../settings/index.ts";
 import { CodingHubModal } from "../ui/index.ts";
 import {
   deletePanelSessions,
-  fetchPanelProfiles,
   fetchPanelSessions,
   fetchTrashedSessions,
   purgeTrashedSession,
@@ -23,7 +21,6 @@ import type {
   CodingHubWorkspace,
   DeleteSessionTarget,
   PanelDiscoveredSession,
-  PanelProfile,
   TrashedSessionEntry,
 } from "./types.ts";
 
@@ -47,10 +44,8 @@ export function SessionHistoryModal({
   const [sessions, setSessions] = useState<PanelDiscoveredSession[]>([]);
   const [trashed, setTrashed] = useState<TrashedSessionEntry[]>([]);
   const [previews, setPreviews] = useState<SessionPreviews>({});
-  const [profiles, setProfiles] = useState<PanelProfile[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [authPickFor, setAuthPickFor] = useState<PanelDiscoveredSession | null>(null);
-  const [chosenProfileId, setChosenProfileId] = useState("");
+  const [confirmNativeResumeFor, setConfirmNativeResumeFor] = useState<PanelDiscoveredSession | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmPurgeFor, setConfirmPurgeFor] = useState<TrashedSessionEntry | null>(null);
   const [loading, setLoading] = useState(false);
@@ -63,6 +58,7 @@ export function SessionHistoryModal({
     const reqId = ++previewReqIdRef.current;
     setLoading(true);
     setError(null);
+    setConfirmNativeResumeFor(null);
     setPreviews({});
     const [res, trashRes] = await Promise.all([
       fetchPanelSessions(200),
@@ -94,7 +90,7 @@ export function SessionHistoryModal({
     if (!open || !workspace) return;
     setTab("history");
     setSelected(new Set());
-    setAuthPickFor(null);
+    setConfirmNativeResumeFor(null);
     setConfirmDelete(false);
     setConfirmPurgeFor(null);
     void load();
@@ -118,35 +114,33 @@ export function SessionHistoryModal({
     });
   };
 
-  const handleResume = async (s: PanelDiscoveredSession, profileId?: string) => {
+  const handleResume = async (s: PanelDiscoveredSession) => {
+    if (s.resumable === false) return;
     setBusy(true);
     setError(null);
     const res = await resumePanelSession({
       agent: s.agent,
       sessionId: s.sessionId,
       cwd: s.cwd || workspace.dir,
-      ...(profileId ? { profileId } : {}),
     });
     setBusy(false);
     if (!res.ok) {
       setError(res.error || t("session.history.resumeFailed"));
       return;
     }
-    setAuthPickFor(null);
+    setConfirmNativeResumeFor(null);
     onResumed?.();
     onClose();
   };
 
-  const openAuthPicker = async (s: PanelDiscoveredSession) => {
-    setAuthPickFor(s);
-    setChosenProfileId("");
-    const res = await fetchPanelProfiles(s.agent);
-    if (res.ok && Array.isArray(res.data)) {
-      setProfiles(res.data);
-      if (res.data[0]) setChosenProfileId(res.data[0].id);
-    } else {
-      setProfiles([]);
+  const requestResume = (s: PanelDiscoveredSession) => {
+    if (s.resumable === false) return;
+    setError(null);
+    if (s.resumeUsesNativeAccount === true) {
+      setConfirmNativeResumeFor(s);
+      return;
     }
+    void handleResume(s);
   };
 
   const executeDelete = async () => {
@@ -237,7 +231,7 @@ export function SessionHistoryModal({
             aria-selected={tab === "trash"}
             className={`ch-history-tab${tab === "trash" ? " is-active" : ""}`}
             data-history-tab="trash"
-            onClick={() => { setTab("trash"); setConfirmDelete(false); setAuthPickFor(null); setError(null); }}
+            onClick={() => { setTab("trash"); setConfirmDelete(false); setConfirmNativeResumeFor(null); setError(null); }}
           >
             {t("session.history.tabTrash", { count: String(workspaceTrashed.length) })}
           </button>
@@ -337,22 +331,24 @@ export function SessionHistoryModal({
                         </div>
                       </div>
                       <div className="ch-history-actions">
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={busy || watching}
-                          onClick={() => void handleResume(item)}
-                        >
-                          {t("session.history.resume")}
-                        </button>
-                        {!isNativeEnvAgent(item.agent) && (
+                        {item.resumable === false ? (
+                          <span
+                            className="btn ch-history-unresumable"
+                            data-history-unresumable="1"
+                            aria-disabled="true"
+                            title={item.unresumableReason || t("session.history.unresumable")}
+                          >
+                            {t("session.history.unresumable")}
+                          </span>
+                        ) : (
                           <button
                             type="button"
                             className="btn"
+                            data-history-resume={item.sessionId}
                             disabled={busy || watching}
-                            onClick={() => void openAuthPicker(item)}
+                            onClick={() => requestResume(item)}
                           >
-                            {t("session.history.resumeWithAuth")}
+                            {t("session.history.resume")}
                           </button>
                         )}
                       </div>
@@ -364,31 +360,30 @@ export function SessionHistoryModal({
           </div>
         )}
 
-        {authPickFor && (
-          <div className="ch-modal-warn">
-            <div className="ch-modal-row">
-              <span>{t("session.history.pickProfile")}</span>
-              <select
-                className="select"
-                value={chosenProfileId}
-                onChange={(e) => setChosenProfileId(e.target.value)}
-              >
-                {profiles.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy || !chosenProfileId}
-                onClick={() => void handleResume(authPickFor, chosenProfileId)}
-              >
-                {t("session.history.resume")}
-              </button>
-              <button type="button" className="btn" onClick={() => setAuthPickFor(null)}>
-                {t("workspace.action.cancel")}
-              </button>
+        {tab === "history" && confirmNativeResumeFor && (
+          <div className="ch-modal-warn ch-history-native-confirm" data-history-native-confirm="1">
+            <div className="ch-history-native-confirm-text">
+              <strong>{t("session.history.nativeConfirmTitle")}</strong>
+              <span>{t("session.history.nativeConfirmBody")}</span>
             </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-history-native-confirm-btn="1"
+              disabled={busy}
+              onClick={() => void handleResume(confirmNativeResumeFor)}
+            >
+              {t("session.history.nativeConfirmBtn")}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              data-history-native-cancel-btn="1"
+              disabled={busy}
+              onClick={() => setConfirmNativeResumeFor(null)}
+            >
+              {t("workspace.action.cancel")}
+            </button>
           </div>
         )}
 

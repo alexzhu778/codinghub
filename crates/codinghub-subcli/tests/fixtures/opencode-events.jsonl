@@ -1,0 +1,5 @@
+{"timestamp":1766500000000,"type":"step_start","sessionID":"ses_demo_opencode_1","part":{"id":"prt_1"}}
+{"timestamp":1766500000100,"type":"tool_use","sessionID":"ses_demo_opencode_1","part":{"id":"prt_tool1","tool":"read","state":{"status":"completed"}}}
+{"timestamp":1766500000200,"type":"text","sessionID":"ses_demo_opencode_1","part":{"messageID":"msg_1","text":"已完成只读检查。"}}
+{"timestamp":1766500000300,"type":"text","sessionID":"ses_demo_opencode_1","part":{"messageID":"msg_1","text":" 证据见 src/lib.rs:10。"}}
+{"timestamp":1766500000400,"type":"step_finish","sessionID":"ses_demo_opencode_1","part":{"reason":"stop","cost":0.5,"tokens":{"input":120,"output":30,"cache":{"read":10,"write":2},"reasoning":5}}}

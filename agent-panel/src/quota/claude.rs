@@ -100,7 +100,7 @@ pub(super) fn parse_claude_statusline_rate_limits_at(val: &Value, now: DateTime<
             group: None,
             remaining_percent,
             reset_at,
-            detail,
+            detail, balance_text: None,
         });
     }
     windows
@@ -308,7 +308,7 @@ pub fn parse_claude_usage(
             group: None,
             remaining_percent,
             reset_at,
-            detail: None,
+            detail: None, balance_text: None,
         });
     }
 

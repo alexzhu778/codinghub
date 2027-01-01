@@ -20,7 +20,7 @@ import { SettingsRow, Toggle } from "./SettingsControls.tsx";
 
 export const failureText = (error: unknown): string => error instanceof ApiError
   // a machine pairs no device by a code that names no account
-  ? error.code === "machine_profile" ? t("Run ovis add on this machine, then scan its QR code with a signed-in device.") : error.detail
+  ? error.code === "machine_profile" ? t("Add this machine to your account, then scan its QR code with a signed-in device.") : error.detail
   : error instanceof Error ? error.message : String(error);
 
 export function statusText(t: ReturnType<typeof useT>, status: RelayStatus): string {
@@ -28,14 +28,14 @@ export function statusText(t: ReturnType<typeof useT>, status: RelayStatus): str
   if (status.blocked === "identity_unreadable") return t("Blocked: this PC's relay identity cannot be read. Reset it under More settings in PCs & devices to use the relay again.");
   const pass = status.pass;
   if (pass?.refused && status.phase === "error" && pass.state !== "ok") return pass.state === "not_listed"
-    ? t("Add this PC to your Ovis account to use the Ovis relay, or connect over the same Wi-Fi or Tailscale.")
+    ? t("Add this PC to your CodingHub account to use the CodingHub relay, or connect over the same Wi-Fi or Tailscale.")
     : pass.state === "limit"
-    ? t("This account has as many PCs on the Ovis relay as it may. Remove one from your account to add this one.")
+    ? t("This account has as many PCs on the CodingHub relay as it may. Remove one from your account to add this one.")
     : pass.state === "unavailable"
-      ? t("Cannot reach the Ovis account service for a relay pass. Retrying.")
-      : t("The Ovis relay needs an Ovis account. Sign in, or connect over the same Wi-Fi or Tailscale.");
+      ? t("Cannot reach the CodingHub account service for a relay pass. Retrying.")
+      : t("The CodingHub relay needs an CodingHub account. Sign in, or connect over the same Wi-Fi or Tailscale.");
   if (pass && status.phase === "online" && pass.state !== "ok" && pass.relay !== null && pass.relay !== "ok" && pass.enforce_at !== null) {
-    return t("Online. Sign in to keep using the Ovis relay after {date}. Same Wi-Fi, Tailscale and your own relay keep working without an account.", { date: new Date(pass.enforce_at).toLocaleDateString() });
+    return t("Online. Sign in to keep using the CodingHub relay after {date}. Same Wi-Fi, Tailscale and your own relay keep working without an account.", { date: new Date(pass.enforce_at).toLocaleDateString() });
   }
   switch (status.phase) {
     case "off": return t("Off. Nothing goes through the relay.");
@@ -79,7 +79,7 @@ export function RelayDirectRow({ relay, readOnly }: { relay: RelayState; readOnl
   };
   return (
     <SettingsRow label={t("Direct connection")} keywords={`Wi-Fi Tailscale LAN ${t("Same Wi-Fi, home network, local network")}`} description={<>
-      {direct.on ? t("The Ovis app on a phone that reaches this PC on the same Wi-Fi or over Tailscale moves to a direct connection: faster, and this PC listens for it on those addresses.")
+      {direct.on ? t("The CodingHub app on a phone that reaches this PC on the same Wi-Fi or over Tailscale moves to a direct connection: faster, and this PC listens for it on those addresses.")
         : t("Relay connections stay on the relay.")}
       {direct.on && direct.firewall && <FirewallLine firewall={direct.firewall} />}
       {failure !== null && <span className="settings-hint relay-error" role="alert">{failure}</span>}
@@ -345,7 +345,7 @@ export function RelayPairing({ phone = false, compact = false, qrOnly = false, o
   if (phone) return (
     <div className="relay-pairing-phone" role="status">
       <p className="settings-label">{t("Connect another device")}</p>
-      <p className="settings-description">{t("Send it this link, or show it the QR code. It opens Ovis there and pairs it with this PC.")} {countdown}</p>
+      <p className="settings-description">{t("Send it this link, or show it the QR code. It opens CodingHub there and pairs it with this PC.")} {countdown}</p>
       {state === "failed" && failure !== null && <p className="settings-hint relay-error" role="alert">{failure}</p>}
       {offer !== null && <ShareLink url={offer.url} copyLabel={t("Copy link")}>{newCode}</ShareLink>}
       {offer === null && <div className="phone-actions">{newCode}</div>}
@@ -360,7 +360,7 @@ export function RelayPairing({ phone = false, compact = false, qrOnly = false, o
       <div className="relay-pairing-text">
         <p className="settings-label">{t("Scan it with the phone's camera")}</p>
         <p className="settings-description">
-          {t("It opens Ovis on the phone and pairs it with this PC.")}{" "}
+          {t("It opens CodingHub on the phone and pairs it with this PC.")}{" "}
           {state === "live" && t("Expires in {time}.", { time: left })}
           {state === "expired" && t("This code expired.")}
           {state === "minting" && t("Getting a code…")}

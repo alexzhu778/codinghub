@@ -22,7 +22,7 @@ export function SignInReturn({ params }: { readonly params: string }) {
   return (
     <main className="app-crash">
       <div className="app-crash-card" role="status">
-        <p>{!carriesReturn(params) ? t("Nothing to finish here. Close this tab and go back to Ovis.") : taken ? t("Signed in. Close this tab and go back to Ovis.") : unanswered ? t("The Ovis tab that started this sign-in is gone. Close this tab and sign in again there.") : t("Finishing the sign-in in the Ovis tab that started it…")}</p>
+        <p>{!carriesReturn(params) ? t("Nothing to finish here. Close this tab and go back to CodingHub.") : taken ? t("Signed in. Close this tab and go back to CodingHub.") : unanswered ? t("The CodingHub tab that started this sign-in is gone. Close this tab and sign in again there.") : t("Finishing the sign-in in the CodingHub tab that started it…")}</p>
       </div>
     </main>
   );

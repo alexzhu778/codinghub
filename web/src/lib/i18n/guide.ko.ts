@@ -5,7 +5,7 @@
 export const GUIDE_KO: Record<string, string> = {
   "Look again": "다시 확인",
   "Use Tailscale or Wi-Fi instead": "대신 Tailscale이나 Wi-Fi 쓰기",
-  "Set up Ovis": "Ovis 설정",
+  "Set up CodingHub": "CodingHub 설정",
   "Looking": "찾는 중",
   "Installed · v{version}": "설치됨 · v{version}",
   "Can't tell": "알 수 없음",
@@ -13,7 +13,7 @@ export const GUIDE_KO: Record<string, string> = {
   "Open the workspace": "워크스페이스 열기",
   "Open this address on your phone": "폰에서 이 주소를 여세요",
   "Close setup": "설정 안내 닫기",
-  "Ovis is ready": "준비됐어요",
+  "CodingHub is ready": "준비됐어요",
   "Starts in {folder}.": "{folder}에서 시작해요.",
   "On your phone": "폰에서",
   "Pick a look": "테마를 골라요",

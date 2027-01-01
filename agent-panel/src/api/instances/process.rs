@@ -828,3 +828,51 @@ pub(super) async fn stop_foreground_agent_in_shell(
         "未能及时停止终端「{target}」内的前台 Agent 进程，已中止操作以避免把启动命令误输入对话框，请稍后重试或手动停止原进程"
     )))
 }
+
+/// D-107：主进程为直起 agent 的终端停旧回 shell——开 keep 后以 SIGKILL 终结主进程，
+/// herdr 在同一 t 编号原地补出 shell（新 pid），返回补出后的终端快照。
+/// 必须 SIGKILL 而非 SIGTERM：claude/codex 等会把 SIGTERM 优雅转成带 exit code 的退出，
+/// 而 herdr keep 只对「无 exit code 的信号死」补壳（带 code 退出视为终结，2026-12-19 实测）。
+/// 调用方负责在启动成功后 `keep_terminal(target, false)`；本函数失败时已关 keep。
+pub(super) async fn stop_agent_via_keep(
+    herdr: &HerdrClient,
+    target: &str,
+    term: &HerdrTerminal,
+) -> Result<HerdrTerminal, ApiError> {
+    herdr
+        .keep_terminal(target, true)
+        .await
+        .map_err(|e| ApiError::internal(format!("开启 keep 失败：{e}")))?;
+    // 后裔先行 SIGKILL、主进程最后 SIGKILL（信号死必触发补壳）；主进程在 collect 列表中必为其一。
+    #[cfg(target_os = "linux")]
+    {
+        let mut kill_pids = collect_agent_pids_to_stop(term);
+        for p in [term.foreground_pid(), term.pid].into_iter().flatten() {
+            if !kill_pids.contains(&p) {
+                kill_pids.push(p);
+            }
+        }
+        for pid in &kill_pids {
+            let proc_path = PathBuf::from(format!("/proc/{pid}"));
+            if pid > &1 && proc_path.exists() {
+                let _ = tokio::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .output()
+                    .await;
+            }
+        }
+    }
+    // 补壳有宽限延迟：有界轮询直到新主进程确证为可复用 shell（~18s）。
+    for _ in 0..45 {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if let Ok(fresh) = herdr.get_terminal(target).await {
+            if can_reuse_terminal_shell(&fresh) {
+                return Ok(fresh);
+            }
+        }
+    }
+    let _ = herdr.keep_terminal(target, false).await;
+    Err(ApiError::conflict(format!(
+        "终端「{target}」keep 停旧后未补出可复用 shell，已中止以避免误输启动命令"
+    )))
+}

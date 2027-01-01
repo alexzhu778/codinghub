@@ -23,6 +23,13 @@ trustKeys = ["enter"]
 argvIdRegex = '(?:^|\s)(?:--session(?:=|\s+)|-s\s+)([A-Za-z0-9._-]+)'
 fullAccessFlags = ["--auto"]
 
+[engine.activityProbe]
+tier = "degraded"
+
+[engine.launchPrompt]
+mode = "no"
+flag = ""
+
 [engine.sessionStore]
 type = "sqlite"
 dbPath = "~/.local/share/opencode/opencode.db"
@@ -82,7 +89,9 @@ prefix = '^\s*'
 end = "blank"
 endPattern = '^\s*$'
 continuation = '^\s*┃\s*\S'
-footerPatterns = []
+footerPatterns = [
+  '^\s*(?:tab\b|ctrl\+|esc\b|enter\b|Build\b|Plan\b|─{3,}|━{3,}|▀{3,}|▄{3,})',
+]
 stripLeft = '^\s*┃\s?'
 stripRight = '\s+$'
 maxRows = 200
@@ -91,7 +100,12 @@ maxRows = 200
 rowPattern = '^PREFIX(?:GLYPH)\s*\d+[.)](?:\s|$)'
 
 [engine.input.placeholder]
-patterns = ["^ask anything.*$"]
+patterns = [
+  "^ask anything.*$",
+  "^type a message.*$",
+  "^message opencode.*$",
+  "^what would you like.*$",
+]
 dropIfUnclearable = true
 
 [engine.input.clear]

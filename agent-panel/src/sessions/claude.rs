@@ -264,6 +264,7 @@ pub(crate) fn discover_claude_sessions_at(
             .or(first_user_title)
             .unwrap_or_else(|| sid.clone());
         let (profile_name, profile_id) = resolve_profile(&path);
+        let resume_uses_native_account = claude_transcript_tail_uses_third_party_model(&path);
 
         out.push(DiscoveredSession {
             agent: AgentKind::Claude,
@@ -278,6 +279,9 @@ pub(crate) fn discover_claude_sessions_at(
             lifecycle: None,
             profile_name,
             profile_id,
+            resumable: true,
+            unresumable_reason: None,
+            resume_uses_native_account,
         });
         if out.len() >= limit {
             break;
@@ -379,4 +383,56 @@ pub(crate) fn delete_claude_session_in_dir(claude_dir: &Path, sid: &str) -> Resu
     }
 
     Ok(removed)
+}
+
+/// D-112 (D-103 修订)：有界读取 Claude 会话 JSONL 尾部（最多 64 KiB），检查最后一条
+/// 真实 assistant 消息的 `message.model`：若非空、不等于 `<synthetic>` 且不以 `claude`
+/// 开头，则判定该历史会话曾使用第三方 API，恢复前需提醒用户将改用原生账号额度。
+pub(crate) fn claude_transcript_tail_uses_third_party_model(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_TAIL_BYTES: u64 = 64 * 1024;
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let start = len.saturating_sub(MAX_TAIL_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if start > 0 {
+        // 丢弃可能截断的首行片段
+        let _ = lines.next();
+    }
+    for line in lines.rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let is_assistant = val.get("type").and_then(Value::as_str) == Some("assistant")
+            || val.pointer("/message/role").and_then(Value::as_str) == Some("assistant");
+        if !is_assistant {
+            continue;
+        }
+        let Some(model) = val
+            .pointer("/message/model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("<synthetic>"))
+        else {
+            continue;
+        };
+        return !model.to_ascii_lowercase().starts_with("claude");
+    }
+    false
 }

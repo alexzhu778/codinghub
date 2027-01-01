@@ -309,8 +309,10 @@ fn claude_bulk_apply_via_put_backs_up_downlinks_and_trims() {
         ))
         .unwrap();
     assert_eq!(resp.0["agent"], "claude");
+    // I-591: PUT 下发到宿主原生 + 全部官方鉴权副本（2 个账户），api 副本除外。
     assert_eq!(resp.0["appliedCount"], 2);
     assert_eq!(resp.0["accountCount"], 2);
+    assert_eq!(resp.0["nativeConfigured"], false);
     let backup_id = resp.0["backupId"].as_str().unwrap().to_string();
     assert!(!backup_id.is_empty());
 
@@ -332,7 +334,7 @@ fn claude_bulk_apply_via_put_backs_up_downlinks_and_trims() {
     assert!(stored.auto_compact_keep_recent_tokens.is_none());
     assert!(stored.auto_compact_trigger_expr.is_none());
 
-    // 两卡配置文件：允许键已更新，未触及的键逐项保留（解析比对）。
+    // I-591: 宿主原生与官方鉴权隔离副本配置文件均更新，且各自保留原有主题与自定义字段。
     for (path, theme, custom) in [
         (&fx.host_settings, "dark", serde_json::json!(123)),
         (&fx.isolated_settings, "light", serde_json::json!("keep-me")),
@@ -359,8 +361,8 @@ fn claude_bulk_apply_via_put_backs_up_downlinks_and_trims() {
         serde_json::from_str(&fs::read_to_string(&fx.host_settings).unwrap()).unwrap();
     assert_eq!(host_val["permissions"]["allow"], serde_json::json!(["Read"]));
 
-    // 两卡 DB 均已下发且精简字段清零。
-    for id in [&fx.host_id, &fx.isolated_id] {
+    // Stage 166 (M4-1): 仅宿主原生卡 DB 同步，隔离副本卡 DB 保持原值。
+    for id in [&fx.host_id] {
         let row = state.db.get_profile(id).unwrap().unwrap();
         let rt_settings = row.summary.runtime_settings.expect("db runtime settings");
         assert_eq!(rt_settings.default_model.as_deref(), Some("claude-sonnet-4-6"));
@@ -461,6 +463,7 @@ fn codex_bulk_apply_preserves_toml_other_content() {
         Ok(())
     })
     .expect("codex bulk apply must succeed");
+    // I-591: 下发至原生 + 官方鉴权副本（2 个账户）。
     assert_eq!(outcome.applied_count, 2);
     assert!(load_agent_default_settings(&state.config.data_dir, AgentKind::Codex).is_some());
 
@@ -475,11 +478,12 @@ fn codex_bulk_apply_preserves_toml_other_content() {
     assert!(host_after.contains("keep_me = \"sentinel\""), "{host_after}");
     assert!(host_after.contains("model_auto_compact_token_limit = 400000"), "{host_after}");
 
+    // I-591: 官方鉴权隔离副本也会同步收到本次下发。
     let iso_after = fs::read_to_string(&isolated_config).unwrap();
     assert!(iso_after.contains("model = \"gpt-5.1\""), "{iso_after}");
     assert!(iso_after.contains("keep_me = \"iso-sentinel\""), "{iso_after}");
 
-    for id in ["codex-host", "codex-iso"] {
+    for id in ["codex-host"] {
         let row = state.db.get_profile(id).unwrap().unwrap();
         let stored_rt = row.summary.runtime_settings.expect("db runtime settings");
         assert_eq!(stored_rt.default_model.as_deref(), Some("gpt-5.1"), "{id}");
@@ -495,14 +499,15 @@ fn injected_failure_rolls_back_host_file_db_and_defaults_file() {
     let fx = claude_fixture(&state, &tmp);
     assert!(!defaults_file_path(&state.config.data_dir).exists());
 
-    let isolated_id = fx.isolated_id.clone();
+    // Stage 166 (M4-1): 仅下发宿主原生卡，因此在宿主卡上注入失败验证回滚。
+    let host_id = fx.host_id.clone();
     let err = apply_agent_defaults_with_hook(
         &state,
         AgentKind::Claude,
         claude_new_settings(),
         |profile_id, _idx| {
-            if profile_id == isolated_id {
-                Err("injected failure on second account".to_string())
+            if profile_id == host_id {
+                Err("injected failure on native account".to_string())
             } else {
                 Ok(())
             }
@@ -510,7 +515,7 @@ fn injected_failure_rolls_back_host_file_db_and_defaults_file() {
     )
     .unwrap_err();
     assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(err.message.contains(&fx.isolated_id), "{}", err.message);
+    assert!(err.message.contains(&fx.host_id), "{}", err.message);
     assert!(err.message.contains("回滚"), "{}", err.message);
 
     // 第 1 个（宿主卡）已写入成功又被逐字节还原；第 2 个文件未被改动。
@@ -871,7 +876,12 @@ fn pi_preferred_and_effective_fallback_recovery_and_thinking_downgrade() {
     let agent_dir = state.config.user_home.join(".pi").join("agent");
     fs::create_dir_all(&agent_dir).unwrap();
     let auth_path = agent_dir.join("auth.json");
+    let settings_path = agent_dir.join("settings.json");
     let write_auth = |auth_json: &str| fs::write(&auth_path, auth_json).unwrap();
+    let write_scoped = |models: &[&str]| {
+        let mut cur: serde_json::Value = fs::read_to_string(&settings_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}));
+        cur["enabledModels"] = serde_json::json!(models); fs::write(&settings_path, cur.to_string()).unwrap();
+    };
     write_auth(
         r#"{"vendorA":{"type":"api_key","key":"sk-a"},"vendorB":{"type":"api_key","key":"sk-b"}}"#,
     );
@@ -883,6 +893,7 @@ fn pi_preferred_and_effective_fallback_recovery_and_thinking_downgrade() {
             }}"#,
     )
     .unwrap();
+    write_scoped(&["vendorA/model-a", "vendorB/model-b"]);
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let put_resp = rt
@@ -923,6 +934,7 @@ fn pi_preferred_and_effective_fallback_recovery_and_thinking_downgrade() {
 
     // 卸下 vendorA：仅剩 vendorB（仅支持 low/medium/high）。
     write_auth(r#"{"vendorB":{"type":"api_key","key":"sk-b"}}"#);
+    write_scoped(&["vendorB/model-b"]);
     let detached = got(&rt);
     // 首选值在存储的全局设置中原样保留。
     assert_eq!(
@@ -960,6 +972,7 @@ fn pi_preferred_and_effective_fallback_recovery_and_thinking_downgrade() {
     write_auth(
         r#"{"vendorA":{"type":"api_key","key":"sk-a"},"vendorB":{"type":"api_key","key":"sk-b"}}"#,
     );
+    write_scoped(&["vendorA/model-a", "vendorB/model-b"]);
     let restored = got(&rt);
     let eff = &restored.0["piEffective"];
     assert_eq!(eff["effectiveDefaultModel"], "vendorA/model-a");
@@ -1687,7 +1700,10 @@ fn patch_db_supported(agent: AgentKind, field: &str) -> bool {
     match agent {
         AgentKind::Claude => true,
         AgentKind::Codex => field != "autoCompactEnabled",
-        AgentKind::Antigravity => matches!(field, "defaultModel" | "defaultThinkingLevel" | "autoCompactTriggerTokens"),
+        AgentKind::Antigravity => matches!(
+            field,
+            "defaultModel" | "defaultThinkingLevel" | "subagentModel" | "autoCompactTriggerTokens"
+        ),
         AgentKind::Grok => field == "subagentModel",
         AgentKind::Kimi => matches!(field, "defaultModel" | "defaultThinkingLevel" | "subagentModel" | "subagentThinkingLevel"),
         AgentKind::Opencode => field != "defaultThinkingLevel",
@@ -1710,6 +1726,8 @@ fn patch_set_value(agent: AgentKind, field: &str) -> serde_json::Value {
         "subagentModel" => {
             if agent == AgentKind::Opencode {
                 serde_json::json!("prov/new-sub")
+            } else if agent == AgentKind::Antigravity {
+                serde_json::json!("Gemini 4 Hydrogen")
             } else {
                 serde_json::json!("new-sub")
             }
@@ -2069,17 +2087,18 @@ fn patch_multi_account_independent_retention() {
 
     let host_db = patch_db_six(&state, &fx.host_id);
     let iso_db = patch_db_six(&state, &fx.isolated_id);
+    // I-591: PUT 同步更新官方鉴权隔离副本的已提交字段，未提交字段各自保留。
     assert_eq!(host_db["defaultThinkingLevel"], "high");
     assert_eq!(iso_db["defaultThinkingLevel"], "high");
     assert_eq!(host_db["defaultModel"], "old-model");
-    assert_eq!(iso_db["defaultModel"], "iso-db-model", "第二账户其余字段须保留各自库值");
+    assert_eq!(iso_db["defaultModel"], "iso-db-model", "未提交的隔离副本模型须保留");
     assert_eq!(iso_db["subagentModel"], "iso-sub");
     assert_eq!(iso_db["autoCompactTriggerTokens"], 130_000);
 
     let host_disk: serde_json::Value = serde_json::from_str(&fs::read_to_string(&fx.host_settings).unwrap()).unwrap();
     let iso_disk: serde_json::Value = serde_json::from_str(&fs::read_to_string(&fx.isolated_settings).unwrap()).unwrap();
     assert_eq!(host_disk["modelSettings"]["old-model"]["effortLevel"], "high");
-    assert_eq!(iso_disk["modelSettings"]["iso-disk-model"]["effortLevel"], "high", "磁盘思考等级以各自磁盘模型为键");
+    assert_eq!(iso_disk["modelSettings"]["iso-disk-model"]["effortLevel"], "high");
     assert_eq!(iso_disk["model"], "iso-disk-model", "未提交的磁盘模型须保留");
     assert_eq!(iso_disk["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "iso-disk-sub");
     assert_eq!(iso_disk["autoCompactWindow"], 170_000);
@@ -2092,7 +2111,8 @@ fn patch_failure_rolls_back_db_disk_and_defaults() {
     let tmp = tempdir().unwrap();
     let state = make_state(&tmp);
     let fx = claude_fixture(&state, &tmp);
-    let isolated_id = fx.isolated_id.clone();
+    // Stage 166 (M4-1): 仅下发宿主原生卡，因此在宿主卡上注入失败验证回滚。
+    let host_id = fx.host_id.clone();
     let mask = RuntimeFieldMask {
         default_thinking_level: true,
         ..RuntimeFieldMask::none()
@@ -2106,8 +2126,8 @@ fn patch_failure_rolls_back_db_disk_and_defaults() {
         },
         Some(mask),
         |profile_id, _idx| {
-            if profile_id == isolated_id {
-                Err("injected failure on second account".to_string())
+            if profile_id == host_id {
+                Err("injected failure on native account".to_string())
             } else {
                 Ok(())
             }
@@ -2393,7 +2413,7 @@ fn patch_pi_allowed_disk_keys(field: &str) -> Vec<String> {
         }
         "autoCompactEnabled" => owned(&["compaction.enabled"]),
         "autoCompactTriggerTokens" => owned(&["compaction.reserveTokens"]),
-        "enabledModels" => owned(&["enabledModels"]),
+        "enabledModels" => vec![],
         "modelThinkingLevels" => owned(&["modelThinkingLevels"]),
         _ => vec![],
     }
@@ -2480,17 +2500,7 @@ fn patch_assert_pi_disk_result(field: &str, set_mode: bool, after: &serde_json::
             eq("compaction.keepRecentTokens", serde_json::json!(8000));
         }
         "enabledModels" => {
-            if set_mode {
-                eq(
-                    "enabledModels",
-                    serde_json::json!([
-                        "zai-coding-cn/glm-new-a",
-                        "zai-coding-cn/glm-5.4"
-                    ]),
-                );
-            } else {
-                cleared("enabledModels");
-            }
+            eq("enabledModels", serde_json::json!(["zai-coding-cn/glm-5.4", "zai-coding-cn/glm-old"]));
         }
         "modelThinkingLevels" => {
             if set_mode {
@@ -3315,4 +3325,78 @@ fn get_accounts_disk_reads_codex_kimi_agy() {
     assert_eq!(disk["defaultThinkingLevel"], "xhigh");
     assert_eq!(disk["autoCompactTriggerTokens"], 150_000);
     assert_eq!(got.0["accounts"][0]["isNative"], false);
+}
+
+#[test]
+fn stage166_t9_default_runtime_settings_native_only_read_and_write() {
+    let tmp = tempdir().unwrap();
+    let state = make_state(&tmp);
+    let fx = claude_fixture(&state, &tmp);
+
+    // Mark native ~/.claude as configured via .credentials.json
+    fs::write(
+        state.config.user_home.join(".claude").join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-native"}}"#,
+    )
+    .unwrap();
+
+    // Create shared account-api/ with a distinct custom model
+    let shared_api = state.config.agent_api_shared_dir(AgentKind::Claude);
+    fs::create_dir_all(&shared_api).unwrap();
+    let shared_settings_path = shared_api.join("settings.json");
+    let shared_bytes = r#"{"model":"shared-api-only-model","env":{"ANTHROPIC_API_KEY":"sk-shared"}}"#;
+    fs::write(&shared_settings_path, shared_bytes).unwrap();
+
+    // Give isolated replica a distinct cached model
+    let mut iso_row = state.db.get_profile(&fx.isolated_id).unwrap().unwrap();
+    iso_row.summary.cached_models = Some(vec![RuntimeModelOption {
+        id: "isolated-only-model".to_string(),
+        ..Default::default()
+    }]);
+    state.db.update_profile(&iso_row).unwrap();
+
+    let iso_before = fs::read(&fx.isolated_settings).unwrap();
+    let iso_mtime_before = fs::metadata(&fx.isolated_settings).unwrap().modified().unwrap();
+    let shared_before = fs::read(&shared_settings_path).unwrap();
+    let shared_mtime_before = fs::metadata(&shared_settings_path).unwrap().modified().unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let Json(got) = rt
+        .block_on(get_agent_default_runtime_settings(
+            State(state.clone()),
+            Path("claude".to_string()),
+        ))
+        .unwrap();
+    assert_eq!(got["nativeConfigured"], true);
+    let avail: Vec<String> = got["availableModels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(!avail.iter().any(|m| m == "isolated-only-model"), "must not leak isolated replica models: {avail:?}");
+    assert!(!avail.iter().any(|m| m == "shared-api-only-model"), "must not leak account-api models: {avail:?}");
+
+    // I-591: PUT 写入原生 + 官方鉴权隔离副本（2 个），account-api 绝对不动。
+    let Json(put_resp) = rt
+        .block_on(put_agent_default_runtime_settings(
+            State(state.clone()),
+            Path("claude".to_string()),
+            Json(serde_json::json!({
+                "defaultModel": "claude-sonnet-4-6",
+                "defaultThinkingLevel": "high"
+            })),
+        ))
+        .unwrap();
+    assert_eq!(put_resp["appliedCount"], 2);
+    assert_eq!(put_resp["nativeConfigured"], true);
+
+    let host_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&fx.host_settings).unwrap()).unwrap();
+    assert_eq!(host_after["model"], "claude-sonnet-4-6");
+    let iso_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&fx.isolated_settings).unwrap()).unwrap();
+    assert_eq!(iso_after["model"], "claude-sonnet-4-6");
+    assert_eq!(fs::read(&shared_settings_path).unwrap(), shared_before, "account-api bytes must be untouched");
+    assert_eq!(fs::metadata(&shared_settings_path).unwrap().modified().unwrap(), shared_mtime_before, "account-api mtime must be untouched");
 }

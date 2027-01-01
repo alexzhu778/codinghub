@@ -7,9 +7,9 @@
  */
 export const USAGE_JA: Record<string, string> = {
   "Remove {name}?": "{name}を削除しますか？",
-  "Remove this account from Ovis? Its CLI sign-in and credentials stay on this PC, and Restore under Removed from Ovis brings it back.": "このアカウントをOvisから削除しますか？CLIのログインと認証情報はこのPCに残り、「Ovisから削除済み」の「復元」で戻せます。",
-  "Remove this account from Ovis? {tool} keeps its record of it, and Restore under Removed from Ovis brings it back.": "このアカウントをOvisから削除しますか？{tool} の記録はそのまま残り、「Ovisから削除済み」の「復元」で戻せます。",
-  "Removed from Ovis": "Ovisから削除済み",
+  "Remove this account from CodingHub? Its CLI sign-in and credentials stay on this PC, and Restore under Removed from CodingHub brings it back.": "このアカウントをCodingHubから削除しますか？CLIのログインと認証情報はこのPCに残り、「CodingHubから削除済み」の「復元」で戻せます。",
+  "Remove this account from CodingHub? {tool} keeps its record of it, and Restore under Removed from CodingHub brings it back.": "このアカウントをCodingHubから削除しますか？{tool} の記録はそのまま残り、「CodingHubから削除済み」の「復元」で戻せます。",
+  "Removed from CodingHub": "CodingHubから削除済み",
   "Restore": "復元",
   "Restore {name}": "{name} を復元",
   "Could not load sign-in options": "ログイン方法を読み込めませんでした",
@@ -63,7 +63,7 @@ export const USAGE_JA: Record<string, string> = {
   "{name} could not be reached.": "{name} に接続できませんでした。",
   "{name} is busy or down. Try again later.": "{name} が混雑しているか停止しています。しばらくしてからもう一度お試しください。",
   "{name} took too long to answer.": "{name} からの応答がタイムアウトしました。",
-  "{name} sent an answer Ovis cannot read.": "{name} から Ovis が読み取れない応答が返りました。",
+  "{name} sent an answer CodingHub cannot read.": "{name} から CodingHub が読み取れない応答が返りました。",
   "This PC could not connect to {name}.": "この PC から {name} に接続できませんでした。",
   "Hub could not read this account.": "ハブがこのアカウントを読み取れませんでした。",
   "The server cannot open the keychain holding this sign-in.": "このサインイン情報を保存したキーチェーンをサーバーが開けません。",

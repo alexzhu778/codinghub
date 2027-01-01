@@ -18,8 +18,8 @@ export function UsageRemoveAccount({ usage }: { readonly usage: ProviderUsage })
     </button>
     {confirm && <ConfirmDialog title={t("Remove {name}?", { name })}
       body={usage.recorded?.signed_in === false
-        ? t("Remove this account from Ovis? {tool} keeps its record of it, and Restore under Removed from Ovis brings it back.", { tool: RECORDER_NAME[usage.recorded.by] })
-        : t("Remove this account from Ovis? Its CLI sign-in and credentials stay on this PC, and Restore under Removed from Ovis brings it back.")}
+        ? t("Remove this account from CodingHub? {tool} keeps its record of it, and Restore under Removed from CodingHub brings it back.", { tool: RECORDER_NAME[usage.recorded.by] })
+        : t("Remove this account from CodingHub? Its CLI sign-in and credentials stay on this PC, and Restore under Removed from CodingHub brings it back.")}
       confirmLabel={t("Remove")} onClose={() => setConfirm(false)} onConfirm={async () => {
         const parent = trigger.current?.closest<HTMLElement>("[data-section]");
         await removeUsageAccount(usage.key);
@@ -51,8 +51,8 @@ export function UsageRemovedAccounts({ removed }: { readonly removed: readonly P
     }
   };
   return <div ref={list} className="usage-removed">
-    <p className="usage-removed-title">{t("Removed from Ovis")}</p>
-    <ul className="agents-accounts" aria-label={t("Removed from Ovis")}>
+    <p className="usage-removed-title">{t("Removed from CodingHub")}</p>
+    <ul className="agents-accounts" aria-label={t("Removed from CodingHub")}>
       {removed.map((usage) => {
         const name = usageName(usage);
         return <li key={usage.key} className="usage-accounts-row">

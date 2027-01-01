@@ -244,7 +244,7 @@ mod tests {
         // Allowed
         assert!(allowlist.is_allowed("127.0.0.1".parse().unwrap()));
         assert!(allowlist.is_allowed("::1".parse().unwrap()));
-        assert!(allowlist.is_allowed("192.168.10.11".parse().unwrap()));
+        assert!(allowlist.is_allowed("192.168.1.10".parse().unwrap()));
         assert!(allowlist.is_allowed("192.168.50.54".parse().unwrap()));
         assert!(allowlist.is_allowed("::ffff:192.168.10.99".parse().unwrap()));
 
@@ -258,13 +258,13 @@ mod tests {
     #[test]
     fn cidr_rule_supports_single_ip_and_ipv6_ranges() {
         let allowlist = IpAllowlist::parse(&[
-            "192.168.10.11".to_string(),
+            "192.168.1.10".to_string(),
             "fe80::/10".to_string(),
             "10.10.0.0/16".to_string(),
         ])
         .unwrap();
 
-        assert!(allowlist.is_allowed("192.168.10.11".parse().unwrap()));
+        assert!(allowlist.is_allowed("192.168.1.10".parse().unwrap()));
         assert!(!allowlist.is_allowed("192.168.10.12".parse().unwrap()));
         assert!(allowlist.is_allowed("fe80::1".parse().unwrap()));
         assert!(!allowlist.is_allowed("2001:db8::1".parse().unwrap()));
@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(
             allowlist.cidr_strings(),
             vec![
-                "192.168.10.11/32".to_string(),
+                "192.168.1.10/32".to_string(),
                 "fe80::/10".to_string(),
                 "10.10.0.0/16".to_string(),
             ]
@@ -300,22 +300,22 @@ mod tests {
     fn parse_ip_brief_and_hostname_deduplicate_and_filter_loopback() {
         let brief = "\
 lo               UNKNOWN        127.0.0.1/8
-enp3s0           UP             192.168.10.11/24
-wlp4s0           UP             192.168.50.54/24 192.168.10.11/24
+enp3s0           UP             192.168.1.10/24
+wlp4s0           UP             192.168.50.54/24 192.168.1.10/24
 ";
         assert_eq!(
             parse_ip_brief_output(brief),
             vec![
-                Ipv4Addr::new(192, 168, 10, 11),
+                Ipv4Addr::new(192, 168, 1, 10),
                 Ipv4Addr::new(192, 168, 50, 54),
             ]
         );
 
-        let host_i = "192.168.50.54 127.0.0.1 192.168.10.11 fe80::1 192.168.10.11";
+        let host_i = "192.168.50.54 127.0.0.1 192.168.1.10 fe80::1 192.168.1.10";
         assert_eq!(
             parse_hostname_i_output(host_i),
             vec![
-                Ipv4Addr::new(192, 168, 10, 11),
+                Ipv4Addr::new(192, 168, 1, 10),
                 Ipv4Addr::new(192, 168, 50, 54),
             ]
         );

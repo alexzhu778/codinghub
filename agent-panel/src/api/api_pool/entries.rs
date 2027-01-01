@@ -146,32 +146,11 @@ pub(crate) fn build_managed_card_sync_update(
     let mut summary = row.summary.clone();
     // C584 #2（R2）：resolve_entry_binding 失败不得忽略，必须中止并让整个事务回滚。
     let resolved = resolve_entry_binding(entry, agent, presets)?;
-    // C676 #3: a Pi card on a native-builtin provider syncing the official
-    // default endpoint (legacy preset/DB value) clears its stored
-    // base_url to None; a user/custom relay address is never touched.
     let resolved_base = resolved.base_url.trim().to_string();
-    let synced_base_url = if resolved_base.is_empty() {
-        None
-    } else if agent == AgentKind::Pi
-        && resolved
-            .binding
-            .provider_id
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|pid| {
-                crate::providers::pi::NATIVE_BUILTIN_PROVIDERS.contains(&pid)
-                    && crate::providers::pi::is_builtin_default_base_url(
-                        pid,
-                        Some(&resolved_base),
-                    )
-            })
-    {
-        None
-    } else {
-        Some(resolved_base)
-    };
+    let synced_base_url = (!resolved_base.is_empty()).then_some(resolved_base);
     payload.base_url = synced_base_url.clone();
     summary.base_url = synced_base_url;
+    let models = entry_models(entry);
     summary.credential_hint = Some(mask_secret(&plain_key));
     summary.updated_at = chrono::Utc::now().to_rfc3339();
     let encrypted = state.crypto.encrypt_json(&payload)?;
@@ -179,12 +158,39 @@ pub(crate) fn build_managed_card_sync_update(
         summary,
         encrypted_payload: encrypted.into_bytes(),
     };
-    let models = entry_models(entry);
-    // 阶段 137 S1：同步 cached_models 时保留逐模型 reasoning_levels。
     let options: Option<Vec<RuntimeModelOption>> = if models.is_empty() {
         None
     } else {
-        Some(runtime_options_from_entry_details(entry, presets))
+        let detail_map: HashMap<String, ModelDetailView> = entry_model_details(entry, presets)
+            .into_iter()
+            .map(|d| (d.id.clone(), d))
+            .collect();
+        let selected: Vec<ModelDetailView> = models
+            .iter()
+            .map(|id| {
+                detail_map.get(id).cloned().unwrap_or_else(|| ModelDetailView {
+                    id: id.clone(),
+                    reasoning_levels: vendor_reasoning_levels(&entry.vendor_id, id, presets),
+                    supported_endpoints: Vec::new(),
+                })
+            })
+            .collect();
+        let filtered = filter_models_for_agent(
+            &entry.vendor_id,
+            agent,
+            &selected,
+            Some(resolved.default_model.as_str()),
+        );
+        (!filtered.is_empty()).then(|| {
+            filtered
+                .into_iter()
+                .map(|d| RuntimeModelOption {
+                    id: d.id,
+                    reasoning_levels: d.reasoning_levels,
+                    ..Default::default()
+                })
+                .collect()
+        })
     };
     Ok(Some((new_row, options)))
 }
@@ -280,39 +286,6 @@ pub async fn update_api_pool_entry(
             .into_response());
     }
 
-    // C681: pool edits must reach already-attached Pi cards on the host
-    // exactly like single-card edits: sample `was_live` under the Pi
-    // switch lock before the DB transaction, then — after that
-    // transaction commits — re-sync each live Pi card whose sensitive
-    // fields actually changed through the coexist channel (settings.json
-    // is never touched). Non-live Pi cards never write to
-    // `~/.pi/agent/`; a sync failure surfaces as an explicit 500.
-    let pi_managed_ids: Vec<String> = managed_profiles_for_pool(&profiles_list, &row.id)
-        .iter()
-        .filter(|p| p.agent == AgentKind::Pi && p.auth_kind == AuthKind::ApiKey)
-        .map(|p| p.id.clone())
-        .collect();
-    let pi_switch_lock = if pi_managed_ids.is_empty() {
-        None
-    } else {
-        Some(crate::quota::agent_switch_lock(AgentKind::Pi))
-    };
-    let _pi_guard = match &pi_switch_lock {
-        Some(lock) => Some(lock.lock().await),
-        None => None,
-    };
-    let mut pi_pre_sync: HashMap<String, (bool, SecretPayload)> = HashMap::new();
-    for profile_id in &pi_managed_ids {
-        let Some(old_row) = state.db.get_profile(profile_id)? else {
-            continue;
-        };
-        let old_payload = profiles::decrypt_row_payload(&state, &old_row)?;
-        let mut pre_summary = old_row.summary.clone();
-        profiles::annotate_pi_live_status_one(&state, &mut pre_summary);
-        let was_live = pre_summary.pi_live_enabled == Some(true);
-        pi_pre_sync.insert(profile_id.clone(), (was_live, old_payload));
-    }
-
     // C582 #3（R1）：先在内存中构建全部受管卡更新，再与池条目放入单个 SQLite 事务原子提交，
     // 任一受管卡写入失败则池条目与全部受管卡一起回滚。
     let mut managed_updates = Vec::new();
@@ -321,32 +294,40 @@ pub async fn update_api_pool_entry(
             managed_updates.push(upd);
         }
     }
-    let mut pi_sync_payloads: Vec<SecretPayload> = Vec::new();
-    for (new_row, _options) in &managed_updates {
-        let Some((was_live, old_payload)) = pi_pre_sync.get(&new_row.summary.id) else {
-            continue;
-        };
-        if !was_live {
-            continue;
-        }
-        let new_payload = profiles::decrypt_row_payload(&state, new_row)?;
-        let sensitive_changed = new_payload.api_key != old_payload.api_key
-            || new_payload.base_url != old_payload.base_url
-            || new_payload.provider_options != old_payload.provider_options;
-        if sensitive_changed {
-            pi_sync_payloads.push(new_payload);
-        }
-    }
     state
         .db
         .update_api_pool_and_managed_profiles_tx(&row, &managed_updates)
         .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    if cfg!(test) || crate::config::is_agent_cli_installed(AgentKind::Pi) {
-        for new_payload in pi_sync_payloads {
-            profiles::sync_pi_family_coexist_to_host(&state, AgentKind::Pi, new_payload).await?;
+    // Stage 166 (M1-3): API 池更新后，按 api_environment 挂载指针优先（无挂载时回落
+    // is_active_default）同步重写 Claude/Codex 专用 account-api/，并级联刷新所有
+    // 命中该池条目的 env_models / env_providers 与 rotate-capabilities.json（M3-3）。
+    if let Ok(all_profiles) = state.db.list_profiles(None) {
+        for summary in managed_profiles_for_pool(&all_profiles, &row.id) {
+            if crate::account_dirs::uses_shared_api_replica(summary.agent, summary.auth_kind) {
+                let mounted_id = state
+                    .db
+                    .get_api_environment(summary.agent.as_str())
+                    .ok()
+                    .flatten();
+                let should_sync = mounted_id.as_deref() == Some(summary.id.as_str())
+                    || (mounted_id.is_none() && summary.is_active_default);
+                if should_sync {
+                    if let Ok(Some(prow)) = state.db.get_profile(&summary.id) {
+                        if let Err(err) =
+                            profiles::sync_shared_api_replica_for_row(&state, &prow).await
+                        {
+                            tracing::warn!(
+                                profile_id = %summary.id,
+                                error = ?err,
+                                "failed to sync shared account-api replica after api-pool update"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
+    crate::api::system::cascade_refresh_envs_for_pool_entry(&state, &row.id).await;
 
     Ok(Json(build_entry_view(&state, &row)?).into_response())
 }
@@ -379,9 +360,12 @@ pub async fn delete_api_pool_entry(
             .into_response());
     }
     state.db.delete_api_pool_entry(&row.id)?;
+    crate::api::system::cascade_refresh_envs_for_pool_entry(&state, &row.id).await;
     Ok((
         StatusCode::OK,
         Json(json!({ "deleted": true, "id": row.id })),
     )
         .into_response())
 }
+
+

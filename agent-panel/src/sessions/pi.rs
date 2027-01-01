@@ -128,6 +128,9 @@ pub(crate) fn parse_pi_session_file(path: &Path, mtime: SystemTime) -> Option<Di
         lifecycle: None,
         profile_name: None,
         profile_id: None,
+        resumable: true,
+        unresumable_reason: None,
+        resume_uses_native_account: false,
     })
 }
 

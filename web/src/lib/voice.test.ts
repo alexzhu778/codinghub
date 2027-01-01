@@ -186,7 +186,7 @@ describe("pickVoiceEngine", () => {
   it("prefers the key on auto and falls back to the browser", () => {
     expect(pickVoiceEngine("auto", true, true, true)).toEqual({ engine: "server", unavailableReason: null });
     expect(pickVoiceEngine("auto", false, true, true)).toEqual({ engine: "browser", unavailableReason: null });
-    expect(pickVoiceEngine("auto", false, true, false)).toEqual({ engine: null, unavailableReason: "not_configured" });
+    expect(pickVoiceEngine("auto", false, true, false)).toEqual({ engine: null, unavailableReason: "unsupported" });
   });
 
   it("holds to the browser even with a key saved", () => {
@@ -194,9 +194,10 @@ describe("pickVoiceEngine", () => {
     expect(pickVoiceEngine("browser", true, true, false)).toEqual({ engine: null, unavailableReason: "unsupported" });
   });
 
-  it("holds to the key and never falls back to the browser", () => {
+  it("falls back to browser when server is unconfigured and reports unsupported if browser cannot recognize", () => {
     expect(pickVoiceEngine("server", true, true, true)).toEqual({ engine: "server", unavailableReason: null });
-    expect(pickVoiceEngine("server", false, true, true)).toEqual({ engine: null, unavailableReason: "not_configured" });
+    expect(pickVoiceEngine("server", false, true, true)).toEqual({ engine: "browser", unavailableReason: null });
+    expect(pickVoiceEngine("server", false, true, false)).toEqual({ engine: null, unavailableReason: "unsupported" });
     expect(pickVoiceEngine("server", true, false, true)).toEqual({ engine: null, unavailableReason: "unsupported" });
   });
 });

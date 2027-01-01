@@ -191,7 +191,7 @@ export function AccountPcRows({ rows, onChanged, tails, selected }: { readonly r
 
 export function NoAccountPcHint({ provider }: { readonly provider: AccountProvider }) {
   const t = useT();
-  return <p className="settings-hint account-no-pc" role="note">{t("No PC in this account yet. Signed in with {provider}: each way of signing in is a separate Ovis account until you link them.", { provider: PROVIDER_NAMES[provider] })}</p>;
+  return <p className="settings-hint account-no-pc" role="note">{t("No PC in this account yet. Signed in with {provider}: each way of signing in is a separate CodingHub account until you link them.", { provider: PROVIDER_NAMES[provider] })}</p>;
 }
 
 export function PcStatusLine({ row, lastSeenAt = null }: { readonly row: PcRow; readonly lastSeenAt?: string | null }) {

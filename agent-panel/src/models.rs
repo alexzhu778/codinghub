@@ -183,13 +183,11 @@ pub struct SecretPayload {
 pub struct QuotaWindow {
     pub id: String,
     pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub group: Option<String>,
     pub remaining_percent: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reset_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub balance_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +311,43 @@ pub struct RotateModelCapability {
 /// I-029 (S1 → S4 contract): read-only capability entry for one orchestration
 /// platform. Emitted only for agents that are installed AND have an active
 /// default profile; strictly zero secrets.
+/// Stage 165 (B3): 每个可用环境/profile 独立携带其所属环境目录的精确模型列表，
+/// 供前端换引擎弹窗按选中 `profileId` 即时切换模型下拉项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotateProfileCapability {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub auth_kind: String,
+    pub is_active_default: bool,
+    pub is_host_default: bool,
+    pub authed: bool,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub models: Vec<RotateModelCapability>,
+}
+
+/// Stage 165 (C3): 零密钥环境目录元数据缓存条目（严禁落盘任何密钥/Token）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvMetaCacheEntry {
+    pub agent: String,
+    pub profile_id: String,
+    pub env_dir: String,
+    pub authed: bool,
+    pub models: Vec<String>,
+    pub scanned_at: String,
+    pub mtime_digest: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvMetaCacheFile {
+    pub updated_at: String,
+    #[serde(default)]
+    pub entries: HashMap<String, EnvMetaCacheEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RotateAgentCapability {
@@ -330,6 +365,8 @@ pub struct RotateAgentCapability {
     /// `kimi` is `false`: the Kimi CLI takes no effort flag.
     pub supports_effort_cli: bool,
     pub models: Vec<RotateModelCapability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<RotateProfileCapability>,
 }
 
 /// I-029 (S1 → S4 contract): `GET /api/v1/system/rotate-capabilities` and the
@@ -646,10 +683,9 @@ pub struct FetchedModelDetail {
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_levels: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_reasoning_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub reasoning_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub default_reasoning_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub supported_endpoints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -790,6 +826,16 @@ pub struct DiscoveredSession {
     /// `None`（省略序列化）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
+    /// D-112：是否允许从历史会话列表恢复（Codex 第三方 API 历史会话为 `false`，其余为 `true`）。
+    #[serde(default = "default_true")]
+    pub resumable: bool,
+    /// D-112：不可恢复时的只读提示文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresumable_reason: Option<String>,
+    /// D-112 (D-103 修订)：Claude 历史会话曾使用第三方 API 时为 `true`，
+    /// 前端点击「恢复会话」前弹出原生账号额度确认框。
+    #[serde(default)]
+    pub resume_uses_native_account: bool,
 }
 
 fn default_true() -> bool {
@@ -818,6 +864,38 @@ pub struct SwitchInstanceProfileRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub full_access: bool,
+}
+
+/// D-112：运行中活会话「原壳换号」单个可选官方环境条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchOptionItem {
+    pub profile_id: String,
+    pub name: String,
+    pub is_native: bool,
+    pub is_current: bool,
+    pub selectable: bool,
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+}
+
+/// D-112：`GET /api/v1/instances/{target}/switch-options` 响应体。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchOptionsResponse {
+    pub agent: AgentKind,
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_profile_name: Option<String>,
+    pub is_api_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<String>,
+    pub options: Vec<SwitchOptionItem>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1244,13 +1322,13 @@ mod tests {
         assert!(old_json.get("restoreBaseDir").is_none());
 
         let mut newer = old.clone();
-        newer.restore_base_dir = Some("/data/accounts/claude/account-api".to_string());
+        newer.restore_base_dir = Some("/data/claude-accounts/account-api".to_string());
         let new_json = serde_json::to_value(&newer).unwrap();
-        assert_eq!(new_json["restoreBaseDir"], "/data/accounts/claude/account-api");
+        assert_eq!(new_json["restoreBaseDir"], "/data/claude-accounts/account-api");
         let back: BackupRecord = serde_json::from_value(new_json).unwrap();
         assert_eq!(
             back.restore_base_dir.as_deref(),
-            Some("/data/accounts/claude/account-api")
+            Some("/data/claude-accounts/account-api")
         );
     }
 
@@ -1279,4 +1357,79 @@ mod tests {
         let back: DiscoveredSession = serde_json::from_value(new_json).unwrap();
         assert_eq!(back.profile_id.as_deref(), Some("profile-iso-1"));
     }
+}
+
+
+/// Stage 166 (D-105 / M3-1): `env_models` SQLite 行模型（零明文密钥）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvModelRecord {
+    pub agent: String,
+    pub profile_id: String,
+    pub env_dir: String,
+    pub configured: bool,
+    pub source_kind: String,
+    pub models: Vec<RuntimeModelOption>,
+    pub config_mtime: String,
+    pub scanned_at: String,
+}
+
+/// Stage 166 (D-105 / M3-1): `env_providers` SQLite 行模型（零明文密钥，仅存 SHA-256 指纹）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvProviderRecord {
+    pub agent: String,
+    pub profile_id: String,
+    pub provider_slot: String,
+    pub kind: String,
+    pub provider_label: String,
+    pub endpoint_origin: String,
+    pub key_fingerprint: String,
+    pub matched_api_pool_id: Option<String>,
+    pub updated_at: String,
+}
+
+/// Stage 166 (D-103): `GET /env-summary` & `POST /refresh-env` 统一响应中的模型项。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvSummaryModelItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+}
+
+/// Stage 166 (D-103): `GET /env-summary` & `POST /refresh-env` 统一响应中的供应商项（严禁含 key/掩码/指纹）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvSummaryProviderItem {
+    pub kind: String,
+    pub display_label: String,
+    pub raw_provider: String,
+    pub matched_api_pool_id: Option<String>,
+    pub matched_api_pool_name: Option<String>,
+}
+
+/// Stage 166 (D-103): 单个环境目录的汇总条目。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvSummaryEntry {
+    pub profile_id: String,
+    pub env_dir: String,
+    pub is_native: bool,
+    pub configured: bool,
+    pub source_kind: String,
+    pub model_count: usize,
+    pub models: Vec<EnvSummaryModelItem>,
+    pub providers: Vec<EnvSummaryProviderItem>,
+    pub scanned_at: String,
+}
+
+/// Stage 166 (D-103): `GET /api/v1/agents/{agent}/env-summary` 与
+/// `POST /api/v1/agents/{agent}/refresh-env` 的统一 camelCase 响应体。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentEnvSummaryResponse {
+    pub agent: String,
+    pub envs: Vec<EnvSummaryEntry>,
 }

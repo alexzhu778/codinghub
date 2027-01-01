@@ -215,6 +215,25 @@ pub async fn list_sessions(
         }
     }
 
+    // D-112 (D-103 修订)：Claude 历史会话归属 `account-api` 或 ApiKey 账号卡时，
+    // 同样标记 `resume_uses_native_account = true`（前端点击恢复前提示将改用原生账号额度）。
+    for s in &mut sessions {
+        if s.agent == AgentKind::Claude && !s.resume_uses_native_account {
+            if let Some(pid) = s.profile_id.as_deref() {
+                if pid.eq_ignore_ascii_case("account-api")
+                    || state
+                        .db
+                        .get_profile(pid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|row| row.summary.auth_kind == AuthKind::ApiKey)
+                {
+                    s.resume_uses_native_account = true;
+                }
+            }
+        }
+    }
+
     // 阶段 134 S2b：与宿主进程判活取并集（与 delete_sessions / restore 共用同一扫描函数）。
     let liveness_home = state.config.user_home.clone();
     let liveness_data_dir = state.config.data_dir.clone();
@@ -841,13 +860,22 @@ pub async fn resume_session(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // D-112：已彻底取消历史会话「选鉴权恢复」，非空且非宿主原生的 profileId 一律 400 拒绝。
+    if let Some(pid) = profile_id_opt {
+        if !is_native_profile_id(req.agent, pid) {
+            return Err(ApiError::bad_request(
+                "已取消选鉴权恢复，历史会话统一以原生环境恢复",
+            ));
+        }
+    }
+
     if let Some((running_name, running_addr, running_labels)) =
         find_other_live_terminal_running_session(&state, req.agent, &session_id, None).await
     {
         // 会话新生防撞硬门禁：目标会话正在新生中（rotating/rotating_blocked）一律拒止恢复
         guard_lifecycle(&running_labels, false)?;
         return Err(ApiError::conflict(format!(
-            "会话「{session_id}」当前已在终端「{running_name} ({running_addr})」中运行，请直接在该终端上点击「原壳换号」或「重启会话」，避免双终端同时打开同一会话"
+            "会话「{session_id}」当前已在终端「{running_name} ({running_addr})」中运行，请直接在该终端上操作，避免双终端同时打开同一会话"
         )));
     }
 
@@ -864,462 +892,140 @@ pub async fn resume_session(
     let instance_name =
         sanitize_instance_name(&raw_name).map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    let user_extra_args = req.extra_args.unwrap_or_default();
+    // D-112：历史死会话恢复一律只传宿主原生环境，剥离任何模型/思考等级/effort 覆盖参数。
+    let user_extra_args = strip_model_and_effort_extra_args(&req.extra_args.unwrap_or_default());
 
-    // Host-default mode: omit profileId to launch directly with host's current default auth
-    // (no isolated directory created), inheriting herdr.space from any live terminal in same cwd.
-    let Some(profile_id) = profile_id_opt else {
-        // T140/C656 #1 + R1 #2：无 profileId 恢复旧副本门禁——同名 DB 记录的
-        // 副本目录优先，其次 `instances/<name>`，并按会话扫描 `instances/*`
-        // 全部旧副本（不带名时不能只查本次生成名）；pi/omp 会话仅存旧副本实
-        // 目录或旧副本不可读时在起终端之前 409（零写盘）。opencode 不拦截。
-        let mut resume_old_copy_dirs: Vec<PathBuf> = Vec::new();
-        if let Some(rec) = state.db.get_instance(&instance_name).ok().flatten() {
-            let trimmed = rec.profile_dir.trim().to_string();
-            if !trimmed.is_empty() {
-                resume_old_copy_dirs.push(PathBuf::from(trimmed));
-            }
+    // T140/C656 #1 + R1 #2：无 profileId 恢复旧副本门禁
+    let mut resume_old_copy_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(rec) = state.db.get_instance(&instance_name).ok().flatten() {
+        let trimmed = rec.profile_dir.trim().to_string();
+        if !trimmed.is_empty() {
+            resume_old_copy_dirs.push(PathBuf::from(trimmed));
         }
-        let instances_dir_candidate = state.config.instances_dir().join(&instance_name);
-        if !resume_old_copy_dirs.contains(&instances_dir_candidate) {
-            resume_old_copy_dirs.push(instances_dir_candidate);
-        }
-        let instances_root = state.config.instances_dir();
-        check_native_old_copy_sessions_conflict_for_dirs(
-            req.agent,
-            &state.config.user_home,
-            &resume_old_copy_dirs,
-            Some(&instances_root),
-            &session_id,
-        )?;
-        // I-296：无 profileId 的宿主默认恢复同样适用守卫——第三方 API Codex
-        // 会话恢复到宿主默认账号时，宿主 config.toml 未定义该供应商即在
-        // 起终端之前 409（目标恒为宿主默认，exempt=true 只读探测放行）。
-        if req.agent == AgentKind::Codex {
-            let resume_instance_dir = state.config.instances_dir().join(&instance_name);
-            resolve_codex_resume_provider_compat(
-                req.agent,
-                &session_id,
-                &resume_instance_dir,
-                &state.config.user_home,
-                false,
-                true,
-                true,
-            )?;
-        }
-        let mut resume_argv = crate::sessions::wrap_pane_launch_argv_from_config(
-            &state.config,
-            req.agent,
-            crate::sessions::build_resume_argv_from_config(
-                &state.config,
-                req.agent,
-                &session_id,
-                req.full_access,
-                &user_extra_args,
-            )
-            .map_err(|e| ApiError::bad_request(e.to_string()))?,
-        );
-        let custom_name = req
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(sanitize_instance_name)
-            .transpose()
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-        let mut pane_env = crate::sessions::codex_pane_env_from_config(&state.config, req.agent);
-        // I-188：无 profile 的宿主默认恢复走 shell 命令路径，Antigravity 显式剥 ssh 变量。
-        append_antigravity_host_default_ssh_strip(req.agent, &mut pane_env);
-        // 092 S8 panel 路径：宿主默认恢复同样接入邮局通道注入。
-        apply_panel_mail_inject_to_launch_env_list(
-            &state.config,
-            req.agent,
-            &instance_name,
-            &cwd_path,
-            &mut resume_argv,
-            &mut pane_env,
-        ).await;
-        let cmd = build_host_default_shell_cmd_for_agent(
-            &state.config.user_home,
-            req.agent,
-            &cwd_path,
-            &pane_env,
-            &resume_argv,
-        );
-        // T140/C656 #3：四家原生恢复命令前追加条件剥离（其他 agent 逐字节不变）。
-        let cmd = prepend_native_conditional_strip(cmd, req.agent, &state.config.data_dir);
-
-        let mut labels = BTreeMap::new();
-        labels.insert(
-            "agent_panel.agent".to_string(),
-            req.agent.as_str().to_string(),
-        );
-        labels.insert("agent_panel.session_id".to_string(), session_id.clone());
-        // B5-06: host-default agy resumes pin `codinghub.agy_home` to the
-        // host home for later restarts.
-        sync_antigravity_preserved_home_label(
-            req.agent,
-            Some(&state.config.user_home),
-            &mut labels,
-        );
-        let user_home = &state.config.user_home;
-        if let Some(space) = find_herdr_space_for_cwd(&state.herdr, &cwd_path, user_home).await {
-            labels.insert("herdr.space".to_string(), space);
-        }
-
-        // Launch a clean interactive /bin/bash shell (identical to Ovis native terminals)
-        // so foreground PID tracking, job control, and future in-place restarts work seamlessly.
-        let term = state
-            .herdr
-            .run_terminal(RunTerminalParams {
-                argv: vec!["/bin/bash".to_string()],
-                cwd: cwd_path.display().to_string(),
-                name: custom_name,
-                env: BTreeMap::new(),
-                labels,
-                outlive_parent: true,
-                no_parent: true,
-                no_notify: true,
-            })
-            .await?;
-
-        // I-077：空壳就绪等待取代裸 sleep(150ms)，注入前套 PTY 复位前缀
-        wait_for_fresh_bash_ready(&state.herdr, &term.address).await;
-        if let Err(err) = state
-            .herdr
-            .send_text(&term.address, &wrap_shell_reset_command(&cmd))
-            .await
-        {
-            // I-077：发送失败清理刚建空壳（kill + rm），不留孤儿 bash 终端；
-            // 按实际清理结果报告，失败时带终端编号要求手动清理（R1 #4）。
-            let cleanup_failed =
-                terminal_cleanup_failed(&state.herdr, &term.address, true).await;
-            if cleanup_failed {
-                return Err(ApiError::internal(format!(
-                    "向新建空壳终端 {} 注入宿主默认启动命令失败，清理失败，终端 {} 仍残留，请手动清理: {err}",
-                    term.address, term.address
-                )));
-            }
-            return Err(ApiError::internal(format!(
-                "向新建空壳终端 {} 注入宿主默认启动命令失败，已清理该终端: {err}",
-                term.address
-            )));
-        }
-
-        if let Some(prompt) = req
-            .initial_prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            // I-077：等 Agent 前台进程启动后再投递（至少 1500ms 缓冲，绝不 0ms 写进 bash）
-            wait_for_agent_before_initial_prompt(&state.herdr, &term.address).await;
-            let _ = state.herdr.send_text(&term.address, prompt).await;
-        }
-
-        // C651 #1c & #1d：无 profileId 同名宿主恢复成功后，删除同名且 herdr_address
-        // 与当前终端编号不同的旧实例记录（彻底解除旧 API 卡绑定与临时模型列）；
-        // 数据库写失败绝不吞掉：清理刚建终端并返回错误。
-        let db_cleanup_res = state
-            .db
-            .delete_stale_instance_by_name(&instance_name, &term.address)
-            .and_then(|_| {
-                if let Some(ref tname) = term.name {
-                    if tname != &instance_name {
-                        state
-                            .db
-                            .delete_stale_instance_by_name(tname, &term.address)?;
-                    }
-                }
-                Ok(())
-            });
-        if let Err(err) = db_cleanup_res {
-            return Err(cleanup_new_terminal_and_format_db_error(
-                &state.herdr,
-                &term.address,
-                "清理同名旧实例记录失败",
-                &err,
-            )
-            .await);
-        }
-
-        let mut view = build_instance_view(&term, None, Some(&state.db));
-        view.agent = Some(req.agent);
-        view.session_id = Some(session_id);
-        view.managed_by_panel = false;
-        view.reused_shell = Some(false);
-        return Ok((StatusCode::CREATED, Json(view)));
-    };
-
-    // I-076：选鉴权恢复（带 profileId）双表硬禁（Deny 绝对优先于 Allow）——
-    // 命中不可用表一律 400，仅保留宿主默认鉴权「恢复会话」
-    if !supports_isolated_profile_switch(req.agent) {
-        return Err(ApiError::bad_request(format!(
-            "平台 {} 已被单卡隔离换号/选鉴权恢复防呆双表硬禁（不可用平台）：请去掉 profileId 改用宿主默认鉴权「恢复会话」",
-            req.agent
-        )));
     }
-
-    let row = state
-        .db
-        .get_profile(profile_id)?
-        .ok_or_else(|| ApiError::not_found(format!("profile {profile_id} not found")))?;
-
-    if row.summary.agent != req.agent {
-        return Err(ApiError::bad_request(format!(
-            "Profile '{}' 属于 {}，与请求的 agent {} 不匹配",
-            row.summary.name, row.summary.agent, req.agent
-        )));
+    let instances_dir_candidate = state.config.instances_dir().join(&instance_name);
+    if !resume_old_copy_dirs.contains(&instances_dir_candidate) {
+        resume_old_copy_dirs.push(instances_dir_candidate);
     }
-
-    let mut payload = decrypt_row_payload(&state, &row)?;
-    let provider = provider_for(req.agent);
-    if let Ok(true) =
-        crate::quota::ensure_fresh_oauth_payload(&state, &row, &mut payload, false).await
-    {
-        let check = crate::api::profiles::check_payload_with_panel_home(
-            req.agent,
-            &payload,
-            &state.config.user_home,
-        );
-        let _ = state.db.update_check_result(
-            &row.summary.id,
-            &check.checked_at,
-            &check.status,
-            &check.message,
-        );
-    }
-
-    let host_default_target =
-        profile_host_default_target(req.agent, &payload, &state.config.user_home)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let is_host_default = matches!(host_default_target, Some((_, true)));
-
-    let instance_dir = state.config.instances_dir().join(&instance_name);
-    // 阶段 137 S2（C597 #2）：claude/codex ApiKey 恢复前先查实例目录占用：
-    // CLI 本体在跑 → 409「同名会话正在运行」零写入；仅剩孤儿 Codex daemon
-    // → 清理后继续按现有逻辑恢复。
-    if !is_host_default
-        && matches!(req.agent, AgentKind::Claude | AgentKind::Codex)
-        && row.summary.auth_kind == AuthKind::ApiKey
-    {
-        guard_instance_dir_not_in_use_by_cli(&state, req.agent, &instance_dir).await?;
-    }
-    // C608：从历史恢复且目标是 Codex API 卡时，写目录前先做只读供应商兼容校验与旧 id 别名解析。
-    let target_is_api_card = row.summary.auth_kind == AuthKind::ApiKey
-        || payload
-            .base_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-    // I-296：历史恢复到官方账号必须提前说明——打开守卫（true），在写目录 /
-    // 起终端之前 409；唯一例外是目标为宿主默认账号且宿主 config.toml 定义了
-    // 该供应商（用户原生自配，exempt=true 时只读探测放行）。
-    if let Some(alias_provider) = resolve_codex_resume_provider_compat(
+    let instances_root = state.config.instances_dir();
+    check_native_old_copy_sessions_conflict_for_dirs(
         req.agent,
-        &session_id,
-        &instance_dir,
         &state.config.user_home,
-        target_is_api_card,
-        true,
-        is_host_default,
-    )? {
-        payload
-            .provider_options
-            .insert("codexModelProvider".to_string(), alias_provider.clone());
-        payload
-            .provider_options
-            .insert("providerId".to_string(), alias_provider);
-    }
-    if req.agent == AgentKind::Codex && !is_host_default {
-        assert_instance_config_not_symlink(&instance_dir, "config.toml")?;
-    }
-    let dir_existed_before = instance_dir.exists();
-    // S2 单源：ApiKey 卡先在内存 payload 副本上做运行配置视图投影（清掉的参数
-    // 不会从旧 encrypted_payload 复活进隔离目录）。
-    let runtime_settings = row
-        .summary
-        .runtime_settings
-        .clone()
-        .filter(|s| !s.is_empty());
-    if let Some(settings) = runtime_settings.as_ref() {
-        if row.summary.auth_kind == AuthKind::ApiKey {
-            apply_runtime_settings_overlay_to_api_view(
-                req.agent,
-                settings,
-                &mut payload.model,
-                &mut payload.provider_options,
-            );
-        }
-    }
-    let mut env_map = if is_host_default && req.agent == AgentKind::Antigravity {
-        // I-137: host-default agy resume does not create an unused isolated dir.
-        let mut env = crate::providers::antigravity::build_account_env(&state.config.user_home, true);
-        for (k, v) in &payload.extra_env {
-            let kt = k.trim();
-            if !kt.is_empty() && kt != crate::providers::antigravity::AGY_ACCOUNT_HOME_ENV {
-                env.insert(kt.to_string(), v.clone());
-            }
-        }
-        env
-    } else {
-        ensure_api_snapshot_skeleton(&state, req.agent, &row, &payload, &instance_dir)?;
-        provider.prepare_isolated_dir_with_options(
-            &instance_dir,
-            &state.config.user_home,
-            &payload,
-            isolated_dir_options_for_profile(&row),
-        )?
-    };
+        &resume_old_copy_dirs,
+        Some(&instances_root),
+        &session_id,
+    )?;
 
-    inject_pane_launch_env(&state.config, req.agent, &mut env_map);
+    // D-112 (H02 / AT-D112-V5-05)：Codex 第三方 API 历史会话一律零写盘返回 409 Conflict
+    // （取消 host_default_exempt 例外，严格一刀切）。
+    if req.agent == AgentKind::Codex {
+        let roots = [
+            state.config.instances_dir().join(&instance_name),
+            state.config.agent_api_shared_dir(AgentKind::Codex),
+            state.config.user_home.join(".codex"),
+        ];
+        if let Some(provider) = read_codex_session_model_provider_in_roots(&session_id, &roots) {
+            if !provider.eq_ignore_ascii_case("openai") {
+                return Err(ApiError::conflict(
+                    "Codex 第三方 API 历史会话不支持恢复",
+                ));
+            }
+        }
+    }
 
-    let argv = if is_host_default {
-        // I-137: never create an unused isolated dir, run-session.sh, or overwrite host
-        // ~/.codex / ~/.claude config files; apply runtime settings cleanly via CLI flags / env.
-        let mut launch_extra_args = Vec::new();
-        if let Some(settings) = runtime_settings.as_ref() {
-            launch_extra_args = build_host_default_runtime_cli_flags(
-                &state,
-                req.agent,
-                &row.summary.id,
-                row.summary.cached_models.as_deref(),
-                settings,
-                &user_extra_args,
-                &mut env_map,
-            );
-        }
-        launch_extra_args.extend(user_extra_args.iter().cloned());
-        let mut resume_argv = crate::sessions::wrap_pane_launch_argv_from_config(
+    let mut resume_argv = crate::sessions::wrap_pane_launch_argv_from_config(
+        &state.config,
+        req.agent,
+        crate::sessions::build_resume_argv_from_config(
             &state.config,
             req.agent,
-            crate::sessions::build_resume_argv_from_config(
-                &state.config,
-                req.agent,
-                &session_id,
-                req.full_access,
-                &launch_extra_args,
-            )
-            .map_err(|e| ApiError::bad_request(e.to_string()))?,
-        );
-        // 092 S8 panel 路径：选鉴权（宿主默认）恢复同样接入邮局通道注入。
-        apply_panel_mail_inject_to_launch(
-            &state.config,
-            req.agent,
-            &instance_name,
-            &cwd_path,
-            &mut resume_argv,
-            &mut env_map,
-        ).await;
-        resume_argv
-    } else {
-        inject_instance_marker(&mut env_map, &instance_dir);
-        // Layer this profile's own non-secret runtime settings on top of the
-        // freshly prepared isolated dir (pure-config channel: never touches
-        // credential files).
-        if let Some(mut settings) = runtime_settings {
-            if req.agent == AgentKind::Antigravity {
-                if let Some(ref m) = settings.default_model {
-                    if !crate::api::profiles::is_agy_model_valid_in_cache(
-                        Some(&state.config.data_dir),
-                        &row.summary.id,
-                        row.summary.cached_models.as_deref(),
-                        m,
-                    ) {
-                        settings.default_model = None;
-                        settings.default_thinking_level = None;
-                    }
-                }
-            }
-            let ctx = crate::api::profiles::runtime_apply_context(req.agent, &payload);
-            provider.apply_runtime_settings_to_isolated_dir(&instance_dir, &settings, &ctx)?;
-        }
-        let mut resume_extra_args = user_extra_args.clone();
-        if req.agent == AgentKind::Codex && target_is_api_card {
-            if let Some(model) = payload
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !resume_extra_args.iter().any(|t| t == "-m" || t == "--model") {
-                    resume_extra_args.push("-m".to_string());
-                    resume_extra_args.push(model.to_string());
-                }
-            }
-        }
-        let mut resume_argv = crate::sessions::wrap_pane_launch_argv_from_config(
-            &state.config,
-            req.agent,
-            crate::sessions::build_resume_argv_from_config(
-                &state.config,
-                req.agent,
-                &session_id,
-                req.full_access,
-                &resume_extra_args,
-            )
-            .map_err(|e| ApiError::bad_request(e.to_string()))?,
-        );
-        // 092 S8 panel 路径：隔离恢复把注入合入 run-session.sh 的 export / exec 前置数据。
-        apply_panel_mail_inject_to_launch(
-            &state.config,
-            req.agent,
-            &instance_name,
-            &cwd_path,
-            &mut resume_argv,
-            &mut env_map,
-        ).await;
-        let script_path = write_launch_script(&instance_dir, &cwd_path, &env_map, &resume_argv)?;
-        build_shell_wrapper_argv(&script_path)
-    };
+            &session_id,
+            req.full_access,
+            &user_extra_args,
+        )
+        .map_err(|e| ApiError::bad_request(e.to_string()))?,
+    );
+    let custom_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_instance_name)
+        .transpose()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let mut pane_env = crate::sessions::codex_pane_env_from_config(&state.config, req.agent);
+    // I-188：宿主默认恢复走 shell 命令路径，Antigravity 显式剥 ssh 变量。
+    append_antigravity_host_default_ssh_strip(req.agent, &mut pane_env);
+    // 092 S8 panel 路径：宿主默认恢复接入邮局基础通道注入。
+    apply_panel_mail_inject_to_launch_env_list(
+        &state.config,
+        req.agent,
+        &instance_name,
+        &cwd_path,
+        &mut resume_argv,
+        &mut pane_env,
+    )
+    .await;
+    let cmd = build_host_default_shell_cmd_for_agent(
+        &state.config.user_home,
+        req.agent,
+        &cwd_path,
+        &pane_env,
+        &resume_argv,
+    );
+    // T140/C656 #3：四家原生恢复命令前追加条件剥离（其他 agent 逐字节不变）。
+    let cmd = prepend_native_conditional_strip(cmd, req.agent, &state.config.data_dir);
 
     let mut labels = BTreeMap::new();
-    labels.insert("agent_panel.managed".to_string(), "true".to_string());
     labels.insert(
         "agent_panel.agent".to_string(),
         req.agent.as_str().to_string(),
     );
-    labels.insert("agent_panel.profile_id".to_string(), row.summary.id.clone());
-    labels.insert(
-        "agent_panel.profile_name".to_string(),
-        row.summary.name.clone(),
-    );
     labels.insert("agent_panel.session_id".to_string(), session_id.clone());
-    if !is_host_default {
-        labels.insert(
-            "agent_panel.instance_dir".to_string(),
-            instance_dir.display().to_string(),
-        );
-    }
-    let agy_home_value = agy_home_label_value(req.agent, &host_default_target, &env_map);
-    sync_antigravity_preserved_home_label(req.agent, agy_home_value.as_deref(), &mut labels);
+    sync_antigravity_preserved_home_label(
+        req.agent,
+        Some(&state.config.user_home),
+        &mut labels,
+    );
     let user_home = &state.config.user_home;
     if let Some(space) = find_herdr_space_for_cwd(&state.herdr, &cwd_path, user_home).await {
         labels.insert("herdr.space".to_string(), space);
     }
 
-    let term = match state
+    let term = state
         .herdr
         .run_terminal(RunTerminalParams {
-            argv,
+            argv: vec!["/bin/bash".to_string()],
             cwd: cwd_path.display().to_string(),
-            name: Some(instance_name.clone()),
-            env: env_to_btree(env_map),
+            name: custom_name,
+            env: BTreeMap::new(),
             labels,
             outlive_parent: true,
             no_parent: true,
             no_notify: true,
         })
+        .await?;
+
+    wait_for_fresh_bash_ready(&state.herdr, &term.address).await;
+    if let Err(err) = state
+        .herdr
+        .send_text(&term.address, &wrap_shell_reset_command(&cmd))
         .await
     {
-        Ok(t) => t,
-        Err(err) => {
-            if !is_host_default && !dir_existed_before && !is_dir_in_use_by_live_process(&instance_dir) {
-                let _ = std::fs::remove_dir_all(&instance_dir);
-            }
-            return Err(err.into());
+        let cleanup_failed =
+            terminal_cleanup_failed(&state.herdr, &term.address, true).await;
+        if cleanup_failed {
+            return Err(ApiError::internal(format!(
+                "向新建空壳终端 {} 注入宿主默认启动命令失败，清理失败，终端 {} 仍残留，请手动清理: {err}",
+                term.address, term.address
+            )));
         }
-    };
+        return Err(ApiError::internal(format!(
+            "向新建空壳终端 {} 注入宿主默认启动命令失败，已清理该终端: {err}",
+            term.address
+        )));
+    }
 
     // I-137: briefly check post-launch status to catch immediate crashes / bad CLI flags
     // while gracefully tolerating mocked or unavailable `terminal.get` in unit tests.
@@ -1356,9 +1062,6 @@ pub async fn resume_session(
         let cleanup_failed =
             terminal_cleanup_failed(&state.herdr, &term.address, false).await;
         let _ = state.db.delete_instance(&instance_name);
-        if !is_host_default && !dir_existed_before && !is_dir_in_use_by_live_process(&instance_dir) {
-            let _ = std::fs::remove_dir_all(&instance_dir);
-        }
         return Err(ApiError::bad_request(append_cleanup_failure_note(
             format_fast_exit_error(req.agent, &details, screen_text.as_deref()),
             &term.address,
@@ -1372,39 +1075,97 @@ pub async fn resume_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        wait_for_agent_before_initial_prompt(&state.herdr, &term.address).await;
         let _ = state.herdr.send_text(&term.address, prompt).await;
     }
 
-    let created_at = Utc::now().to_rfc3339();
-    let record = StoredInstanceRecord {
-        name: instance_name,
-        herdr_address: Some(term.address.clone()),
-        agent: req.agent,
-        profile_id: row.summary.id,
-        profile_name: row.summary.name,
-        cwd: cwd_path.display().to_string(),
-        profile_dir: if is_host_default {
-            String::new()
-        } else {
-            instance_dir.display().to_string()
-        },
-        extra_args: user_extra_args,
-        created_at,
-    };
-    // C651 #1d + C654 #3：带 profileId 恢复落库与清空两列合并单事务，失败清理终端并如实上报。
-    if let Err(err) = state
+    let db_cleanup_res = state
         .db
-        .upsert_instance_with_launch_override(&record, None, None)
-    {
+        .delete_stale_instance_by_name(&instance_name, &term.address)
+        .and_then(|_| {
+            if let Some(ref tname) = term.name {
+                if tname != &instance_name {
+                    state
+                        .db
+                        .delete_stale_instance_by_name(tname, &term.address)?;
+                }
+            }
+            Ok(())
+        });
+    if let Err(err) = db_cleanup_res {
         return Err(cleanup_new_terminal_and_format_db_error(
             &state.herdr,
             &term.address,
-            "保存恢复实例记录失败",
+            "清理同名旧实例记录失败",
             &err,
         )
         .await);
     }
 
-    let view = build_instance_view(&term, Some(&record), Some(&state.db));
+    let mut view = build_instance_view(&term, None, Some(&state.db));
+    view.agent = Some(req.agent);
+    view.session_id = Some(session_id);
+    view.managed_by_panel = false;
+    view.reused_shell = Some(false);
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// D-112：剥离 `extra_args` 中的模型与思考等级/effort 覆盖参数，保证历史恢复只传环境。
+pub(super) fn strip_model_and_effort_extra_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let trimmed = arg.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "-m" | "--model"
+                | "--effort"
+                | "--thinking"
+                | "--thinking-level"
+                | "--reasoning-effort"
+                | "--subagent-model"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if lower.starts_with("--model=")
+            || lower.starts_with("--effort=")
+            || lower.starts_with("--thinking=")
+            || lower.starts_with("--thinking-level=")
+            || lower.starts_with("--reasoning-effort=")
+            || lower.starts_with("--subagent-model=")
+        {
+            continue;
+        }
+        if lower == "-c" || lower == "--config" {
+            // Check next token in a separate peek? Simpler: handle below via index loop.
+            out.push(arg.clone());
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    // Second pass: remove `-c model=...` / `-c model_reasoning_effort=...` pairs
+    let mut final_out = Vec::with_capacity(out.len());
+    let mut i = 0;
+    while i < out.len() {
+        let lower = out[i].trim().to_ascii_lowercase();
+        if (lower == "-c" || lower == "--config") && i + 1 < out.len() {
+            let next_lower = out[i + 1].trim().to_ascii_lowercase();
+            if next_lower.starts_with("model=")
+                || next_lower.starts_with("model_reasoning_effort=")
+                || next_lower.starts_with("reasoning_effort=")
+            {
+                i += 2;
+                continue;
+            }
+        }
+        final_out.push(out[i].clone());
+        i += 1;
+    }
+    final_out
 }

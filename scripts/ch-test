@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# ch-test [--all | --changed [base_ref]] [--jobs N] [--dry-run] [--exclude <name>]
+# Compile once via ch-build, then run test binaries in parallel.
+set -euo pipefail
+mode="all"; base_ref=""; jobs="${CH_TEST_JOBS:-2}"; dry_run=0; excludes=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --all) mode="all"; shift ;;
+    --changed) mode="changed"; shift; if [[ $# -gt 0 && "$1" != --* ]]; then base_ref="$1"; shift; fi ;;
+    --jobs|-j) jobs="$2"; shift 2 ;;
+    --dry-run) dry_run=1; shift ;;
+    --exclude) excludes+=("$2"); shift 2 ;;
+    *) echo "usage: ch-test [--all | --changed [base_ref]] [--jobs N] [--dry-run] [--exclude <name>]" >&2; exit 2 ;;
+  esac
+done
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+ch_build="${CH_BUILD_BIN:-$script_dir/ch-build}"
+[[ -x "$ch_build" ]] || ch_build="ch-build"
+repo_root="$(git rev-parse --show-toplevel)"
+crates_dir="$repo_root/crates"
+[[ -f "$crates_dir/Cargo.toml" ]] || { echo "ch-test: missing $crates_dir/Cargo.toml" >&2; exit 2; }
+pkg_args=(--workspace)
+if [[ "$mode" == "changed" ]]; then
+  changed="$({
+    git -C "$repo_root" diff --name-only
+    git -C "$repo_root" diff --name-only --cached
+    git -C "$repo_root" ls-files --others --exclude-standard
+    if [[ -n "$base_ref" ]]; then git -C "$repo_root" diff --name-only "$base_ref"; fi
+  } | sort -u)"
+  resolved="$(printf '%s\n' "$changed" | python3 -c '
+import json, pathlib, subprocess, sys
+crates = pathlib.Path(sys.argv[1])
+files = [l.strip() for l in sys.stdin if l.strip()]
+if not files: print("NONE"); sys.exit(0)
+if any(f in ("crates/Cargo.toml", "crates/Cargo.lock") for f in files): print("ALL"); sys.exit(0)
+meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path", str(crates / "Cargo.toml")]))
+pkgs = {p["name"]: p for p in meta["packages"]}
+roots, rev = set(), {n: set() for n in pkgs}
+for n, p in pkgs.items():
+    for d in p["dependencies"]:
+        if d["name"] in pkgs: rev[d["name"]].add(n)
+    mp = str(pathlib.Path(p["manifest_path"]).parent)
+    for f in files:
+        fp = str((crates.parent / f).resolve())
+        if fp == mp or fp.startswith(mp + "/"): roots.add(n)
+if not roots: print("NONE"); sys.exit(0)
+seen, stack = set(roots), list(roots)
+while stack:
+    cur = stack.pop()
+    for nxt in rev.get(cur, ()):
+        if nxt not in seen: seen.add(nxt); stack.append(nxt)
+print(" ".join(sorted(seen)))
+' "$crates_dir")"
+  if [[ "$resolved" == "NONE" ]]; then echo "NONE"; exit 0; fi
+  if [[ "$resolved" != "ALL" ]]; then
+    pkg_args=()
+    for p in $resolved; do pkg_args+=(-p "$p"); done
+  fi
+  (( dry_run )) && { echo "$resolved"; exit 0; }
+elif (( dry_run )); then
+  echo "ALL"; exit 0
+fi
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/ch-test.XXXXXX")"
+trap 'rm -rf "$tmp_dir"' EXIT
+want_bins=(); extra_build_args=()
+_pa=" ${pkg_args[*]} "
+if [[ "$_pa" == *" --workspace "* ]]; then
+  want_bins=(codinghub codinghub-core codinghub-webd)
+  extra_build_args=(--bins --tests)
+else
+  [[ "$_pa" == *" codinghub-cli "* ]] && want_bins+=(codinghub)
+  [[ "$_pa" == *" codinghub-core "* ]] && want_bins+=(codinghub-core)
+  [[ "$_pa" == *" codinghub-webd "* ]] && want_bins+=(codinghub-webd)
+  (( ${#want_bins[@]} > 0 )) && extra_build_args=(--bins --tests)
+fi
+t0=$(date +%s.%N)
+"$ch_build" cargo test --manifest-path "$crates_dir/Cargo.toml" "${pkg_args[@]}" ${extra_build_args[@]+"${extra_build_args[@]}"} --no-run --message-format=json >"$tmp_dir/build.json"
+t1=$(date +%s.%N)
+bins="$(python3 -c '
+import json, os, pathlib, shutil, sys
+sep = sys.argv.index("--")
+ex = set(sys.argv[1:sep])
+want = sys.argv[sep + 1:-1]
+env_path = sys.argv[-1]
+seen, bmap = set(), {}
+for line in sys.stdin:
+    if not line.startswith("{"): continue
+    try: obj = json.loads(line)
+    except Exception: continue
+    if obj.get("reason") != "compiler-artifact" or not obj.get("executable"): continue
+    exe, tgt = obj["executable"], obj.get("target", {})
+    name, prof = tgt.get("name", ""), obj.get("profile", {})
+    if not prof.get("test") and "bin" in tgt.get("kind", []): bmap[name] = exe
+    if prof.get("test") and name not in ex and exe not in seen:
+        mdir = str(pathlib.Path(obj["manifest_path"]).parent) if obj.get("manifest_path") else "."
+        seen.add(exe); print(f"{mdir}\t{exe}")
+for w in want:
+    exe = bmap.get(w)
+    if not exe or not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+        print(f"ch-test: missing fresh bin artifact in build.json for {w}", file=sys.stderr)
+        sys.exit(1)
+final_bmap = {}
+for k, exe in bmap.items():
+    p = pathlib.Path(exe)
+    if not (p.is_file() and os.access(p, os.X_OK)):
+        print(f"ch-test: bin artifact not executable: {exe}", file=sys.stderr)
+        sys.exit(1)
+    prof_dir = p.parent.parent if p.parent.name == "deps" else p.parent
+    top = prof_dir / k
+    if p.resolve() != top.resolve():
+        tmp_top = prof_dir / f".{k}.ch-test.{os.getpid()}"
+        try:
+            os.link(p, tmp_top)
+        except OSError:
+            shutil.copy2(p, tmp_top)
+        os.replace(tmp_top, top)
+    final_bmap[k] = str(top)
+with open(env_path, "w") as ef:
+    for k, v in sorted(final_bmap.items()): ef.write(f"CARGO_BIN_EXE_{k}={v}\n")
+' "${excludes[@]+"${excludes[@]}"}" -- "${want_bins[@]+"${want_bins[@]}"}" "$tmp_dir/bin-env.txt" <"$tmp_dir/build.json")"
+echo "CH_TEST_COMPILE_SEC=$(awk "BEGIN{printf \"%.2f\", $t1-$t0}") BIN_COUNT=$(printf '%s\n' "$bins" | grep -c . || true)"
+[[ -n "$bins" ]] || exit 0
+[[ -z "${CODINGHUB_DEPLOY_ROOT:-}" && -d "$repo_root/initializer/templates" ]] && export CODINGHUB_DEPLOY_ROOT="$repo_root"
+export CH_TEST_TMP="$tmp_dir"
+ulimit -Sn "$(ulimit -Hn 2>/dev/null || echo 65536)" 2>/dev/null || ulimit -Sn 65536 2>/dev/null || true
+t2=$(date +%s.%N)
+printf '%s\n' "$bins" | xargs -P "$jobs" -I{} bash -c '
+  IFS=$'\''\t'\'' read -r mdir exe <<<"$1"; base="$(basename "$exe")"; out="$CH_TEST_TMP/$base.log"
+  mapfile -t _be <"$CH_TEST_TMP/bin-env.txt"
+  if (cd "$mdir" && env "${_be[@]}" CARGO_MANIFEST_DIR="$mdir" "$exe" --quiet >"$out" 2>&1); then echo "PASS $base"; else rc=$?; echo "FAIL($rc) $base"; tail -n 15 "$out"; echo "$base" >>"$CH_TEST_TMP/failed"; fi
+' _ {}
+t3=$(date +%s.%N)
+echo "CH_TEST_RUN_SEC=$(awk "BEGIN{printf \"%.2f\", $t3-$t2}")"
+if [[ -s "$tmp_dir/failed" ]]; then echo "ch-test: failed binaries: $(tr '\n' ' ' <"$tmp_dir/failed")" >&2; exit 1; fi

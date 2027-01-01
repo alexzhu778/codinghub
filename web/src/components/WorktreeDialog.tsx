@@ -196,7 +196,7 @@ export function WorktreeDialog({ mode, workspace, machineName, onClose, onOpened
         }
         if (!last) { setError(t("It is installed. Waiting for this PC to offer it here…")); return false; }
         if (outcome.kind === "failed") setError(said(outcome.reason));
-        else setError(t("It is installed, but this PC does not offer it here yet. Restart Ovis on the PC, or start it in a terminal tab."));
+        else setError(t("It is installed, but this PC does not offer it here yet. Restart CodingHub on the PC, or start it in a terminal tab."));
         setRefreshing(false);
         return true;
       },

@@ -1,0 +1,17 @@
+[package]
+name = "ovis-file-view-edit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+js-blank.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+sha2.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+ovis-file-reader.workspace = true

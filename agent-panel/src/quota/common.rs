@@ -397,8 +397,10 @@ pub(super) fn persist_synced_payload(
 
 
 /// Resolve the vendor quota target for a third-party API-key profile from
-/// its effective `base_url`, falling back to `piProviderId` and (when
-/// `base_url` is absent/empty) `presetId == "opencode-go"`.
+/// its effective `base_url`. When `base_url` is non-empty, only the URL is
+/// authoritative (no fallback to `piProviderId` or `presetId`). When
+/// `base_url` is absent/empty, fall back to `piProviderId` and
+/// `presetId == "opencode-go"`.
 pub(crate) fn resolve_api_vendor_quota_target(
     row: &ProfileRow,
     payload: &SecretPayload,
@@ -415,8 +417,8 @@ pub(crate) fn resolve_api_vendor_quota_target(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
-    if let Some(target) = classify_api_vendor_quota_target(base_url) {
-        return Some(target);
+    if base_url.is_some() {
+        return classify_api_vendor_quota_target(base_url);
     }
     let pi_provider = payload
         .provider_options
@@ -424,22 +426,14 @@ pub(crate) fn resolve_api_vendor_quota_target(
         .map(String::as_str)
         .or_else(|| payload.provider_options.get("providerId").map(String::as_str))
         .or(row.summary.pi_provider_id.as_deref());
-    // C676 #4 guard: the bare `opencode` provider id maps to the Go quota
-    // target only for empty-base_url cards. A card carrying an explicit
-    // non-Go URL (pay-as-you-go `/zen/v1`, relay, …) is authoritative —
-    // its URL already failed Go classification above, so it stays
-    // unsupported instead of being routed to the Go usage endpoint.
-    let bare_opencode_with_url = base_url.is_some()
-        && pi_provider
-            .map(|p| p.trim().eq_ignore_ascii_case("opencode"))
-            .unwrap_or(false);
-    if !bare_opencode_with_url {
-        if let Some(target) = classify_pi_provider_quota_target(pi_provider) {
-            return Some(target);
-        }
+    if let Some(target) = classify_pi_provider_quota_target(pi_provider) {
+        return Some(target);
     }
-    if base_url.is_none()
-        && payload.provider_options.get("presetId").map(|s| s.trim()).is_some_and(|p| {
+    if payload
+        .provider_options
+        .get("presetId")
+        .map(|s| s.trim())
+        .is_some_and(|p| {
             p.eq_ignore_ascii_case("opencode-go") || p.eq_ignore_ascii_case("opencode")
         })
     {
@@ -523,9 +517,9 @@ pub async fn fetch_api_vendor_quota(
 }
 
 
-/// 阶段 135 S2a（C568）：API 账号池条目单次查额入口。先以现行纯分类器
-/// `classify_api_vendor_quota_target`（按 `base_url`）与
-/// `classify_pi_provider_quota_target`（按 Pi provider id 兜底）路由，
+/// 阶段 135 S2a（C568）：API 账号池条目单次查额入口。当 `base_url` 非空时
+/// 仅以 `classify_api_vendor_quota_target` 按网址分类（绝不回落 `provider_id`）；
+/// 仅当 `base_url` 为空时才以 `classify_pi_provider_quota_target` 按厂家名兜底。
 /// 命中后委托 `fetch_api_vendor_quota_inner` 复用既有厂商余额端点——
 /// 一个池条目只构造一张合成卡、只发一次查额请求，绝不逐张受管卡重复查询。
 /// `quota_url_override` 仅对 OpenCode Go 目标生效（loopback mock 注入面，
@@ -539,21 +533,12 @@ pub async fn fetch_api_pool_entry_quota(
     quota_url_override: Option<&str>,
     updated_at: String,
 ) -> Result<QuotaSnapshot> {
-    let target = classify_api_vendor_quota_target(base_url).or_else(|| {
-        // Same bare-`opencode` guard as `resolve_api_vendor_quota_target`:
-        // explicit non-Go URLs never fall back to the Go quota target.
-        let bare_opencode_with_url = base_url
-            .map(str::trim)
-            .is_some_and(|u| !u.is_empty())
-            && provider_id
-                .map(|p| p.trim().eq_ignore_ascii_case("opencode"))
-                .unwrap_or(false);
-        if bare_opencode_with_url {
-            None
-        } else {
-            classify_pi_provider_quota_target(provider_id)
-        }
-    });
+    let effective_base_url = base_url.map(str::trim).filter(|s| !s.is_empty());
+    let target = if effective_base_url.is_some() {
+        classify_api_vendor_quota_target(effective_base_url)
+    } else {
+        classify_pi_provider_quota_target(provider_id)
+    };
     let Some(_target) = target else {
         return Ok(QuotaSnapshot {
             supported: false,
@@ -670,7 +655,7 @@ pub fn merge_quota_result_preserving_old(
                 account_email: previous.and_then(|p| p.account_email.clone()),
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(err.to_string()),
+                error: Some(classify_refresh_failure_error("quota", &err)),
                 updated_at: Utc::now().to_rfc3339(),
             };
             merge_quota_snapshot_preserving_old(previous, err_snapshot)
@@ -756,17 +741,14 @@ pub(super) async fn fetch_profile_quota_inner(
                 );
             }
             Ok(false) => {}
-            Err(e) => {
+            Err(err) => {
                 return Ok(QuotaSnapshot {
                     supported: true,
                     plan_tier: None,
                     account_email: None,
                     windows: Vec::new(),
                     is_forbidden: false,
-                    error: Some(format!(
-                        "Token 自动续期失败: {}",
-                        sanitize_vendor_error_text(&e.to_string(), "")
-                    )),
+                    error: Some(classify_refresh_failure_error(row.summary.agent.as_str(), &err)),
                     updated_at,
                 });
             }
@@ -786,7 +768,7 @@ pub(super) async fn fetch_profile_quota_inner(
             return match opencode_go_url_override {
                 Some(_) => {
                     fetch_api_vendor_quota_inner(
-                        state.oauth.http_client(),
+                        state.oauth.quota_http_client(),
                         row,
                         &payload,
                         updated_at,
@@ -795,7 +777,7 @@ pub(super) async fn fetch_profile_quota_inner(
                     .await
                 }
                 None => {
-                    fetch_api_vendor_quota(state.oauth.http_client(), row, &payload, updated_at)
+                    fetch_api_vendor_quota(state.oauth.quota_http_client(), row, &payload, updated_at)
                         .await
                 }
             };
@@ -807,7 +789,7 @@ pub(super) async fn fetch_profile_quota_inner(
         // before any payload decryption or OAuth refresh.
         AgentKind::Codex => {
             fetch_codex_quota(
-                state.oauth.http_client(),
+                state.oauth.quota_http_client(),
                 &state.config.user_home,
                 row,
                 &payload,
@@ -833,11 +815,11 @@ pub(super) async fn fetch_profile_quota_inner(
             updated_at,
         }),
         AgentKind::Copilot => {
-            fetch_copilot_quota(state.oauth.http_client(), row, &payload, updated_at).await
+            fetch_copilot_quota(state.oauth.quota_http_client(), row, &payload, updated_at).await
         }
         AgentKind::Grok => {
             fetch_grok_quota(
-                state.oauth.http_client(),
+                state.oauth.quota_http_client(),
                 &state.config.user_home,
                 row,
                 &payload,
@@ -850,7 +832,7 @@ pub(super) async fn fetch_profile_quota_inner(
         }
         AgentKind::Zcode => {
             fetch_zcode_quota(
-                state.oauth.http_client(),
+                state.oauth.quota_http_client(),
                 &state.config.user_home,
                 row,
                 &payload,
@@ -871,7 +853,7 @@ pub(super) async fn fetch_profile_quota_inner(
                     == Some(ApiVendorQuotaTarget::OpenCodeGo)
             {
                 return fetch_api_vendor_quota_inner(
-                    state.oauth.http_client(),
+                    state.oauth.quota_http_client(),
                     row,
                     &payload,
                     updated_at,
@@ -882,46 +864,19 @@ pub(super) async fn fetch_profile_quota_inner(
             // I-173 方案 ②：`opencode 2.x` 导入的 `OpenCode-live` 快照卡没有
             // Go `base_url`，自身也从不携带 Go key。复用同保险库内 OpenCode Go
             // API 档案的 key 实时查询 Go 用量：零凭据复制、零凭据改写、零回写。
+            // Stage 165 (C2): AuthKind::LiveSnapshot（OpenCode-live）已废弃屏蔽，
+            // 不再复用同库 Go key 查询或展示幽灵快照卡。
             if row.summary.auth_kind == AuthKind::LiveSnapshot {
-                if let Some((api_key, _source_profile_name)) =
-                    find_linked_opencode_go_api_key(state, &row.summary.id)
-                {
-                    let mut snapshot = match opencode_go_url_override {
-                        Some(url) => {
-                            fetch_opencode_go_vendor_quota_at(
-                                state.oauth.http_client(),
-                                url,
-                                &api_key,
-                                updated_at,
-                            )
-                            .await?
-                        }
-                        None => {
-                            fetch_opencode_go_vendor_quota(
-                                state.oauth.http_client(),
-                                &api_key,
-                                updated_at,
-                            )
-                            .await?
-                        }
-                    };
-                    // 保留 Go 计划标识与三窗口额度（5 小时 / 7 天 / 月度）；
-                    // 绝不携带 key 或邮箱（解析端已固定 account_email=None）。
-                    if snapshot.plan_tier.is_none() {
-                        snapshot.plan_tier = Some("Go".to_string());
-                    }
-                    return Ok(snapshot);
-                }
                 return Ok(QuotaSnapshot {
                     supported: false,
-                    plan_tier: Some("Go".to_string()),
+                    plan_tier: None,
                     account_email: None,
                     windows: Vec::new(),
                     is_forbidden: false,
-                    error: Some(
-                        "该平台主要使用 API Key 或暂未开放统一远程配额接口（未在面板中找到可用的 OpenCode Go API 档案）"
-                            .to_string(),
-                    ),
+                    error: Some(format!(
+                        "profile {} ({}) 为已废弃的 live_snapshot 记录，请使用原生环境 builtin-host-opencode",
+                        row.summary.name, row.summary.id
+                    )),
                     updated_at,
                 });
             }
@@ -967,13 +922,9 @@ pub(super) async fn fetch_api_vendor_quota_inner(
         _ => "API Key",
     };
     let unsupported = |updated_at: String| QuotaSnapshot {
-        supported: false,
-        plan_tier: Some(placeholder_tier.to_string()),
-        account_email: None,
-        windows: Vec::new(),
-        is_forbidden: false,
-        error: Some("该 API 供应商暂未开放公开余额查询接口".to_string()),
-        updated_at,
+        supported: false, plan_tier: Some(placeholder_tier.to_string()), account_email: None,
+        windows: Vec::new(), is_forbidden: false,
+        error: Some("该 API 供应商暂未开放公开余额查询接口".to_string()), updated_at,
     };
 
     let Some(api_key) = payload
@@ -1006,5 +957,8 @@ pub(super) async fn fetch_api_vendor_quota_inner(
             Some(url) => fetch_opencode_go_vendor_quota_at(http, url, api_key, updated_at).await,
             None => fetch_opencode_go_vendor_quota(http, api_key, updated_at).await,
         },
+        ApiVendorQuotaTarget::CommandCode => {
+            fetch_commandcode_vendor_quota(http, api_key, opencode_go_url_override, updated_at).await
+        }
     }
 }

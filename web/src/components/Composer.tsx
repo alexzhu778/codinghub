@@ -78,6 +78,7 @@ import { CodingHubComposerUsage } from "../codinghub/settings/index.ts";
 import { AgentMark } from "./AgentMark.tsx";
 import { Artifacts } from "./Artifacts.tsx";
 import { ImageLightbox } from "./ImageLightbox.tsx";
+import { isBackendCapabilitySupported } from "../codinghub/capabilities.ts";
 import { OmpBtw } from "./OmpBtw.tsx";
 import { SideQuestions } from "./SideQuestions.tsx";
 import type { GalleryImage } from "../lib/imageViewer.ts";
@@ -1167,7 +1168,7 @@ export function Composer({
     if (viewOnly || !connected || uploading || roomless || sending || (text.trim().length === 0 && carried.length === 0)) return false;
     if (terminalTyped?.name === "resume" && onOpenHistory) { setMenuDismissed(true); onOpenHistory(); return true; }
     // `/btw <question>` asks beside the conversation and never enters it; OMP answers its own /btw in its terminal
-    const side = agent !== null && kind !== "omp" ? sideQuestionOf(text) : null;
+    const side = agent !== null && kind !== "omp" && isBackendCapabilitySupported("side_question") ? sideQuestionOf(text) : null;
     if (side !== null) {
       if (carried.length > 0 || attachments.length > 0) { setNote(t("A side question can't carry files or comments.")); return false; }
       if (!side) { setNote(t("Write your question after /btw.")); return false; }
@@ -1345,9 +1346,9 @@ export function Composer({
     const askedOf = openCard.current;
     const settle = (result: boolean | string | DraftRefusal): void => {
       if (!mounted.current) return;
-      if (draft !== undefined) { if (result === true) setNote(null); else if (result !== false) setNote(draftSendNote(result, draft)); return; }
+      if (draft !== undefined) { if (result === true) setNote(null); else if (result !== false) setNote(draftSendNote(result, draft, agent)); return; }
       if (typeof result === "string" && !showsAnswer(result, askedOf)) return;
-      if (typeof result !== "boolean") setNote(typeof result === "string" ? result : "plain" in result && result.plain === true ? result.note : submitNote("input_draft", result.note));
+      if (typeof result !== "boolean") setNote(typeof result === "string" ? result : "plain" in result && result.plain === true ? result.note : submitNote("input_draft", result.note, agent));
     };
     const unconfirmed = (): void => {
       const note = t("Not confirmed. Check the terminal before sending again.");
@@ -1367,7 +1368,7 @@ export function Composer({
         unconfirmed();
       }
     });
-  }, [connected, draftKey, sending]);
+  }, [agent, connected, draftKey, sending]);
   const sendQuick = useCallback((reply: string) => sendBeside(() => onSend(reply)), [onSend, sendBeside]);
   const sendDraft = useCallback((draft: string) => sendBeside(() => onSend(draft, draft), draft), [onSend, sendBeside]);
 

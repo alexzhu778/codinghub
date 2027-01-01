@@ -1,0 +1,27 @@
+[package]
+name = "codinghub-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodingHub short-lived pure-Rust command line (codinghub / chub / codinghub-auth multi-call binary)"
+
+[[bin]]
+name = "codinghub"
+path = "src/main.rs"
+
+[dependencies]
+codinghub-rpc-types.workspace = true
+codinghub-scaffold.workspace = true
+chrono.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+scrypt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+toml_edit = "0.22"
+
+[dev-dependencies]
+tempfile.workspace = true

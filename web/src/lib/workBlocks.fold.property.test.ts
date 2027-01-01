@@ -16,6 +16,7 @@ test("Moving preceding prose into a work run preserves its fold identity (#2098)
     const [name] = names;
     if (name === undefined) throw new Error("Missing initial work run");
     const previous = new Map(tools.map((_, at) => [notes + at, name]));
+    expect(runs(after).every((run) => run.parts.every((part) => part.kind !== "text"))).toBe(true);
     expect(runNames(runs(after), index(after), previous)).toEqual(names);
   }));
 });

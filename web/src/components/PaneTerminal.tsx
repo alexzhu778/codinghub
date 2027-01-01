@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { fontSettled } from "../lib/fontFamily.ts";
 import type { GhosttyFit, GhosttyTerminal } from "../lib/ghostty/terminal.ts";
-import { ArrowLeft, ArrowUp, ChevronRight, ClipboardCheck, Clock, Eye, Pause, Quote, SendHorizontal, SquareTerminal, TextSelect, Trash2, TriangleAlert, Unplug, X } from "lucide-react";
+import { ArrowLeft, ArrowUp, ChevronRight, ClipboardCheck, Clock, Eye, Pause, Quote, SquareTerminal, TextSelect, Trash2, TriangleAlert, Unplug, X } from "lucide-react";
 import "./PaneTerminal.css";
 
 import { HerdrSocket } from "../lib/ws.ts";
@@ -19,7 +19,7 @@ import { messageQueues } from "../lib/messageQueue.ts";
 import { pendingMessages } from "../lib/pendingMessages.ts";
 import { heldOpenAtFold, heldOpenOnFocus, heldRefocusDue, heldRowError, heldRowsFold, heldRowsHidden, heldToggleShown, SHORT_PHONE_QUERY } from "../lib/heldRows.ts";
 import { arrangeNotices, dismissNotice, NO_DISMISSALS, settleDismissed, type DismissedNotices } from "../lib/composerNotices.ts";
-import { MAX_COMPOSER_CHARS, QUEUE_READY_STATUS, agentDisplayLabel, claudeMainAtRest, typedTerminalCommand } from "../lib/compose.ts";
+import { MAX_COMPOSER_CHARS, QUEUE_READY_STATUS, agentDisplayLabel, agyMainAtRest, claudeMainAtRest, typedTerminalCommand } from "../lib/compose.ts";
 import { usePaneCommands } from "../lib/usePaneCommands.ts";
 import { paneCommandsNow } from "../lib/paneCommandCache.ts";
 import { autoReturnArmed, paneLensFlags, screenReturnArmed, type PeekRequest, type TerminalPeek } from "../lib/terminalPeek.ts";
@@ -31,7 +31,7 @@ import { composerLift, greetingMemory, greetingFits, greetingFolder, roomOverCom
 import { answerHint, answerRefusal } from "../lib/promptAnswer.ts";
 import { composerDrafts } from "../lib/composerDraft.ts";
 import { appendQuote, formatTerminalQuote } from "../lib/terminalQuote.ts";
-import { canReadClipboardText, clipboardReadRefusal, copyText, readClipboardText } from "../lib/clipboard.ts";
+import { canReadClipboardText, clipboardReadRefusal, copyText, hasNativeClipboardWrite, readClipboardText } from "../lib/clipboard.ts";
 import { useMachineApi, useMachineId } from "../lib/machineContext.tsx";
 import { useSessionHistoryOffered } from "../lib/useSessionHistoryOffered.ts";
 import { paneStorageId } from "../../shared/machines.ts";
@@ -55,7 +55,7 @@ import { rememberUploadedImage } from "../lib/uploadedImages.ts";
 import { TERMINAL_HARNESSES } from "../../shared/harness-tool.ts";
 import type { PaneControls, PaneView } from "../lib/actions.ts";
 import { usePaneLane } from "../lib/chatLane.ts";
-import { quickReplyButtons, secretFieldOn, useSettings } from "../lib/settings.ts";
+import { codexDragEffective, quickReplyButtons, secretFieldOn, useSettings } from "../lib/settings.ts";
 import { createDoubleTap } from "../lib/doubleTap.ts";
 import { KEY_BAR_SHOWN_QUERY, keyBarFloats, type KeyBarItem, type KeyBarTextItem } from "../lib/keyBar.ts";
 import { readTerminalDraft, TERMINAL_LINE_LIMIT, writeTerminalDraft } from "../lib/terminalDraft.ts";
@@ -457,8 +457,9 @@ export function PaneTerminal({
   tRef.current = t;
   const osc52AllowedRef = useRef(settings.paneClipboard);
   osc52AllowedRef.current = settings.paneClipboard;
-  const codexDragRef = useRef(settings.codexDrag);
-  codexDragRef.current = settings.codexDrag;
+  const codexDragOn = codexDragEffective(settings, hasNativeClipboardWrite() || (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function"));
+  const codexDragRef = useRef(codexDragOn);
+  codexDragRef.current = codexDragOn;
   const [terminalHistory, setTerminalHistory] = useState(false);
   useTerminalImages(terminal, settings.terminalImages ?? terminalHistory, coarse);
   const narrowScreen = useMediaQuery(MIRROR_WRAP_QUERY);
@@ -517,9 +518,13 @@ export function PaneTerminal({
   }, []);
   const inputAtRest = useCallback((): boolean => {
     const term = termRef.current;
-    if (term === null || agentRef.current !== "claude") return false;
-    const lines = readScreenLines(frameRows(term), term.rows);
-    return lines !== null && claudeMainAtRest(inputRowNow(), lines);
+    if (term === null) return false;
+    const agentNow = agentRef.current;
+    if (agentNow !== "claude" && agentNow !== "agy") return false;
+    const buffer = frameRows(term);
+    const lines = readScreenLines(buffer, term.rows);
+    if (agentNow === "claude") return lines === null ? false : claudeMainAtRest(inputRowNow(), lines);
+    return agyMainAtRest(lines ?? readScreen(buffer, term.cols, term.rows).rows.map((row) => row.text));
   }, [inputRowNow]);
   // The row as the send's receipt came, before the peek's own resize: the watch starts from it, since
   // the first frame for a new grid may be herdr's reflow of the old screen (FrameGate reflowing)
@@ -800,7 +805,7 @@ export function PaneTerminal({
   }, [role]);
 
   const { pressKey, toggleModifier, abortTurn: abortTyped, dropSecondEscape } = useTypedKeys({ agent, agentStatus, barKeyRef, coarseRef, commitPendingText: commitComposing, compositionCommitPendingRef, composingRef, inputLineRef, modifiersRef, lockedRef, setLatch, consumeModifiers, paneId, reassertIfStaleRef, setInputError, socketRef, stopKeyRef, tRef, termRef });
-  const { sendDraft, discardDraft, submitComposerMessage, sendComposerText, sendTerminalLine, insertTerminalText, reassertGrid, pressEnter, toggleDirect } = useTerminalSends({ activeRef, agent, agentStatusRef, cancelTouchRef, chatView, coarse, composingRef, directTyping, draft, draftHeldForRef, followCursorRef, heldRef, hostRef, inputLine, inputRowNow, keyboardHeld, keyboardOwnerRef, keyboardToggleFocusRef, lineFocus: lineRef, knownOutcomes, lineComposingRef, machineId, modifiersRef, consumeModifiers, nudgeRedrawRef, onChatSuggestion, onImmediateSubmit: dropSecondEscape, paneId, paneRef, pendingEpochRef, pendingSubmissionsRef, reassertIfStaleRef, redrawGreeting, releaseRef, secretRef, sessionRef, setChatRefresh, setChatSent, setChatUnsent, setDraft, setStillOpen, showSentCommand, socketRef, stillOpenNote, stillOpenRef, submitRetention, tRef, termRef, updateSettings });
+  const { sendDraft, discardDraft, submitComposerMessage, sendComposerText, sendTerminalLine, insertTerminalText, reassertGrid, pressEnter, toggleDirect } = useTerminalSends({ activeRef, agent, agentStatusRef, barKeyRef, cancelTouchRef, chatView, coarse, composingRef, directTyping, draft, draftHeldForRef, followCursorRef, heldRef, hostRef, inputLine, inputRowNow, keyboardHeld, keyboardOwnerRef, keyboardToggleFocusRef, lineFocus: lineRef, knownOutcomes, lineComposingRef, machineId, modifiersRef, consumeModifiers, nudgeRedrawRef, onChatSuggestion, onImmediateSubmit: dropSecondEscape, paneId, paneRef, pendingEpochRef, pendingSubmissionsRef, reassertIfStaleRef, redrawGreeting, releaseRef, secretRef, sessionRef, setChatRefresh, setChatSent, setChatUnsent, setDraft, setStillOpen, showSentCommand, socketRef, stillOpenNote, stillOpenRef, submitRetention, tRef, termRef, updateSettings });
   // an ACP child's Stop is a person's hold (server/dispatch.ts): its turn is cancelled and the agent that called it gets no new turn
   // a PC whose Ovis has no hold yet, or a child whose real TUI has the conversation, takes the Stop key instead
   const [acpError, setAcpError] = useState<string | null>(null);
@@ -1106,7 +1111,7 @@ export function PaneTerminal({
     if (acpHold) noticeItems.push({
       id: `${owner}:acp-hold:${acpHold.child_id}:${acpHold.generation}`, priority: "activity", revision: "", warning: acpError !== null, mark: <Pause />,
       text: acpError ?? t("Stopped by you. The agent that called it cannot give it new work."),
-      actions: <button type="button" className="composer-notice-action" disabled={viewOnly} onClick={() => { setAcpError(null); void releaseAcpChild(paneId, acpHold, machineId).catch(() => setAcpError(t("Not handed back: Ovis could not reach this agent. Try again."))); }}>{t("Hand back")}</button>,
+      actions: <button type="button" className="composer-notice-action" disabled={viewOnly} onClick={() => { setAcpError(null); void releaseAcpChild(paneId, acpHold, machineId).catch(() => setAcpError(t("Not handed back: CodingHub could not reach this agent. Try again."))); }}>{t("Hand back")}</button>,
     });
     if (held) noticeItems.push({
       id: `${owner}:held`, priority: "urgent", revision: takeOver ? "open-here" : "", warning: true, mark: <Unplug />,
@@ -1118,9 +1123,9 @@ export function PaneTerminal({
       actions: <a className="composer-notice-action" href={reconnectHref(machineId, paneId)} onClick={(event) => reloadOnPlainClick(event)}>{t("Reconnect")}</a>,
     });
     if (!ended && connected && !draftIsEmpty(draft)) noticeItems.push({
-      id: `${owner}:draft`, priority: "activity", revision: `${draft.truncated ? "…" : ""}${draft.text}`, warning: false, mark: <Clock />,
+      id: `${owner}:draft`, priority: "activity", revision: `${draft.truncated ? "…" : ""}${draft.text}`, warning: true, mark: <Unplug />,
       text: <>
-        <span className="visually-hidden">{t("Input held:")}</span>
+        <span>{t("Input held:")}</span>
         {draft.text.length > 0 && <code title={draft.text}>{draft.text}</code>}
         {draft.truncated && <> {t("Some input was too long to hold and was left out.")}</>}
       </>,
@@ -1356,8 +1361,7 @@ export function PaneTerminal({
         )}
         {paneId !== null && !chatView && !ended && !connectionShown && (
           <div className="terminal-banner terminal-banner-warning" role="status">
-            {t(connectedBefore ? "Reconnecting to Ovis…" : "Connecting to Ovis…")}
-            {draft.text.length > 0 && <span className="draft-held" title={draft.text}> {t("Input held:")} <code>“{draft.text}”</code></span>}
+            {t(connectedBefore ? "Reconnecting to CodingHub…" : "Connecting to CodingHub…")}
           </div>
         )}
         {paneId !== null && peek !== null && (
@@ -1373,22 +1377,6 @@ export function PaneTerminal({
               <button type="button" className="btn btn-ghost" onClick={() => onEndPeek?.(peek)}><ArrowLeft aria-hidden="true" />{t("Back to Chat")}</button>
               {onOpenTerminal && <button type="button" className="btn btn-ghost" onClick={onOpenTerminal}>{t("Keep Terminal")}</button>}
             </span>
-          </div>
-        )}
-        {paneId !== null && !ended && connected && !draftIsEmpty(draft) && !noticesDocked && (
-          <div className="terminal-banner terminal-banner-draft" role="status">
-            <span className="visually-hidden">{t("Input held:")}</span>
-            {draft.text.length > 0 && <code className="draft-text" title={draft.text}>{draft.text}</code>}
-            <span className="draft-actions">
-              <button type="button" className="icon-button draft-send" aria-label={t("Send held input")} title={t("Send held input")} disabled={draft.text.length === 0 || observing || secretActive || held} onClick={sendDraft}>
-                <SendHorizontal aria-hidden="true" />
-              </button>
-              <button type="button" className="icon-button draft-discard" aria-label={t("Discard held input")} title={t("Discard held input")} onClick={discardDraft}>
-                <Trash2 aria-hidden="true" />
-              </button>
-            </span>
-            {draft.truncated && <span className="draft-truncated">{t("Some input could not be held and was left out.")}</span>}
-            {draft.leftOut && <span className="draft-truncated">{t("An Enter or line break was left out: Send never presses Enter.")}</span>}
           </div>
         )}
         {paneId !== null && !ended && (observing || (!chatView && viewOnly)) && (
@@ -1457,6 +1445,19 @@ export function PaneTerminal({
             this is. No tabIndex: xterm's helper textarea takes the keyboard here on attach, so a
             stop on the wrapper would only be an empty one ahead of it. */}
         <div className={`pane-terminal${paneId === null ? " is-idle" : ""}`} ref={hostRef} role={chatView ? undefined : "region"} aria-roledescription={chatView ? undefined : t("Terminal")} aria-label={chatView ? undefined : terminalName} />
+        {paneId !== null && !chatView && !ended && !draftIsEmpty(draft) && !noticesDocked && (
+          <div className="terminal-banner terminal-banner-warning terminal-banner-draft" role="status">
+            <Unplug aria-hidden="true" />
+            <span>{t("Input held:")}</span>
+            {draft.text.length > 0 && <code className="draft-text" title={draft.text}>{draft.text}</code>}
+            <span className="draft-actions">
+              <button type="button" className="btn draft-send" aria-label={t("Send held input")} title={t("Send held input")} disabled={draft.text.length === 0 || !inputReady || observing || secretActive || held} onClick={sendDraft}>{t("Send held input")}</button>
+              <button type="button" className="btn btn-ghost draft-discard" aria-label={t("Discard held input")} title={t("Discard held input")} onClick={discardDraft}>{t("Discard held input")}</button>
+            </span>
+            {draft.truncated && <span className="draft-truncated">{t("Some input could not be held and was left out.")}</span>}
+            {draft.leftOut && <span className="draft-truncated">{t("An Enter or line break was left out: Send never presses Enter.")}</span>}
+          </div>
+        )}
         {paneId !== null && !chatView && touchHandles !== null && (["start", "end"] as const).map((edge) => {
           const point = touchHandles[edge];
           return (

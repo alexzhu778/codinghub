@@ -1,0 +1,37 @@
+[package]
+name = "ovis-conv-dispatcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+indexmap.workspace = true
+js-blank.workspace = true
+libc.workspace = true
+ovis-agent-rules.workspace = true
+ovis-approvals-ext.workspace = true
+ovis-claude-store.workspace = true
+ovis-claude-transcript.workspace = true
+ovis-codex-rollout-parser.workspace = true
+ovis-conv-normalize.workspace = true
+ovis-conv-pagination.workspace = true
+ovis-conversation-and-ledgers.workspace = true
+ovis-conversation-delta.workspace = true
+ovis-grok-omp-acp-readers.workspace = true
+ovis-herdr-client.workspace = true
+ovis-kimi-grok-stores.workspace = true
+ovis-launch-process-utils.workspace = true
+ovis-outcome.workspace = true
+ovis-pane-state.workspace = true
+ovis-pi-codex-readers.workspace = true
+ovis-pi-omp-stores.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

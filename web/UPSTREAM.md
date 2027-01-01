@@ -91,7 +91,7 @@ table and the code markers name exactly the same ids.
 | CH-33 | `web/src/lib/settingsPages.ts` | `SETTINGS_PAGES` adds `"github"` (`GitBranch`, agents group) after `"api-pool"`. |
 | CH-34 | `web/src/components/SettingsDialog.tsx` | Settings renders `<CodingHubGitHubPage watching={auth?.role === "watch"} />` for the `"github"` page (after `"api-pool"`), with the sidebar label `GitHub`. |
 | CH-35 | `web/src/App.tsx` | Ovis update entry points hidden by `HIDE_UPSTREAM.ovisUpdate`: `useUpdates(locked === false && !HIDE_UPSTREAM.ovisUpdate)` (zero `/api/updates` requests) and `<UpdateNotice>` / `<DesktopUpdateNotice>` render only when `!HIDE_UPSTREAM.ovisUpdate`; the command palette carries no update action. |
-| CH-36 | `web/src/components/SettingsAboutPage.tsx` | When `HIDE_UPSTREAM.ovisUpdate` is true, About renders no `<PreviewAppUpdate>`, `<HerdrUpdateControls>` or `<UpdateControls>` (no update check/install buttons or status); the version still shows as direct text `Ovis 内核版本 {version}` / `Ovis core {version}` bypassing the brand rename (never via `t()`), instead of the renamed `Running {version}`. |
+| CH-36 | `web/src/components/SettingsAboutPage.tsx` | S230: About renders no `<PreviewAppUpdate>`, `<HerdrUpdateControls>`, `<UpdateControls>` or `<PluginsGroup>`; version shows as `CodingHub 版本 {version}` / `CodingHub {version}` alongside read-only `codinghub-core` and `herdr-core` runtime status (no visible Ovis text). |
 
 ## PaneCanvas view source
 

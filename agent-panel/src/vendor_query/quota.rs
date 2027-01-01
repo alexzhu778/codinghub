@@ -1,3 +1,4 @@
+use super::balance_and_cc::{parse_deepseek_balance_quota, parse_moonshot_balance_quota};
 use crate::models::{QuotaSnapshot, QuotaWindow};
 use crate::oauth::{
     read_response_text_limited, sanitize_vendor_error_text_with_secrets, ERROR_RESPONSE_MAX_BYTES,
@@ -26,6 +27,7 @@ pub(crate) const KIMI_CODING_GLOBAL_USAGE_URL: &str = "https://api.kimi.ai/codin
 
 /// OpenCode Go coding subscription usage endpoint (`https://opencode.ai/docs/go.md`).
 pub(crate) const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
+pub(crate) const COMMANDCODE_CREDITS_URL: &str = "https://api.commandcode.ai/v1/billing/credits";
 
 
 /// Third-party API-key vendors with a public balance / coding-plan quota endpoint,
@@ -41,6 +43,7 @@ pub enum ApiVendorQuotaTarget {
     KimiCodingCn,
     KimiCodingGlobal,
     OpenCodeGo,
+    CommandCode,
 }
 
 
@@ -57,79 +60,124 @@ impl ApiVendorQuotaTarget {
             ApiVendorQuotaTarget::KimiCodingCn => KIMI_CODING_CN_USAGE_URL,
             ApiVendorQuotaTarget::KimiCodingGlobal => KIMI_CODING_GLOBAL_USAGE_URL,
             ApiVendorQuotaTarget::OpenCodeGo => OPENCODE_GO_USAGE_URL,
+            ApiVendorQuotaTarget::CommandCode => COMMANDCODE_CREDITS_URL,
         }
     }
 }
 
 
-/// Classify OpenCode Go subscription endpoints (`https://opencode.ai/zen/go`,
-/// `/zen/go/v1`, `/inference/go`, `/inference/go/v1`) on `opencode.ai` or
-/// `*.opencode.ai` using strict host + segment-boundary path checks so
-/// pay-as-you-go `/zen`, `/zen/v1`, `/inference`, `/zen/goofy`,
-/// `/inference/google`, and foreign/relay hosts never match.
-pub(crate) fn is_opencode_go_base_url(raw: &str) -> bool {
+pub(crate) fn quota_http_error(vendor: &str, status: reqwest::StatusCode) -> String {
+    tracing::warn!(vendor, status = status.as_u16(), "quota query failed");
+    format!("查额度失败（HTTP {}）", status.as_u16())
+}
+
+pub(crate) fn quota_connect_error(vendor: &str) -> String {
+    tracing::warn!(vendor, reason = "connect", "quota query failed");
+    "查额度失败（连不上）".to_string()
+}
+
+pub(crate) fn quota_parse_error(vendor: &str) -> String {
+    tracing::warn!(vendor, reason = "parse", "quota query failed");
+    "查额度失败（返回看不懂）".to_string()
+}
+
+pub(crate) fn quota_auth_expired_error(vendor: &str) -> String {
+    tracing::warn!(vendor, reason = "auth_expired", "quota query failed");
+    "查额度失败（登录过期）".to_string()
+}
+
+fn extract_refresh_http_status(msg: &str) -> Option<u16> {
+    let rest = msg.split_once("refresh_token 刷新失败 (")?.1;
+    let code_str = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    if code_str.len() != 3 {
+        return None;
+    }
+    let code: u16 = code_str.parse().ok()?;
+    (100..=599).contains(&code).then_some(code)
+}
+
+/// Classify a token-refresh or credential-load error into a controlled fixed
+/// user-facing phrase without leaking raw vendor bodies, tokens, or URLs.
+pub(crate) fn classify_refresh_failure_error(vendor: &str, err: &anyhow::Error) -> String {
+    let msg = err.to_string();
+    if let Some(code) = extract_refresh_http_status(&msg) {
+        if code == 401 || code == 403 || (code == 400 && msg.to_ascii_lowercase().contains("invalid_grant")) {
+            return quota_auth_expired_error(vendor);
+        }
+        return reqwest::StatusCode::from_u16(code)
+            .map(|status| quota_http_error(vendor, status))
+            .unwrap_or_else(|_| quota_connect_error(vendor));
+    }
+    if msg.contains("刷新响应解析失败") || msg.contains("刷新响应缺少 access_token") {
+        return quota_parse_error(vendor);
+    }
+    if msg.contains("refresh_token 不能为空")
+        || msg.contains("未存储长期 Refresh Token")
+        || msg.contains("credentials snapshot missing")
+        || msg.contains("凭据解析失败")
+        || msg.contains("auth.json 解析失败")
+        || msg.contains("corrupted encrypted payload utf8")
+        || msg.contains("failed to decrypt profile payload")
+    {
+        return quota_auth_expired_error(vendor);
+    }
+    quota_connect_error(vendor)
+}
+
+fn parse_https_official_url(raw: &str) -> Option<url::Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let candidate = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
     };
-    let Ok(parsed) = url::Url::parse(&candidate) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host_lower = host.to_ascii_lowercase();
-    let is_opencode_host = host_lower == "opencode.ai"
-        || (host_lower.ends_with(".opencode.ai") && !host_lower.starts_with('.'));
-    if !is_opencode_host {
-        return false;
-    }
-    let path_lower = parsed.path().to_ascii_lowercase();
-    let norm_path = path_lower.trim_end_matches('/');
-    norm_path == "/zen/go"
-        || norm_path.starts_with("/zen/go/")
-        || norm_path == "/inference/go"
-        || norm_path.starts_with("/inference/go/")
-}
-
-
-/// Pure routing classifier: map a provider base_url to its vendor quota target.
-pub fn classify_api_vendor_quota_target(base_url: Option<&str>) -> Option<ApiVendorQuotaTarget> {
-    let url = base_url?.trim();
-    if url.is_empty() {
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
         return None;
     }
-    let lower = url.to_ascii_lowercase();
-    if lower.contains("bigmodel.cn") {
-        Some(ApiVendorQuotaTarget::BigmodelCn)
-    } else if lower.contains("api.z.ai") {
-        Some(ApiVendorQuotaTarget::ZaiGlobal)
-    } else if lower.contains("api.deepseek.com") {
-        Some(ApiVendorQuotaTarget::DeepSeek)
-    } else if lower.contains("api.moonshot.cn") {
-        Some(ApiVendorQuotaTarget::MoonshotCn)
-    } else if lower.contains("api.moonshot.ai") {
-        Some(ApiVendorQuotaTarget::MoonshotAi)
-    } else if lower.contains("api.kimi.com/coding") {
-        // Kimi Coding Plan API-key hosts: Claude/Codex/Pi all point at
-        // api.kimi.{com,ai}/coding[/...]; the `contains` match covers /coding,
-        // /coding/ and /coding/v1 alike. Bare api.kimi.com hosts without the
-        // /coding prefix are not API-key quota targets.
-        Some(ApiVendorQuotaTarget::KimiCodingCn)
-    } else if lower.contains("api.kimi.ai/coding") {
-        Some(ApiVendorQuotaTarget::KimiCodingGlobal)
-    } else if is_opencode_go_base_url(url) {
-        Some(ApiVendorQuotaTarget::OpenCodeGo)
-    } else {
-        None
+    Some(parsed)
+}
+
+/// Classify OpenCode Go subscription endpoints (`https://opencode.ai/zen/go`,
+/// `/zen/go/v1`, `/inference/go`, `/inference/go/v1`) on `opencode.ai` or
+/// `*.opencode.ai` using strict https + host + segment-boundary path checks.
+pub(crate) fn is_opencode_go_base_url(raw: &str) -> bool {
+    classify_api_vendor_quota_target(Some(raw)) == Some(ApiVendorQuotaTarget::OpenCodeGo)
+}
+
+/// Pure routing classifier: map a provider base_url to its vendor quota target
+/// by strict HTTPS URL parsing and exact official hostname matching.
+pub fn classify_api_vendor_quota_target(base_url: Option<&str>) -> Option<ApiVendorQuotaTarget> {
+    let parsed = parse_https_official_url(base_url?)?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let path_lower = parsed.path().to_ascii_lowercase();
+    let norm_path = path_lower.trim_end_matches('/');
+    let is_coding_path = norm_path == "/coding" || norm_path.starts_with("/coding/");
+    match host.as_str() {
+        "open.bigmodel.cn" | "bigmodel.cn" => Some(ApiVendorQuotaTarget::BigmodelCn),
+        "api.z.ai" => Some(ApiVendorQuotaTarget::ZaiGlobal),
+        "api.deepseek.com" => Some(ApiVendorQuotaTarget::DeepSeek),
+        "api.moonshot.cn" => Some(ApiVendorQuotaTarget::MoonshotCn),
+        "api.moonshot.ai" => Some(ApiVendorQuotaTarget::MoonshotAi),
+        "api.kimi.com" if is_coding_path => Some(ApiVendorQuotaTarget::KimiCodingCn),
+        "api.kimi.ai" if is_coding_path => Some(ApiVendorQuotaTarget::KimiCodingGlobal),
+        "api.commandcode.ai" => Some(ApiVendorQuotaTarget::CommandCode),
+        h if (h == "opencode.ai" || (h.ends_with(".opencode.ai") && !h.starts_with('.')))
+            && (norm_path == "/zen/go"
+                || norm_path.starts_with("/zen/go/")
+                || norm_path == "/inference/go"
+                || norm_path.starts_with("/inference/go/")) =>
+        {
+            Some(ApiVendorQuotaTarget::OpenCodeGo)
+        }
+        _ => None,
     }
 }
 
@@ -150,6 +198,7 @@ pub fn classify_pi_provider_quota_target(provider_id: Option<&str>) -> Option<Ap
         "opencode-go" | "opencode" => Some(ApiVendorQuotaTarget::OpenCodeGo),
         "moonshotai-cn" => Some(ApiVendorQuotaTarget::MoonshotCn),
         "moonshotai" => Some(ApiVendorQuotaTarget::MoonshotAi),
+        "commandcode" | "command-code" => Some(ApiVendorQuotaTarget::CommandCode),
         _ => None,
     }
 }
@@ -178,17 +227,14 @@ pub(crate) async fn fetch_bigmodel_vendor_quota(
         .await
     {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Coding Plan 配额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), api_key)
-                )),
+                error: Some(quota_connect_error(provider)),
                 updated_at,
             });
         }
@@ -204,17 +250,14 @@ pub(crate) async fn fetch_bigmodel_vendor_quota(
             .await
         {
             Ok(r) => r,
-            Err(e) => {
+            Err(_) => {
                 return Ok(QuotaSnapshot {
                     supported: true,
                     plan_tier: None,
                     account_email: None,
                     windows: Vec::new(),
                     is_forbidden: false,
-                    error: Some(format!(
-                    "Coding Plan 配额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), api_key)
-                )),
+                    error: Some(quota_connect_error(provider)),
                     updated_at,
                 });
             }
@@ -226,33 +269,27 @@ pub(crate) async fn fetch_bigmodel_vendor_quota(
         .await
         .unwrap_or_default();
     if !status.is_success() {
-        let safe_body = sanitize_vendor_error_text(&body, api_key);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: None,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!(
-                "Coding Plan 配额查询失败 ({status}): {safe_body}"
-            )),
+            error: Some(quota_http_error(provider, status)),
             updated_at,
         });
     }
 
     let val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Coding Plan 配额响应解析失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), api_key)
-                )),
+                error: Some(quota_parse_error(provider)),
                 updated_at,
             });
         }
@@ -277,17 +314,14 @@ pub(crate) async fn fetch_deepseek_vendor_quota(
         .await
     {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "DeepSeek 余额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), api_key)
-                )),
+                error: Some(quota_connect_error("deepseek")),
                 updated_at,
             });
         }
@@ -298,31 +332,27 @@ pub(crate) async fn fetch_deepseek_vendor_quota(
         .await
         .unwrap_or_default();
     if !status.is_success() {
-        let safe_body = sanitize_vendor_error_text(&body, api_key);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: None,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("DeepSeek 余额查询失败 ({status}): {safe_body}")),
+            error: Some(quota_http_error("deepseek", status)),
             updated_at,
         });
     }
 
     let val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "DeepSeek 余额响应解析失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), api_key)
-                )),
+                error: Some(quota_parse_error("deepseek")),
                 updated_at,
             });
         }
@@ -346,17 +376,14 @@ pub(crate) async fn fetch_moonshot_vendor_quota(
         .await
     {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Moonshot 余额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), api_key)
-                )),
+                error: Some(quota_connect_error("moonshot")),
                 updated_at,
             });
         }
@@ -367,31 +394,27 @@ pub(crate) async fn fetch_moonshot_vendor_quota(
         .await
         .unwrap_or_default();
     if !status.is_success() {
-        let safe_body = sanitize_vendor_error_text(&body, api_key);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: None,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("Moonshot 余额查询失败 ({status}): {safe_body}")),
+            error: Some(quota_http_error("moonshot", status)),
             updated_at,
         });
     }
 
     let val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Moonshot 余额响应解析失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), api_key)
-                )),
+                error: Some(quota_parse_error("moonshot")),
                 updated_at,
             });
         }
@@ -431,17 +454,14 @@ pub(crate) async fn fetch_kimi_coding_vendor_quota_at(
         .await
     {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Kimi Coding 配额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), api_key)
-                )),
+                error: Some(quota_connect_error("kimi_coding")),
                 updated_at,
             });
         }
@@ -452,33 +472,27 @@ pub(crate) async fn fetch_kimi_coding_vendor_quota_at(
         .await
         .unwrap_or_default();
     if !status.is_success() {
-        let safe_body = sanitize_vendor_error_text(&body, api_key);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: None,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!(
-                "Kimi Coding 配额查询失败 ({status}): {safe_body}"
-            )),
+            error: Some(quota_http_error("kimi_coding", status)),
             updated_at,
         });
     }
 
     let val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Kimi Coding 配额响应解析失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), api_key)
-                )),
+                error: Some(quota_parse_error("kimi_coding")),
                 updated_at,
             });
         }
@@ -520,15 +534,14 @@ pub(crate) async fn fetch_opencode_go_vendor_quota_at(
         .await
     {
         Ok(r) => r,
-        Err(e) => {
-            let safe_err = sanitize_vendor_error_text(&e.to_string(), api_key);
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("OpenCode Go 配额请求失败: {safe_err}")),
+                error: Some(quota_connect_error("opencode_go")),
                 updated_at,
             });
         }
@@ -537,55 +550,41 @@ pub(crate) async fn fetch_opencode_go_vendor_quota_at(
     let status = resp.status();
     let raw_body = match read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES).await {
         Ok(t) => t,
-        Err(e) => {
-            let safe_err = sanitize_vendor_error_text(&e.to_string(), api_key);
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("OpenCode Go 配额响应读取失败: {safe_err}")),
+                error: Some(quota_connect_error("opencode_go")),
                 updated_at,
             });
         }
     };
 
     if !status.is_success() {
-        let safe_body = sanitize_vendor_error_text(&raw_body, api_key);
-        let error = if status == reqwest::StatusCode::UNAUTHORIZED {
-            if safe_body.is_empty() {
-                "OpenCode Go API Key 无效或已过期 (401)".to_string()
-            } else {
-                format!("OpenCode Go API Key 无效或已过期 (401): {safe_body}")
-            }
-        } else if safe_body.is_empty() {
-            format!("OpenCode Go 配额查询失败 ({status})")
-        } else {
-            format!("OpenCode Go 配额查询失败 ({status}): {safe_body}")
-        };
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: None,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(error),
+            error: Some(quota_http_error("opencode_go", status)),
             updated_at,
         });
     }
 
     let val: Value = match serde_json::from_str(&raw_body) {
         Ok(v) => v,
-        Err(e) => {
-            let safe_err = sanitize_vendor_error_text(&e.to_string(), api_key);
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: None,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!("OpenCode Go 配额响应解析失败: {safe_err}")),
+                error: Some(quota_parse_error("opencode_go")),
                 updated_at,
             });
         }
@@ -661,7 +660,7 @@ pub fn parse_opencode_go_usage_quota(val: &Value, updated_at: String) -> QuotaSn
             group: None,
             remaining_percent,
             reset_at,
-            detail,
+            detail, balance_text: None,
         });
     }
 
@@ -775,7 +774,7 @@ pub fn parse_kimi_code_usage_quota(
             group: None,
             remaining_percent: remaining,
             reset_at,
-            detail: None,
+            detail: None, balance_text: None,
         })
     };
 
@@ -840,9 +839,17 @@ pub fn parse_kimi_code_usage_quota(
                     group: None,
                     remaining_percent: remaining,
                     reset_at,
-                    detail: None,
+                    detail: None, balance_text: None,
                 });
             }
+        }
+    }
+
+    // Stage 213 (I-666): Fallback to singular top-level `usage` (`{limit, remaining, resetTime}`)
+    // only when neither plural `usages` nor legacy `limits[]` yielded a window.
+    if parsed_usage_count == 0 && windows.is_empty() {
+        if let Some(win) = super::balance_and_cc::parse_kimi_singular_usage_window(obj) {
+            windows.push(win);
         }
     }
 
@@ -908,19 +915,22 @@ pub fn parse_kimi_code_usage_quota(
                     group: None,
                     remaining_percent,
                     reset_at: None,
-                    detail: Some(detail),
+                    detail: Some(detail), balance_text: None,
                 });
             }
         }
     }
 
+    let error = windows
+        .is_empty()
+        .then(|| "读不到额度（接口返回为空）".to_string());
     QuotaSnapshot {
         supported: true,
         plan_tier,
         account_email: email,
         windows,
         is_forbidden: false,
-        error: None,
+        error,
         updated_at,
     }
 }
@@ -1040,6 +1050,16 @@ pub(crate) fn format_units(v: f64) -> String {
 }
 
 
+fn is_bigmodel_no_coding_plan(val: &Value) -> bool {
+    let success_false = val.get("success").and_then(Value::as_bool) == Some(false);
+    let code_500 = val.get("code").and_then(Value::as_i64) == Some(500);
+    let no_data = val.get("data").is_none_or(Value::is_null);
+    let msg_matches = val.get("msg").and_then(Value::as_str).is_some_and(|msg| {
+        msg.to_ascii_lowercase().contains("coding plan") && msg.contains("不存在")
+    });
+    success_false && code_500 && no_data && msg_matches
+}
+
 pub fn parse_bigmodel_coding_plan_quota(
     val: &Value,
     provider: &str,
@@ -1051,18 +1071,18 @@ pub fn parse_bigmodel_coding_plan_quota(
         .and_then(Value::as_bool)
         .unwrap_or_else(|| val.get("code").and_then(Value::as_i64) == Some(200));
     if !ok {
-        let msg = val
-            .get("msg")
-            .or_else(|| val.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("BigModel Coding Plan 配额接口返回错误");
+        let error = if is_bigmodel_no_coding_plan(val) {
+            "没有可查的套餐".to_string()
+        } else {
+            quota_parse_error(provider)
+        };
         return QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: email,
             windows: Vec::new(),
             is_forbidden: false,
-            error: Some(msg.to_string()),
+            error: Some(error),
             updated_at,
         };
     }
@@ -1139,7 +1159,7 @@ pub fn parse_bigmodel_coding_plan_quota(
                 group: Some(provider_label.to_string()),
                 remaining_percent: rem_pct,
                 reset_at,
-                detail,
+                detail, balance_text: None,
             });
         }
     }
@@ -1149,214 +1169,6 @@ pub fn parse_bigmodel_coding_plan_quota(
         plan_tier,
         account_email: email,
         windows,
-        is_forbidden: false,
-        error: None,
-        updated_at,
-    }
-}
-
-
-pub(crate) fn balance_amount_raw(v: Option<&Value>) -> Option<String> {
-    match v {
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        }
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-
-pub(crate) fn currency_symbol(currency: &str) -> &'static str {
-    match currency.to_ascii_uppercase().as_str() {
-        "CNY" | "RMB" => "¥",
-        "USD" => "$",
-        _ => "",
-    }
-}
-
-
-pub fn parse_deepseek_balance_quota(val: &Value, updated_at: String) -> QuotaSnapshot {
-    if let Some(err) = val.get("error").filter(|e| e.is_object()) {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("DeepSeek 余额接口返回错误");
-        return QuotaSnapshot {
-            supported: true,
-            plan_tier: None,
-            account_email: None,
-            windows: Vec::new(),
-            is_forbidden: false,
-            error: Some(msg.to_string()),
-            updated_at,
-        };
-    }
-
-    let Some(infos) = val
-        .get("balance_infos")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-    else {
-        return QuotaSnapshot {
-            supported: true,
-            plan_tier: None,
-            account_email: None,
-            windows: Vec::new(),
-            is_forbidden: false,
-            error: Some("DeepSeek 余额响应缺少 balance_infos".to_string()),
-            updated_at,
-        };
-    };
-
-    let is_available = val
-        .get("is_available")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let mut windows = Vec::new();
-    for (idx, info) in infos.iter().enumerate() {
-        let currency = info
-            .get("currency")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("CNY")
-            .to_ascii_uppercase();
-        let sym = currency_symbol(&currency);
-        let fmt_amount = |raw: &str| {
-            if sym.is_empty() {
-                format!("{currency} {raw}")
-            } else {
-                format!("{sym}{raw}")
-            }
-        };
-
-        let total_raw =
-            balance_amount_raw(info.get("total_balance")).unwrap_or_else(|| "0.00".to_string());
-        let total = total_raw.parse::<f64>().unwrap_or(0.0);
-        let mut detail = format!("总 {}", fmt_amount(&total_raw));
-        let mut extras: Vec<String> = Vec::new();
-        if let Some(top) = balance_amount_raw(info.get("topped_up_balance")) {
-            extras.push(format!("充值 {}", fmt_amount(&top)));
-        }
-        if let Some(grant) = balance_amount_raw(info.get("granted_balance")) {
-            extras.push(format!("赠送 {}", fmt_amount(&grant)));
-        }
-        if !extras.is_empty() {
-            detail = format!("{detail}（{}）", extras.join(" + "));
-        }
-
-        windows.push(QuotaWindow {
-            id: if idx == 0 {
-                "deepseek_balance".to_string()
-            } else {
-                format!("deepseek_balance_{currency}")
-            },
-            label: format!("余额 ({currency})"),
-            group: None,
-            remaining_percent: if is_available && total > 0.0 { 100 } else { 0 },
-            reset_at: None,
-            detail: Some(detail),
-        });
-    }
-
-    QuotaSnapshot {
-        supported: true,
-        plan_tier: Some("DeepSeek 余额".to_string()),
-        account_email: None,
-        windows,
-        is_forbidden: false,
-        error: None,
-        updated_at,
-    }
-}
-
-
-pub fn parse_moonshot_balance_quota(val: &Value, updated_at: String) -> QuotaSnapshot {
-    if let Some(err) = val.get("error").filter(|e| e.is_object()) {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Moonshot 余额接口返回错误");
-        return QuotaSnapshot {
-            supported: true,
-            plan_tier: None,
-            account_email: None,
-            windows: Vec::new(),
-            is_forbidden: false,
-            error: Some(msg.to_string()),
-            updated_at,
-        };
-    }
-
-    let Some(data) = val.get("data").filter(|d| d.is_object()) else {
-        return QuotaSnapshot {
-            supported: true,
-            plan_tier: None,
-            account_email: None,
-            windows: Vec::new(),
-            is_forbidden: false,
-            error: Some("Moonshot 余额响应缺少 data 字段".to_string()),
-            updated_at,
-        };
-    };
-
-    let currency = data
-        .get("currency")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("CNY")
-        .to_ascii_uppercase();
-    let sym = currency_symbol(&currency);
-    let fmt_amount = |raw: &str| {
-        if sym.is_empty() {
-            format!("{currency} {raw}")
-        } else {
-            format!("{sym}{raw}")
-        }
-    };
-
-    let available_raw = balance_amount_raw(data.get("available_balance"))
-        .or_else(|| balance_amount_raw(data.get("cash_balance")));
-    let Some(available_raw) = available_raw else {
-        return QuotaSnapshot {
-            supported: true,
-            plan_tier: None,
-            account_email: None,
-            windows: Vec::new(),
-            is_forbidden: false,
-            error: Some("Moonshot 余额响应缺少 available_balance".to_string()),
-            updated_at,
-        };
-    };
-    let available = available_raw.parse::<f64>().unwrap_or(0.0);
-
-    let mut parts = vec![format!("可用 {}", fmt_amount(&available_raw))];
-    if let Some(cash) = balance_amount_raw(data.get("cash_balance")) {
-        parts.push(format!("现金 {}", fmt_amount(&cash)));
-    }
-    if let Some(voucher) = balance_amount_raw(data.get("voucher_balance")) {
-        parts.push(format!("代金券 {}", fmt_amount(&voucher)));
-    }
-
-    QuotaSnapshot {
-        supported: true,
-        plan_tier: Some("Moonshot 余额".to_string()),
-        account_email: None,
-        windows: vec![QuotaWindow {
-            id: "moonshot_balance".to_string(),
-            label: format!("余额 ({currency})"),
-            group: None,
-            remaining_percent: if available > 0.0 { 100 } else { 0 },
-            reset_at: None,
-            detail: Some(parts.join(" · ")),
-        }],
         is_forbidden: false,
         error: None,
         updated_at,

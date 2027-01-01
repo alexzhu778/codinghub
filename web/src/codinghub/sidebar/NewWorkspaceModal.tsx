@@ -10,7 +10,7 @@ import {
   lastPathSegment,
   normalizeDirPath,
 } from "./logic.ts";
-import type { CodingHubWorkspace, WorkspaceKind, WorkspacePreflightResponse } from "./types.ts";
+import type { CodingHubWorkspace, VerifierMode, WorkspaceKind, WorkspacePreflightResponse } from "./types.ts";
 
 export interface NewWorkspaceModalProps {
   open: boolean;
@@ -18,6 +18,9 @@ export interface NewWorkspaceModalProps {
   onClose: () => void;
   onCreated: () => void;
 }
+
+const SEAT_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const RESERVED_SEAT_NAMES = new Set(["human", "watchdog", "rotate", "courier", "system", "unknown", "subcli"]);
 
 function withTrailingSlash(displayPath: string): string {
   const trimmed = displayPath.replace(/\/+$/, "");
@@ -46,6 +49,10 @@ export function NewWorkspaceModal({
   const [error, setError] = useState<string | null>(null);
   const [preflight, setPreflight] = useState<WorkspacePreflightResponse | null>(null);
   const [reuseProject, setReuseProject] = useState(true);
+  const [enableArchitect, setEnableArchitect] = useState(false);
+  const [architectName, setArchitectName] = useState("architect");
+  const [verifierMode, setVerifierMode] = useState<VerifierMode>("standalone");
+  const [verifierName, setVerifierName] = useState("verifier");
 
   const loadBrowse = useCallback(
     async (targetPath: string, isInitial = false) => {
@@ -82,6 +89,10 @@ export function NewWorkspaceModal({
     setError(null);
     setPreflight(null);
     setReuseProject(true);
+    setEnableArchitect(false);
+    setArchitectName("architect");
+    setVerifierMode("standalone");
+    setVerifierName("verifier");
     void loadBrowse("~", true);
   }, [open, loadBrowse]);
 
@@ -140,8 +151,41 @@ export function NewWorkspaceModal({
     }
   };
 
+  const validateProjectTeamDraft = (): string | null => {
+    const names = ["leader"];
+    if (enableArchitect) {
+      const a = architectName.trim();
+      if (!a || !SEAT_NAME_RE.test(a)) return t("team.error.invalidCodename", { name: a || "architect" });
+      if (RESERVED_SEAT_NAMES.has(a)) return t("team.error.reservedCodename", { name: a });
+      if (names.includes(a)) return t("team.error.duplicateCodename", { name: a });
+      names.push(a);
+    }
+    if (verifierMode === "standalone") {
+      const v = verifierName.trim();
+      if (!v || !SEAT_NAME_RE.test(v)) return t("team.error.invalidCodename", { name: v || "verifier" });
+      if (RESERVED_SEAT_NAMES.has(v)) return t("team.error.reservedCodename", { name: v });
+      if (names.includes(v)) return t("team.error.duplicateCodename", { name: v });
+      names.push(v);
+    }
+    return null;
+  };
+
+  const handleToggleNewArchitect = (checked: boolean) => {
+    setEnableArchitect(checked);
+    if (!checked && verifierMode === "architect") {
+      setVerifierMode("leader");
+    }
+  };
+
   const runPreflight = async () => {
     setError(null);
+    if (kind === "project") {
+      const teamErr = validateProjectTeamDraft();
+      if (teamErr) {
+        setError(teamErr);
+        return;
+      }
+    }
     const targetPayload = resolveSubmitTarget();
     if (sourceMode === "new" && !targetPayload.folderName?.trim()) {
       setError(t("workspace.error.folderNameRequired"));
@@ -170,7 +214,8 @@ export function NewWorkspaceModal({
       setPreflight(pf);
       return;
     }
-    if (!pf.empty && kind === "project") {
+    // S3 (C810/M3): chat 与 project 一样，目标目录非空时都必须进入备份确认态
+    if (!pf.empty) {
       setReuseProject(false);
       setPreflight(pf);
       return;
@@ -197,9 +242,40 @@ export function NewWorkspaceModal({
       name: nameValue || undefined,
       confirmBak: opts.confirmBak,
       reuseProject: opts.reuseProject,
+      ...(finalKind === "project" && !opts.reuseProject
+        ? {
+            verifierMode,
+            architect: enableArchitect ? { enabled: true, name: architectName.trim() || "architect" } : { enabled: false },
+            ...(verifierMode === "standalone" ? { verifierName: verifierName.trim() || "verifier" } : {}),
+          }
+        : {}),
     });
     setSubmitting(false);
     if (!res.ok) {
+      // S3 (C810/M3): 竞态下服务端仍要求备份确认 → 自动切回备份确认态，而非停留在失败态
+      if (res.code === "bak_confirm_required") {
+        const rec = (res.data ?? null) as unknown as Record<string, unknown> | null;
+        const rawEntries = rec && Array.isArray(rec.entries) ? rec.entries : [];
+        const entries = rawEntries.filter((item): item is string => typeof item === "string");
+        const entryCount = rec && typeof rec.entryCount === "number" ? rec.entryCount : entries.length;
+        const normalizedDir = rec && typeof rec.normalizedDir === "string" ? rec.normalizedDir : "";
+        setReuseProject(false);
+        setPreflight({
+          ok: true,
+          normalizedDir,
+          exists: true,
+          empty: false,
+          entries,
+          entryCount,
+          registered: null,
+          conflict: null,
+          hasProjectStructure: rec?.hasProjectStructure === true,
+          agentsMdSigned: rec?.agentsMdSigned === true,
+          swapOnly: rec?.swapOnly === true,
+        });
+        setError(null);
+        return;
+      }
       setError(res.error || t("workspace.error.createFailed"));
       return;
     }
@@ -375,6 +451,74 @@ export function NewWorkspaceModal({
           />
         </label>
 
+        {kind === "project" && (
+          <div className="ch-modal-field" data-new-workspace-team="1">
+            <strong>{t("workspace.new.teamSectionTitle")}</strong>
+            <label className="ch-modal-row">
+              <input
+                type="checkbox"
+                data-new-toggle-architect="1"
+                checked={enableArchitect}
+                onChange={(e) => handleToggleNewArchitect(e.target.checked)}
+              />
+              <span>{t("workspace.new.enableArchitect")}</span>
+            </label>
+            {enableArchitect && (
+              <label className="ch-team-codename-row">
+                <span>{t("workspace.new.architectCodename")}</span>
+                <input
+                  className="input ch-team-codename-input"
+                  data-new-architect-codename="1"
+                  value={architectName}
+                  placeholder={t("team.codename.placeholder")}
+                  onChange={(e) => setArchitectName(e.target.value.trimStart())}
+                />
+              </label>
+            )}
+            <div className="ch-team-verifier-group" data-team-verifier-mode={verifierMode}>
+              <span>{t("team.verifierMode.label")}</span>
+              <div className="ch-team-verifier-seg" role="radiogroup" aria-label={t("team.verifierMode.label")}>
+                {(["leader", "architect", "standalone"] as const).map((opt) => {
+                  const isArchDisabled = opt === "architect" && !enableArchitect;
+                  const active = verifierMode === opt;
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={isArchDisabled}
+                      title={isArchDisabled ? t("team.verifierMode.architectDisabledHint") : undefined}
+                      className={`btn${active ? " btn-primary" : ""}`}
+                      data-team-verifier-option={opt}
+                      onClick={() => { if (!isArchDisabled) setVerifierMode(opt); }}
+                    >
+                      {t(`team.verifierMode.${opt}`)}
+                    </button>
+                  );
+                })}
+              </div>
+              {!enableArchitect && (
+                <span className="ch-team-verifier-hint" data-team-verifier-arch-hint="1">
+                  {t("team.verifierMode.architectDisabledHint")}
+                </span>
+              )}
+              {verifierMode === "standalone" && (
+                <label className="ch-team-codename-row">
+                  <span>{t("workspace.new.verifierCodename")}</span>
+                  <input
+                    className="input ch-team-codename-input"
+                    data-new-verifier-codename="1"
+                    value={verifierName}
+                    placeholder={t("team.codename.placeholder")}
+                    onChange={(e) => setVerifierName(e.target.value.trimStart())}
+                  />
+                </label>
+              )}
+            </div>
+          </div>
+        )}
+
         {preflight && (
           <div className="ch-modal-warn" data-bak-confirm="1" data-swap-only={preflight.swapOnly ? "1" : "0"}>
             {(preflight.hasProjectStructure || preflight.swapOnly) && kind === "chat" ? (
@@ -429,7 +573,7 @@ export function NewWorkspaceModal({
                 </div>
               </>
             ) : null}
-            {kind === "project" && (!(preflight.hasProjectStructure || preflight.swapOnly) || !reuseProject) && preflight.entries.length > 0 && (
+            {(kind === "chat" || !(preflight.hasProjectStructure || preflight.swapOnly) || !reuseProject) && preflight.entries.length > 0 && (
               <>
                 <p>{t("workspace.new.bakConfirmPrompt", { count: String(preflight.entryCount) })}</p>
                 <div className="ch-modal-list">
@@ -455,7 +599,7 @@ export function NewWorkspaceModal({
               disabled={submitting}
               onClick={() => void submitCreate({
                 confirmBak: kind === "chat"
-                  ? Boolean(preflight.hasProjectStructure || preflight.swapOnly)
+                  ? (!preflight.empty || Boolean(preflight.hasProjectStructure || preflight.swapOnly))
                   : !(preflight.hasProjectStructure && reuseProject),
                 reuseProject: kind === "project" && Boolean(preflight.hasProjectStructure && reuseProject),
               })}

@@ -27,6 +27,19 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 // ===========================================================================
+// I-499 常量：单次毛刺缓冲陈旧上限（15 分钟）与快速复核冷却（60 秒）
+// ===========================================================================
+
+/// 单次毛刺缓冲的旧快照绝对陈旧上限（15 分钟 = 900 秒）。
+/// 首次失败且旧快照距今 `< QUOTA_STALE_CAP_SECONDS` 时暂不变暗；
+/// 旧快照 `>= QUOTA_STALE_CAP_SECONDS` 或第 2 次连续失败时立即落盘 error 变暗。
+pub(crate) const QUOTA_STALE_CAP_SECONDS: i64 = 900;
+
+/// 首次失败后的单次快速复核冷却时间（60 秒）。
+/// 仅 `consecutive_failures == 1` 时生效；成功或连续失败 `>= 2` 次后恢复常规冷却。
+pub(crate) const QUOTA_RETRY_COOLDOWN_SECONDS: f64 = 60.0;
+
+// ===========================================================================
 // 进程内运行时（按 data_dir 分键：生产单实例恒一键，测试多实例互不串扰）
 // ===========================================================================
 
@@ -37,6 +50,8 @@ struct UsageInner {
     done: usize,
     /// 每个目标（`profile:<id>` / `pool:<id>`）的上次尝试时刻，不论成败均记录。
     last_attempt_at: HashMap<String, Instant>,
+    /// 每个目标（`profile:<id>` / `pool:<id>`）的连续失败次数；成功即移除。
+    failure_streaks: HashMap<String, u32>,
     /// 在途条目集合，与单项刷新（`POST /profiles/{id}/quota`、
     /// `POST /api-pool/{id}/quota`）共享。
     in_flight: HashSet<String>,
@@ -141,6 +156,28 @@ impl UsageRuntime {
             .insert(key.to_string(), Instant::now());
     }
 
+    /// 刷新成功：清零连续失败计数。
+    pub(crate) fn record_success(&self, key: &str) {
+        self.lock_inner().failure_streaks.remove(key);
+    }
+
+    /// 刷新失败：递增并返回当前连续失败次数。
+    pub(crate) fn record_failure(&self, key: &str) -> u32 {
+        let mut inner = self.lock_inner();
+        let entry = inner.failure_streaks.entry(key.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn failure_streak(&self, key: &str) -> u32 {
+        self.lock_inner()
+            .failure_streaks
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// 尝试占位在途键：已被占用（批量或单项在途）返回 `None`。
     pub(crate) fn try_acquire_in_flight_guard(self: &Arc<Self>, key: &str) -> Option<InFlightGuard> {
         let mut inner = self.lock_inner();
@@ -157,14 +194,15 @@ impl UsageRuntime {
         self.lock_inner().in_flight.contains(key)
     }
 
-    /// 自动刷新到期过滤：上次尝试距今 `>= max_age`（或从未尝试）**且**
-    /// 快照 `updatedAt` 距今 `>= max_age`（或无快照/时间不可解析）才到期。
+    /// 自动刷新到期过滤：上次尝试距今 `>= effective_max_age`（或从未尝试）**且**
+    /// 快照 `updatedAt` 距今 `>= effective_max_age`（或无快照/时间不可解析）才到期。
+    /// 连续失败恰好 1 次时，`effective_max_age` 临时缩短为 `min(max_age, 60s)`；
+    /// 连续失败 `>= 2` 次或成功（0 次）时恢复 `max_age`。
     fn filter_due_targets(
         &self,
         targets: Vec<RefreshTarget>,
         max_age_seconds: f64,
     ) -> Vec<RefreshTarget> {
-        let max_age = Duration::from_secs_f64(max_age_seconds);
         let now_instant = Instant::now();
         let now = Utc::now();
         let inner = self.lock_inner();
@@ -172,8 +210,11 @@ impl UsageRuntime {
             .into_iter()
             .filter(|target| {
                 let key = target.key();
+                let streak = inner.failure_streaks.get(&key).copied().unwrap_or(0);
+                let effective_max_age_secs = effective_cooldown_seconds(max_age_seconds, streak);
+                let effective_max_age = Duration::from_secs_f64(effective_max_age_secs);
                 if let Some(last) = inner.last_attempt_at.get(&key) {
-                    if now_instant.duration_since(*last) < max_age {
+                    if now_instant.duration_since(*last) < effective_max_age {
                         return false;
                     }
                 }
@@ -181,7 +222,7 @@ impl UsageRuntime {
                     if let Ok(dt) = DateTime::parse_from_rfc3339(&snapshot.updated_at) {
                         let dt = dt.with_timezone(&Utc);
                         let elapsed = now.signed_duration_since(dt);
-                        if (elapsed.num_seconds() as f64) < max_age_seconds {
+                        if (elapsed.num_seconds() as f64) < effective_max_age_secs {
                             return false;
                         }
                     }
@@ -190,6 +231,39 @@ impl UsageRuntime {
             })
             .collect()
     }
+}
+
+/// 按连续失败次数计算生效冷却门槛：仅第 1 次失败缩短至 `min(max_age, 60s)`。
+pub(crate) fn effective_cooldown_seconds(max_age_seconds: f64, consecutive_failures: u32) -> f64 {
+    if consecutive_failures == 1 {
+        max_age_seconds.min(QUOTA_RETRY_COOLDOWN_SECONDS)
+    } else {
+        max_age_seconds
+    }
+}
+
+/// 判断是否应缓冲第 1 次失败（暂不将旧干净快照标暗）。
+/// 条件：非手动刷新、连续失败恰好 1 次、旧快照非空且无错误、且距今 `< 900s`。
+pub(crate) fn should_buffer_first_failure(
+    is_manual: bool,
+    consecutive_failures: u32,
+    old_snapshot: Option<&QuotaSnapshot>,
+    now: DateTime<Utc>,
+) -> bool {
+    if is_manual || consecutive_failures != 1 {
+        return false;
+    }
+    let Some(old) = old_snapshot else {
+        return false;
+    };
+    if old.windows.is_empty() || old.error.is_some() {
+        return false;
+    }
+    let Ok(dt) = DateTime::parse_from_rfc3339(&old.updated_at) else {
+        return false;
+    };
+    let age_secs = now.signed_duration_since(dt.with_timezone(&Utc)).num_seconds();
+    age_secs < QUOTA_STALE_CAP_SECONDS
 }
 
 /// 等待在途条目释放（单项刷新撞上批量/单项在途时调用）：轮询至键移除，
@@ -338,22 +412,117 @@ async fn process_one_target(
     allow_oauth_refresh: bool,
 ) {
     let key = target.key();
+    let is_manual = allow_oauth_refresh;
     // 在途共享：同一条目已被单项（或另一轮次）占用时不重复发外部请求。
     let Some(_in_flight_guard) = runtime.try_acquire_in_flight_guard(&key) else {
         return;
     };
     runtime.record_attempt(&key);
+    let started = Instant::now();
     match &target {
-        RefreshTarget::Profile { id, .. } => {
+        RefreshTarget::Profile { id, agent, .. } => {
             if let Ok(Some(row)) = state.db.get_profile(id) {
+                let old_snapshot = row.summary.quota.clone();
                 // locked 核心内含退出登录清旧例外与失败保旧合并；
                 // 登出短路（LoggedOut）时旧值已被核心按既有规则清空。
-                let _ = profiles::refresh_profile_quota_locked(state, &row, allow_oauth_refresh)
-                    .await;
+                match profiles::refresh_profile_quota_locked(state, &row, allow_oauth_refresh).await
+                {
+                    Ok(profiles::ProfileQuotaCoreOutcome::LoggedOut) => {
+                        runtime.record_success(&key);
+                    }
+                    Ok(profiles::ProfileQuotaCoreOutcome::Updated(snap)) => {
+                        if let Some(err_msg) = snap.error.as_deref() {
+                            let streak = runtime.record_failure(&key);
+                            if should_buffer_first_failure(
+                                is_manual,
+                                streak,
+                                old_snapshot.as_ref(),
+                                Utc::now(),
+                            ) {
+                                if let Some(clean_old) = old_snapshot.as_ref() {
+                                    let _ = state.db.update_quota(id, clean_old);
+                                }
+                            }
+                            let sanitized_reason = crate::agy_usage::sanitize_error_text(err_msg);
+                            tracing::warn!(
+                                profile_id = %id,
+                                agent = ?agent,
+                                consecutive_failures = streak,
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                reason = %sanitized_reason,
+                                "quota refresh failed"
+                            );
+                        } else {
+                            runtime.record_success(&key);
+                        }
+                    }
+                    Err(err) => {
+                        let streak = runtime.record_failure(&key);
+                        let sanitized_reason =
+                            crate::agy_usage::sanitize_error_text(&format!("{err:?}"));
+                        tracing::warn!(
+                            profile_id = %id,
+                            agent = ?agent,
+                            consecutive_failures = streak,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            reason = %sanitized_reason,
+                            "quota refresh failed"
+                        );
+                    }
+                }
             }
         }
         RefreshTarget::Pool { id, .. } => {
-            let _ = api_pool::refresh_entry_quota_locked(state, id, None).await;
+            let old_snapshot: Option<QuotaSnapshot> = state
+                .db
+                .get_api_pool_entry(id)
+                .ok()
+                .flatten()
+                .and_then(|row| row.quota_json)
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            match api_pool::refresh_entry_quota_locked(state, id, None).await {
+                Ok(Json(snap)) => {
+                    if let Some(err_msg) = snap.error.as_deref() {
+                        let streak = runtime.record_failure(&key);
+                        if should_buffer_first_failure(
+                            is_manual,
+                            streak,
+                            old_snapshot.as_ref(),
+                            Utc::now(),
+                        ) {
+                            if let Some(clean_old) = old_snapshot.as_ref() {
+                                if let Ok(quota_json) = serde_json::to_string(clean_old) {
+                                    let _ = state.db.set_api_pool_quota_json(id, Some(&quota_json));
+                                }
+                            }
+                        }
+                        let sanitized_reason = crate::agy_usage::sanitize_error_text(err_msg);
+                        tracing::warn!(
+                            profile_id = %id,
+                            agent = "api_pool",
+                            consecutive_failures = streak,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            reason = %sanitized_reason,
+                            "quota refresh failed"
+                        );
+                    } else {
+                        runtime.record_success(&key);
+                    }
+                }
+                Err(err) => {
+                    let streak = runtime.record_failure(&key);
+                    let sanitized_reason =
+                        crate::agy_usage::sanitize_error_text(&format!("{err:?}"));
+                    tracing::warn!(
+                        profile_id = %id,
+                        agent = "api_pool",
+                        consecutive_failures = streak,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        reason = %sanitized_reason,
+                        "quota refresh failed"
+                    );
+                }
+            }
         }
     }
 }
@@ -726,7 +895,7 @@ mod tests {
                 group: None,
                 remaining_percent: 42,
                 reset_at: None,
-                detail: None,
+                detail: None, balance_text: None,
             }],
             is_forbidden: false,
             error: None,
@@ -898,7 +1067,7 @@ mod tests {
             serde_json::to_value(&old.windows).unwrap()
         );
         assert_eq!(merged_a.updated_at, old.updated_at);
-        assert!(merged_a.error.as_deref().unwrap_or("").contains("boom-a"));
+        assert_eq!(merged_a.error.as_deref(), Some("查额度失败（连不上）"));
 
         // 成功（有 windows）⇒ 原样透传，不保旧。
         let ok_next = QuotaSnapshot {
@@ -1406,11 +1575,9 @@ mod tests {
             "{summary}"
         );
         assert_eq!(summary["quota"]["windows"][0]["remainingPercent"], 42);
-        assert!(
-            summary["quota"]["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("解析失败"),
+        assert_eq!(
+            summary["quota"]["error"].as_str().unwrap_or(""),
+            "查额度失败（连不上）",
             "{summary}"
         );
         // 落盘态同样保旧（旧 windows + 旧 updatedAt + 更新后的 error）。
@@ -1477,6 +1644,213 @@ mod tests {
                 .unwrap_or("")
                 .contains("500"),
             "{persisted:?}"
+        );
+    }
+
+    // ---- I-499：单次毛刺缓冲 + 60s 单次复核 + 15 分钟陈旧上限 -------------
+
+    #[test]
+    fn i499_constants_and_first_failure_fresh_snapshot_no_dim_and_60s_cooldown() {
+        assert_eq!(QUOTA_STALE_CAP_SECONDS, 900);
+        assert_eq!(QUOTA_RETRY_COOLDOWN_SECONDS, 60.0);
+
+        let now = Utc::now();
+        let fresh_at = (now - chrono::Duration::seconds(720)).to_rfc3339();
+        let fresh_snap = old_snapshot(&fresh_at);
+
+        // 首次失败 + 旧快照 < 15min + 非手动刷新 ⇒ 暂不变暗。
+        assert!(should_buffer_first_failure(
+            false,
+            1,
+            Some(&fresh_snap),
+            now
+        ));
+
+        // 冷却门槛：streak==1 时降至 min(max_age, 60s)。
+        let runtime = UsageRuntime::default();
+        let key = "profile:agy-1";
+        assert_eq!(runtime.record_failure(key), 1);
+        runtime
+            .lock_inner()
+            .last_attempt_at
+            .insert(key.to_string(), Instant::now() - Duration::from_secs(61));
+        let due = runtime.filter_due_targets(
+            vec![RefreshTarget::Profile {
+                id: "agy-1".to_string(),
+                agent: AgentKind::Antigravity,
+                snapshot: Some(fresh_snap),
+            }],
+            600.0,
+        );
+        assert_eq!(due.len(), 1, "首次失败 61s 后应到期快速复核");
+
+        // 刚失败（< 60s）仍不重复触发。
+        runtime
+            .lock_inner()
+            .last_attempt_at
+            .insert(key.to_string(), Instant::now() - Duration::from_secs(30));
+        let not_due = runtime.filter_due_targets(
+            vec![RefreshTarget::Profile {
+                id: "agy-1".to_string(),
+                agent: AgentKind::Antigravity,
+                snapshot: Some(old_snapshot(&fresh_at)),
+            }],
+            600.0,
+        );
+        assert_eq!(not_due.len(), 0, "首次失败 30s 内不应重复触发");
+    }
+
+    #[test]
+    fn i499_second_consecutive_failure_dims_and_restores_600s_cooldown() {
+        let now = Utc::now();
+        let fresh_at = (now - chrono::Duration::seconds(720)).to_rfc3339();
+        let fresh_snap = old_snapshot(&fresh_at);
+
+        // 第 2 次连续失败 ⇒ 立即落盘 error 变暗。
+        assert!(!should_buffer_first_failure(
+            false,
+            2,
+            Some(&fresh_snap),
+            now
+        ));
+
+        let runtime = UsageRuntime::default();
+        let key = "profile:agy-2";
+        assert_eq!(runtime.record_failure(key), 1);
+        assert_eq!(runtime.record_failure(key), 2);
+        runtime
+            .lock_inner()
+            .last_attempt_at
+            .insert(key.to_string(), Instant::now() - Duration::from_secs(120));
+        let due = runtime.filter_due_targets(
+            vec![RefreshTarget::Profile {
+                id: "agy-2".to_string(),
+                agent: AgentKind::Antigravity,
+                snapshot: Some(fresh_snap),
+            }],
+            600.0,
+        );
+        assert_eq!(due.len(), 0, "连续 2 次失败后应恢复 600s 常规冷却");
+    }
+
+    #[test]
+    fn i499_first_failure_with_stale_snapshot_dims_immediately() {
+        let now = Utc::now();
+        let stale_at = (now - chrono::Duration::seconds(QUOTA_STALE_CAP_SECONDS)).to_rfc3339();
+        let stale_snap = old_snapshot(&stale_at);
+
+        assert!(
+            !should_buffer_first_failure(false, 1, Some(&stale_snap), now),
+            "旧快照 >= 15 分钟时即使首次失败也应立即变暗"
+        );
+        assert!(
+            !should_buffer_first_failure(false, 1, None, now),
+            "无旧快照时首次失败应立即落盘错误"
+        );
+    }
+
+    #[test]
+    fn i499_recovery_resets_failure_streak_and_manual_fails_visibly() {
+        let now = Utc::now();
+        let fresh_at = (now - chrono::Duration::seconds(720)).to_rfc3339();
+        let fresh_snap = old_snapshot(&fresh_at);
+
+        // 手动刷新（is_manual = true）绝不缓冲/隐藏错误。
+        assert!(!should_buffer_first_failure(
+            true,
+            1,
+            Some(&fresh_snap),
+            now
+        ));
+
+        let runtime = UsageRuntime::default();
+        let key = "profile:agy-3";
+        assert_eq!(runtime.record_failure(key), 1);
+        runtime.record_success(key);
+        assert_eq!(runtime.failure_streak(key), 0);
+        // 恢复成功后再次失败重新从 1 计数。
+        assert_eq!(runtime.record_failure(key), 1);
+    }
+
+    #[tokio::test]
+    async fn i499_auto_refresh_buffers_first_failure_then_dims_on_second() {
+        let mock = start_mock_upstream(0).await;
+        let server = start_test_server().await;
+        // 12 分钟前的干净旧快照（>= 600s 会被自动刷新触发，且 < 900s 处于缓冲窗内）。
+        let old_at = (Utc::now() - chrono::Duration::seconds(720)).to_rfc3339();
+        let clean_old = old_snapshot(&old_at);
+        insert_kimi_profile(
+            &server.state,
+            mock.addr,
+            "kimi-glitch",
+            "mock401-glitch-tok",
+            Utc::now().timestamp() + 3600,
+            Some(clean_old.clone()),
+        );
+
+        let runtime = usage_runtime_for(&server.state);
+        let target = RefreshTarget::Profile {
+            id: "kimi-glitch".to_string(),
+            agent: AgentKind::Kimi,
+            snapshot: Some(clean_old.clone()),
+        };
+
+        // 第 1 次自动刷新失败：库内仍保持干净旧快照（error 为 None），streak == 1。
+        process_one_target(&server.state, &runtime, target.clone(), false).await;
+        let after_first = server
+            .state
+            .db
+            .get_profile("kimi-glitch")
+            .unwrap()
+            .unwrap()
+            .summary
+            .quota
+            .unwrap();
+        assert!(
+            after_first.error.is_none(),
+            "第 1 次失败且旧快照 < 15m 不应标暗: {after_first:?}"
+        );
+        assert_eq!(after_first.updated_at, old_at);
+        assert_eq!(runtime.failure_streak("profile:kimi-glitch"), 1);
+
+        // 第 2 次连续自动刷新失败：落盘 error 变暗，streak == 2。
+        process_one_target(&server.state, &runtime, target.clone(), false).await;
+        let after_second = server
+            .state
+            .db
+            .get_profile("kimi-glitch")
+            .unwrap()
+            .unwrap()
+            .summary
+            .quota
+            .unwrap();
+        assert!(
+            after_second.error.is_some(),
+            "第 2 次连续失败应落盘 error 变暗: {after_second:?}"
+        );
+        assert_eq!(after_second.updated_at, old_at);
+        assert_eq!(runtime.failure_streak("profile:kimi-glitch"), 2);
+
+        // 手动刷新（allow_oauth_refresh = true）即使重置 streak 后首次失败也立刻显错。
+        runtime.record_success("profile:kimi-glitch");
+        server
+            .state
+            .db
+            .update_quota("kimi-glitch", &clean_old)
+            .unwrap();
+        process_one_target(&server.state, &runtime, target, true).await;
+        let after_manual = server
+            .state
+            .db
+            .get_profile("kimi-glitch")
+            .unwrap()
+            .unwrap()
+            .summary
+            .quota
+            .unwrap();
+        assert!(
+            after_manual.error.is_some(),
+            "手动刷新失败应立即显错: {after_manual:?}"
         );
     }
 }

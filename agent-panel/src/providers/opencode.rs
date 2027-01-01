@@ -218,6 +218,319 @@ fn extract_secret_from_credential_value(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// Stage 166 (M2-2 / I-378 / M3-2): OpenCode 2.x 只读供应商扫描条目（零明文密钥，仅含 SHA-256 指纹）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OpencodeReadonlyProvider {
+    pub slot: String,
+    pub kind: String,
+    pub raw_provider: String,
+    pub endpoint_origin: String,
+    pub key_fingerprint: String,
+}
+
+fn sha256_trimmed_hex(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn extract_opencode_endpoint_from_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return String::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return String::new();
+    };
+    for key in ["baseURL", "baseUrl", "base_url", "url", "endpoint"] {
+        if let Some(s) = val
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+fn is_oauth_credential_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    if let Some(t) = val.get("type").and_then(Value::as_str) {
+        let lower = t.trim().to_ascii_lowercase();
+        if lower == "oauth" || lower == "login" || lower == "account" {
+            return true;
+        }
+        if lower == "api" || lower == "api_key" || lower == "apikey" {
+            return false;
+        }
+    }
+    let has_api_key = ["apiKey", "api_key", "key"]
+        .iter()
+        .any(|k| val.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
+    let has_refresh = ["refresh", "refresh_token", "refreshToken"]
+        .iter()
+        .any(|k| val.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
+    has_refresh && !has_api_key
+}
+
+/// Stage 166 (M2-2 / I-378): 严格只读扫描 OpenCode 2.x `opencode.db`（`SQLITE_OPEN_READ_ONLY`）
+/// 与 `opencode.json(c)`，返回 `(configured, providers)`。绝不写盘、绝不返回明文密钥。
+pub(crate) fn scan_opencode_readonly_providers(
+    user_home: &Path,
+) -> (bool, Vec<OpencodeReadonlyProvider>) {
+    let mut providers: Vec<OpencodeReadonlyProvider> = Vec::new();
+    let mut configured = false;
+
+    let db_path = resolve_opencode_db_path(user_home);
+    if db_path.is_file() {
+        if let Ok(conn) = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            // 1) account / control_account -> auth
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, COALESCE(email, ''), COALESCE(url, '') FROM account ORDER BY time_updated DESC",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (id, email, url) in rows.flatten() {
+                        configured = true;
+                        let label = if !email.trim().is_empty() {
+                            format!("OpenCode ({})", email.trim())
+                        } else {
+                            "OpenCode".to_string()
+                        };
+                        providers.push(OpencodeReadonlyProvider {
+                            slot: format!("account:{}", id.trim()),
+                            kind: "auth".to_string(),
+                            raw_provider: label,
+                            endpoint_origin: url.trim().to_string(),
+                            key_fingerprint: String::new(),
+                        });
+                    }
+                }
+            }
+            if providers.is_empty() {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT COALESCE(email, ''), COALESCE(url, ''), COALESCE(active, 0) FROM control_account ORDER BY active DESC, time_updated DESC",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    }) {
+                        for (idx, (email, url, _active)) in rows.flatten().enumerate() {
+                            configured = true;
+                            let label = if !email.trim().is_empty() {
+                                format!("OpenCode ({})", email.trim())
+                            } else {
+                                "OpenCode".to_string()
+                            };
+                            providers.push(OpencodeReadonlyProvider {
+                                slot: format!("control_account:{idx}"),
+                                kind: "auth".to_string(),
+                                raw_provider: label,
+                                endpoint_origin: url.trim().to_string(),
+                                key_fingerprint: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2) credential 表（动态适配列结构，严格只读）
+            let cred_cols: Vec<String> = conn
+                .prepare("PRAGMA table_info(credential)")
+                .and_then(|mut s| {
+                    s.query_map([], |r| r.get::<_, String>(1))?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
+            if !cred_cols.is_empty() {
+                let has_col = |name: &str| cred_cols.iter().any(|c| c.eq_ignore_ascii_case(name));
+                let id_expr = if has_col("id") {
+                    "CAST(id AS TEXT)"
+                } else {
+                    "CAST(rowid AS TEXT)"
+                };
+                let label_expr = if has_col("label") && has_col("integration_id") {
+                    "COALESCE(NULLIF(label, ''), NULLIF(integration_id, ''), CAST(id AS TEXT))"
+                } else if has_col("integration_id") {
+                    "COALESCE(NULLIF(integration_id, ''), CAST(id AS TEXT))"
+                } else if has_col("provider") {
+                    "COALESCE(NULLIF(provider, ''), CAST(rowid AS TEXT))"
+                } else if has_col("label") {
+                    "COALESCE(NULLIF(label, ''), CAST(rowid AS TEXT))"
+                } else {
+                    id_expr
+                };
+                let val_expr = if has_col("value") {
+                    "COALESCE(value, '')"
+                } else if has_col("api_key") {
+                    "COALESCE(api_key, '')"
+                } else if has_col("key") {
+                    "COALESCE(key, '')"
+                } else {
+                    "''"
+                };
+                let active_expr = if has_col("active") {
+                    "COALESCE(active, 1)"
+                } else {
+                    "1"
+                };
+                let url_expr = if has_col("base_url") {
+                    "COALESCE(base_url, '')"
+                } else if has_col("url") {
+                    "COALESCE(url, '')"
+                } else {
+                    "''"
+                };
+                let order_expr = if has_col("time_updated") {
+                    "ORDER BY is_active DESC, time_updated DESC"
+                } else {
+                    "ORDER BY is_active DESC"
+                };
+                let sql = format!(
+                    "SELECT {id_expr}, {label_expr}, {val_expr}, {active_expr} AS is_active, {url_expr} FROM credential {order_expr}"
+                );
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    }) {
+                        for (id, label, raw_val, is_active, col_url) in rows.flatten() {
+                            if is_active == 0 {
+                                continue;
+                            }
+                            let Some(secret) = extract_secret_from_credential_value(&raw_val) else {
+                                continue;
+                            };
+                            configured = true;
+                            let is_oauth = is_oauth_credential_value(&raw_val);
+                            let endpoint = if !col_url.trim().is_empty() {
+                                col_url.trim().to_string()
+                            } else {
+                                extract_opencode_endpoint_from_value(&raw_val)
+                            };
+                            let fp = if is_oauth {
+                                String::new()
+                            } else {
+                                sha256_trimmed_hex(&secret)
+                            };
+                            drop(secret);
+                            let raw_provider = {
+                                let t = label.trim();
+                                if t.is_empty() {
+                                    "opencode".to_string()
+                                } else {
+                                    t.to_string()
+                                }
+                            };
+                            providers.push(OpencodeReadonlyProvider {
+                                slot: format!("cred:{}", id.trim()),
+                                kind: if is_oauth { "auth" } else { "api" }.to_string(),
+                                raw_provider,
+                                endpoint_origin: endpoint,
+                                key_fingerprint: fp,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) opencode.jsonc / opencode.json provider declarations
+    if let Some((_, _, _, val)) = read_live_config(user_home) {
+        if let Some(provider_map) = val.get("provider").and_then(Value::as_object) {
+            for (pid, pval) in provider_map {
+                let options = pval.get("options").and_then(Value::as_object);
+                let api_key = options
+                    .and_then(|o| {
+                        o.get("apiKey")
+                            .or_else(|| o.get("api_key"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| {
+                        pval.get("apiKey")
+                            .or_else(|| pval.get("api_key"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let base_url = options
+                    .and_then(|o| {
+                        o.get("baseURL")
+                            .or_else(|| o.get("baseUrl"))
+                            .or_else(|| o.get("base_url"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| {
+                        pval.get("baseURL")
+                            .or_else(|| pval.get("baseUrl"))
+                            .or_else(|| pval.get("base_url"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let display_name = pval
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(pid.as_str())
+                    .to_string();
+                if let Some(key) = api_key {
+                    configured = true;
+                    let fp = sha256_trimmed_hex(key);
+                    let slot = format!("cfg:{pid}");
+                    if !providers.iter().any(|p| p.slot == slot) {
+                        providers.push(OpencodeReadonlyProvider {
+                            slot,
+                            kind: "api".to_string(),
+                            raw_provider: display_name,
+                            endpoint_origin: base_url,
+                            key_fingerprint: fp,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    (configured, providers)
+}
+
 fn inspect_opencode_db_at(db_path: &Path) -> Option<OpencodeDbSnapshot> {
     if !db_path.is_file() {
         return None;

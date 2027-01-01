@@ -550,6 +550,6 @@ pub async fn refresh_quotas_batch(
 
 /// Canonical Codex reasoning-effort ladder (must match
 /// `codex::CODEX_REASONING_LEVEL_DESCRIPTIONS`).
-pub(super) const CODEX_RUNTIME_EFFORT_LEVELS: &[&str] = &[
+pub(crate) const CODEX_RUNTIME_EFFORT_LEVELS: &[&str] = &[
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];

@@ -1,6 +1,6 @@
 use crate::models::{
-    AgentKind, AuthKind, BackupRecord, ProfileRuntimeSettings, ProfileSummary, QuotaSnapshot,
-    RuntimeModelOption, StoredInstanceRecord,
+    AgentKind, AuthKind, BackupRecord, EnvModelRecord, EnvProviderRecord, ProfileRuntimeSettings,
+    ProfileSummary, QuotaSnapshot, RuntimeModelOption, StoredInstanceRecord,
 };
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -204,7 +204,36 @@ impl Db {
                 agent TEXT PRIMARY KEY,
                 profile_id TEXT NOT NULL,
                 updated_at TEXT NOT NULL
-            );",
+            );
+
+            -- Stage 166 (D-105 / M3-1): 统一环境模型与供应商注册表（零明文密钥）。
+            CREATE TABLE IF NOT EXISTS env_models (
+                agent TEXT NOT NULL,
+                profile_id TEXT NOT NULL,
+                env_dir TEXT NOT NULL,
+                configured INTEGER NOT NULL DEFAULT 0,
+                source_kind TEXT NOT NULL DEFAULT 'unknown',
+                models_json TEXT NOT NULL DEFAULT '[]',
+                config_mtime TEXT NOT NULL DEFAULT '',
+                scanned_at TEXT NOT NULL,
+                PRIMARY KEY (agent, profile_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS env_providers (
+                agent TEXT NOT NULL,
+                profile_id TEXT NOT NULL,
+                provider_slot TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                provider_label TEXT NOT NULL DEFAULT '',
+                endpoint_origin TEXT NOT NULL DEFAULT '',
+                key_fingerprint TEXT NOT NULL DEFAULT '',
+                matched_api_pool_id TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (agent, profile_id, provider_slot)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_env_providers_pool_id
+                ON env_providers(matched_api_pool_id);",
         )
         .context("failed to initialize database schema")?;
 
@@ -1630,6 +1659,269 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+
+    // ==================== Stage 166 (M3-1): env_models & env_providers ====================
+
+    pub fn upsert_env_model(&self, record: &EnvModelRecord) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let models_json = serde_json::to_string(&record.models)
+            .context("failed to serialize env_models.models_json")?;
+        conn.execute(
+            "INSERT INTO env_models (
+                agent, profile_id, env_dir, configured, source_kind,
+                models_json, config_mtime, scanned_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(agent, profile_id) DO UPDATE SET
+                env_dir = excluded.env_dir,
+                configured = excluded.configured,
+                source_kind = excluded.source_kind,
+                models_json = excluded.models_json,
+                config_mtime = excluded.config_mtime,
+                scanned_at = excluded.scanned_at",
+            params![
+                record.agent,
+                record.profile_id,
+                record.env_dir,
+                if record.configured { 1 } else { 0 },
+                record.source_kind,
+                models_json,
+                record.config_mtime,
+                record.scanned_at,
+            ],
+        )
+        .context("failed to upsert env_models row")?;
+        Ok(())
+    }
+
+    pub fn get_env_model(&self, agent: &str, profile_id: &str) -> Result<Option<EnvModelRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT agent, profile_id, env_dir, configured, source_kind,
+                    models_json, config_mtime, scanned_at
+             FROM env_models
+             WHERE agent = ?1 AND profile_id = ?2",
+        )?;
+        stmt.query_row(params![agent, profile_id], map_env_model_row)
+            .optional()
+            .context("failed to query env_models row")
+    }
+
+    pub fn list_env_models_for_agent(&self, agent: &str) -> Result<Vec<EnvModelRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT agent, profile_id, env_dir, configured, source_kind,
+                    models_json, config_mtime, scanned_at
+             FROM env_models
+             WHERE agent = ?1
+             ORDER BY profile_id ASC",
+        )?;
+        let rows = stmt.query_map(params![agent], map_env_model_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_all_env_models(&self) -> Result<Vec<EnvModelRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT agent, profile_id, env_dir, configured, source_kind,
+                    models_json, config_mtime, scanned_at
+             FROM env_models
+             ORDER BY agent ASC, profile_id ASC",
+        )?;
+        let rows = stmt.query_map([], map_env_model_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_env_model(&self, agent: &str, profile_id: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        conn.execute(
+            "DELETE FROM env_models WHERE agent = ?1 AND profile_id = ?2",
+            params![agent, profile_id],
+        )
+        .context("failed to delete env_models row")?;
+        Ok(())
+    }
+
+    pub fn replace_env_providers(
+        &self,
+        agent: &str,
+        profile_id: &str,
+        providers: &[EnvProviderRecord],
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM env_providers WHERE agent = ?1 AND profile_id = ?2",
+            params![agent, profile_id],
+        )
+        .context("failed to clear env_providers rows for profile")?;
+        for item in providers {
+            tx.execute(
+                "INSERT INTO env_providers (
+                    agent, profile_id, provider_slot, kind, provider_label,
+                    endpoint_origin, key_fingerprint, matched_api_pool_id, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(agent, profile_id, provider_slot) DO UPDATE SET
+                    kind = excluded.kind,
+                    provider_label = excluded.provider_label,
+                    endpoint_origin = excluded.endpoint_origin,
+                    key_fingerprint = excluded.key_fingerprint,
+                    matched_api_pool_id = excluded.matched_api_pool_id,
+                    updated_at = excluded.updated_at",
+                params![
+                    agent,
+                    profile_id,
+                    item.provider_slot,
+                    item.kind,
+                    item.provider_label,
+                    item.endpoint_origin,
+                    item.key_fingerprint,
+                    item.matched_api_pool_id,
+                    item.updated_at,
+                ],
+            )
+            .context("failed to insert env_providers row")?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_env_providers_for_profile(
+        &self,
+        agent: &str,
+        profile_id: &str,
+    ) -> Result<Vec<EnvProviderRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT agent, profile_id, provider_slot, kind, provider_label,
+                    endpoint_origin, key_fingerprint, matched_api_pool_id, updated_at
+             FROM env_providers
+             WHERE agent = ?1 AND profile_id = ?2
+             ORDER BY provider_slot ASC",
+        )?;
+        let rows = stmt.query_map(params![agent, profile_id], map_env_provider_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_env_providers_for_agent(&self, agent: &str) -> Result<Vec<EnvProviderRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT agent, profile_id, provider_slot, kind, provider_label,
+                    endpoint_origin, key_fingerprint, matched_api_pool_id, updated_at
+             FROM env_providers
+             WHERE agent = ?1
+             ORDER BY profile_id ASC, provider_slot ASC",
+        )?;
+        let rows = stmt.query_map(params![agent], map_env_provider_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_env_profiles_by_matched_pool_id(&self, pool_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT agent, profile_id
+             FROM env_providers
+             WHERE matched_api_pool_id = ?1
+             ORDER BY agent ASC, profile_id ASC",
+        )?;
+        let rows = stmt.query_map(params![pool_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_env_providers_for_profile(&self, agent: &str, profile_id: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db mutex poisoned"))?;
+        conn.execute(
+            "DELETE FROM env_providers WHERE agent = ?1 AND profile_id = ?2",
+            params![agent, profile_id],
+        )
+        .context("failed to delete env_providers rows for profile")?;
+        Ok(())
+    }
+}
+
+fn map_env_model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnvModelRecord> {
+    let configured_int: i64 = row.get(3)?;
+    let models_json: String = row.get(5)?;
+    let models: Vec<RuntimeModelOption> = serde_json::from_str(&models_json).unwrap_or_default();
+    Ok(EnvModelRecord {
+        agent: row.get(0)?,
+        profile_id: row.get(1)?,
+        env_dir: row.get(2)?,
+        configured: configured_int != 0,
+        source_kind: row.get(4)?,
+        models,
+        config_mtime: row.get(6)?,
+        scanned_at: row.get(7)?,
+    })
+}
+
+fn map_env_provider_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnvProviderRecord> {
+    Ok(EnvProviderRecord {
+        agent: row.get(0)?,
+        profile_id: row.get(1)?,
+        provider_slot: row.get(2)?,
+        kind: row.get(3)?,
+        provider_label: row.get(4)?,
+        endpoint_origin: row.get(5)?,
+        key_fingerprint: row.get(6)?,
+        matched_api_pool_id: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
 }
 
 fn map_api_pool_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiPoolRow> {

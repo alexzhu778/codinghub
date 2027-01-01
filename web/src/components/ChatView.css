@@ -227,18 +227,24 @@
   gap: var(--space-1);
   color: var(--text-dim);
   font-size: var(--fs-meta);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.chat-turn-meta :is(.chat-copy, .chat-meta-btn) {
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease-out);
 }
 
-.chat-turn:focus-within .chat-turn-meta {
+.chat-turn:focus-within .chat-turn-meta :is(.chat-copy, .chat-meta-btn),
+.chat-turn[data-meta-open] .chat-turn-meta :is(.chat-copy, .chat-meta-btn) {
   opacity: 1;
   pointer-events: auto;
 }
 
 @media (hover: hover) {
-  .chat-turn:hover .chat-turn-meta {
+  .chat-turn:hover .chat-turn-meta :is(.chat-copy, .chat-meta-btn) {
     opacity: 1;
     pointer-events: auto;
   }
@@ -306,7 +312,8 @@
 }
 
 .chat-agent-meta time {
-  margin-left: var(--space-1);
+  margin-left: 0;
+  margin-right: var(--space-1);
 }
 
 .chat-time {
@@ -314,7 +321,10 @@
   align-items: center;
   min-height: var(--pointer-target);
   margin-block: calc((var(--chip-h) - var(--pointer-target)) / 2);
-  font-variant-numeric: var(--font-numeric);
+  opacity: 1;
+  user-select: none;
+  -webkit-user-select: none;
+  font-variant-numeric: tabular-nums;
 }
 
 .chat-time:focus-visible {
@@ -2395,8 +2405,10 @@ button.chat-turn-file-btn:focus-visible {
   white-space: pre-wrap;
 }
 
-.chat-turn-waiting .chat-turn-meta {
+.chat-turn-waiting .chat-turn-meta,
+.chat-turn-waiting .chat-turn-meta :is(.chat-copy, .chat-meta-btn) {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .chat-turn-unanswered .chat-bubble {
@@ -2643,13 +2655,15 @@ button.chat-turn-file-btn:focus-visible {
 
   .chat-turn-meta { opacity: 1; pointer-events: auto; }
 
-  /* no hover to show them: a message's time and copy row wait for a tap on the message (useMetaTap
-     in ChatTurn.tsx), out of the way but still read by a screen reader and shown when focused */
-  .chat-turn:not([data-meta-open], .chat-turn-waiting) .chat-turn-meta:not(:focus-within) {
+  /* no hover to show them: copy/action buttons wait for a tap on the message (useMetaTap in ChatTurn.tsx),
+     clipped out of layout while the timestamp stays visible; still read by a screen reader and shown when focused */
+  .chat-turn:not([data-meta-open], .chat-turn-waiting) .chat-turn-meta:not(:focus-within) :is(.chat-copy, .chat-meta-btn) {
     position: absolute;
     width: 1px;
     height: 1px;
+    min-width: 0;
     min-height: 0;
+    padding: 0;
     overflow: hidden;
     clip-path: inset(50%);
     white-space: nowrap;
@@ -2657,18 +2671,35 @@ button.chat-turn-file-btn:focus-visible {
 
   .chat-user-row > .chat-turn-meta { height: var(--chip-h); }
 
-  /* the waiting copy's clock, which comes at 5 s (SentWaiting.tsx), sits beside its bubble as a wide screen puts a
-     message's meta: under it, the copy grew a row and the chat jumped, then dropped when the recorded message, whose
-     meta waits for a tap, took its place (#5526). The bubble keeps its width, so its lines do not wrap again */
+  /* keep the timestamp beside the user bubble on touch in both waiting (#5526) and settled states
+     so transitioning from waiting to recorded does not jump the layout */
+  .chat-turn-user .chat-user-row,
   .chat-turn-waiting .chat-user-row {
     flex-direction: row-reverse;
     justify-content: flex-start;
     gap: var(--space-2);
   }
 
-  .chat-turn-waiting .chat-user-row > .chat-bubble { flex-shrink: 0; }
+  .chat-turn-user .chat-user-row > .chat-bubble,
+  .chat-turn-waiting .chat-user-row > .chat-bubble { min-width: 0; flex-shrink: 1; }
 
+  .chat-turn-user .chat-user-row > .chat-turn-meta,
   .chat-turn-waiting .chat-user-row > .chat-turn-meta { flex: none; }
+  .chat-turn-user .chat-user-row > .chat-turn-meta { min-width: 11ch; }
+  .chat-turn-user .chat-user-row > .chat-turn-meta time { white-space: nowrap; }
+
+  /* the waiting copy reserves the settled time's column (11ch at meta size, the settled meta's
+     min-width above) from the first paint, clock or not, and its meta sits in that reserved strip
+     out of flow: the bubble's available width is then identical in the early, clock and settled
+     states, so a long message does not rewrap when it settles. The row's font-size only sizes the
+     ch; the bubble and meta carry their own sizes. */
+  .chat-turn-waiting .chat-user-row {
+    position: relative;
+    font-size: var(--fs-meta);
+    padding-left: calc(11ch + var(--space-2));
+  }
+
+  .chat-turn-waiting .chat-user-row > .chat-turn-meta { position: absolute; left: 0; bottom: 0; }
 
   .chat-user-row .chat-copy,
   .chat-agent-meta .chat-meta-btn {
@@ -2718,7 +2749,8 @@ button.chat-turn-file-btn:focus-visible {
 }
 
 @media (pointer: fine) and (any-pointer: coarse) {
-  .chat-turn-meta { opacity: 1; pointer-events: auto; }
+  .chat-turn-meta,
+  .chat-turn-meta :is(.chat-copy, .chat-meta-btn) { opacity: 1; pointer-events: auto; }
 }
 
 @media (max-width: 480px) {
@@ -2727,8 +2759,16 @@ button.chat-turn-file-btn:focus-visible {
   .chat-transcript { --chat-image-max-h: 60vh; }
 }
 
+/* on a narrow touch screen the waiting row's reserved time column (above) would shrink the
+   percentage base in that state alone; let the row's available width cap the bubble in both states */
+@media (pointer: coarse) and (max-width: 480px) {
+  .chat-turn-user .chat-user-row > .chat-bubble,
+  .chat-turn-waiting .chat-user-row > .chat-bubble { max-width: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .chat-turn-meta,
+  .chat-turn-meta :is(.chat-copy, .chat-meta-btn),
   .markdown-code-header,
   .work-block,
   .work-block-head,

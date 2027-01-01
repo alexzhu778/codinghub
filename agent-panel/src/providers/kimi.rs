@@ -241,11 +241,16 @@ impl KimiProvider {
                             })
                     })
             });
-        if live {
+        let has_config_api = Self::config_toml_has_user_api(dir);
+        if live || has_config_api {
             ProfileCheckResult {
                 ok: true,
                 status: "valid".to_string(),
-                message: "Kimi 账号目录活凭据完整".to_string(),
+                message: if live {
+                    "Kimi 账号目录活凭据完整".to_string()
+                } else {
+                    "Kimi 账号目录 config.toml API 配置可用".to_string()
+                },
                 details,
                 checked_at,
             }
@@ -253,11 +258,56 @@ impl KimiProvider {
             ProfileCheckResult {
                 ok: false,
                 status: "error".to_string(),
-                message: "Kimi 账号目录待原生 CLI 登录：credentials/kimi-code.json 缺失或无有效凭证，请通过「登录终端」用原版 kimi CLI 完成登录".to_string(),
+                message: "Kimi 账号目录未配置：缺少官方 OAuth 凭据且 config.toml 无有效 [providers]/[models] 配置，请通过「登录终端」用原版 kimi CLI 完成登录或配置 API".to_string(),
                 details,
                 checked_at,
             }
         }
+    }
+
+    /// Stage 165 (B1): 只读检测 Kimi 目录 `config.toml` 是否存在非空 `[providers.*]`
+    /// 或 `[models.*]` 用户 API 配置（零网络、零凭据落盘）。
+    pub(crate) fn config_toml_has_user_api(dir: &Path) -> bool {
+        let Ok(raw) = fs::read_to_string(dir.join(CONFIG_FILE_KEY)) else {
+            return false;
+        };
+        let Ok(doc) = raw.parse::<DocumentMut>() else {
+            return false;
+        };
+        let has_providers = doc
+            .get("providers")
+            .and_then(|v| v.as_table_like())
+            .is_some_and(|t| {
+                t.iter().any(|(_, item)| {
+                    item.as_table_like().is_some_and(|sub| !sub.is_empty())
+                })
+            });
+        let has_models = doc
+            .get("models")
+            .and_then(|v| v.as_table_like())
+            .is_some_and(|t| !t.is_empty());
+        has_providers || has_models
+    }
+
+    /// Stage 165 (B1): 统一判断 Kimi 目录是否已配置可用（官方 OAuth 或 config.toml API）。
+    pub(crate) fn account_dir_is_configured(dir: &Path) -> bool {
+        let live = [KIMI_CODE_CREDENTIALS_KEY, CREDENTIALS_FILE_KEY]
+            .iter()
+            .any(|rel| {
+                fs::read_to_string(dir.join(rel))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .is_some_and(|val| {
+                        ["access_token", "refresh_token", "token"]
+                            .iter()
+                            .any(|k| {
+                                val.get(*k)
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())
+                            })
+                    })
+            });
+        live || Self::config_toml_has_user_api(dir)
     }
 
     /// D-017 S3 返工：面板侧检查通道（携带面板 user_home）：宿主默认哨兵与
@@ -1925,7 +1975,7 @@ mod tests {
         let pending = KimiProvider.check_payload(&payload_with());
         assert!(!pending.ok);
         assert!(
-            pending.message.contains("待原生 CLI 登录"),
+            pending.message.contains("账号目录未配置"),
             "{}",
             pending.message
         );
@@ -1961,7 +2011,7 @@ mod tests {
         let pending = KimiProvider.check_payload_with_home(&sentinel_payload(), &home);
         assert!(!pending.ok);
         assert!(
-            pending.message.contains("待原生 CLI 登录"),
+            pending.message.contains("账号目录未配置"),
             "{}",
             pending.message
         );

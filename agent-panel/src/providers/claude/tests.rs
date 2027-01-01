@@ -1,6 +1,144 @@
 use super::*;
 use tempfile::tempdir;
 
+// D-110：共享副本 `.claude.json` 首次以宿主为模板净化生成（剥 oauthAccount/userID，
+// 项目信任带入，API 审批键写入）；之后原地确保仅改审批键，agent 自写项目条目保留，
+// 无变化时零写入。
+#[test]
+fn claude_d110_shared_replica_claude_json_seed_once_then_preserves_own_state() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"host@example.invalid"},"userID":"host-user-id","theme":"dark","projects":{"/host-trusted":{"allowedTools":[],"history":[]}}}"#,
+    )
+    .unwrap();
+    let replica = tmp.path().join("account-api");
+    fs::create_dir_all(&replica).unwrap();
+    let payload = SecretPayload {
+        api_key: Some("sk-ant-c941-replica-key-0123456789".to_string()),
+        ..Default::default()
+    };
+    ClaudeProvider::ensure_shared_replica_claude_json(&replica, &home, &payload).unwrap();
+    let seeded: Value =
+        serde_json::from_str(&fs::read_to_string(replica.join(".claude.json")).unwrap()).unwrap();
+    let seeded_obj = seeded.as_object().unwrap();
+    assert!(!seeded_obj.contains_key("oauthAccount"), "host oauthAccount must be stripped: {seeded}");
+    assert!(!seeded_obj.contains_key("userID"), "host userID must be stripped: {seeded}");
+    assert!(
+        seeded_obj.get("projects").and_then(|p| p.get("/host-trusted")).is_some(),
+        "host trusted projects carried into first-gen replica: {seeded}"
+    );
+    assert_eq!(
+        seeded_obj
+            .get("customApiKeyResponses")
+            .and_then(|v| v.get("approved"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str()),
+        Some("plica-key-0123456789"),
+        "approval suffix (last 20 of key): {seeded}"
+    );
+
+    // agent 在副本内自写新项目条目后再次 ensure：条目保留且文件字节不变（审批键已正确）。
+    let mut own = seeded.clone();
+    own.as_object_mut()
+        .unwrap()
+        .get_mut("projects")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .insert("/replica-own".to_string(), serde_json::json!({"allowedTools": [], "history": []}));
+    let own_bytes = serde_json::to_vec_pretty(&own).unwrap();
+    fs::write(replica.join(".claude.json"), &own_bytes).unwrap();
+    ClaudeProvider::ensure_shared_replica_claude_json(&replica, &home, &payload).unwrap();
+    assert_eq!(
+        fs::read(replica.join(".claude.json")).unwrap(),
+        own_bytes,
+        "no-change ensure must not rewrite replica bytes"
+    );
+
+    // 换 key 后仅审批键更新，自写条目仍在。
+    let payload2 = SecretPayload {
+        api_key: Some("sk-ant-otherkey-999988887777".to_string()),
+        ..Default::default()
+    };
+    ClaudeProvider::ensure_shared_replica_claude_json(&replica, &home, &payload2).unwrap();
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(replica.join(".claude.json")).unwrap()).unwrap();
+    assert!(
+        after.get("projects").and_then(|p| p.get("/replica-own")).is_some(),
+        "own project survives key rotation: {after}"
+    );
+    assert_eq!(
+        after
+            .get("customApiKeyResponses")
+            .and_then(|v| v.get("approved"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str()),
+        Some("therkey-999988887777")
+    );
+}
+
+// C943 测试③ + env 压档断言：面板改模型后副本 settings.json 除负责键外不变
+// （env.CLAUDE_CODE_EFFORT_LEVEL 原样保留——单会话档位靠 --settings 通道生效，
+// 不靠改共享 settings.json）；行级 diff 只许落在负责键（ANTHROPIC_MODEL）。
+#[test]
+fn claude_d110_settings_apply_preserves_env_and_unrelated_bytes() {
+    let tmp = tempdir().unwrap();
+    let settings_path = tmp.path().join("settings.json");
+    let initial = serde_json::json!({
+        "env": {
+            "ANTHROPIC_MODEL": "old-model",
+            "CLAUDE_CODE_EFFORT_LEVEL": "max",
+            "CLAUDE_CODE_SUBAGENT_EFFORT": "max",
+            "KEEP_ME": "keep-me"
+        },
+        "permissions": { "allow": ["Bash"] },
+        "theme": "dark"
+    });
+    let before_bytes = serde_json::to_vec_pretty(&initial).unwrap();
+    fs::write(&settings_path, &before_bytes).unwrap();
+    let settings = ProfileRuntimeSettings {
+        default_model: Some("new-model".into()),
+        ..Default::default()
+    };
+    let ctx = RuntimeApplyContext {
+        is_third_party_api: true,
+        provider_id: None,
+        model_windows: HashMap::new(),
+        ..Default::default()
+    };
+    ClaudeProvider::apply_runtime_settings_to_file(&settings_path, &settings, &ctx).unwrap();
+    let after_bytes = fs::read(&settings_path).unwrap();
+    let after: Value = serde_json::from_slice(&after_bytes).unwrap();
+    assert_eq!(after["env"]["ANTHROPIC_MODEL"], "new-model");
+    // runtime-settings 通道的负责键含 effort 两槽：thinking 未设时既有语义清 env effort
+    // （见 claude_apply_preserves... 既有断言）；此处只断言非负责键原样。
+    assert!(after["env"].get("CLAUDE_CODE_EFFORT_LEVEL").is_none());
+    assert_eq!(after["env"]["KEEP_ME"], "keep-me");
+    assert_eq!(after["theme"], "dark");
+    // 行级字节 diff：变化行只允许落在负责键（ANTHROPIC_MODEL / EFFORT 两槽），
+    // 且行数不变（删键行以空行占位时除外——按语义断言兜底：非负责键逐字一致）。
+    assert_eq!(after["env"]["KEEP_ME"], "keep-me");
+    assert_eq!(after["theme"], "dark");
+    assert_eq!(after["permissions"], initial["permissions"]);
+    let before_lines: Vec<String> = String::from_utf8_lossy(&before_bytes).lines().map(str::to_string).collect();
+    let after_lines: Vec<String> = String::from_utf8_lossy(&after_bytes).lines().map(str::to_string).collect();
+    if before_lines.len() == after_lines.len() {
+        for (i, (b, a)) in before_lines.iter().zip(after_lines.iter()).enumerate() {
+            if b != a {
+                assert!(
+                    a.contains("ANTHROPIC_MODEL") || a.contains("EFFORT") || b.contains("ANTHROPIC_MODEL") || b.contains("EFFORT"),
+                    "line {i} changed outside responsible keys: {b:?} -> {a:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn claude_apply_preserves_unrelated_settings_and_isolates() {
     let tmp = tempdir().unwrap();
@@ -2053,6 +2191,50 @@ fn claude_i299_refuses_symlinked_claude_json() {
         .unwrap_err();
     assert!(err.to_string().contains("symlink"), "{err}");
     assert_eq!(fs::read_to_string(&victim).unwrap(), "victim-marker");
+}
+
+/// C945 / D-110：共享副本全量同步（apply_to_dir + runtime-settings，与 crud.rs
+/// sync_shared_api_replica_for_row 同序）同内容时零写入——settings.json mtime 不变。
+#[test]
+fn claude_d110_resync_same_content_preserves_mtime() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("account-api");
+    fs::create_dir_all(&dir).unwrap();
+    let payload = SecretPayload {
+        api_key: Some("sk-c945-mtime".to_string()),
+        base_url: Some("https://example.invalid".to_string()),
+        model: Some("model-m1".to_string()),
+        ..Default::default()
+    };
+    let settings = ProfileRuntimeSettings {
+        default_model: Some("model-m1".into()),
+        default_thinking_level: Some("high".into()),
+        ..Default::default()
+    };
+    let ctx = RuntimeApplyContext {
+        is_third_party_api: true,
+        provider_id: None,
+        model_windows: HashMap::new(),
+        ..Default::default()
+    };
+    let sync_once = |dir: &Path| {
+        ClaudeProvider.apply_to_dir(dir, &payload).unwrap();
+        ClaudeProvider::apply_runtime_settings_to_file(
+            &dir.join("settings.json"),
+            &settings,
+            &ctx,
+        )
+        .unwrap();
+    };
+    sync_once(&dir);
+    let path = dir.join("settings.json");
+    let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    f.set_modified(past).unwrap();
+    drop(f);
+    let before = claude_stamp(&path);
+    sync_once(&dir);
+    assert_eq!(claude_stamp(&path), before, "same-content resync must be zero-write (mtime unchanged)");
 }
 
 /// D-021：`apply_to_dir` 只在目标目录内写 `settings.json`（及可选

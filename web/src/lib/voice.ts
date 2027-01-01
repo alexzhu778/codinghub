@@ -8,7 +8,6 @@
  * waveform moves at frame rate without a React render per frame.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { fetchVoiceStatus } from "./api.ts";
 import { getTransport } from "./transport.ts";
 import { LOCALE_TAGS, type Language, type LanguageSetting } from "./i18n.ts";
 import { useSettings, type DictationLanguage, type VoiceEngineChoice } from "./settings.ts";
@@ -296,20 +295,13 @@ function recorderMime(): { mimeType: string; extension: string } | null {
 
 const tidy = (text: string): string => text.replace(/\s+/g, " ").trim();
 
-let statusRequest: Promise<VoiceStatus | null> | null = null;
 const statusListeners = new Set<(status: VoiceStatus | null) => void>();
 let statusEventBound = false;
 
-function loadVoiceStatus(refresh = false): Promise<VoiceStatus | null> {
-  if (statusRequest && !refresh) return statusRequest;
-  const request: Promise<VoiceStatus | null> = fetchVoiceStatus().catch(() => null);
-  statusRequest = request;
-  void request.then((status) => {
-    if (statusRequest !== request) return;
-    if (status === null) statusRequest = null;
-    for (const listener of statusListeners) listener(status);
-  });
-  return request;
+function loadVoiceStatus(_refresh = false): Promise<VoiceStatus | null> {
+  // Stage 230: server dictation is gone from CodingHub; never probe GET /api/voice.
+  // Reporting no server key makes pickVoiceEngine fall back to the browser's Web Speech engine.
+  return Promise.resolve(null);
 }
 
 function useVoiceStatus(enabled: boolean): VoiceStatus | null | undefined {
@@ -792,11 +784,10 @@ export function createVoiceEngine(io: EngineIO) {
  */
 export function pickVoiceEngine(choice: VoiceEngineChoice, configured: boolean, recorder: boolean, speech: boolean): { engine: VoiceEngine | null; unavailableReason: VoiceUnavailable | null } {
   const server = choice !== "browser" && configured && recorder;
-  const browser = choice !== "server" && speech;
+  const browser = (choice !== "server" || !configured) && speech;
   if (server) return { engine: "server", unavailableReason: null };
   if (browser) return { engine: "browser", unavailableReason: null };
-  if (choice === "browser") return { engine: null, unavailableReason: "unsupported" };
-  return { engine: null, unavailableReason: configured ? "unsupported" : "not_configured" };
+  return { engine: null, unavailableReason: "unsupported" };
 }
 
 export function useVoiceInput(options: VoiceInputOptions): VoiceInput {

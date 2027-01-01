@@ -7,6 +7,7 @@ use crate::herdr::{
 use crate::models::{
     AgentKind, AuthKind, DiscoveredSession, InstanceView, RestartInstanceRequest,
     ResumeSessionRequest, StoredInstanceRecord, SubcliPoolEntry, SwitchInstanceProfileRequest,
+    SwitchOptionItem, SwitchOptionsResponse,
 };
 use crate::providers::provider_for;
 use anyhow::{bail, Result};
@@ -52,5 +53,14 @@ pub use trash::*;
 mod matching;
 pub use matching::*;
 
+mod rebind;
+pub(crate) use rebind::*;
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod launch_seam_tests;
+
+#[cfg(test)]
+mod stage209_rebind_tests;

@@ -7,7 +7,7 @@ import { splitBackgroundRows, type AgentRow } from "../lib/agentRoster.ts";
 import { useHiddenMachines } from "../lib/hiddenMachines.ts";
 import { useT } from "../lib/i18n.ts";
 import { assignAgentGroup, liveGroupKeys, rowAgentGroup } from "../lib/namedAgentGroups.ts";
-import { lockedPinKeys, locksAfterPinToggle, toggleAgentLock } from "../lib/paneLocks.ts";
+import { locksAfterPinToggle, toggleAgentLock } from "../lib/paneLocks.ts";
 import { currentPaneMutes, paneMuteKey, prunePaneMutes, setPaneMutes, subscribePaneMutes, togglePaneMute } from "../lib/paneMutes.ts";
 import { useSettings } from "../lib/settings.ts";
 import { currentSidebarPins, pruneSidebarPins, setSidebarPins, sidebarPinKey, subscribeSidebarPins, toggleSidebarPin } from "../lib/sidebarPins.ts";
@@ -72,11 +72,11 @@ export function useAgentOwnMenu(machines: readonly Machine[], watching: boolean)
   const { settings, update: updateSettings } = useSettings();
   const pinned = useSyncExternalStore(subscribeSidebarPins, currentSidebarPins, currentSidebarPins);
   const muted = useSyncExternalStore(subscribePaneMutes, currentPaneMutes, currentPaneMutes);
-  const locked = useMemo(() => lockedPinKeys(settings.lockedAgents, pinned, settings.agentLocks), [settings.lockedAgents, pinned, settings.agentLocks]);
+  const locked = useMemo(() => new Set<string>(), []);
   // the PCs this device hides are not in `machines`: their pins are kept, not taken for gone panes
   const hidden = useHiddenMachines();
   const allRows = useMemo(() => machines.flatMap((machine) => sidebarAgents(machine.snapshot).map((entry): AgentRow => ({ machine, entry }))), [machines]);
-  const groupNames = settings.agentNamedGroups ? settings.agentGroupNames : [];
+  const groupNames: readonly string[] = [];
 
   const togglePin = (key: string): void => {
     // pins of panes gone from this server leave with a change of the user's, never by themselves: the
@@ -122,10 +122,10 @@ export function useAgentOwnMenu(machines: readonly Machine[], watching: boolean)
     const isPinned = pinned.includes(key);
     const background = groupNames.length > 0 && splitBackgroundRows([row], () => undefined, allRows).background.length > 0;
     return agentOwnMenuItems({
-      pinnable: listed || settings.agentLocks,
+      pinnable: listed,
       pinned: isPinned,
-      locked: locked.has(key),
-      locks: settings.agentLocks,
+      locked: false,
+      locks: false,
       groups: !listed || groupNames.length === 0 || background ? null : { names: groupNames, current: rowAgentGroup(row, settings.agentGroupOf, groupNames, allRows), own: settings.agentGroupOf[key] },
       called: (machine.snapshot?.panes ?? []).filter((pane) => pane.acp_child === true && pane.acp_hold === undefined && pane.parent_pane_id === entry.pane.pane_id).length,
       muted: muted === null ? null : muted.includes(paneMuteKey(machine.id, entry.pane.pane_id)),

@@ -225,7 +225,7 @@ function failureWords(error: unknown, t: ReturnType<typeof useT>): string {
   switch (error instanceof ApiError ? error.code : null) {
     case "account_pc_refused": return t("That PC did not take the request. Only a device of your account that is paired with that PC can let another PC in there.");
     case "account_pc_declined": case "account_pc_unanswered": return t("Not approved");
-    case "account_pc_outdated": return t("Update Ovis on that PC");
+    case "account_pc_outdated": return t("Update CodingHub on that PC");
     case "account_pc_offline": return t("Can't reach the PC");
     default: return t("That PC could not be added. Try again.");
   }
@@ -368,7 +368,7 @@ export function useAccountPcs({ machines, source, enabled = true, canCheck = ena
     if (!enabled) { setListing(null); return; }
     let live = true;
     account.current!.list("directory").then(read => { if (live) setListing(read); }, (error: unknown) => {
-      console.warn("Ovis: the account's PCs could not be read", error instanceof Error ? error.name : error);
+      console.warn("CodingHub: the account's PCs could not be read", error instanceof Error ? error.name : error);
       if (live) setListing(null);
     });
     return () => { live = false; };
@@ -512,7 +512,7 @@ export function useAccountPcs({ machines, source, enabled = true, canCheck = ena
           setPcs((current) => current?.filter((entry) => entry.server_id !== pc.server_id) ?? null);
           return;
         }
-        console.warn("Ovis: the account's PCs could not be checked", error instanceof Error ? error.name : error);
+        console.warn("CodingHub: the account's PCs could not be checked", error instanceof Error ? error.name : error);
         // a window this PC will not answer (owner_only, read_only) gets no list rather than rows that say Checking… for good
         if (error instanceof ApiError && (error.code === "owner_only" || error.code === "read_only")) {
           asks.current.clear();

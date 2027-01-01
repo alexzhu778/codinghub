@@ -148,21 +148,32 @@ pub fn restore_backup_in(
 }
 
 fn allowed_account_api_dir(data_dir: &Path, agent: AgentKind) -> PathBuf {
+    // D-104 (C931): 与 config::agent_api_shared_dir 同源定名（此处独立推导须同步）。
     match agent {
+        AgentKind::Claude => data_dir.join("claude-accounts").join("account-api"),
+        AgentKind::Codex => data_dir.join("codex-accounts").join("account-api"),
         AgentKind::Antigravity => data_dir.join("antigravity-accounts").join("account-api"),
         other => data_dir.join("accounts").join(other.as_str()).join("account-api"),
     }
 }
 
-fn allowed_account_api_dirs(data_dir: &Path, agent: AgentKind) -> Vec<PathBuf> {
-    let mut dirs = vec![allowed_account_api_dir(data_dir, agent)];
-    if agent == AgentKind::Antigravity {
-        dirs.push(
+/// 旧根（D-104 改名前）：仅供识别存量备份记录，永不作为写入落点。
+fn legacy_account_api_dir(data_dir: &Path, agent: AgentKind) -> Option<PathBuf> {
+    match agent {
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity => Some(
             data_dir
                 .join("accounts")
                 .join(agent.as_str())
                 .join("account-api"),
-        );
+        ),
+        _ => None,
+    }
+}
+
+fn allowed_account_api_dirs(data_dir: &Path, agent: AgentKind) -> Vec<PathBuf> {
+    let mut dirs = vec![allowed_account_api_dir(data_dir, agent)];
+    if let Some(legacy) = legacy_account_api_dir(data_dir, agent) {
+        dirs.push(legacy);
     }
     dirs
 }
@@ -214,6 +225,14 @@ fn resolve_restore_root(
         for allowed in allowed_account_api_dirs(data_dir, backup.agent) {
             let allowed_norm = normalize_path_lexically(&allowed);
             if normalized == allowed_norm || normalized.starts_with(&allowed_norm) {
+                // C931/D-104：Claude/Codex 旧根记录只识别不落盘——重映射到新根同相对位置；
+                // Antigravity 遗留根保持既有原样返回语义。
+                let remap_to_primary = matches!(backup.agent, AgentKind::Claude | AgentKind::Codex)
+                    && allowed_norm != api_dir;
+                if remap_to_primary {
+                    let rel = normalized.strip_prefix(&allowed_norm).unwrap_or(Path::new(""));
+                    return Ok(api_dir.join(rel));
+                }
                 return Ok(normalized);
             }
         }
@@ -237,6 +256,33 @@ fn resolve_restore_root(
 }
 
 pub fn atomic_write_file(path: &Path, bytes: &[u8], mode_0600: bool) -> Result<()> {
+    // C945 / D-110「无变化零写入」：目标为普通文件且现有字节与待写完全相同时，
+    // 不做临时文件+重命名（不触发 IN_MOVED_TO、不刷新 mtime）；仅在权限位
+    // 与要求不一致时就地收紧（chmod 不改变 mtime）。面板共享副本每次重启/换号
+    // 全量同步 settings.json/config.toml 时由此天然零写。
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() {
+            if let Ok(existing) = fs::read(path) {
+                if existing == bytes {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let desired = if mode_0600 { 0o600 } else { 0o644 };
+                        if meta.permissions().mode() & 0o777 != desired {
+                            fs::set_permissions(
+                                path,
+                                fs::Permissions::from_mode(desired),
+                            )
+                            .with_context(|| {
+                                format!("failed to tighten permissions for {}", path.display())
+                            })?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
     let parent = path.parent().context("target file has no parent directory")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create directory {}", parent.display()))?;
@@ -356,6 +402,40 @@ mod tests {
     }
 
     #[test]
+    fn atomic_write_same_content_preserves_mtime_and_inode() {
+        // C945 / D-110：同内容写零重命名——mtime 与 inode 均不变；内容变化才真正写入。
+        use std::time::{Duration, SystemTime};
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        atomic_write_file(&path, br#"{"theme":"dark"}"#, true).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        f.set_modified(past).unwrap();
+        drop(f);
+        let before_meta = fs::metadata(&path).unwrap();
+        #[cfg(unix)]
+        let before_ino = {
+            use std::os::unix::fs::MetadataExt;
+            before_meta.ino()
+        };
+        atomic_write_file(&path, br#"{"theme":"dark"}"#, true).unwrap();
+        let after_meta = fs::metadata(&path).unwrap();
+        assert_eq!(
+            after_meta.modified().unwrap(),
+            before_meta.modified().unwrap(),
+            "same-content atomic write must not touch mtime"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(after_meta.ino(), before_ino, "same-content write must not rename-replace the file");
+        }
+        atomic_write_file(&path, br#"{"theme":"light"}"#, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), br#"{"theme":"light"}"#);
+        assert_ne!(fs::metadata(&path).unwrap().modified().unwrap(), before_meta.modified().unwrap());
+    }
+
+    #[test]
     fn antigravity_backup_and_restore_includes_keyring() {
         let tmp = tempdir().unwrap();
         let _kr = use_fake_keyring(&tmp.path().join("fake_keyring"));
@@ -414,7 +494,7 @@ mod tests {
         let data_dir = tmp.path().join("data");
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
-        let api_dir = data_dir.join("accounts").join("claude").join("account-api");
+        let api_dir = data_dir.join("claude-accounts").join("account-api");
         fs::create_dir_all(&api_dir).unwrap();
         let settings = api_dir.join("settings.json");
         fs::write(&settings, br#"{"apiKey":"old-account-api-key"}"#).unwrap();
@@ -490,12 +570,52 @@ mod tests {
     }
 
     #[test]
+    fn legacy_claude_restore_base_remaps_to_d104_dir() {
+        // C931/D-104：改名前记录的 restore_base_dir=accounts/claude/account-api
+        // 只能被识别并重映射到新根 claude-accounts/account-api，旧根永不落盘。
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let legacy_api_dir = data_dir.join("accounts").join("claude").join("account-api");
+        let new_api_dir = data_dir.join("claude-accounts").join("account-api");
+        fs::create_dir_all(&legacy_api_dir).unwrap();
+        fs::create_dir_all(&new_api_dir).unwrap();
+
+        let backup_dir = data_dir
+            .join("backups")
+            .join("claude")
+            .join("20260101T000000Z-deadbeef");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join("settings.json"), br#"{"restored":true}"#).unwrap();
+        let record = BackupRecord {
+            id: "legacy-claude-1".into(),
+            agent: AgentKind::Claude,
+            reason: "activate:legacy".into(),
+            backup_dir: backup_dir.display().to_string(),
+            files: vec!["settings.json".into()],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            restore_base_dir: Some(legacy_api_dir.display().to_string()),
+        };
+        restore_backup_in(&record, &home, Some(&data_dir)).unwrap();
+        assert_eq!(
+            fs::read_to_string(new_api_dir.join("settings.json")).unwrap(),
+            r#"{"restored":true}"#
+        );
+        assert!(
+            !legacy_api_dir.join("settings.json").exists(),
+            "legacy account-api root must never be a restore write target"
+        );
+        assert!(!home.join("settings.json").exists());
+    }
+
+    #[test]
     fn out_of_bounds_restore_base_dir_is_rejected() {
         let tmp = tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
-        let api_dir = data_dir.join("accounts").join("claude").join("account-api");
+        let api_dir = data_dir.join("claude-accounts").join("account-api");
         fs::create_dir_all(&api_dir).unwrap();
         let settings = api_dir.join("settings.json");
         fs::write(&settings, br#"{"k":"old"}"#).unwrap();

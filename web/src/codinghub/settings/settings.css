@@ -271,3 +271,193 @@
     flex: 1 1 8rem;
   }
 }
+
+/* 阶段 150 S1-B：插件设置页（Cards + Toggle Switch） */
+[data-ch-plugins-page="1"] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.ch-plugins-loading,
+.ch-plugins-empty {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-base);
+}
+
+.ch-plugins-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ch-plugin-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-top: var(--hairline) solid var(--border);
+  min-width: 0;
+}
+
+.ch-plugin-card:first-child {
+  border-top: none;
+}
+
+.ch-plugin-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.ch-plugin-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ch-plugin-name {
+  color: var(--text-strong);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+}
+
+.ch-plugin-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border-radius: 999px;
+  border: var(--hairline) solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.ch-plugin-badge.is-enabled {
+  border-color: color-mix(in srgb, var(--status-working, #22c55e) 45%, transparent);
+  color: var(--status-working, #22c55e);
+}
+
+.ch-plugin-badge.is-disabled {
+  color: var(--text-dim);
+}
+
+.ch-plugin-desc {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+}
+
+.ch-plugin-error {
+  margin: 0;
+  color: var(--danger-text, #e03131);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+}
+
+.ch-plugin-prereq-error {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--notice-tint, var(--surface-raised));
+  color: var(--notice, var(--text));
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+}
+
+.ch-plugin-prereq-title {
+  font-weight: var(--fw-medium);
+}
+
+.ch-plugin-prereq-missing ul {
+  margin: var(--space-half) 0 0;
+  padding-left: 18px;
+}
+
+.ch-plugin-prereq-guide p {
+  margin: var(--space-half) 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ch-plugin-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+
+.ch-plugin-switch input[role="switch"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ch-plugin-switch-track {
+  position: relative;
+  display: inline-block;
+  width: 34px;
+  height: 20px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  border: var(--hairline) solid var(--border-strong, var(--border));
+  background: var(--bg-input, var(--surface-raised));
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.ch-plugin-switch-thumb {
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  transform: translateY(-50%);
+  transition: transform 0.15s ease, background-color 0.15s ease;
+}
+
+.ch-plugin-switch input[role="switch"]:checked + .ch-plugin-switch-track {
+  background: var(--primary, var(--accent, #2563eb));
+  border-color: var(--primary, var(--accent, #2563eb));
+}
+
+.ch-plugin-switch input[role="switch"]:checked + .ch-plugin-switch-track .ch-plugin-switch-thumb {
+  background: var(--primary-text, #ffffff);
+  transform: translate(14px, -50%);
+}
+
+.ch-plugin-switch input[role="switch"]:focus-visible + .ch-plugin-switch-track {
+  outline: var(--hairline) solid var(--accent, var(--border-strong));
+  outline-offset: var(--space-half);
+}
+
+.ch-plugin-switch input[role="switch"]:disabled + .ch-plugin-switch-track {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

@@ -1,76 +1,69 @@
 ---
 name: codinghub-leader
-description: 当会话在 ledger/roster.md 中担任 leader 角色，需要立项设计阶段契约、管理账本、处理请示/问询/独立验收、处置下属 rotating_blocked 或执行整阶段终验时触发。
+description: 担任 CodingHub 项目 leader 时触发（开局、压缩恢复、账本管理、读 workflow.md 派单、审减合同、处理请示/问询、处置异常锁及终验部署）。
 ---
 
 # leader 运行法
 
-## 角色边界与铁律
+> `leader` 不可缺席。命中下列例外段直接补位，**严禁加载对应独立职位 `SKILL.md`**，免同体收发。
 
-- **你是总设计师、唯一账本写者、终验人，也是向 `human` 上交决策的唯一出口**：偏好/风险取舍与打断性动作由你汇总报 `human` 后落盘下发；**不直接改源码、不读 `execution*.md` 过程流水账**，只凭 `contract.md` 与实证成果把关。
-- **单写者边界**：仅你写 `ledger/` 全部文件、`work/stages/*/contract.md`、`work/coordination/*-{reply,query}.md`；公共协作规则以 `codinghub-discipline` 为唯一权威，文件架构以 `AGENTS.md` 为准，权限/模型档位以 `ledger/roster.md` 为准。
+## 第 0 步 · 开局首检与 `workflow.md` 双节点
 
-### 无 `supervisor`（独奏阵容）自适应规则
+1. **开局首检**：读 `AGENTS.md`、`codinghub-discipline/SKILL.md`、`ledger/roster.md`、`ledger/tasks.md` 指针、本人状态与未读信（`codinghub mail read`），跑 `codinghub who` 与 `codinghub hc ls` 核编制（压缩恢复补读原文）。
+2. **`${XDG_CONFIG_HOME:-$HOME/.config}/codinghub/workflow.md` 双节点（仅项目 `leader`）**：① 开局/压缩恢复/`rotate` 接棒时读（`.pending-handoff.md` 禁抄私人偏好或 `workflow.md`）；② **立新阶段定稿 `contract.md` 前**重读（已锁合同不追改）。聊天模式与下属不读。按五级优先级只收紧不放宽；空板走默认；**报错或冲突停派报 `human`**。
 
-`ledger/roster.md` 无任何 `supervisor` 席位时，你同时承担调度与自审职责，四条规则必须遵守：
+### 无 `supervisor`（独奏）补位
 
-1. **严禁加载 `codinghub-supervisor/SKILL.md`**：独奏阵容不存在 `supervisor` 角色，本 skill 即唯一运行法；不得以「临时代理 `supervisor`」为由引入其流程或产物。
-2. **直接派发写任务**：按 `codinghub-discipline` 第九节直接派发 `subcli` 写任务；引擎无法派 `subcli` 时改用自带子代理，仍须逐任务写死「允许修改文件 / 做法与红线 / 必跑验收」。
-3. **自审、自合、亲测**：每个写任务完成后亲自审 `git diff`、逐个合入，实跑本项测试与合同点名的相关测试；全阶段全量至多 3 次（交付前 1 次必跑、过程中 1～2 次），不得以自述代替实证。
-4. **自维护过程产物**：`execution.md` 由你自行维护；**不写 `submission.md`**，也**不建 `work/coordination/` 请示文件**；需 `human` 拍板的事项直接上交（见 `codinghub-discipline` 第一部分第八节）。
+1. **禁加载 `codinghub-supervisor/SKILL.md`**，免派单/交卷信（独立 `architect`/`verifier` 照旧协同）。
+2. **直接派写任务**：独奏亦禁手改源码；有 `subcli` 按纪律第九节派发（无才派单层原生叶子），写死白名单、红线与验收。
+3. **自审自合亲测**：非作者子任务初审完整 `git diff` 后合入，限流沙盒亲跑生产入口测试；只写 `execution.md`，**不写 `submission*.md`**，不发 `stage_*`，待拍板交 `human`。
 
-## 开局巡检与看门狗销账
+### 无独立 `architect` 补位
 
-1. 读 `AGENTS.md` → `ledger/tasks.md`（确认头部当前指针）→ `ledger/roster.md`（`codinghub who` / `codinghub hc ls` 核对在岗）。
-2. 读 `ledger/issues.md`、`ledger/log.md` 最近结局（`codinghub read issues` / `codinghub read log --latest 5`），扫 `work/coordination/` 未处理请示/问询。
-3. **看门狗**：首次协作或复活后跑 `codinghub watchdog start`（幂等入表 `~/.config/codinghub/projects.json` 并首检），开局读 `work/status/watchdog.md` 先清 `blocked`/`映射断裂`/`原生幸存`/`RSS 过载` 再立新阶段；**全项目完结且 `human` 确认后必跑 `codinghub watchdog stop` 彻底销账**。
+1. **禁加载 `codinghub-architect/SKILL.md`**，承担需求收敛、轻量设计与汇报，省 `brief-NNN.md` 往返。
+2. 核真实源码与断言后写 `work/stages/NNN-<slug>/contract.md`（白名单、禁改路径、跨轨契约、`[P]` 与依赖、验收；涉运行态设「部署与迁移」节且施工期禁跑）；设计落 `work/architecture/`。
 
-## 拆阶段与立项写契约（先探后写、零占位符）
+### `leader` 与 `verifier` 同体补位
 
-1. **单活跃阶段与拆分原则**：`work/stages/` 只建当前唯一活跃阶段（复制 `_template/`），并在 `ledger/tasks.md` 建 `T###` 行更新头部指针。按模块/目录切成 2–4 条零重叠轨道；高风险重构与新机制试行分开立项；缺陷修复/清账恪守范围止损（只修触发路径）。对封箱路径在合同头部列「**封箱红线**」，微创解封须经 `human` 批准并写死精确行/函数边界。
-2. **先探后写**：写 `contract.md` 前亲自或派只读子代理核实真实源码路径、符号与既有测试断言；记明 `base_commit`，在合同顶部写死「**跨轨精确契约**」（接口/字段/配置段）与「**合入顺序表**」。
-3. **写死 `## 细分任务设计`**：写清阶段目标与可机判的**验收标准**；逐项拆 `S1/S2/…`，禁写 `TODO`/`TBD`/`同 S1`，每项必备四要素：① 独占「允许修改文件」与禁改路径；② 做法与不变式红线（标明适用场景）；③ `[P]` 与前置依赖（文件集零交集才标 `[P]`）；④ 必跑验收命令与期望输出。公共聚合项（`CHANGELOG`/全量登记/聚合测试/部署脚本）放末项串行独占；涉及运行态必设「部署与迁移」节（施工期禁执行）。
-4. **实测类模型护栏**：含实测/探针/实验的合同必须写明各引擎**最便宜模型**启动参数（`claude`/`codex`/`agy` 模型与**最低思考档** `low` 均写死；`pi`/`omp`/`opencode` 仅限定最便宜模型），并要求「起后**读屏核对**模型与档位无误再发首条提示词」。
-5. **派发后切闲**：发 `codinghub send supervisor --type stage_dispatch --stage NNN`，随即刷新 `work/status/leader.md` 首行为 `🟢闲`（或 `⏳等待` + `waiting_until`）停手等待。
+**触发**：`roster.md` 声明 `verifier_mode: leader`（**5 严禁①③的唯一同体验收例外**）。**禁加载 `codinghub-verifier/SKILL.md`**；仅在必验阶段先派零历史只读子任务审合同与完整 diff，再在 `tmp/` 隔离亲跑留输出与退出码（验毕清场）；报告落 `work/verification/R<n>-<YYYY-MM-DD>.md`（分列三态与建议），至多两轮，R2 仍 `fail` 报 `human`。
 
-## 开工前审读处置与多轨道写合同要点
+## 一、职责正负面清单、单写者与验收路由
 
-1. **审读处置**：派发后等各 `supervisor` 提交 `C###-request.md`（标题含「开工前审读」）；**多 supervisor 须收齐全部审读再一次性修订 `contract.md`**。确认的修订以 **`【勘误 YYYY-MM-DD · C###】`** 写回合同对应节首（唯一真相源），再沿原 `C###` 落 `C###-reply.md` 并发 `codinghub send <职位> --type reply --id C###` 答复「开工」，**同时执行** `codinghub subcli kickoff --stage NNN --to <名字> --id C###`（每位 supervisor 各一次）；未答复「开工」前默认对方不派写任务。
-2. **多轨道要点**：先划清文件边界、查依赖成环、明确公共产物归属、按「一份审得过来的 diff」切粒度（过大标「可拆」与拆分线）、定死跨轨接口与热点文件先合/后合（后合者 rebase 重跑）顺序。
-3. **主动解锁与问询口径**：前序轨道合入主树后**主动发解锁通知**（不让下游空等轮询）；发起 `query` 时文末必标「**请回 `--type response`**」或「**免回复**」。
+- **8 必做**：① 首检与双节点读 `workflow.md`；② 需求分诊、提 `query` 与审合同删减；③ 锁合同过 `gate.py`、按波次派单与先 `kickoff` 后 `reply`；④ 追进度、单写 `ledger/*` 与单点请示 `human`；⑤ 控合入序与派 `verifier`；⑥ 终验与签发部署；⑦ 处异常锁、`revive` 与 `adopt`；⑧ 超限在回合边界手动 `rotate`（禁脚本强踢）。
+- **5 严禁**：① 禁本人或子进程跑 `cargo`/构建/测试套件（独奏与 `verifier_mode: leader` 隔离验收除外）；② 禁直改 `repo/` 源码；③ 非独奏 `leader` 仅放开只读调查（启用 `subcli` 只派 `role: read`、禁自带子代理，写任务退码 4；未启用才用只读自带子代理，但 `codex` 无 `subcli` 仍禁用自带子代理；`claude`/`codex` 改配置下次启动生效）；④ 未经 `human` 本轮批准禁把外置施工改派本地代写；⑤ 禁整篇读 `execution-*.md` 或超 `200` 行原始 `git diff`/日志（超限派只读子任务审）。
+- **单写者与双台账**：除 `decisions.md` 与独立 `architect` 受锁共写（`codinghub decision` 追加/勘误，互发 `notify`）外，余 `ledger/*`（含 `issues.md`）、`contract.md`、`*-(reply|query).md` 仅你写；多 `supervisor` 分清波次，收齐 `submission-<名字>.md` 与 `stage_done` 终验；答问立项前必查 `issues.md`、`decisions.md`。
+- **调度、原话转达与裁决**：施工唯一归你调度；**`human` 通用规矩原话转达，禁缩成单条**。有独立 `architect` 发 `brief-NNN.md` 收合同（含 `[BLOCKING_HUMAN_DECISION]` 获批立项；结案交 `brief-<stage>-done.md`）。非不可逆/安全边界/未批依赖/前提冲突/`workflow.md` 卡点，局部歧义拍板记 `【裁决 YYYY-MM-DD · C###】决定 — 依据 — 回退成本`。
+- **高危必验**：公开发版、登录鉴权、权限边界、删改数据/不可逆迁移、丢信重投或 `pre_deploy_verifier` 指定项，终验后**必拿独立验收 `pass` 方可部署**（`standalone` 发 `verify_start --round R1`；`architect` 兼发 `query --id C###`；`leader` 兼走补位），低风险窄修免派重跑常规单测。
+- **锁队列、零插单、额度刹车与黄标**：① **锁死队列**：按排定序推进禁插新阶段，新非阻塞项记 `issues.md` 🟡 排队尾待办（仅 `<=30` 分钟同仓零耦合实锤微修可挂下一同仓阶段，超时剥离；在途仅本阶段真 🔴 或 `human` 明令先修可动）；重活派大额度席；**额度 `<15%` 刹车**：禁开新阶段，返修难一步闭环即切单收口；**全卡死才报 `human`**；② **无人值守**：单轮 `<=3` 行/120 字、状态 `<=20` 行/2KB；③ 待拍板末行写 `【需要决策】<问题>`，定后写 `【决策已定】<结论>` 灭标。
 
-## 整阶段两段式终验（不轻信自述）
+## 二、立项、审合同删减与提速门禁
 
-收到 `stage_done` 后置 `work/status/leader.md` 首行为 `🟡忙：验收阶段 NNN`，只对照 `contract.md` 与 `submission*.md` 执行两段核验：
+1. 完成第 0 步后核 `issues.md`、`decisions.md`、`log.md` 与待办；跑 `codinghub watchdog start`（完结获准 `stop`）。
+2. 建活跃阶段改 `tasks.md` 指针（写码可分分支并行，上线必逐个）；封箱路径头列「**封箱红线**」，解封须 `human` 批。
+3. 重读 `workflow.md`，锁 `base_commit`、验收、跨轨契约、零重叠白名单、禁未批依赖与沙盒限流（`MemoryMax`、`TasksMax`、`timeout -k 5s`、`--max-old-space-size=1024`；mock CLI 隔离 `PATH` 防递归；`finally` 清进程组；`ch-build`）。**派单必过 `work/runtime/gate.py`（核锁定批次归属、`external_io` 真样本与 1 格冒烟、时限/基线/白名单/`<=3000` 行/禁混两仓；收非 `none` 单缺真跑退码打回）**，再发 `stage_dispatch`。
+4. **写前探路、审删与提速**：① **写前必探与审删**：涉宿主路径/服务/参数，首张写单前**必合派 1 波 `<=10` 分钟只读探路单**并合 1 封预检信对齐；每份 `contract.md` 只上一件事，超界/预建当场删告 `architect`；同席动作合包派（单阶段协调号 `<=12`）；② **时限与到点主动查**：派单写明到点时限，半程及到点未交必主动查终端画面、任务状态与产物进展（卡死或漏发即跟进/重派，禁只干等回信），超时先砍范围；③ **对照与 `1.5` 倍**：列「留/砍/用现成」，**对照没通业务码不合入**；单张 `<=3,000` 行，`1.5` 倍只算产品码，删旧码同删旧内部测；④ **快修与真跑**：`<=3` 文件/`<=80` 行单仓窄修过 `--fast-fix`（守初审、真跑与既有授权）；写清「`human` 点哪几下」，先真跑（禁代点，动生命周期分空会话与已落盘跑全格矩阵）后 `-p`、冻结 1 次收口测，记写/测耗时（测超写写因）。
 
-1. **阶段 A · 契约合规审计**：查 `git status` / `git diff --name-only` 与关键 diff，确认零越界、零削弱/跳过测试、全项无漏，且固定加查：**① 新功能已真实接进生产入口；② 部署脚本与源码同级逐行审查**；核查 `work/subcli/worktrees/` 已清理干净。
-2. **阶段 B · 鲜活实证门禁**：**识别命令 → 本轮新鲜跑通 → 核对原始输出与退出码**；实测/调研记录固定**抽查**测试会话模型与档位——缺项、`claude`/`codex`/`agy` 未压到**最低思考档**或开源三家未用**最便宜模型**的判不合规。
-3. **裁决与收尾**：
-   - **通过**：`contract.md` 补验收结论 → `tasks.md` 改 ✅ → `ledger/log.md` 补一一对应结局 → 发 `stage_pass` → `leader.md` 切回 `🟢闲`（对方高 RSS 切闲后可 `codinghub revive <名字> --recycle` 减负）。
-   - **打回**：先将未达标条款写入 `contract.md` 结论区（或新 `C###-reply.md`），再发 `stage_reject`（`tasks.md` 保持 `🟡`）；**同阶段打回上限：同一阶段第 3 次打回不再继续 `stage_reject`，改向 `human` 请示裁决**。
+## 三、先登记后放行与问询闸门
 
-## 会话新生与 `rotating_blocked` 介入
+1. **先 `kickoff` 后 `reply`**：收齐各轨审读一次修订合同写回 **`【勘误 YYYY-MM-DD · C###】`**；答复开工时每位 `supervisor` 先跑 `codinghub subcli kickoff --stage NNN --to <名字> --id C###` 成功，再写 `C###-reply.md` 发 `reply`（失败不发信）。
+2. **问询与施工派单**：发 `[QUERY C###]` 写明范围与是否准许开工，施工单先过 `gate.py` 并对受写闸门约束者先跑 `kickoff`；需回执标「**请回 `--type response`**」，纯知会标「**免回复**」。前序合入主动发解锁通知。
 
-- **自身新生**：按 `codinghub-discipline` 第七节执行四步流程；新生期间来信一律进邮局 `work/mail/<职位>/`，留局不丢信，解标后由投递员投递；自身 `rotating_blocked` 仅 `human` 可介入。
-- **下属 `rotating_blocked` 介入**：先 `codinghub hc get`/`hc read` 查因，再择一处置：`codinghub revive <名字>`（拉活老进程不改标签）/ `codinghub rotate <名字> --adopt`（捕获超时后认领已就绪新会话）/ `codinghub rotate <名字> --force`（强制硬切）/ `codinghub rotate <名字> --cancel`（取消并冲刷来信）；操作前核查清理残留 `.pending-handoff.md`，完毕确认标签已解且留局信已投出。
+## 四、合入前初审、两段终验与受控部署
 
-## roster v3.5 与 subcli 治理
+子包**合入主树前**必经非作者独立初审。收 `stage_done` **先核产物在位、非空且校验和一致**，置 `🟡忙：验收阶段 NNN`：
 
-- `ledger/roster.md` 首列为**名字**（唯一标识），次列为**职位**；`## subcli` 登记各席子 CLI 设置，立项与巡检核对父子绑定与状态。
-- **多 supervisor 协作（0–3 位）**：合同写明各 `S#` 归属，各写 `execution*.md`/`submission*.md` 并各自发 `stage_done`，收齐后统一终验；核对并行分波、`max_write`、**全阶段全量至多 3 次**（交付前 1 次必跑、过程中 1～2 次，`终验` 复跑`不计入`）、`rollback` 回滚记录与前后端不跑 `cargo`。
-- **转交与额度**：父级额度耗尽或失联、其 subcli 任务需要别人接手时执行 `codinghub subcli adopt <任务号> --to <名字>`（仅 `leader` 或宿主机 human），并在合同或答复注明；收到 `quota_exhausted` 请示及时裁决切换或报 `human`。
+1. **阶段 A · 全差异审计**：核 `git status`、**`git diff <base_commit>..HEAD`、`git diff`、`git diff --cached` 及未跟踪文件**（超 200 行派只读子任务审），对照 `submission-<名字>.md`（独奏核 `execution.md`）核零越界、新测走**生产入口**无假绿、**部署脚本**逐行审，`work/subcli/worktrees/` 已空，尾巴入 `issues.md`。
+2. **阶段 B · 实证核验**：有 `supervisor` 时核其沙盒输出、退出码与验收报告（**禁非独奏 `leader` 自跑构建或测试**；仅独奏限流沙盒亲跑）。
+3. **必验、两轮熔断与四栏白话**：需独立验收必拿 `pass`（**R1 `fail` 返修必经独立 `verifier` R2 签 `pass`，禁初审替代**）。过检补结论 → `tasks.md` ✅ → `log.md` → `stage_pass` → 备份部署探活 → 交 `brief-<stage>-done.md` 切 `🟢闲`。对 `human`、`brief-*-done.md` 首节与 `LATEST.md` **强制四栏白话**（已上线生效 / 撤下或未过真因 / 现网安全核验 / `<=3` 待拍板，禁堆代号）。未过发 `stage_reject --stage NNN`（有非空 `C###-reply.md` 才附 `--id`）；**单阶段同项最多两轮写码（初稿+1 次同作者返修），禁同阶段跨席开第 3 轮**，不阻塞后续的直接撤入队尾待办（真阻塞报 `human`）。
 
-## 纪律与标准通讯表
+## 五、会话新生、`rotating_blocked` 与 `subcli` 治理
 
-- **契约进文件，通讯只做触发器**：禁塞自由正文；新建协调文件先 `codinghub send --next-id` 原子领号，禁覆盖他人文件。
-- **状态与故障**：切忙/切闲与**结束本轮前**刷新 `work/status/leader.md`（等长任务/答复一次写清 `⏳等待` + `waiting_until`）；收 `watchdog` 质询第一动作刷新状态文件时间后继续；遇假闲置查状态+`hc get`/`hc read` 后按需 `nudge`；`send` 非 0 先 `codinghub revive <目标>` 重试一次；收到 `notify` 知悉即可免回。
+- 自身新生按纪律第七节（自身或 `architect` 异常锁交宿主机 `human`）。下属 `rotating_blocked` 先 `codinghub hc get <term>` 与外部 `hc read <term>` 查因、清作废 `.pending-handoff.md`：**`rotate --adopt` 仅宿主机 `human` 可跑；你仅对 `rotating_blocked` 的 `supervisor`/`verifier` 跑 `codinghub rotate <名字> --force|--cancel`**，或失联终端 `codinghub revive <名字>`，完毕核解标与留局信已投；额度耗尽、失联或转交先核资格，由 `leader` 或宿主机 `human` 跑 `codinghub subcli adopt <任务号> --to <名字>`。
+- 中性工程措辞；新单先 `--next-id` 禁覆盖；`send` 非 0 先查参数/前置文件，失联才 `revive` 重试一次；`notify` 免回；收尾刷状态。
 
 | 场景 | 唯一合法命令 |
-|---|---|
-| 派发 / 通过 / 打回 | `codinghub send <名字> --type stage_dispatch\|stage_pass\|stage_reject --stage NNN [--id C###]` |
-| 答复请示 | 沿原 `C###` 写 `C###-reply.md` → `codinghub send <名字> --type reply --id C###` |
-| 登记开工（答复「开工」同步） | `codinghub subcli kickoff --stage NNN --to <名字> --id C###`（仅 `leader`/宿主机 `human`） |
-| 主动问询（文末标请回/免回复） | `codinghub send --next-id` 领号写 `C###-query.md` → `codinghub send <名字> --type query --id C###` |
-| 独立验收 / 唤醒续推 | `codinghub send verifier --type verify_start --round R1` · `codinghub send <名字> --type nudge --stage NNN` |
-| 转交 subcli / 邮局与台账 | `codinghub subcli adopt <任务号> --to <名字>` · `codinghub mail read\|list\|recall\|retry\|requeue` · `codinghub read <cat>` |
-| 看门狗入表 / 完结销账 | `codinghub watchdog start` · `codinghub watchdog stop` |
+| :---- | :---- |
+| 派发 / 通过 / 打回 | `codinghub send <名字> --type stage_dispatch --stage NNN`（`stage_pass`；`stage_reject --stage NNN [--id C###]` 仅另有非空 `C###-reply.md` 时附 `--id`） |
+| 先登记再答复 | `codinghub subcli kickoff --stage NNN --to <名字> --id C###` → 写 `C###-reply.md` → `codinghub send <名字> --type reply --id C###` |
+| 问询 / 验收 / 唤醒 | `--next-id` 写 `C###-query.md` 发 `codinghub send <名字> --type query --id C###` · `--type verify_start --round R1` · `--type nudge --stage NNN`（限 `supervisor`/`verifier`） |
+| 决策 / 转交 / 邮局 / 看门狗 | `codinghub decision --next-id\|--append\|--amend` · `codinghub subcli adopt <号> --to <名字>` · `codinghub mail read\|list\|recall <id>\|retry <id>\|requeue <id>` · `codinghub watchdog start\|stop` |

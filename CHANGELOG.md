@@ -2,6 +2,66 @@
 
 All notable changes to `CodingHub` (formerly `multi_cli`) are documented in this file.
 
+## [6.0.0] - 2026-12-31
+
+### 新增
+
+- **网页后台换成自带的 `codinghub-webd`**：聊天、终端、登录和账号面板都由它提供，运行时不再需要 Node.js。Ovis 变成可选，只有要用 Ovis 手机 App 才需要，安装时可以用 `--no-ovis` 跳过。
+- **核心服务独立运行**：信件、锁、计划任务和席位状态由 `codinghub-core` 负责，重启网页后台不会断开终端里的会话。
+- **席位掉线自动恢复**：意外退出的席位会接着原来的会话拉起来；开机后也会自动恢复。
+- **席位卡死提醒**：席位一直显示工作中，但画面 30 分钟没有变化、子任务也没有动静时，给 `leader` 发一封提醒，不会动它。
+- **需要你拿主意时亮黄标**：侧栏和顶栏会标出等你决定的席位，处理完自动熄灭。
+- **支持 pi 和 Command Code**。
+- **按量付费的 API 直接显示剩余金额**。
+- **编译缓存位置可以自己定**：环境变量 `CH_BUILD_CACHE_ROOT`，或 `~/.config/codinghub/ch-build.conf`。
+
+### 改进
+
+- **网页首次打开更省流量**：主程序下载量从 3.6 MB 降到约 0.9 MB。
+- **换会话更稳**：在新终端里接班，保留没发出去的草稿；遇到折叠的大段粘贴或图片会停手，不会清掉。
+- **席位忙闲以真实状态为准**，不再只看终端画面。
+- **助手忙的时候也能发话**：聊天页里先排队，空下来再送。
+- **设置页重新整理**：去掉没有作用的选项；Codex 终端里拖选复制默认可用。
+
+### 修复
+
+- 修复在终端里打字偶尔被吞掉。
+- 修复聊天里的话显示已发送、实际没有送到。
+- 修复闲着的席位误显示工作中。
+- 修复换绑终端后认错会话。
+- 修复查询额度出错时，把服务商返回的原文显示出来。
+
+## [5.1.0] - 2026-12-15
+
+### Added & Fixed
+
+- **新增可试用的纯 Rust 浏览器后端（`codinghub-ovisd`，默认仍走 Ovis）**：升级到 5.1.0 后，**默认后端依然是原版 Ovis**，新程序 `codinghub-ovisd` 不会自己启动，手机 App 也固定走 Ovis、完全不受影响。只有你在某一台电脑的浏览器里主动进入「设置 → 实验功能 → 浏览器后端」切到「新后端（试用）」，才会仅对当前浏览器按需拉起 `codinghub-ovisd`；遇到异常可随时在页面内一键切回 Ovis（包含 HTTP 503 全页切回与 `/ws` 连续断连 10 秒非遮挡切回提示条）。
+- **试用期能力门控与前端收敛**：切到新后端时，页面会自动隐藏试用期未接入的入口（如 Ovis 自带历史会话弹窗、`/btw` 侧问框、OMO 子代理角标等），并补齐本地机器列表、Worktree 安全删除（未提交改动拦截/强制删除/主仓保护）以及 13 引擎工作区拉起支持。
+- **内置面板代理（`panel-proxy`）自愈修复**：修复托管子进程在启动宽限期内与 socket 探活之间的竞态，避免 `agent-panel` 意外掉线后无法自动拉起。
+
+## [5.0.3] - 2026-12-14
+
+### Fixed
+
+- **Copy-Environment `agy` Conversation Takeover**: `agy-proxy` now falls back to bounded same-user `/proc` descendant lookup when a live pane's foreground process is a wrapper shell (such as `bash -c "bash .../run-session.sh; exec /bin/bash"`) and `agent_panel.agent=antigravity`, adopting a uniquely matched descendant `agy` PID so isolated copy-environment `agy` sessions reliably use the JSONL conversation proxy instead of falling back to upstream Ovis.
+
+## [5.0.2] - 2026-12-14
+
+### Security
+
+- **Native Mobile App Passthrough Guard & Path Validation**: Preserved the `:7320` native Ovis mobile App channel while requiring active verification that upstream Ovis rejects unauthenticated proxied requests (refusing passthrough if Ovis is open or unconfirmed, with short-TTL caching invalidated on upstream errors). New `install.sh` setups now generate and enable `OVIS_TOKEN` for `ovis.service` without modifying existing installations. Path normalization now rejects `//`, encoded sensitive prefixes, and case variants with HTTP 400.
+- **Session Revocation on Password Change / Reset & Rate Limiting**: Changing the portal password now rotates `sessionSecret` (invalidating prior step tokens) and revokes all other whitelisted devices while keeping the current device logged in; SSH password resets revoke all devices. Added sliding-window rate limiting (`429`) to `/change-password` and `/verify-token`.
+- **Credential Stripping Across Proxies**: `panel-proxy` now unconditionally strips client `Cookie` and `Authorization` headers before injecting its own upstream token; `portal.mjs` now strips `ch_pw_ok` / `chw_pw_ok` across all modes.
+- **WebSocket Gate & Read-Only (`watch`) Enforcement**: Locked and read-only panes now only permit genuine terminal auto-reply sequences (`REPLY_RE`) when `automatic: true` is set, and malformed client WebSocket frames now fail-close (`1002`) instead of failing open. Read-only `watch` devices are now blocked from all write HTTP requests (`403`) and write/control WebSocket messages (`read_only`).
+
+## [5.0.1] - 2026-12-14
+
+### Fixed
+
+- **Unix Socket Isolation & Anti-Hijack Guard**: Product runtime paths (`server.mjs`, `panel-proxy.mjs`, `core/l3/rpc-server.mjs`, and `agent-panel`) now hard-refuse touching host `/run/user/<uid>/codinghub-*` or host `~/.local/share/codinghub`, `~/.config/codinghub`, and `~/.agent-panel` when running in isolated/test contexts (`CODINGHUB_TEST=1` or overridden `HOME` differing from the system account home).
+- **Live Socket Protection & Self-Healing**: Both `panel-proxy` and `agent-panel` now probe existing Unix sockets before unlinking (refusing to hijack live listeners and retrying every 10s with deduplicated logs), verify `(dev, ino)` ownership before cleanup on exit, and automatically restart a managed `agent-panel` child when its socket disappears or becomes unreachable.
+- **Usage Bar Error Feedback**: When usage quota fetching fails with no cached data, the sidebar usage bar now displays an explicit load-error notice with a **Retry** button instead of blank rows.
+
 ## [5.0.0] - 2026-12-14
 
 ### Highlights
@@ -207,7 +267,7 @@ All notable changes to `CodingHub` (formerly `multi_cli`) are documented in this
 
 ### Fixed
 - **修复 `bash -c` 包装壳（如 `t4z`）无法原壳重启/换号的问题**：`stop_foreground_agent_in_shell` 新增 `/proc` 后代子进程查找，当 `foreground.pid` 为 `bash -c` 包装壳自身时自动向其子 Agent 进程发送 `SIGTERM`/`SIGKILL`（不误杀外层壳），使 `bash -c` 平滑推进至交互式 `/bin/bash` 后完成原壳重启；同时无隔离恢复与非壳重建改为直接拉起原生交互式 `/bin/bash` 并注入命令，与 Ovis 终端完全同构。
-- **统一终端短编号显示**：无隔离「重启会话」拉起新终端时不再强制生成 `antigravity-r-<hash>` 长名（改由 herdr 自动分配简洁 `tXX` 编号）；前端「运行中实例」与「历史会话恢复」对存量自动生成长名优先展示短地址 `tXX`（如 `t4z`），与 `t4x`/`t4g`/`t4k` 保持一致。
+- **统一终端短编号显示**：无隔离「重启会话」拉起新终端时不再强制生成 `antigravity-r-<hash>` 长名（改由 herdr 自动分配简洁 `tXX` 编号）；前端「运行中实例」与「历史会话恢复」对存量自动生成长名优先展示短地址 `tXX`（如 `t4z`），与 `t1`/`t2`/`t3` 保持一致。
 
 ## [4.1.0] - 2026-11-25
 

@@ -13,7 +13,7 @@ import { PaneSubmitRetention } from "../lib/paneSubmitRetention.ts";
 import { keepPressedButtonClick } from "../lib/pressedButton.ts";
 import { PaneCachedContext, PanePresentedContext, PaneShownContext, PaneSubmitContext, PaneWatchedContext } from "../lib/paneSubmitContext.ts";
 import { cachedPaneCells, orderedPaneCells, visitPaneTab } from "../lib/paneTabCache.ts";
-import { routeMissing } from "../lib/api.ts";
+import { ApiError, routeMissing } from "../lib/api.ts";
 import { layoutCells, zoomMode } from "../lib/layoutMap.ts";
 import { CRAMPED_QUERY, layoutTopology, paneContextPress, paneFieldTarget, paneInput, SOLO_PANE_QUERY, soloPane, splitPath, splitRatioAt, tabRowHidden } from "../lib/paneCanvas.ts";
 import { rosterPanes } from "../lib/dagPane.ts";
@@ -123,6 +123,7 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
   const [bringing, setBringing] = useState<{ target: HerdrPane; anchor: HTMLElement; point?: { x: number; y: number } } | null>(null);
   const [closingTab, setClosingTab] = useState<HerdrTab | null>(null);
   const [closing, setClosing] = useState<HerdrPane | null>(null);
+  const [closingSeatMsg, setClosingSeatMsg] = useState<string | null>(null);
   const [error, setError] = useState<UserError | null>(null);
   const [findOpenPanes, setFindOpenPanes] = useState<ReadonlySet<string>>(() => new Set());
   const reportFindBar = useCallback((paneId: string, open: boolean): void => {
@@ -204,6 +205,14 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
   const touchPress = useRef(false);
   const pressedButton = useRef<AbortController | null>(null);
   const context = (event: MouseEvent<HTMLElement>, target: HerdrPane): void => {
+    if (
+      event.currentTarget.hasAttribute("data-ch-pty-locked") ||
+      event.currentTarget.hasAttribute("data-ch-subcli-readonly")
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const pointer = (event.nativeEvent as Partial<globalThis.PointerEvent>).pointerType;
     // Android Chrome ends a dragged text selection with a second contextmenu typed "mouse" and no
     // press of its own: only a mouse or the keyboard pressing since the touch makes it the app's
@@ -226,9 +235,9 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
   useEffect(() => {
     for (const [workspace, paneId] of closingIn.current) if (!snapshot?.panes.some((item) => item.pane_id === paneId)) closingIn.current.delete(workspace);
   }, [snapshot]);
-  const closePane = async (target: HerdrPane): Promise<void> => {
+  const closePane = async (target: HerdrPane, confirmActiveSeat = false): Promise<void> => {
     closingIn.current.set(target.workspace_id, target.pane_id);
-    try { await api.closePane(target.pane_id); } catch (reason) {
+    try { await api.closePane(target.pane_id, confirmActiveSeat); } catch (reason) {
       if (closingIn.current.get(target.workspace_id) === target.pane_id) closingIn.current.delete(target.workspace_id);
       throw reason;
     }
@@ -236,8 +245,17 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
   const requestClose = (target: HerdrPane): void => {
     if (closingIn.current.has(target.workspace_id)) return;
     const inWorkspace = snapshot?.panes.filter((item) => item.workspace_id === target.workspace_id).length ?? 1;
-    if (inWorkspace === 1 || target.agent_status === "working" || target.agent_status === "blocked") setClosing(target);
-    else run(() => closePane(target));
+    if (inWorkspace === 1 || target.agent_status === "working" || target.agent_status === "blocked") {
+      setClosingSeatMsg(null);
+      setClosing(target);
+    } else void closePane(target).catch((reason: unknown) => {
+      if (reason instanceof ApiError && reason.status === 409 && reason.code === "seat_active_confirm_required") {
+        setClosingSeatMsg(reason.detail);
+        setClosing(target);
+        return;
+      }
+      run(() => Promise.reject(reason));
+    });
   };
   const zoom = (target: HerdrPane): void => run(async () => {
     const tabId = latest.current.tabId;
@@ -560,10 +578,17 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
         await api.closeTab(closingTab.tab_id); setClosingTab(null); onChanged();
         const active = document.activeElement;
         if (!active || active === document.body || canvas.current?.contains(active) || active.closest(".confirm-dialog")) focusWorkspaceListToggle();
-      }} />}
+      }}
+      escalation={{ label: t("Close anyway"), code: "seat_active_confirm_required", run: async () => {
+        await api.closeTab(closingTab.tab_id, true); setClosingTab(null); onChanged();
+        const active = document.activeElement;
+        if (!active || active === document.body || canvas.current?.contains(active) || active.closest(".confirm-dialog")) focusWorkspaceListToggle();
+      } }} />}
     {closing && <ConfirmDialog title={t("Close pane {name}?", { name: displayPaneTitle(closing) })}
-      body={t("The pane's running processes will stop. Closing its last pane also closes the workspace.")}
-      confirmLabel={t("Close pane")} onClose={() => setClosing(null)} onConfirm={async () => { await closePane(closing); setClosing(null); onChanged(); }} />}
+      body={closingSeatMsg ?? t("The pane's running processes will stop. Closing its last pane also closes the workspace.")}
+      confirmLabel={closingSeatMsg !== null ? t("Close anyway") : t("Close pane")} onClose={() => { setClosingSeatMsg(null); setClosing(null); }}
+      onConfirm={async () => { await closePane(closing, closingSeatMsg !== null); setClosingSeatMsg(null); setClosing(null); onChanged(); }}
+      escalation={closingSeatMsg !== null ? undefined : { label: t("Close anyway"), code: "seat_active_confirm_required", run: async () => { await closePane(closing, true); setClosingSeatMsg(null); setClosing(null); onChanged(); } }} />}
   </div></PaneFindContext.Provider></PaneSubmitContext.Provider>;
 }
 

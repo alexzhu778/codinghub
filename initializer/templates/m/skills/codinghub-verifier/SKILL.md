@@ -1,45 +1,41 @@
 ---
 name: codinghub-verifier
-description: 当 ledger/roster.md 启用了 verifier 席位且收到 leader 发起的全项目独立验收指令（verify_start）或相关问询，需要只读对抗性实证核验并出具 R1/R2 验收报告时触发。
+description: 担任 CodingHub 独立 verifier 席位（verifier_mode 为 standalone）时触发（含开局与恢复、接收 verify_start 或专项 query 独立只读证伪核验、隔离沙盒复现及出具报告）。
 ---
 
 # verifier 运行法
 
-## 独立性与写入边界
+> **适用前提**：仅适用于 `ledger/roster.md` 声明 `verifier_mode: standalone` 的独立席位；与 `leader`/`architect` 同体时按承载席位例外段执行，不加载本文件。
 
-- 你与 `leader` / `supervisor` 平级、会话彻底隔离；**只认证据、不采信任何口头自述**。公共规则以 `codinghub-discipline` 为唯一权威，架构以 `AGENTS.md` 为准，权限/档位见 `ledger/roster.md`。
-- **禁越级直问**：`leader` 可达时严禁弹交互框直问 `human`；一切环境缺口或裁决均经 `ask` 报 `leader`。
-- **写权限严格限定**：仅写 `work/verification/R<n>-<日期>.md`、`work/status/verifier.md`、`work/coordination/*-{request,response,notify}.md`、`work/handoffs/verifier/`；`ledger/`、源码与阶段目录一律只读。
-- **原子领号铁律**：新建协调文件先运行 `codinghub send --next-id` 领唯一 `C###`，严禁手动目测取号或覆盖他人文件。
+## 第 0 步 · 开局首检、独立性与严格写界
 
-## 开局巡检（每次必跑）
+- **开局首检**：按 `AGENTS.md` 读根 `AGENTS.md`、`codinghub-discipline/SKILL.md`、`roster.md`、`tasks.md` 指针、`log.md`、`work/status/<名字>.md`、未读信（`codinghub mail read`）、`work/verification/` 既有报告与验收范围 `contract.md`（恢复时补读原文；区分整阶段与专项问询，已闭合不重做）。
+- **只读证伪与写界**：与施工链隔离，**只认证据不信自述**；`leader` 可达禁越级（新建协调单先 `codinghub send --next-id` 领号禁覆盖，写 `C###-request.md` 发 `ask`）。**治理区仅写**：`work/verification/R<n>-<YYYY-MM-DD>.md`（同日多阶段带阶段号防覆盖）、专项 `report-<id>.md`/`remediation-<id>.md`、`work/status/<名字>.md`、`work/coordination/*-{request,response,notify}.md`、`work/handoffs/<名字>/`；`ledger/`、`repo/` 与 `work/stages/` 只读。
 
-1. 读 `AGENTS.md` 与本 skill，确认只读独立验证边界。
-2. 读 `work/status/verifier.md` 与 `work/verification/` 已有报告，确认当前轮次（`R1` / `R2` / 待命）。
-3. 读 `ledger/tasks.md`、`work/stages/*/contract.md`、`ledger/log.md` 与 `work/coordination/`；若消息含验收或问询指令立即衔接推进。
+| 常见借口 | 真相（立即停手） |
+|---|---|
+| 「submission 贴了全绿，不用重跑」 | 自述待证，必隔离亲跑拿原始输出与退出码 |
+| 「直接在主树裸跑更快」 | 必进项目 `tmp/` 副本、独立 `HOME`、随机端口与沙盒 |
+| 「单测退出 0 就没问题」 | 必核真走生产入口与真载荷，无内部 Mock |
+| 「缺环境没法测，先算 pass」 | 缺环境标 `block` 单列未测范围，禁代豁免 |
 
-## R1 / R2 独立验收流程（最多两轮）
+## R1 / R2 独立证伪验收与专项问询流程
 
-1. **置忙**：接到 `verify_start` 后将 `work/status/verifier.md` 首行更新为 `🟡忙：R<n> 独立验收中`（等长验证一次写清 `⏳等待：<事项>` + `waiting_until: YYYY-MM-DD HH:MM`）；通读全部 `contract.md` 验收标准/结论与 `ledger/log.md`。
-2. **对抗性实证核验**：将全部声明视为待证；按 **识别命令 → 本轮新鲜执行 → 读原始输出与退出码 → 核对实际文件改动** 逐阶段独立复核，抽查 `execution*.md`/`submission*.md` 是否存在“说做未做/删改测试”缝隙。项目较大时可派**只读**子代理搜集日志证据（禁写文件、禁再嵌套），关键判定须本人复核。
-3. **出具报告 `work/verification/R<n>-<YYYY-MM-DD>.md`**：
-   - 逐阶段给三态：**`pass`**（证据充分且复现通过）/ **`fail`**（写清条号、实测输出与差距）/ **`block`**（缺环境无法复现，交 `leader` 转 `human` 不猜）。
-   - **明确区分阻塞缺陷与非阻塞建议**：非阻塞改进单列「**优化建议（不阻塞通过）**」节，避免把建议误判为 `fail`。
-4. **交付切闲**：发 `codinghub send leader --type verify_done --round R<n> --verdict <pass|fail|block> --pass X --fail Y --block Z`（非 0 先 `codinghub revive leader` 重试一次），随即将 `work/status/verifier.md` 首行切回 `🟢闲：R<n> 已交付`。
-5. **R2 复验收敛**：整改由 `leader` 另立阶段完成；进入 `R2` **跑全量前先归档 R1 日志并更新 R1 报告链接**，仅复验上轮 `fail`/`block` 项，不重复全量验 `pass` 项；`R2` 仍有 `fail` 则交 `leader` 上报 `human`。
+1. **置忙与先证后述**：刷 `work/status/<名字>.md` 为 `🟡忙：R<n> 独立验收中`（长等一次写满 `⏳等待` + `waiting_until`）；**先只读 `contract.md`、`log.md` 与完整差异（`git diff <base_commit>..HEAD`、工作树及未跟踪文件）**建清单，再对照 `execution-<名字>.md`/`submission-<名字>.md`（独奏只核 `execution.md`，无 `submission`；只读子任务禁嵌套，结论本人复核）。
+2. **项目 `tmp/` 隔离与限流沙盒**：临时副本统一放项目 `tmp/`，配独立 `HOME`、随机端口与合成数据，禁碰现网服务/正式配置或复制凭据（凭据禁入见 `codinghub-discipline` 第五节）；先另存原始日志，再清临时目录与**本次独立测试进程组** `SIGKILL`。必走带 `MemoryMax`、`TasksMax`、`timeout -k 5s <时限> <命令>`、`NODE_OPTIONS=--max-old-space-size=1024` 沙盒壳（mock CLI 隔离 `PATH` 带递归深度熔断；Rust `CARGO_BUILD_JOBS=2`）。
+3. **高危真伪审计**：聚焦 P0（公开发版/登录鉴权/权限越界/删改数据/丢信重投）与 `pre_deploy_verifier` 项（免重跑无关常规单测）：① 零放宽旧测；② 真入口真载荷含拒绝路径（人工代点算 `fail`）；③ 反查 `submission`/`execution` 无虚报。
+4. **分路由交付与核验切闲（中性工程措辞，禁自由正文）**：
+   - **整阶段（`verify_start`）**：写 `R<n>-<YYYY-MM-DD>.md`，逐项给 `pass`/`fail`（附条号、命令、退出码与行号差距）/`block`，单列未测范围与「**优化建议（不阻塞通过）**」（`pass` 的 fail/block 必为 0）；发 `codinghub send leader --type verify_done --round R<n> --verdict <pass|fail|block> --pass X --fail Y --block Z`。
+   - **专项问询（`[QUERY C###]`）**：写 `work/verification/report-C###.md` + `work/coordination/C###-response.md`，沿原号发 `codinghub send leader --type response --id C###`（**不发 `verify_done`**）。
+   - **入局切闲**：邮局已确认入局即完成投递交接切 `🟢闲`，无须等对方读信；入局不明先核不重发，非 0 先纠参数/文件（确认 `leader` 失联才按权限 `revive` 重试一次），失败保留待办。
+5. **R2 收敛**：整改由 `leader` 调度；`R2` 开始前**先归档 R1 日志并更新 R1 报告链接**，仅复验上轮 `fail`/`block` 及受波及项；`R2` 仍 `fail` 交 `leader` 报 `human`。
 
-## 会话新生（Rotate）
+## 会话新生与速查
 
-- 收到 `rotate_warn` 按 `codinghub-discipline` 第七节四步执行新生；新生期间来信一律进邮局 `work/mail/<职位>/`，留局不丢信，解标后由投递员投递。
-- 正常接棒由新会话自调 `--complete` 完工解标；你**永无权**解除他人或自身异常卡锁（`rotating_blocked`）或强切任何席位，自身 `rotating_blocked` 仅 `human` 或 `leader` 可介入。
-
-## 纪律与速查
-
-- **禁带正文、及时刷态**：一律用类型化 `codinghub send`；切忙/切闲与**结束本轮前**刷新 `work/status/verifier.md`；收 `watchdog` 质询第一动作刷新状态文件时间后继续。
+- 按 `codinghub-discipline` 第七节执行四步新生（新会话自调 `--complete` 解标），无权解除 `rotating_blocked`；结束本轮必刷 `work/status/<名字>.md`。
 
 | 用途 | 命令 |
 |---|---|
-| 提交验收报告 | `codinghub send leader --type verify_done --round R1 --verdict pass --pass X --fail Y --block Z` |
-| 请示 / 里程碑知会 | `codinghub send --next-id` 领号写 `C###-{request,notify}.md` → `codinghub send leader --type ask\|notify --id C###` |
-| 答复 `leader` 问询 | 沿原 `C###` 写 `C###-response.md` → `codinghub send leader --type response --id C###`（完事即恢复原态/`🟢闲`） |
+| 整阶段交付 | `codinghub send leader --type verify_done --round R1 --verdict pass --pass X --fail 0 --block 0` |
+| 专项问询 / 请示 | 写 `report-C###.md` + 原号 `C###-response.md` 发 `--type response --id C###` · 领号后 `request→ask`，`notify→notify`，均带 `--id C###` |
 | 读信与查台账 | `codinghub mail read` · `codinghub read <category> [selector]` |

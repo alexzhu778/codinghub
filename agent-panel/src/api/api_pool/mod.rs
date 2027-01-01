@@ -43,7 +43,8 @@ mod binding;
 pub use binding::{ApiPoolEntryView, CustomUrls, ModelDetailView, is_agent_supported_for_pool};
 pub(crate) use binding::{
     compute_pool_base_url, find_vendor, managed_profiles_for_pool, parse_custom_urls_json,
-    resolve_entry_binding, ResolvedBinding,
+    resolve_entry_binding, validate_commandcode_profile, validate_commandcode_runtime,
+    ResolvedBinding,
 };
 use binding::*;
 mod entries;
@@ -73,3 +74,5 @@ use reconcile::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod stage207_tests;

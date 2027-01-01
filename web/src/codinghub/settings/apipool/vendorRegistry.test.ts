@@ -1,26 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { VENDOR_PRESETS, type VendorGroupBinding, type VendorProtocolGroup } from "./vendorRegistry.ts";
 
 /**
- * C563 #1 硬门：本文件直接读取封箱原文
- * `agent-panel/web/src/constants/vendorRegistry.ts` 全文，逐行按原文缩进结构
- * 解析出「供应商 → variant → claude/codex/pi/generic 绑定」的
- * baseUrl / claudeAuthMode / codexWireApi / providerId / piNativeBuiltin 字段，
- * 再与本目录复制版 `VENDOR_PRESETS` 逐项深比较。任何漂移（增删供应商、
- * 变体改名、任一端点地址或鉴权/wire/providerId 改动）即 fail。
- *
- * 例外（C676 / C682 / I-331，封箱原文一字不动）：复制版与封箱原文允许且仅允许
- * 6 处 pi 已知差异——6 个 Pi 自带供应商变体（glm/coding-cn、glm/coding-global、
- * kimi/coding-cn、kimi/coding-global、deepseek/official、opencode/go）的
- * pi.baseUrl 置空（使用 Pi 自带地址，piNativeBuiltin 仍为 true；C682 确定 Pi 接
- * Kimi 不分国内外）。测试先逐字锁定这 6 处两端实际值，再把复制版对应字段归一化回
- * 封箱旧值后做严格深比较，其余字段不得漂移。
- * 与 config/vendors/*.toml 的对照同理：TOML 侧这 6 处允许同步前旧值或同步后新值
- * （opencode/go pi 另含 C674 旧 /v1 值），归一化后仍与封箱原文严格深比较。
+ * C563 #1 硬门（本地自检部分）：封箱旧原文
+ * `agent-panel/web/src/constants/vendorRegistry.ts` 已随封箱移除，不再读取比对；
+ * 这里仅保留不依赖旧原文的本地断言：
+ *  - 代表性协议分组的端点/鉴权/providerId 锚点；
+ *  - C676/C677/I-331 允许的 6 处 Pi 自带变体 pi.baseUrl 置空与 Pi 端点形态。
  */
 
 const GROUP_KEYS: readonly VendorProtocolGroup[] = ["claude", "codex", "pi", "generic"];
@@ -42,70 +29,6 @@ interface VariantSnapshot {
 interface VendorSnapshot {
   id: string;
   variants: VariantSnapshot[];
-}
-
-const ORIGINAL_URL = new URL("../../../../../agent-panel/web/src/constants/vendorRegistry.ts", import.meta.url);
-
-function parseOriginalRegistry(text: string): VendorSnapshot[] {
-  const vendors: VendorSnapshot[] = [];
-  let vendor: VendorSnapshot | null = null;
-  let variant: VariantSnapshot | null = null;
-  let group: VendorProtocolGroup | null = null;
-  let groupSnapshot: BoundSnapshot | null = null;
-  // 仅 `variants: [` 之后、下一供应商之前的 8 空格 id 才是变体 id
-  //（供应商 models 内联对象同样是 8 空格 id，必须排除）。
-  let inVariants = false;
-
-  const flushGroup = () => {
-    if (variant && group && groupSnapshot) variant.groups[group] = groupSnapshot;
-    group = null;
-    groupSnapshot = null;
-  };
-
-  for (const line of text.split("\n")) {
-    // 供应商级 id：4 空格缩进 `    id: 'glm',`
-    const vendorMatch = /^ {4}id: '([^']+)',$/.exec(line);
-    if (vendorMatch) {
-      flushGroup();
-      vendor = { id: vendorMatch[1]!, variants: [] };
-      vendors.push(vendor);
-      variant = null;
-      inVariants = false;
-      continue;
-    }
-    if (/^ {4}variants: \[$/.test(line)) {
-      inVariants = true;
-      continue;
-    }
-    // 变体级 id：8 空格缩进 `        id: 'coding-cn',`
-    const variantMatch = inVariants ? /^ {8}id: '([^']+)',$/.exec(line) : null;
-    if (variantMatch && vendor) {
-      flushGroup();
-      variant = { id: variantMatch[1]!, groups: {} };
-      vendor.variants.push(variant);
-      continue;
-    }
-    // 协议分组：8 空格缩进 `        claude: {`
-    const groupMatch = /^ {8}(claude|codex|pi|generic): \{$/.exec(line);
-    if (groupMatch && variant) {
-      flushGroup();
-      group = groupMatch[1] as VendorProtocolGroup;
-      groupSnapshot = {};
-      continue;
-    }
-    // 绑定字段：10 空格缩进 `          baseUrl: '...',`
-    const fieldMatch = /^ {10}(baseUrl|claudeAuthMode|codexWireApi|providerId): '([^']*)',$/.exec(line);
-    if (fieldMatch && groupSnapshot) {
-      groupSnapshot[fieldMatch[1] as BoundField] = fieldMatch[2]!;
-    }
-    // 布尔绑定字段：10 空格缩进 `          piNativeBuiltin: true,`
-    const boolFieldMatch = /^ {10}piNativeBuiltin: (true|false),$/.exec(line);
-    if (boolFieldMatch && groupSnapshot) {
-      groupSnapshot.piNativeBuiltin = boolFieldMatch[1]!;
-    }
-  }
-  flushGroup();
-  return vendors;
 }
 
 function snapshotOfPresets(): VendorSnapshot[] {
@@ -147,63 +70,7 @@ const PI_BUILTIN_EMPTY_DIFFS = [
   { vendorId: "opencode", variantId: "go", sealedBaseUrl: "https://opencode.ai/zen/go" },
 ] as const;
 
-function groupSnapshotOf(
-  list: readonly VendorSnapshot[],
-  vendorId: string,
-  variantId: string,
-  groupKey: VendorProtocolGroup,
-): BoundSnapshot | undefined {
-  return list
-    .find((v) => v.id === vendorId)
-    ?.variants.find((variant) => variant.id === variantId)?.groups[groupKey];
-}
-
-describe("vendorRegistry copy matches sealed original (C563 #1)", () => {
-  const originalText = readFileSync(fileURLToPath(ORIGINAL_URL), "utf8");
-  const original = parseOriginalRegistry(originalText);
-
-  it("reads the sealed original file directly", () => {
-    expect(originalText).toContain("export const VENDOR_PRESETS");
-    expect(ORIGINAL_URL.pathname.endsWith("agent-panel/web/src/constants/vendorRegistry.ts")).toBe(true);
-  });
-
-  it("contains exactly the 6 vendors in order", () => {
-    expect(original.map((v) => v.id)).toEqual(["glm", "kimi", "deepseek", "opencode", "volcengine", "custom"]);
-    expect(VENDOR_PRESETS.map((v) => v.id)).toEqual(["glm", "kimi", "deepseek", "opencode", "volcengine", "custom"]);
-  });
-
-  it("matches every variant id, group baseUrl/claudeAuthMode/codexWireApi/providerId/piNativeBuiltin against the original text (allowing the six C676/C677/I-331 pi differences)", () => {
-    const copy = snapshotOfPresets();
-    // C676 / C677 / I-331：封箱原文一字不动，复制版允许 6 处 pi 已知差异，先逐字确认
-    // 两端实际值，再把复制版对应字段归一化回封箱旧值后做严格深比较（其余字段不得漂移）。
-    // 其一：5 个自带 pi 变体去掉 baseUrl（""）、piNativeBuiltin 仍为 true（使用 Pi 自带地址）。
-    for (const diff of PI_BUILTIN_EMPTY_DIFFS) {
-      const originalPi = groupSnapshotOf(original, diff.vendorId, diff.variantId, "pi");
-      const copyPi = groupSnapshotOf(copy, diff.vendorId, diff.variantId, "pi");
-      if (!originalPi || !copyPi) {
-        throw new Error(`${diff.vendorId}/${diff.variantId}/pi missing in vendorRegistry snapshot`);
-      }
-      expect(originalPi.baseUrl).toBe(diff.sealedBaseUrl);
-      expect(copyPi.baseUrl).toBe("");
-      expect(originalPi.piNativeBuiltin).toBe("true");
-      expect(copyPi.piNativeBuiltin).toBe("true");
-      copyPi.baseUrl = diff.sealedBaseUrl;
-    }
-    expect(copy).toEqual(original);
-
-    // 变体清单逐供应商锁定（解析结果与复制版一致之外的显式锚点）
-    const variantIds = (list: VendorSnapshot[], vendorId: string): string[] =>
-      list.find((v) => v.id === vendorId)?.variants.map((variant) => variant.id) ?? [];
-    for (const vendorId of ["glm", "kimi", "deepseek", "opencode", "volcengine", "custom"]) {
-      expect(variantIds(copy, vendorId)).toEqual(variantIds(original, vendorId));
-      expect(variantIds(copy, vendorId).length).toBeGreaterThan(0);
-    }
-    expect(variantIds(copy, "glm")).toEqual(["coding-cn", "coding-global", "paas-cn", "paas-global"]);
-    expect(variantIds(copy, "kimi")).toEqual(["coding-cn", "coding-global"]);
-    expect(variantIds(copy, "volcengine")).toEqual(["agent-plan", "coding-plan", "payg"]);
-    expect(variantIds(copy, "custom")).toEqual(["manual"]);
-  });
-
+describe("vendorRegistry local endpoint pins (C563 #1)", () => {
   it("pins representative endpoints of every protocol group", () => {
     const copy = snapshotOfPresets();
     const groupOf = (vendorId: string, variantId: string, groupKey: VendorProtocolGroup): BoundSnapshot =>
@@ -246,6 +113,18 @@ describe("vendorRegistry copy matches sealed original (C563 #1)", () => {
     expect(groupOf("volcengine", "payg", "claude").baseUrl).toBe("https://ark.cn-beijing.volces.com/api/compatible");
     expect(groupOf("volcengine", "agent-plan", "codex").providerId).toBe("volcengine");
 
+    // Command Code：GOAT 及以上，claude (/provider) + codex (/provider/v1)，无 pi
+    expect(groupOf("commandcode", "goat", "claude")).toEqual({
+      baseUrl: "https://api.commandcode.ai/provider",
+      claudeAuthMode: "auth_token",
+    });
+    expect(groupOf("commandcode", "goat", "codex")).toEqual({
+      baseUrl: "https://api.commandcode.ai/provider/v1",
+      codexWireApi: "responses",
+      providerId: "commandcode",
+    });
+    expect(groupOf("commandcode", "goat", "pi")).toEqual({});
+
     // 自定义：空 baseUrl 手填模板
     expect(groupOf("custom", "manual", "claude")).toEqual({ baseUrl: "", claudeAuthMode: "auth_token" });
     expect(groupOf("custom", "manual", "codex")).toEqual({
@@ -262,6 +141,7 @@ describe("vendorRegistry copy matches sealed original (C563 #1)", () => {
       "deepseek",
       "opencode",
       "volcengine",
+      "commandcode",
       "custom",
     ]);
     const piBindingOf = (vendorId: string, variantId: string) =>
@@ -280,10 +160,14 @@ describe("vendorRegistry copy matches sealed original (C563 #1)", () => {
     expect(builtinEmptyChecked).toBe(6);
 
     // 保留地址变体（glm 按量 2 个、volcengine 3 个）拼 /chat/completions 合法；
-    // 其余非 custom 变体的 pi 空地址只能是上面 6 个自带变体。
+    // 其余非 custom 变体的 pi 空地址只能是上面 6 个自带变体；commandcode 无 pi 变体。
     let checked = 0;
     for (const preset of VENDOR_PRESETS) {
       for (const variant of preset.variants) {
+        if (preset.id === "commandcode") {
+          expect(variant.pi).toBeUndefined();
+          continue;
+        }
         if (preset.id === "custom") {
           expect(variant.pi?.baseUrl ?? "").toBe("");
           continue;
@@ -319,64 +203,5 @@ describe("vendorRegistry copy matches sealed original (C563 #1)", () => {
     }
     // glm 按量 2 + volcengine 3，保留地址的 pi 共 5 个。
     expect(checked).toBe(5);
-  });
-
-  it("matches repo/config/vendors/*.toml field-by-field against sealed vendorRegistry.ts (C568 #3)", () => {
-    const vendorsDir = resolve(import.meta.dir, "../../../../../config/vendors");
-    const expectedIds = ["glm", "kimi", "deepseek", "opencode", "volcengine", "custom"];
-
-    const tomlSnapshots = expectedIds.map((vid) => {
-      const raw = readFileSync(resolve(vendorsDir, `${vid}.toml`), "utf8");
-      const parsed = Bun.TOML.parse(raw) as {
-        id: string;
-        variants?: Array<{
-          id: string;
-          claude?: Record<string, unknown>;
-          codex?: Record<string, unknown>;
-          pi?: Record<string, unknown>;
-          generic?: Record<string, unknown>;
-        }>;
-      };
-      expect(parsed.id).toBe(vid);
-      const variants = (parsed.variants ?? []).map((variant) => {
-        const groups: Partial<Record<VendorProtocolGroup, BoundSnapshot>> = {};
-        for (const groupKey of ["claude", "codex", "pi", "generic"] as const) {
-          const g = variant[groupKey];
-          if (!g) continue;
-          const snap: BoundSnapshot = {};
-          if (typeof g.base_url === "string") snap.baseUrl = g.base_url;
-          if (typeof g.claude_auth_mode === "string") snap.claudeAuthMode = g.claude_auth_mode;
-          if (typeof g.codex_wire_api === "string") snap.codexWireApi = g.codex_wire_api;
-          if (typeof g.provider_id === "string") snap.providerId = g.provider_id;
-          if (typeof g.pi_native_builtin === "boolean") snap.piNativeBuiltin = String(g.pi_native_builtin);
-          groups[groupKey] = snap;
-        }
-        return { id: variant.id, groups };
-      });
-      return { id: parsed.id, variants };
-    });
-
-    // C676 / C677 / I-331（承接 C674 / D-066 的 opencode /v1 旧差异口径）：与封箱原文
-    // 对照允许且仅允许 6 处 pi 已知差异。TOML 侧这 6 处在后端同步完成前后均为已知值：
-    // 5 个自带变体同步前为封箱旧地址（opencode/go 另含 C674 的 /zen/go/v1），同步后为空
-    // （"" 或缺省）；kimi/coding-global 同步前 piNativeBuiltin 为 true、同步后为 false，
-    // baseUrl 始终保留国际端点。先逐字确认 TOML 侧值落在已知集合内，再归一化回封箱
-    // 旧值后做严格深比较，其余字段不得漂移。
-    for (const diff of PI_BUILTIN_EMPTY_DIFFS) {
-      const originalPi = groupSnapshotOf(original, diff.vendorId, diff.variantId, "pi");
-      const tomlPi = groupSnapshotOf(tomlSnapshots, diff.vendorId, diff.variantId, "pi");
-      if (!originalPi || !tomlPi) {
-        throw new Error(`${diff.vendorId}/${diff.variantId}/pi missing in config/vendors snapshot`);
-      }
-      expect(originalPi.baseUrl).toBe(diff.sealedBaseUrl);
-      const allowedTomlBaseUrls: Array<string | undefined> =
-        diff.vendorId === "opencode"
-          ? [diff.sealedBaseUrl, "https://opencode.ai/zen/go/v1", "", undefined]
-          : [diff.sealedBaseUrl, "", undefined];
-      expect(allowedTomlBaseUrls.includes(tomlPi.baseUrl)).toBe(true);
-      expect(tomlPi.piNativeBuiltin).toBe("true");
-      tomlPi.baseUrl = diff.sealedBaseUrl;
-    }
-    expect(tomlSnapshots).toEqual(original);
   });
 });

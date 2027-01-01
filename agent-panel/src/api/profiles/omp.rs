@@ -122,7 +122,7 @@ pub(super) fn collect_omp_providers(omp_dir: &FsPath) -> OmpProvidersResponse {
 }
 
 
-pub(super) fn collect_omp_providers_with_snapshot_parent(
+pub(crate) fn collect_omp_providers_with_snapshot_parent(
     omp_dir: &FsPath,
     snapshot_parent: &FsPath,
 ) -> OmpProvidersResponse {
@@ -1011,4 +1011,118 @@ pub async fn list_profiles(
         });
     }
     Ok(Json(entries))
+}
+
+/// Stage 166 (M2-4 / M3-2): 严格只读扫描 `~/.omp/agent/` 中的 `auth.json` 与
+/// `models.yml` / `models.yaml`，在内存中计算 API Key 的 SHA-256 指纹并立即丢弃明文。
+/// 绝不向 `omp_dir` 写入任何字节，绝不返回明文或掩码。
+pub(crate) fn collect_omp_provider_fingerprints(
+    omp_dir: &FsPath,
+) -> HashMap<String, String> {
+    use sha2::{Digest, Sha256};
+
+    fn sha256_trimmed(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('$') {
+            return None;
+        }
+        let digest = Sha256::digest(trimmed.as_bytes());
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        Some(out)
+    }
+
+    let mut out: HashMap<String, String> = HashMap::new();
+
+    // 1) auth.json (JSON map: provider -> { type, key | apiKey | api_key })
+    let auth_path = omp_dir.join("auth.json");
+    if let Ok(text) = std::fs::read_to_string(&auth_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(obj) = val.as_object() {
+                for (pid, entry) in obj {
+                    let pid = pid.trim();
+                    if pid.is_empty() {
+                        continue;
+                    }
+                    let auth_type = entry
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if auth_type == "oauth" || auth_type == "login" {
+                        continue;
+                    }
+                    for key_field in ["key", "apiKey", "api_key", "token"] {
+                        if let Some(secret) = entry.get(key_field).and_then(|v| v.as_str()) {
+                            if let Some(fp) = sha256_trimmed(secret) {
+                                out.insert(pid.to_string(), fp);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) models.yml / models.yaml (simple YAML line scan under `providers:`)
+    if let Ok(Some(text)) = read_omp_text_candidate(omp_dir, &["models.yml", "models.yaml"]) {
+        let mut in_providers = false;
+        let mut providers_indent: Option<usize> = None;
+        let mut current_provider: Option<String> = None;
+        let mut provider_indent: Option<usize> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            if !in_providers {
+                if trimmed == "providers:" {
+                    in_providers = true;
+                    providers_indent = Some(indent);
+                }
+                continue;
+            }
+            if let Some(p_ind) = providers_indent {
+                if indent <= p_ind {
+                    in_providers = false;
+                    current_provider = None;
+                    continue;
+                }
+            }
+            if let Some(cur_ind) = provider_indent {
+                if indent <= cur_ind {
+                    current_provider = None;
+                    provider_indent = None;
+                }
+            }
+            if current_provider.is_none() {
+                if let Some(key) = trimmed.strip_suffix(':') {
+                    let k = key.trim().trim_matches('"').trim_matches('\'');
+                    if !k.is_empty() {
+                        current_provider = Some(k.to_string());
+                        provider_indent = Some(indent);
+                    }
+                }
+                continue;
+            }
+            if let Some(ref pid) = current_provider {
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let k = k.trim();
+                    if matches!(k, "apiKey" | "api_key" | "key") {
+                        let v = v.trim().trim_matches('"').trim_matches('\'');
+                        if let Some(fp) = sha256_trimmed(v) {
+                            out.entry(pid.clone()).or_insert(fp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }

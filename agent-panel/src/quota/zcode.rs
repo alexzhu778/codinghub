@@ -3,6 +3,28 @@ use super::*;
 pub(super) const ZCODE_BILLING_URL: &str =
     "https://zcode.z.ai/api/v1/zcode-plan/billing/balance?app_version=4.0.0";
 
+pub(super) fn zcode_coding_plan_auth(
+    decrypted_val: Option<&Value>,
+    payload: &SecretPayload,
+) -> Option<(String, String, bool)> {
+    decrypted_val
+        .and_then(ZcodeProvider::extract_oauth_access_token)
+        .map(|(provider, tok)| (provider, tok, true))
+        .or_else(|| {
+            let key = payload.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            let base = payload.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let provider = match base {
+                None => "bigmodel",
+                Some(_) => match classify_api_vendor_quota_target(base) {
+                    Some(ApiVendorQuotaTarget::ZaiGlobal) => "zai",
+                    Some(ApiVendorQuotaTarget::BigmodelCn) => "bigmodel",
+                    _ => return None,
+                },
+            };
+            Some((provider.to_string(), key.to_string(), false))
+        })
+}
+
 
 pub(super) async fn fetch_zcode_quota(
     http: &reqwest::Client,
@@ -48,29 +70,7 @@ pub(super) async fn fetch_zcode_quota(
 
     // 1. Prefer BigModel / Z.AI Coding Plan quota endpoint (/api/monitor/usage/quota/limit)
     //    using decrypted OAuth access token or configured BigModel/Z.AI API key.
-    let coding_plan_auth: Option<(String, String, bool)> = decrypted_val
-        .as_ref()
-        .and_then(ZcodeProvider::extract_oauth_access_token)
-        .map(|(provider, tok)| (provider, tok, true))
-        .or_else(|| {
-            payload
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|k| {
-                    let provider = if payload
-                        .base_url
-                        .as_deref()
-                        .is_some_and(|u| u.contains("api.z.ai"))
-                    {
-                        "zai".to_string()
-                    } else {
-                        "bigmodel".to_string()
-                    };
-                    (provider, k.to_string(), false)
-                })
-        });
+    let coding_plan_auth = zcode_coding_plan_auth(decrypted_val.as_ref(), payload);
 
     let mut coding_plan_err: Option<String> = None;
     if let Some((provider, token, use_bearer)) = coding_plan_auth {
@@ -79,7 +79,6 @@ pub(super) async fn fetch_zcode_quota(
         } else {
             BIGMODEL_QUOTA_URL
         };
-        let token_for_error = token.clone();
         let auth_hdr = if use_bearer {
             format!("Bearer {token}")
         } else {
@@ -113,19 +112,10 @@ pub(super) async fn fetch_zcode_quota(
                 }
             }
             Ok(resp) => {
-                let st = resp.status();
-                let body = read_response_text_limited(resp, ERROR_RESPONSE_MAX_BYTES)
-                    .await
-                    .unwrap_or_default();
-                let safe_body = sanitize_vendor_error_text(&body, &token_for_error);
-                coding_plan_err =
-                    Some(format!("Coding Plan 配额查询失败 ({st}): {safe_body}"));
+                coding_plan_err = Some(quota_http_error(&provider, resp.status()));
             }
-            Err(e) => {
-                coding_plan_err = Some(format!(
-                    "Coding Plan 配额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), &token_for_error)
-                ));
+            Err(_) => {
+                coding_plan_err = Some(quota_connect_error(&provider));
             }
         }
     }
@@ -183,17 +173,14 @@ pub(super) async fn fetch_zcode_quota(
         .await
     {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "ZCode 配额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), &jwt)
-                )),
+                error: Some(quota_connect_error("zcode")),
                 updated_at,
             });
         }
@@ -204,31 +191,27 @@ pub(super) async fn fetch_zcode_quota(
         .await
         .unwrap_or_default();
     if !status.is_success() {
-        let safe_body = sanitize_vendor_error_text(&body, &jwt);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: email,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("ZCode 配额查询失败 ({status}): {safe_body}")),
+            error: Some(quota_http_error("zcode", status)),
             updated_at,
         });
     }
 
     let balance_json: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "ZCode 配额响应解析失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), &jwt)
-                )),
+                error: Some(quota_parse_error("zcode")),
                 updated_at,
             });
         }
@@ -245,18 +228,13 @@ pub fn parse_zcode_quota_response(
 ) -> QuotaSnapshot {
     if let Some(code) = val.get("code").and_then(Value::as_i64) {
         if code != 0 {
-            let msg = val
-                .get("msg")
-                .or_else(|| val.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("ZCode 配额接口返回错误");
             return QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(msg.to_string()),
+                error: Some(quota_parse_error("zcode")),
                 updated_at,
             };
         }
@@ -294,7 +272,7 @@ pub fn parse_zcode_quota_response(
                     "{}/{}",
                     format_units(remaining),
                     format_units(limit)
-                )),
+                )), balance_text: None,
             });
         }
     } else {
@@ -355,7 +333,7 @@ pub fn parse_zcode_quota_response(
                         "{}/{}",
                         format_units(remaining),
                         format_units(total)
-                    )),
+                    )), balance_text: None,
                 });
             }
         }

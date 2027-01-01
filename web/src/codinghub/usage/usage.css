@@ -114,6 +114,37 @@
   flex: 1 1 0;
 }
 
+.ch-usage-load-error {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--danger, var(--text-dim));
+  font-size: var(--fs-2xs, 11px);
+  line-height: 1.4;
+}
+
+.ch-usage-retry-btn {
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-sm, 4px);
+  background: none;
+  color: var(--accent, currentColor);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: underline;
+}
+
+.ch-usage-retry-btn:hover {
+  background: var(--bg-hover);
+}
+
+.ch-usage-retry-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
 .ch-usage-rowline {
   display: grid;
   grid-column: 1 / -1;
@@ -667,4 +698,29 @@
 
 .composer-usage.is-high {
   color: var(--status-blocked);
+}
+
+.composer-usage.is-stale {
+  opacity: 0.55;
+}
+
+.composer-usage.is-high .ch-usage-bar-fill {
+  background: var(--status-blocked);
+}
+
+/* Stage 213 C2078：低余额固定橙/红标色（浅色橙加深 #b45309，不受主题主色影响） */
+:root { --ch-balance-warn: #f59e0b; --ch-balance-danger: #ef4444; }
+[data-theme="light"] { --ch-balance-warn: #b45309; }
+.ch-usage-win-balance.ch-usage-balance-warn strong,
+.ch-usage-win-balance.ch-usage-balance-warn .ch-usage-win-line-pct,
+.ch-usage-menu-item small .ch-usage-balance-warn,
+.composer-usage.ch-usage-balance-warn {
+  color: var(--ch-balance-warn);
+}
+
+.ch-usage-win-balance.ch-usage-balance-danger strong,
+.ch-usage-win-balance.ch-usage-balance-danger .ch-usage-win-line-pct,
+.ch-usage-menu-item small .ch-usage-balance-danger,
+.composer-usage.ch-usage-balance-danger {
+  color: var(--ch-balance-danger);
 }

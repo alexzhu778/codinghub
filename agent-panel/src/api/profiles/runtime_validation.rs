@@ -198,6 +198,17 @@ pub(crate) fn validate_runtime_settings_with_models_and_auth(
         }
     }
 
+    if agent == AgentKind::Antigravity {
+        if let Some(sub) = settings
+            .subagent_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_agy_subagent_model(sub, candidate_models)?;
+        }
+    }
+
     // D3 (C158): Codex rejects out-of-list models and levels the selected
     // model does not declare. Checks only apply when the candidate catalog is
     // known (an empty list keeps the legacy permissive behavior).
@@ -484,7 +495,23 @@ pub async fn get_profile_runtime_settings(
     // 062 S4：零拷贝副号优先回显自身绑定账号目录的 config.toml；目录缺
     // config.toml 时再回退宿主 live dir（旧快照卡/宿主语义零回归）。
     if agent == AgentKind::Kimi && current_settings.is_empty() {
-        if let Some(echoed) = read_only_kimi_runtime_echo(&state, &row) {
+        if row.summary.auth_kind == AuthKind::ApiKey {
+            // Stage 165 C928：ApiKey 卡只回显自身独立副本目录（非宿主指针）的
+            // config.toml；解析不到副本目录时返回未配置（保持空），绝不回显
+            // 宿主 live 目录或共享 account-api 的配置。
+            if let Ok(payload) = decrypt_row_payload(&state, &row) {
+                if let Some(Ok((dir, false))) = crate::account_dirs::resolve_account_dir(
+                    AgentKind::Kimi,
+                    &payload,
+                    &state.config.user_home,
+                ) {
+                    if dir.join(crate::providers::kimi::CONFIG_FILE_KEY).is_file() {
+                        current_settings =
+                            crate::providers::kimi::read_runtime_settings_from_kimi_dir(&dir);
+                    }
+                }
+            }
+        } else if let Some(echoed) = read_only_kimi_runtime_echo(&state, &row) {
             current_settings = echoed;
         } else {
             // D-021：活跃 Kimi ApiKey 卡的 live `config.toml` 就是单一共享 API
@@ -688,5 +715,94 @@ pub(super) fn merge_runtime_model_options(
             continue;
         }
         options.push(option);
+    }
+}
+
+pub(crate) fn derive_agy_subagent_base_models(candidates: &[RuntimeModelOption]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in candidates {
+        let raw = item.name.as_deref().unwrap_or(&item.id).trim();
+        let base = strip_trailing_tier(raw);
+        let low = base.to_ascii_lowercase();
+        if !low.starts_with("gemini")
+            || low.contains("neon")
+            || low.contains("carbon")
+            || low.contains("orchestrator")
+            || low.contains("claude")
+            || low.contains("gpt-oss")
+        {
+            continue;
+        }
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(base)) {
+            out.push(base.to_string());
+        }
+    }
+    out
+}
+
+fn strip_trailing_tier(raw: &str) -> &str {
+    for suffix in [" (Low)", " (Medium)", " (High)", " (XHigh)", " (Max)"] {
+        if raw.len() > suffix.len()
+            && raw[raw.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return raw[..raw.len() - suffix.len()].trim();
+        }
+    }
+    raw.trim()
+}
+
+fn validate_agy_subagent_model(
+    sub: &str,
+    candidate_models: &[RuntimeModelOption],
+) -> Result<(), ApiError> {
+    if strip_trailing_tier(sub) != sub {
+        return Err(ApiError::bad_request(format!(
+            "Antigravity subagentModel 仅保存无等级基座名，请勿带思考后缀: \"{sub}\""
+        )));
+    }
+    let low = sub.to_ascii_lowercase();
+    if !low.starts_with("gemini")
+        || low.contains("neon")
+        || low.contains("carbon")
+        || low.contains("orchestrator")
+        || low.contains("claude")
+        || low.contains("gpt-oss")
+    {
+        return Err(ApiError::bad_request(format!(
+            "Antigravity subagentModel 不支持 \"{sub}\"（仅允许 Gemini 非 Neon/Carbon 基座模型）"
+        )));
+    }
+    let derived = derive_agy_subagent_base_models(candidate_models);
+    if !derived.is_empty() && !derived.iter().any(|m| m.eq_ignore_ascii_case(sub)) {
+        return Err(ApiError::bad_request(format!(
+            "Antigravity subagentModel 取值 \"{sub}\" 不在当前可用 Gemini 基座列表中"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod i591_validation_tests {
+    use super::*;
+
+    #[test]
+    fn i591_agy_subagent_validation_accepts_base_gemini_and_rejects_tiers_and_excluded() {
+        let candidates = vec![
+            RuntimeModelOption { id: "Gemini 4 Neon (High)".into(), name: Some("Gemini 4 Neon (High)".into()), context_window: None, reasoning_levels: None },
+            RuntimeModelOption { id: "Gemini Helium (High)".into(), name: Some("Gemini Helium (High)".into()), context_window: None, reasoning_levels: None },
+            RuntimeModelOption { id: "Gemini Hydrogen (High)".into(), name: Some("Gemini Hydrogen (High)".into()), context_window: None, reasoning_levels: None },
+            RuntimeModelOption { id: "Orchestrator (Neon)".into(), name: Some("Orchestrator (Neon)".into()), context_window: None, reasoning_levels: None },
+            RuntimeModelOption { id: "Claude Opus 5.5 (High)".into(), name: Some("Claude Opus 5.5 (High)".into()), context_window: None, reasoning_levels: None },
+        ];
+        assert_eq!(
+            derive_agy_subagent_base_models(&candidates),
+            vec!["Gemini Helium".to_string(), "Gemini Hydrogen".to_string()]
+        );
+        assert!(validate_agy_subagent_model("Gemini Helium", &candidates).is_ok());
+        assert!(validate_agy_subagent_model("Gemini Hydrogen", &candidates).is_ok());
+        assert!(validate_agy_subagent_model("Gemini Helium (High)", &candidates).is_err());
+        assert!(validate_agy_subagent_model("Gemini 4 Neon", &candidates).is_err());
+        assert!(validate_agy_subagent_model("Orchestrator (Neon)", &candidates).is_err());
+        assert!(validate_agy_subagent_model("Claude Opus 5.5", &candidates).is_err());
     }
 }

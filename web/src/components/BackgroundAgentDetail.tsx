@@ -81,7 +81,7 @@ export function BackgroundAgentDetail({ paneId, task, onClose }: { paneId: strin
     changed: [t("The pane moved to another session"), t("Close this and open the task again from the list.")],
     offline: [t("This PC is disconnected"), t("Refresh once the PC is connected again.")],
     unavailable: [t("The agent's files can't be read right now"), t("Try Refresh in a moment.")],
-    error: [t("Couldn't read the agent's details"), t("Try Refresh. If it keeps failing, restart Ovis on the PC.")],
+    error: [t("Couldn't read the agent's details"), t("Try Refresh. If it keeps failing, restart CodingHub on the PC.")],
   };
   const note = (lines: string[], className = "bg-agent-note", role?: "status") => <p className={className} role={role}>{lines.map((line) => <span key={line} className="bg-agent-note-line">{line}</span>)}</p>;
   const meta = [detail?.agent ?? task.category, task.model].filter((part) => part !== null).join(" · ");

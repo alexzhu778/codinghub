@@ -684,7 +684,7 @@ export function AddThisPc({ relayAbove = true, gateNote = true, relayOn, service
       // an old sign-in with no registered key to prove (docs/account.md, "In one press"): a new sign-in lists it
       const stale = error instanceof AccountServiceError && error.code === "session_not_fresh";
       const shown: AddThisPcState = { kind: "error", message: left ? t("Sign in on this PC to add it again") : stale ? t("Sign in again to add it: your sign-in is more than ten minutes old.") : relayOff
-        ? relayAbove ? t("Turn on remote access through the Ovis relay above first.") : t("Turn on remote access through the Ovis relay in Settings → PCs & devices first.")
+        ? relayAbove ? t("Turn on remote access through the CodingHub relay above first.") : t("Turn on remote access through the CodingHub relay in Settings → PCs & devices first.")
         // its entry was already on the way to the directory when the screen gave up: it may be listed all the same
         : writing ? t("This PC may not have been listed in your account. Try again.") : t("This PC could not be listed in your account. Try again.") };
       setState(shown);
@@ -1206,8 +1206,8 @@ export function AccountSection({ onAccount, recheck = 0, opensAll, withdrawn, si
       case "expired": return t("The code expired. Sign in again to get a new one.");
       case "unsupported": return t("This account service can't sign in a browser on this PC yet.");
       case "in_use": return name === null
-        ? t("This sign-in already belongs to another Ovis account. Nothing was changed.")
-        : t("This {provider} account is linked to another Ovis account. Take {provider} off that account first, then you can add it here.", { provider: name });
+        ? t("This sign-in already belongs to another CodingHub account. Nothing was changed.")
+        : t("This {provider} account is linked to another CodingHub account. Take {provider} off that account first, then you can add it here.", { provider: name });
       case "no_sign_in": return t("The sign-in did not finish. Try again.");
       case "email_unavailable": return t("Could not check your email. Try again.");
     }
@@ -1522,9 +1522,9 @@ export function AccountSection({ onAccount, recheck = 0, opensAll, withdrawn, si
     </>
   );
 
-  const whereToDelete = t("To delete your account, use the Ovis phone app, the desktop app or app.ovis.sh.");
+  const whereToDelete = t("To delete your account, use the CodingHub phone app or the desktop app.");
   const deleteSays = asked !== null
-    ? <span role="status" data-testid="delete-account-says">{t("This deletes your Ovis account for good: your sign-in methods, your list of PCs and your plan. It cannot be undone. Devices stay paired with your PCs until you revoke them on each PC. A subscription that still renews has to be cancelled first.")}</span>
+    ? <span role="status" data-testid="delete-account-says">{t("This deletes your CodingHub account for good: your sign-in methods, your list of PCs and your plan. It cannot be undone. Devices stay paired with your PCs until you revoke them on each PC. A subscription that still renews has to be cancelled first.")}</span>
     : null;
   const deleteActions = (
     <>
@@ -1572,7 +1572,7 @@ export function AccountSection({ onAccount, recheck = 0, opensAll, withdrawn, si
   const errorLine = view.kind === "signed-in" && view.error !== null && <p className="settings-condition" role="alert">{view.error}{view.error === inUseShown && <> <InUseSteps /></>}</p>;
   const methodsPart = view.kind === "signed-in" && view.methods !== null && (
     <AccountMethods methods={view.methods.identities} history={view.methods.history} current={view.provider}
-      offered={bridge === null ? [] : providers} hint={bridge === null ? t("Add another way to sign in from the Ovis desktop app.") : undefined}
+      offered={bridge === null ? [] : providers} hint={bridge === null ? t("Add another way to sign in from the CodingHub desktop app.") : undefined}
       onAdd={(provider) => addMethod(provider)} onRemove={(provider) => removeMethod(provider)}>
       {reauthShown !== null && reauthShown.action !== "delete" && (
         <div className="account-reauth" role="alert">

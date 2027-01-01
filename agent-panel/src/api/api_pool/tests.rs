@@ -107,6 +107,10 @@ struct MockUpstream {
 }
 
 async fn start_mock_upstream(body: String) -> MockUpstream {
+    start_mock_upstream_with_status("200 OK", body).await
+}
+
+async fn start_mock_upstream_with_status(status_line: &'static str, body: String) -> MockUpstream {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -138,7 +142,7 @@ async fn start_mock_upstream(body: String) -> MockUpstream {
                 }
                 hits_inner.fetch_add(1, Ordering::SeqCst);
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body_inner.len(),
                     body_inner
                 );
@@ -185,7 +189,7 @@ async fn vendor_toml_full_load_and_presets_endpoint_returns_six_vendors() {
     let ids: Vec<&str> = presets.iter().map(|v| v.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["glm", "kimi", "deepseek", "opencode", "volcengine", "custom"]
+        ["glm", "kimi", "deepseek", "opencode", "volcengine", "commandcode", "custom"]
     );
     let counts: HashMap<&str, usize> = presets
         .iter()
@@ -196,19 +200,13 @@ async fn vendor_toml_full_load_and_presets_endpoint_returns_six_vendors() {
     assert_eq!(counts["deepseek"], 1);
     assert_eq!(counts["opencode"], 1);
     assert_eq!(counts["volcengine"], 3);
+    assert_eq!(counts["commandcode"], 1);
     assert_eq!(counts["custom"], 1);
     for vendor in &presets {
         assert_eq!(vendor.schema_version, Some(1));
         for variant in &vendor.variants {
-            assert!(
-                variant.claude.is_some()
-                    && variant.codex.is_some()
-                    && variant.pi.is_some()
-                    && variant.generic.is_some(),
-                "{} {} 四协议分组必须齐全",
-                vendor.id,
-                variant.id
-            );
+            let (pi_ok, gen_ok) = if vendor.id == "commandcode" { (variant.pi.is_none(), variant.generic.is_none()) } else { (variant.pi.is_some(), variant.generic.is_some()) };
+            assert!(variant.claude.is_some() && variant.codex.is_some() && pi_ok && gen_ok, "{} {} 协议分组不符预期", vendor.id, variant.id);
         }
     }
 
@@ -218,7 +216,7 @@ async fn vendor_toml_full_load_and_presets_endpoint_returns_six_vendors() {
     assert_eq!(code, 200, "{body}");
     let val = json_body(&body);
     let vendors = val["vendors"].as_array().expect("vendors array");
-    assert_eq!(vendors.len(), 6);
+    assert_eq!(vendors.len(), 7);
     let opencode = vendors
         .iter()
         .find(|v| v["id"] == "opencode")
@@ -249,7 +247,7 @@ fn vendor_toml_c674_six_builtin_vendors_pi_openai_completions_endpoints_valid() 
     let ids: Vec<&str> = presets.iter().map(|v| v.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["glm", "kimi", "deepseek", "opencode", "volcengine", "custom"]
+        ["glm", "kimi", "deepseek", "opencode", "volcengine", "commandcode", "custom"]
     );
     let mut checked = 0usize;
     for vendor in &presets {
@@ -380,7 +378,7 @@ fn pi_resolve_entry_binding_empty_builtin_and_custom_passthrough() {
         model_details_json: None,
     };
 
-    // Builtin-default pi variants: empty base_url resolves Ok.
+    // Stage 207 (I-640): Pi is disconnected from API Pool.
     for (vendor, endpoint) in [
         ("glm", "coding-cn"),
         ("glm", "coding-global"),
@@ -389,96 +387,22 @@ fn pi_resolve_entry_binding_empty_builtin_and_custom_passthrough() {
         ("kimi", "coding-global"),
         ("opencode", "go"),
     ] {
-        let resolved = resolve_entry_binding(
-            &row(vendor, endpoint, ""),
-            AgentKind::Pi,
-            &presets,
-        )
-        .unwrap_or_else(|e| panic!("{vendor}/{endpoint} pi resolve must succeed: {e:?}"));
-        assert_eq!(resolved.base_url, "", "{vendor}/{endpoint}");
-        // No forced piApiProtocol for builtin-default bindings.
-        let opts = build_preset_provider_options(
-            AgentKind::Pi,
-            vendor,
-            &resolved.binding,
-            &resolved.default_model,
-        );
-        assert!(
-            !opts.contains_key("piApiProtocol"),
-            "{vendor}/{endpoint} must not force piApiProtocol: {opts:?}"
-        );
-        assert_eq!(opts.get("piNativeBuiltin").map(String::as_str), Some("true"));
+        let err = resolve_entry_binding(&row(vendor, endpoint, ""), AgentKind::Pi, &presets)
+            .expect_err("pi resolve must be rejected");
+        assert_eq!(err.status, 400, "{vendor}/{endpoint}: {err:?}");
+        assert!(err.message.contains("不支持第三方 API 注入"), "{err:?}");
     }
-
-    // Pool display base_url computed from the codex binding (matches a
-    // preset URL) is not mistaken for a user custom address.
-    let resolved = resolve_entry_binding(
-        &row("glm", "coding-cn", "https://open.bigmodel.cn/api/v1"),
-        AgentKind::Pi,
-        &presets,
-    )
-    .unwrap();
-    assert_eq!(resolved.base_url, "");
-
-    // User custom relay address (matches no preset binding) passes
-    // through verbatim.
-    let resolved = resolve_entry_binding(
-        &row("glm", "coding-cn", "https://relay.example.com/v1"),
-        AgentKind::Pi,
-        &presets,
-    )
-    .unwrap();
-    assert_eq!(resolved.base_url, "https://relay.example.com/v1");
-
-    // C682: kimi coding-global behaves identically to coding-cn for Pi
-    // (empty base_url, pi_native_builtin = true, no forced piApiProtocol).
-    let resolved = resolve_entry_binding(
-        &row("kimi", "coding-global", ""),
-        AgentKind::Pi,
-        &presets,
-    )
-    .unwrap();
-    assert_eq!(resolved.base_url, "");
-    assert_eq!(resolved.binding.pi_native_builtin, Some(true));
-    let opts = build_preset_provider_options(
-        AgentKind::Pi,
-        "kimi",
-        &resolved.binding,
-        &resolved.default_model,
-    );
-    assert!(!opts.contains_key("piApiProtocol"));
-    assert_eq!(opts.get("piNativeBuiltin").map(String::as_str), Some("true"));
-
-    // Non-builtin pi variants keep their preset endpoint; the empty
-    // allowance is Pi-only (claude binding of the same variant is
-    // unaffected).
-    let resolved = resolve_entry_binding(
-        &row("glm", "paas-cn", ""),
-        AgentKind::Pi,
-        &presets,
-    )
-    .unwrap();
-    assert_eq!(resolved.base_url, "https://open.bigmodel.cn/api/paas/v4");
-    let resolved = resolve_entry_binding(
-        &row("glm", "coding-cn", ""),
-        AgentKind::Claude,
-        &presets,
-    )
-    .unwrap();
+    let resolved = resolve_entry_binding(&row("glm", "coding-cn", ""), AgentKind::Claude, &presets).unwrap();
     assert_eq!(resolved.base_url, "https://open.bigmodel.cn/api/anthropic");
 }
 
-/// C676 #4: pool fetch-models/test probe construction for a Pi
-/// native-builtin entry with no base_url falls back to the variant
-/// generic endpoint — never "" and never the OpenAI default. Pure
-/// request construction, no network.
 #[tokio::test]
 async fn pi_probe_request_falls_back_to_generic_for_empty_builtin() {
     let server = start_test_server().await;
     let presets = load_vendor_presets(&server.state.config.data_dir);
     for (vendor, endpoint, expected) in [
-        ("glm", "coding-cn", "https://open.bigmodel.cn/api/coding/paas/v4"),
-        ("deepseek", "official", "https://api.deepseek.com/v1"),
+        ("glm", "coding-cn", "https://open.bigmodel.cn/api/v1"),
+        ("deepseek", "official", "https://api.deepseek.com"),
         ("kimi", "coding-cn", "https://api.kimi.com/coding/v1"),
         ("opencode", "go", "https://opencode.ai/zen/go/v1"),
     ] {
@@ -494,11 +418,7 @@ async fn pi_probe_request_falls_back_to_generic_for_empty_builtin() {
         };
         let probe = build_probe_request(&server.state, None, &req, &presets)
             .unwrap_or_else(|e| panic!("{vendor}/{endpoint} probe build: {e:?}"));
-        assert_eq!(
-            probe.base_url.as_deref(),
-            Some(expected),
-            "{vendor}/{endpoint} probe fallback"
-        );
+        assert_eq!(probe.base_url.as_deref(), Some(expected), "{vendor}/{endpoint} probe fallback");
         assert_ne!(probe.base_url.as_deref(), Some("https://api.openai.com/v1"));
     }
 }
@@ -675,15 +595,6 @@ async fn c678_kimi_pool_switch_cn_global_writes_and_clears_pi_models_json_base_u
     let pi_dir = server.state.config.user_home.join(".pi/agent");
     let models_path = pi_dir.join("models.json");
     let auth_path = pi_dir.join("auth.json");
-    let read_auth_key = |path: &std::path::Path| -> String {
-        let text = fs::read_to_string(path).expect("auth.json on disk");
-        let val: Value = serde_json::from_str(&text).unwrap();
-        val["kimi-coding"]["key"]
-            .as_str()
-            .unwrap_or_else(|| panic!("auth.json kimi-coding key present: {text}"))
-            .to_string()
-    };
-
     // 建池条目（国内 coding-cn 为初始变体）+ Pi 受管卡 + 接入。
     let (code, body) = http_req(
         server.addr,
@@ -704,120 +615,16 @@ async fn c678_kimi_pool_switch_cn_global_writes_and_clears_pi_models_json_base_u
     assert_eq!(code, 201, "{body}");
     assert!(!body.contains(api_key), "响应绝不回传明文 key: {body}");
     let pool_id = json_body(&body)["id"].as_str().unwrap().to_string();
-    let pi_card = create_agent_card(&server, "pi", &pool_id).await;
-    let pi_card_id = pi_card["id"].as_str().unwrap().to_string();
-    let (code, body) = http_req(
-        server.addr,
-        "POST",
-        &format!("/api/v1/profiles/{pi_card_id}/pi-attach"),
-        None,
-    )
-    .await;
-    assert_eq!(code, 200, "pi-attach(cn setup): {body}");
-    assert_eq!(read_auth_key(&auth_path), api_key);
-    // Seed a host settings.json: pool edits must never touch it.
-    let settings_path = pi_dir.join("settings.json");
-    fs::write(
-        &settings_path,
-        r#"{"defaultProvider":"keepme","defaultModel":"keep-model"}"#,
-    )
-    .unwrap();
-    let settings_before = fs::read(&settings_path).unwrap();
-
-    // ① C682：选 coding-global 与 coding-cn 写到 pi 的内容相同，都不带地址。
-    let auth_before_switch = fs::read_to_string(&auth_path).expect("auth.json on disk");
-    assert!(!models_path.exists(), "cn 初始接入 models.json 须零写入");
-    let (code, body) = http_req(
-        server.addr,
-        "PUT",
-        &format!("/api/v1/api-pool/{pool_id}"),
-        Some(&json!({"endpointId": "coding-global"}).to_string()),
-    )
-    .await;
-    assert_eq!(code, 200, "switch to global: {body}");
-    assert!(!body.contains(api_key));
-    let card = get_profile_view(&server, &pi_card_id).await;
-    assert!(card["baseUrl"].is_null(), "global 卡 baseUrl 须为空: {card}");
-    assert!(!models_path.exists(), "global 下 models.json 仍须零写入");
-    assert_eq!(
-        fs::read_to_string(&auth_path).expect("auth.json on disk"),
-        auth_before_switch,
-        "cn 与 global 写到 pi 的 auth.json 内容须一致"
-    );
-    assert_eq!(
-        fs::read(&settings_path).unwrap(),
-        settings_before,
-        "PUT /api-pool 不得触碰 settings.json"
-    );
-
-    // ② 切回 coding-cn：内容仍一致，不带地址。
-    let (code, body) = http_req(
-        server.addr,
-        "PUT",
-        &format!("/api/v1/api-pool/{pool_id}"),
-        Some(&json!({"endpointId": "coding-cn"}).to_string()),
-    )
-    .await;
-    assert_eq!(code, 200, "switch back to cn: {body}");
-    assert!(!models_path.exists(), "cn 后 models.json 仍须零写入");
-    let card = get_profile_view(&server, &pi_card_id).await;
-    assert!(card["baseUrl"].is_null(), "cn 后卡 baseUrl 须为空: {card}");
-    assert_eq!(read_auth_key(&auth_path), api_key, "auth key 须保留");
-    assert_eq!(
-        fs::read(&settings_path).unwrap(),
-        settings_before,
-        "PUT /api-pool 不得触碰 settings.json"
-    );
-
-    // ③ 换 apiKey：仅 PUT 池条目（不调 pi-attach）即自动刷新 auth.json，models.json 仍零写入。
-    let rotated_key = "tk-kimi-c678-secret-002";
-    let (code, body) = http_req(
-        server.addr,
-        "PUT",
-        &format!("/api/v1/api-pool/{pool_id}"),
-        Some(&json!({"apiKey": rotated_key}).to_string()),
-    )
-    .await;
-    assert_eq!(code, 200, "rotate key: {body}");
-    assert!(!body.contains(rotated_key), "响应绝不回传明文 key: {body}");
-    assert_eq!(read_auth_key(&auth_path), rotated_key);
-    assert!(!models_path.exists(), "换 key 后 models.json 仍须零写入");
-    assert_eq!(
-        fs::read(&settings_path).unwrap(),
-        settings_before,
-        "PUT /api-pool 不得触碰 settings.json"
-    );
-
-    // ④ 换自定义中转地址（再清空）：仅 PUT 池条目即自动写入/清除 models.json。
-    let (code, body) = http_req(
-        server.addr,
-        "PUT",
-        &format!("/api/v1/api-pool/{pool_id}"),
-        Some(&json!({"baseUrl": "https://relay.example.com/kimi/v1"}).to_string()),
-    )
-    .await;
-    assert_eq!(code, 200, "set custom relay: {body}");
-    let models_text = fs::read_to_string(&models_path).expect("models.json on disk");
-    let models_val: Value = serde_json::from_str(&models_text).unwrap();
-    assert_eq!(
-        models_val["providers"]["kimi-coding"]["baseUrl"],
-        "https://relay.example.com/kimi/v1"
-    );
-    assert_eq!(
-        models_val["providers"]["kimi-coding"]["apiKey"],
-        rotated_key
-    );
-    assert_eq!(
-        fs::read(&settings_path).unwrap(),
-        settings_before,
-        "PUT /api-pool 不得触碰 settings.json"
-    );
+    let (code, body) = http_req(server.addr, "POST", "/api/v1/api-pool/agent-entries", Some(&json!({"agent": "pi", "poolId": pool_id}).to_string())).await;
+    assert_eq!(code, 400, "pi rejected: {body}");
+    assert!(body.contains("不支持第三方 API 注入"), "{body}");
+    for payload in [json!({"endpointId": "coding-global"}), json!({"endpointId": "coding-cn"}), json!({"apiKey": "tk-kimi-c678-secret-002"}), json!({"baseUrl": "https://relay.example.com/kimi/v1"})] {
+        let (code, body) = http_req(server.addr, "PUT", &format!("/api/v1/api-pool/{pool_id}"), Some(&payload.to_string())).await;
+        assert_eq!(code, 200, "{body}");
+        assert!(!auth_path.exists() && !models_path.exists() && !pi_dir.join("settings.json").exists());
+    }
 }
 
-/// C681：未接入宿主的 Pi 卡（从未被 `pi_live_enabled` 命中的卡）在
-/// `PUT /api-pool/{id}` 后不写 `~/.pi/agent/`：卡体仍同步新端点，
-/// 但落盘仅限已接入（`was_live`）卡。建卡自动接入后经 `pi-detach`
-/// 回到未接入态，再删宿主文件确保任何误写都可见。
 #[tokio::test]
 async fn c678_pool_update_unattached_pi_card_does_not_write_pi_dir() {
     let server = start_test_server().await;
@@ -841,50 +648,15 @@ async fn c678_pool_update_unattached_pi_card_does_not_write_pi_dir() {
     .await;
     assert_eq!(code, 201, "{body}");
     let pool_id = json_body(&body)["id"].as_str().unwrap().to_string();
-    let pi_card = create_agent_card(&server, "pi", &pool_id).await;
-    let pi_card_id = pi_card["id"].as_str().unwrap().to_string();
-    let (code, body) = http_req(
-        server.addr,
-        "POST",
-        &format!("/api/v1/profiles/{pi_card_id}/pi-detach"),
-        None,
-    )
-    .await;
-    assert_eq!(code, 200, "pi-detach: {body}");
+    let (code, body) = http_req(server.addr, "POST", "/api/v1/api-pool/agent-entries", Some(&json!({"agent": "pi", "poolId": pool_id}).to_string())).await;
+    assert_eq!(code, 400, "{body}");
+    let (code, body) = http_req(server.addr, "PUT", &format!("/api/v1/api-pool/{pool_id}"), Some(&json!({"apiKey": "tk-kimi-c678-unattached-002"}).to_string())).await;
+    assert_eq!(code, 200, "{body}");
     for name in ["auth.json", "models.json", "settings.json"] {
-        let _ = fs::remove_file(pi_dir.join(name));
+        assert!(!pi_dir.join(name).exists(), "PUT 不得写 {name}");
     }
-    let card = get_profile_view(&server, &pi_card_id).await;
-    assert_ne!(
-        card["piLiveEnabled"],
-        Value::Bool(true),
-        "detach 后 Pi 卡须未接入: {card}"
-    );
-
-    let (code, body) = http_req(
-        server.addr,
-        "PUT",
-        &format!("/api/v1/api-pool/{pool_id}"),
-        Some(&json!({"apiKey": "tk-kimi-c678-unattached-002"}).to_string()),
-    )
-    .await;
-    assert_eq!(code, 200, "rotate key on unattached card: {body}");
-    assert!(
-        !pi_dir.join("auth.json").exists(),
-        "未接入卡 PUT 不得写 auth.json"
-    );
-    assert!(
-        !pi_dir.join("models.json").exists(),
-        "未接入卡 PUT 不得写 models.json"
-    );
-    assert!(
-        !pi_dir.join("settings.json").exists(),
-        "未接入卡 PUT 不得写 settings.json"
-    );
 }
 
-/// C681：已接入 Pi 卡同步时宿主 `models.json` 非法 JSON ⇒
-/// `PUT /api-pool/{id}` 返回 500 显式报错，绝不静默 200。
 #[tokio::test]
 async fn c678_pool_update_invalid_pi_models_json_returns_500() {
     let server = start_test_server().await;
@@ -908,27 +680,13 @@ async fn c678_pool_update_invalid_pi_models_json_returns_500() {
     .await;
     assert_eq!(code, 201, "{body}");
     let pool_id = json_body(&body)["id"].as_str().unwrap().to_string();
-    let pi_card = create_agent_card(&server, "pi", &pool_id).await;
-    let pi_card_id = pi_card["id"].as_str().unwrap().to_string();
-    let (code, body) = http_req(
-        server.addr,
-        "POST",
-        &format!("/api/v1/profiles/{pi_card_id}/pi-attach"),
-        None,
-    )
-    .await;
-    assert_eq!(code, 200, "pi-attach: {body}");
+    let (code, body) = http_req(server.addr, "POST", "/api/v1/api-pool/agent-entries", Some(&json!({"agent": "pi", "poolId": pool_id}).to_string())).await;
+    assert_eq!(code, 400, "{body}");
     fs::create_dir_all(&pi_dir).unwrap();
     fs::write(pi_dir.join("models.json"), "{oops not json").unwrap();
-
-    let (code, body) = http_req(
-        server.addr,
-        "PUT",
-        &format!("/api/v1/api-pool/{pool_id}"),
-        Some(&json!({"apiKey": "tk-kimi-c678-invalid-002"}).to_string()),
-    )
-    .await;
-    assert_eq!(code, 500, "非法 models.json 须显式 500: {body}");
+    let (code, body) = http_req(server.addr, "PUT", &format!("/api/v1/api-pool/{pool_id}"), Some(&json!({"apiKey": "tk-kimi-c678-invalid-002"}).to_string())).await;
+    assert_eq!(code, 200, "Stage 207: pool update ignores ~/.pi/agent/models.json: {body}");
+    assert_eq!(fs::read_to_string(pi_dir.join("models.json")).unwrap(), "{oops not json");
 }
 
 #[test]
@@ -1406,7 +1164,7 @@ async fn bind_pi_multi_attach_detach_and_single_agent_rejects_multi() {
     let pool_a = make_pool("Pi 池甲", "opencode", "go", "sk-pi-a-123456").await;
     let pool_b = make_pool("Pi 池乙", "deepseek", "official", "sk-pi-b-123456").await;
 
-    // pi 多选绑定：两张受管卡经 pi-attach 接入。
+    // Stage 207 (I-640): pi 不再支持 API 池绑定。
     let (code, body) = http_req(
         server.addr,
         "POST",
@@ -1414,58 +1172,10 @@ async fn bind_pi_multi_attach_detach_and_single_agent_rejects_multi() {
         Some(&json!({"agent": "pi", "poolIds": [pool_a, pool_b]}).to_string()),
     )
     .await;
-    assert_eq!(code, 201, "{body}");
-    let val = json_body(&body);
-    assert_eq!(val["profiles"].as_array().unwrap().len(), 2);
-    let pi_home_auth = server
-        .state
-        .config
-        .user_home
-        .join(".pi/agent/auth.json");
-    assert!(pi_home_auth.is_file(), "pi-attach 应写共存 auth.json");
-    let (code, body) = http_req(
-        server.addr,
-        "GET",
-        "/api/v1/profiles?agent=pi",
-        None,
-    )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    let pi_profiles = json_body(&body);
-    let pi_cards = pi_profiles.as_array().unwrap();
-    assert_eq!(pi_cards.len(), 2);
-    let deepseek_card_id = pi_cards
-        .iter()
-        .find(|p| {
-            p["notes"]
-                .as_str()
-                .map(|n| n.contains(&format!("api-pool:{pool_b}")))
-                .unwrap_or(false)
-        })
-        .map(|p| p["id"].as_str().unwrap().to_string())
-        .expect("deepseek pi card");
-
-    // pi 多选 detach：仅保留甲，乙卡被 detach 并删除。
-    let (code, body) = http_req(
-        server.addr,
-        "POST",
-        "/api/v1/api-pool/bind",
-        Some(&json!({"agent": "pi", "poolIds": [pool_a]}).to_string()),
-    )
-    .await;
-    assert_eq!(code, 200, "{body}");
-    assert_eq!(json_body(&body)["detached"].as_array().unwrap().len(), 1);
-    let (code, body) = http_req(
-        server.addr,
-        "GET",
-        &format!("/api/v1/profiles/{deepseek_card_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(code, 404, "被 detach 的卡应已删除: {body}");
-    assert!(
-        server.state.db.get_profile(&deepseek_card_id).unwrap().is_none()
-    );
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("不支持第三方 API 注入"), "{body}");
+    let pi_home_auth = server.state.config.user_home.join(".pi/agent/auth.json");
+    assert!(!pi_home_auth.exists(), "被拒 pi 不得写 auth.json");
 
     // 单选 agent 传 2 个 poolId → 400。
     let (code, body) = http_req(
@@ -1678,7 +1388,7 @@ fn vendors_dir_env_override_takes_precedence() {
     }
     let _guard = scoped_env("CODINGHUB_VENDORS_DIR", tmp.path().to_str().unwrap());
     let presets = load_vendor_presets(tmp.path());
-    assert_eq!(presets.len(), 6);
+    assert_eq!(presets.len(), 7);
     assert_eq!(presets[0].id, "glm");
     assert_eq!(presets[0].label, "智谱 GLM 覆盖");
 }
@@ -1837,11 +1547,11 @@ async fn vendor_preset_crud_flow_user_defined_in_use_and_ordering() {
     );
 
     let vendors = list_vendor_presets_via_api(&server).await;
-    assert_eq!(vendors.len(), 7);
+    assert_eq!(vendors.len(), 8);
     let ids: Vec<&str> = vendors.iter().map(|v| v["id"].as_str().unwrap()).collect();
     assert_eq!(
         ids,
-        ["glm", "kimi", "deepseek", "opencode", "volcengine", vendor_id.as_str(), "custom"]
+        ["glm", "kimi", "deepseek", "opencode", "volcengine", "commandcode", vendor_id.as_str(), "custom"]
     );
     assert_eq!(find_vendor_view(&vendors, "glm")["userDefined"], false);
     assert_eq!(find_vendor_view(&vendors, "glm")["inUse"], 0);
@@ -1932,7 +1642,7 @@ async fn vendor_preset_crud_flow_user_defined_in_use_and_ordering() {
     assert!(body.is_empty(), "204 must have empty body: {body}");
     assert!(!vendor_file.exists());
     let vendors = list_vendor_presets_via_api(&server).await;
-    assert_eq!(vendors.len(), 6);
+    assert_eq!(vendors.len(), 7);
 }
 
 #[tokio::test]
@@ -2123,7 +1833,7 @@ async fn vendor_preset_bad_toml_and_builtin_shadowing_skipped() {
     .unwrap();
 
     let vendors = list_vendor_presets_via_api(&server).await;
-    assert_eq!(vendors.len(), 7, "{vendors:?}");
+    assert_eq!(vendors.len(), 8, "{vendors:?}");
     let glm = find_vendor_view(&vendors, "glm");
     assert_eq!(glm["label"], "智谱 GLM", "内置不得被同名文件覆盖");
     assert_eq!(glm["userDefined"], false);
@@ -2142,7 +1852,7 @@ async fn vendor_preset_bad_toml_and_builtin_shadowing_skipped() {
     assert_eq!(code, 201, "{created}");
     let new_id = created["id"].as_str().unwrap().to_string();
     let vendors = list_vendor_presets_via_api(&server).await;
-    assert_eq!(vendors.len(), 8);
+    assert_eq!(vendors.len(), 9);
     assert_eq!(find_vendor_view(&vendors, &new_id)["label"], "重启供应商");
     assert!(server
         .state
@@ -2177,7 +1887,7 @@ async fn vendor_preset_pool_entry_agent_entries_use_user_addresses() {
         format!("managed-by: api-pool:{pool_id}")
     );
     // codex / pi → openai 地址。
-    for agent in ["codex", "pi"] {
+    for agent in ["codex"] {
         let card = create_agent_card(&server, agent, &pool_id).await;
         assert_eq!(card["baseUrl"], "https://int.example.test/v1", "{agent}");
         assert_eq!(card["authKind"], "api_key", "{agent}");
@@ -2766,7 +2476,7 @@ async fn vendor_preset_custom_vs_user_cards_align_except_vendor_id() {
     assert_eq!(code, 201, "{body}");
     let user_pool_id = json_body(&body)["id"].as_str().unwrap().to_string();
 
-    for agent in ["claude", "codex", "pi"] {
+    for agent in ["claude", "codex"] {
         let custom_card = create_agent_card(&server, agent, &custom_pool_id).await;
         let user_card = create_agent_card(&server, agent, &user_pool_id).await;
         let custom_card_id = custom_card["id"].as_str().unwrap().to_string();
@@ -2889,7 +2599,7 @@ async fn custom_pool_agent_entries_for_kimi_copilot_without_preset_addresses() {
         "https://relay.example.test/anthropic"
     );
     // codex / pi 经 custom 的 openai 地址建卡成功。
-    for agent in ["codex", "pi"] {
+    for agent in ["codex"] {
         let (code, body) = http_req(
             server.addr,
             "POST",
@@ -3569,7 +3279,11 @@ async fn stage136_refresh_models_syncs_cached_only_and_preserves_mapping_enabled
     assert_eq!(code, 200, "{body}");
     let val = json_body(&body);
     assert_eq!(val["id"], pool_id);
-    assert_eq!(val["models"], json!(["new-model-a", "new-model-b"]));
+    assert_eq!(val["models"], json!(["old-vanished-1", "new-model-a"]));
+    assert_eq!(
+        val["modelDetails"],
+        json!([{"id": "new-model-a", "reasoningLevels": null}, {"id": "new-model-b", "reasoningLevels": null}])
+    );
     assert_eq!(val["modelsStale"], false);
     assert!(val["modelsUpdatedAt"]
         .as_str()
@@ -3586,14 +3300,14 @@ async fn stage136_refresh_models_syncs_cached_only_and_preserves_mapping_enabled
     assert_eq!(codex_after.0, codex_before.0, "codex encrypted_payload must be byte-identical");
     assert_eq!(codex_after.1, codex_before.1, "codex runtime_settings_json must be byte-identical");
     assert_eq!(codex_after.3, codex_before.3, "codex model must be unchanged");
-    // cached_models_json 已更新为最新（去重后）列表，旧模型从缓存消失但启用集保留。
+    // Erratum 7: cached_models_json 保留已勾选的 models，model_details_json 更新为上游探测全集。
     assert_eq!(
         stage136_cached_model_ids(&claude_after.2),
-        ["new-model-a", "new-model-b"]
+        ["old-vanished-1", "new-model-a"]
     );
     assert_eq!(
         stage136_cached_model_ids(&codex_after.2),
-        ["new-model-a", "new-model-b"]
+        ["old-vanished-1", "new-model-a"]
     );
     let codex_runtime_after = codex_after.1.as_deref().unwrap_or("");
     assert!(
@@ -3609,7 +3323,7 @@ async fn stage136_refresh_models_syncs_cached_only_and_preserves_mapping_enabled
         .unwrap();
     assert!(!pool.models_stale);
     assert!(pool.models_updated_at.as_deref().is_some_and(|s| !s.is_empty()));
-    assert_eq!(pool.models_json, r#"["new-model-a","new-model-b"]"#);
+    assert_eq!(pool.models_json, r#"["old-vanished-1","new-model-a"]"#);
 }
 
 #[tokio::test]
@@ -4033,9 +3747,9 @@ async fn stage136_r1_concurrent_refresh_rejects_stale_endpoint_with_409_and_keep
     .await;
     assert_eq!(code, 200, "new endpoint refresh failed: {new_ref_text}");
     let new_ref: Value = serde_json::from_str(&new_ref_text).unwrap();
-    assert_eq!(new_ref["models"], json!(["current-model"]));
+    assert_eq!(new_ref["models"], json!(["seed-model"]));
+    assert_eq!(new_ref["modelDetails"], json!([{"id": "current-model", "reasoningLevels": null}]));
 
-    // 3. 放行旧请求返回：须被 409 拒写，且池与受管卡仍保持 current-model。
     let _ = old_release_tx.send(());
     let (old_code, old_body_text) = old_refresh_task.await.expect("old refresh task join");
     assert_eq!(
@@ -4051,16 +3765,16 @@ async fn stage136_r1_concurrent_refresh_rejects_stale_endpoint_with_409_and_keep
 
     let pool_row = server.state.db.get_api_pool_entry(&pool_id).unwrap().unwrap();
     let pool_models: Vec<String> = serde_json::from_str(&pool_row.models_json).unwrap();
+    assert_eq!(pool_models, vec!["seed-model".to_string()], "pool models must stay seed-model");
     assert_eq!(
-        pool_models,
-        vec!["current-model".to_string()],
-        "pool models must stay current-model"
+        serde_json::from_str::<Value>(pool_row.model_details_json.as_deref().unwrap()).unwrap(),
+        json!([{"id": "current-model", "reasoningLevels": null}])
     );
     let card_cols = stage136_raw_profile_snapshot(&server.state.config.db_path(), &card_id);
     assert_eq!(
         stage136_cached_model_ids(&card_cols.2),
-        vec!["current-model".to_string()],
-        "managed card cached_models_json must stay current-model"
+        vec!["seed-model".to_string()],
+        "managed card cached_models_json must stay seed-model"
     );
 }
 
@@ -4236,6 +3950,10 @@ async fn stage137_omp_legacy_card_never_blocks_pool_edit_refresh_or_delete() {
         omp_cached_before,
         "omp 旧卡 cached_models 不得被同步改动"
     );
+    assert_eq!(
+        json_body(&body)["modelDetails"],
+        json!([{"id": "omp-test-fresh-1", "reasoningLevels": null}])
+    );
     let claude_cached = server
         .state
         .db
@@ -4244,7 +3962,7 @@ async fn stage137_omp_legacy_card_never_blocks_pool_edit_refresh_or_delete() {
         .unwrap();
     assert_eq!(
         claude_cached.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-        ["omp-test-fresh-1"]
+        ["seed-2"]
     );
 
     // 删除支持范围内受管卡后，池条目可删——omp 旧引用不再阻塞，且 omp 卡保留。
@@ -4773,7 +4491,7 @@ async fn stage137_reasoning_levels_refresh_fallback_view_and_managed_sync() {
     .await;
     assert_eq!(code, 200, "{body}");
     let refreshed = json_body(&body);
-    assert_eq!(refreshed["models"], json!(["m-with-effort", "m-plain"]), "{body}");
+    assert_eq!(refreshed["models"], json!(["seed-1"]), "{body}");
     assert_eq!(
         refreshed["modelDetails"],
         json!([
@@ -4784,25 +4502,20 @@ async fn stage137_reasoning_levels_refresh_fallback_view_and_managed_sync() {
     );
     // model_details_json 已落盘（老版仅读 models_json Vec<String> 仍兼容）。
     let row = server.state.db.get_api_pool_entry(&pool_id).unwrap().unwrap();
-    assert_eq!(row.models_json, r#"["m-with-effort","m-plain"]"#);
+    assert_eq!(row.models_json, r#"["seed-1"]"#);
     let stored_details: Value =
         serde_json::from_str(row.model_details_json.as_deref().expect("details persisted"))
             .unwrap();
     assert_eq!(stored_details, refreshed["modelDetails"]);
-    // 同步到受管卡 cached_models_json 时保留 reasoning_levels。
+    // 受管卡 cached_models_json 保留已勾选的 seed-1。
     let cached = server
         .state
         .db
         .get_profile_cached_models(&claude_id)
         .unwrap()
         .expect("managed card cached models");
-    assert_eq!(cached.len(), 2);
-    assert_eq!(cached[0].id, "m-with-effort");
-    assert_eq!(
-        cached[0].reasoning_levels.as_deref(),
-        Some(["low".to_string(), "high".to_string(), "max".to_string()].as_slice())
-    );
-    assert_eq!(cached[1].reasoning_levels, None);
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].id, "seed-1");
 
     // 老库形态（直插条目无 model_details_json）：列表视图按 models +
     // vendor [reasoning_levels] 兜底构造 modelDetails（null=均未提供）。
@@ -5018,3 +4731,357 @@ async fn stage137_claude_third_party_max_thinking_written_to_settings_and_codex_
         assert!(slugs.contains(&"glm-5.4"), "catalog slugs={slugs:?}");
         assert!(slugs.contains(&"glm-5.3-flash"), "catalog slugs={slugs:?}");
     }
+
+/// C810 / M6：上游探测失败（非 2xx 等 `resp.ok == false`）时
+/// `POST /api-pool/{id}/refresh-models` 返回 HTTP 502 与明确错误信息，
+/// 绝不覆盖既有 `models_json` 缓存、不改变 `modelsStale`，受管卡
+/// `cached_models_json` 亦不变；探测成功时才正常刷新缓存并清除陈旧标记。
+#[tokio::test]
+async fn c810_refresh_models_probe_failure_returns_502_and_preserves_cache() {
+    let failing_mock = start_mock_upstream_with_status(
+        "500 Internal Server Error",
+        r#"{"error":"upstream unavailable"}"#.to_string(),
+    )
+    .await;
+    let failing_url = format!("http://127.0.0.1:{}", failing_mock.addr.port());
+    let success_mock = start_mock_upstream(
+        r#"{"data":[{"id":"fresh-model-a"},{"id":"fresh-model-b"}]}"#.to_string(),
+    )
+    .await;
+    let success_url = format!("http://127.0.0.1:{}", success_mock.addr.port());
+    let server = start_test_server().await;
+    let db_path = server.state.config.db_path();
+
+    // 失败路径：预置旧缓存 + modelsStale=true 的池条目与受管卡。
+    let fail_pool_id =
+        stage136_create_custom_pool(&server, &failing_url, vec!["old-model-1", "old-model-2"])
+            .await;
+    let fail_card_id = stage136_add_agent_entry(&server, "codex", &fail_pool_id).await;
+    {
+        let mut row = server
+            .state
+            .db
+            .get_api_pool_entry(&fail_pool_id)
+            .unwrap()
+            .unwrap();
+        row.models_stale = true;
+        assert!(server.state.db.update_api_pool_entry(&row).unwrap());
+    }
+    let pool_before = stage136_raw_pool_snapshot(&db_path, &fail_pool_id);
+    let card_before = stage136_raw_profile_snapshot(&db_path, &fail_card_id);
+    assert_eq!(pool_before.2, 1, "预置 models_stale=true 必须落盘");
+    assert!(
+        pool_before.0.contains("old-model-1") && pool_before.0.contains("old-model-2"),
+        "旧缓存预期保留: {}",
+        pool_before.0
+    );
+
+    let (code, body) = http_req(
+        server.addr,
+        "POST",
+        &format!("/api/v1/api-pool/{fail_pool_id}/refresh-models"),
+        Some(&json!({"agent": "codex"}).to_string()),
+    )
+    .await;
+    assert_eq!(code, 502, "上游探测失败须返回 502: {body}");
+    let err = json_body(&body);
+    assert!(
+        err["error"].as_str().is_some_and(|m| !m.is_empty()),
+        "502 须带明确错误信息: {body}"
+    );
+    assert!(
+        failing_mock.hits.load(Ordering::SeqCst) >= 1,
+        "应实际发起上游探测"
+    );
+    assert_eq!(
+        stage136_raw_pool_snapshot(&db_path, &fail_pool_id),
+        pool_before,
+        "探测失败不得覆盖 models_json / models_updated_at / models_stale"
+    );
+    assert_eq!(
+        stage136_raw_profile_snapshot(&db_path, &fail_card_id),
+        card_before,
+        "探测失败不得覆盖受管卡 cached_models_json"
+    );
+
+    // 成功路径：探测成功才刷新缓存并清除 modelsStale。
+    let ok_pool_id =
+        stage136_create_custom_pool(&server, &success_url, vec!["stale-model-1"]).await;
+    let ok_card_id = stage136_add_agent_entry(&server, "codex", &ok_pool_id).await;
+    {
+        let mut row = server
+            .state
+            .db
+            .get_api_pool_entry(&ok_pool_id)
+            .unwrap()
+            .unwrap();
+        row.models_stale = true;
+        assert!(server.state.db.update_api_pool_entry(&row).unwrap());
+    }
+    let (code, body) = http_req(
+        server.addr,
+        "POST",
+        &format!("/api/v1/api-pool/{ok_pool_id}/refresh-models"),
+        Some(&json!({"agent": "codex"}).to_string()),
+    )
+    .await;
+    assert_eq!(code, 200, "上游探测成功须正常刷新: {body}");
+    let val = json_body(&body);
+    assert_eq!(val["models"], json!(["stale-model-1"]));
+    assert_eq!(
+        val["modelDetails"],
+        json!([{"id": "fresh-model-a", "reasoningLevels": null}, {"id": "fresh-model-b", "reasoningLevels": null}])
+    );
+    assert_eq!(val["modelsStale"], false);
+    let pool_after = stage136_raw_pool_snapshot(&db_path, &ok_pool_id);
+    assert_eq!(pool_after.0, r#"["stale-model-1"]"#);
+    assert_eq!(pool_after.2, 0, "成功后 modelsStale 须清除");
+    assert!(
+        pool_after.1.as_deref().is_some_and(|s| !s.is_empty()),
+        "成功后 models_updated_at 须落盘"
+    );
+    let entry = server
+        .state
+        .db
+        .get_api_pool_entry(&ok_pool_id)
+        .unwrap()
+        .unwrap();
+    assert!(!entry.models_stale);
+    let card_after = stage136_raw_profile_snapshot(&db_path, &ok_card_id);
+    assert_eq!(
+        stage136_cached_model_ids(&card_after.2),
+        ["stale-model-1"]
+    );
+}
+
+/// Stage 156 (I-336):
+/// ① API 池条目勾选/手填非 Pi 内置模型时，经共存通道同步写入宿主 models.json；
+/// ② 首次写盘失败后（库已更新），再次用相同 key 保存不被 sensitive_changed==false 跳过并成功重同步。
+#[tokio::test]
+async fn stage156_i336_pool_custom_models_sync_and_retry_on_host_mismatch() {
+    let server = start_test_server().await;
+    let pi_dir = crate::providers::pi::pi_family_dir(&server.state.config.user_home, AgentKind::Pi);
+    let models_path = pi_dir.join("models.json");
+    let api_key = "sk-s156-i336-secret-key";
+
+    // 1) 为 kimi-coding 放置最小内置目录，仅含内置模型 kimi-for-coding
+    let data_dir = pi_dir
+        .join("install")
+        .join("releases")
+        .join("1.0.0")
+        .join("node_modules")
+        .join("@earendil-works")
+        .join("pi-ai")
+        .join("dist")
+        .join("providers")
+        .join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("kimi-coding.json"),
+        r#"{"anthropic-messages":{"chat:kimi-for-coding":{"id":"kimi-for-coding","name":"Kimi Builtin"}}}"#,
+    )
+    .unwrap();
+
+    // 2) 创建池条目并接入 Pi 受管卡
+    let (code, body) = http_req(
+        server.addr,
+        "POST",
+        "/api/v1/api-pool",
+        Some(
+            &json!({
+                "name": "Kimi I-336",
+                "vendorId": "kimi",
+                "endpointId": "coding-cn",
+                "apiKey": api_key,
+                "models": ["kimi-for-coding"]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let pool_id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (code, body) = http_req(server.addr, "POST", "/api/v1/api-pool/agent-entries", Some(&json!({"agent": "pi", "poolId": pool_id}).to_string())).await;
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("不支持第三方 API 注入"), "{body}");
+    fs::write(&models_path, "{broken json").unwrap();
+    let (code, body) = http_req(
+        server.addr,
+        "PUT",
+        &format!("/api/v1/api-pool/{pool_id}"),
+        Some(&json!({"apiKey": api_key, "models": ["kimi-for-coding", "custom-kimi-2026"]}).to_string()),
+    )
+    .await;
+    assert_eq!(code, 200, "pool update ignores pi models.json: {body}");
+    assert_eq!(fs::read_to_string(&models_path).unwrap(), "{broken json");
+}
+
+#[tokio::test]
+async fn stage166_t8_pool_update_and_delete_cascade_refresh_all_matched_envs() {
+    let srv = start_test_server().await;
+    let state = srv.state.clone();
+    let pool_key = "sk-cascade-stage166-secret-888888";
+    let pool_url = "https://cascade.example.com/v1";
+
+    // 1) Create pool entry via API
+    let create_resp = create_api_pool_entry(
+        State(state.clone()),
+        Json(crate::api::api_pool::entries::CreateApiPoolEntryRequest {
+            name: "CascadePoolV1".to_string(),
+            vendor_id: "custom".to_string(),
+            endpoint_id: None,
+            provider: Some("custom".to_string()),
+            custom_urls: Some(crate::api::api_pool::binding::CustomUrls {
+                anthropic: Some(pool_url.to_string()),
+                openai: Some(pool_url.to_string()),
+            }),
+            api_key: pool_key.to_string(),
+            models: Some(vec!["cascade-m1".to_string()]),
+            base_url: Some(pool_url.to_string()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pool_id = created["id"].as_str().unwrap().to_string();
+
+    // Bind to Claude and mount as api_environment (even with is_active_default=false)
+    let bind_resp = bind_api_pool(
+        State(state.clone()),
+        Json(BindApiPoolRequest {
+            agent: AgentKind::Claude,
+            pool_ids: vec![pool_id.clone()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(bind_resp.0.is_success());
+    let claude_card_id = state
+        .db
+        .list_profiles(Some(AgentKind::Claude))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.auth_kind == AuthKind::ApiKey)
+        .expect("bound claude api card")
+        .id;
+    state
+        .db
+        .set_api_environment("claude", &claude_card_id, &chrono::Utc::now().to_rfc3339())
+        .unwrap();
+
+    // Also create a read-only Kimi host config matching the same pool key & endpoint
+    let kimi_dir = state.config.user_home.join(".kimi-code");
+    std::fs::create_dir_all(&kimi_dir).unwrap();
+    std::fs::write(
+        kimi_dir.join("config.toml"),
+        format!(
+            r#"[providers.mykimi]
+type = "openai_legacy"
+base_url = "{pool_url}"
+api_key = "{pool_key}"
+
+[models."mykimi/k1"]
+provider = "mykimi"
+model = "k1"
+"#
+        ),
+    )
+    .unwrap();
+
+    // Initial scan so env_providers records matched_api_pool_id for both Claude card and Kimi native
+    let _ = crate::api::system::refresh_agent_env(
+        State(state.clone()),
+        Path("claude".to_string()),
+        axum::body::Bytes::new(),
+    )
+    .await
+    .unwrap();
+    let _ = crate::api::system::refresh_agent_env(
+        State(state.clone()),
+        Path("kimi".to_string()),
+        axum::body::Bytes::new(),
+    )
+    .await
+    .unwrap();
+
+    let kimi_provs_before = state.db.list_env_providers_for_agent("kimi").unwrap();
+    assert!(
+        kimi_provs_before
+            .iter()
+            .any(|p| p.matched_api_pool_id.as_deref() == Some(pool_id.as_str())),
+        "kimi native env must match pool entry before update: {kimi_provs_before:?}"
+    );
+
+    // 2) Update pool entry name + models -> cascade must sync account-api/ (by mounted_profile_id!),
+    // update env_models/env_providers for both claude and kimi, and rebuild rotate-capabilities.json!
+    let upd_resp = update_api_pool_entry(
+        State(state.clone()),
+        Path(pool_id.clone()),
+        Json(crate::api::api_pool::entries::UpdateApiPoolEntryRequest {
+            name: Some("CascadePoolV2".to_string()),
+            models: Some(vec!["cascade-m1".to_string(), "cascade-m2".to_string()]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd_resp.status(), StatusCode::OK);
+
+    // Mounted Claude card's account-api/ must exist (synced via mounted_profile_id even though is_active_default=false)
+    let claude_api_dir = state.config.agent_api_shared_dir(AgentKind::Claude);
+    assert!(claude_api_dir.join("settings.json").is_file());
+    // Claude env_models must now contain cascade-m2
+    let claude_env = state
+        .db
+        .get_env_model("claude", &claude_card_id)
+        .unwrap()
+        .expect("claude env_models");
+    assert!(
+        claude_env.models.iter().any(|m| m.id == "cascade-m2"),
+        "cascade must update claude env_models: {:?}",
+        claude_env.models
+    );
+    // Kimi env-summary must now display the renamed pool name CascadePoolV2
+    let Json(kimi_summary) = crate::api::system::get_agent_env_summary(
+        State(state.clone()),
+        Path("kimi".to_string()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        kimi_summary.envs[0]
+            .providers
+            .iter()
+            .any(|p| p.matched_api_pool_name.as_deref() == Some("CascadePoolV2")
+                && p.display_label == "CascadePoolV2"),
+        "cascade must update kimi matchedApiPoolName: {:?}",
+        kimi_summary.envs[0].providers
+    );
+
+    // 3) Delete bound Claude card, then delete pool entry -> cascade must clear matched_api_pool_id on Kimi native env!
+    state.db.delete_profile(&claude_card_id).unwrap();
+    let del_resp = delete_api_pool_entry(State(state.clone()), Path(pool_id.clone()))
+        .await
+        .unwrap();
+    assert!(del_resp.status().is_success());
+    let Json(kimi_after_del) = crate::api::system::get_agent_env_summary(
+        State(state.clone()),
+        Path("kimi".to_string()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        kimi_after_del.envs[0]
+            .providers
+            .iter()
+            .all(|p| p.matched_api_pool_id.is_none() && p.matched_api_pool_name.is_none()),
+        "delete cascade must clear matchedApiPoolId/Name: {:?}",
+        kimi_after_del.envs[0].providers
+    );
+}

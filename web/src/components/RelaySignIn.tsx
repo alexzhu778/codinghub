@@ -14,7 +14,7 @@ function failureText(t: ReturnType<typeof useT>, error: unknown): string {
     case "expired": return t("The code expired. Sign in again to get a new one.");
     case "denied": return t("The sign-in was refused.");
     case "unsupported": return t("This account service can't sign in a browser on this PC yet.");
-    case "in_use": return t("This sign-in already belongs to another Ovis account. Nothing was changed.");
+    case "in_use": return t("This sign-in already belongs to another CodingHub account. Nothing was changed.");
     case "no_sign_in": return t("The sign-in did not finish. Try again.");
     case "email_unavailable": return t("Could not check your email. Try again.");
   }
@@ -81,9 +81,9 @@ export function RelaySignIn({ service, onSignedIn }: { service: string; onSigned
   const failure = state.kind === "failed" ? failureText(t, state.error) : null;
   return (
     <>
-      {unavailable ? <p className="settings-hint">{t("Sign in on this PC's own screen, or in the Ovis app.")}</p>
+      {unavailable ? <p className="settings-hint">{t("Sign in on this PC's own screen, or in the CodingHub app.")}</p>
         : own !== null ? <div ref={providerButtons}><AccountSignIn providers={own} onSignIn={start} error={failure} busy={state.kind === "starting"} /></div> : <>
-      <button ref={signInButton} type="button" className="btn btn-primary connect-signin-button" aria-disabled={!ready || state.kind === "starting"} onClick={() => { if (ready && state.kind !== "starting") start(); }}>{state.kind === "starting" ? t("Signing in…") : t("Sign in to Ovis")}</button>
+      <button ref={signInButton} type="button" className="btn btn-primary connect-signin-button" aria-disabled={!ready || state.kind === "starting"} onClick={() => { if (ready && state.kind !== "starting") start(); }}>{state.kind === "starting" ? t("Signing in…") : t("Sign in to CodingHub")}</button>
       {failure !== null && <p className="account-error" role="alert">{failure}</p>}
       </>}
     </>

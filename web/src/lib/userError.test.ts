@@ -36,8 +36,8 @@ describe("userErrorMessage", () => {
   });
 
   it("says the PC could not do it for any other 5xx", () => {
-    expect(userErrorMessage(api(500))).toEqual({ message: "The PC could not do that. Try again; if it keeps failing, restart Ovis on the PC.", detail: "herdr said no" });
-    expect(userErrorMessage(api(502)).message).toBe("The PC could not do that. Try again; if it keeps failing, restart Ovis on the PC.");
+    expect(userErrorMessage(api(500))).toEqual({ message: "The PC could not do that. Try again; if it keeps failing, restart CodingHub on the PC.", detail: "herdr said no" });
+    expect(userErrorMessage(api(502)).message).toBe("The PC could not do that. Try again; if it keeps failing, restart CodingHub on the PC.");
   });
 
   it("names the next step when the server's code says its state folder refused the save", () => {
@@ -87,9 +87,9 @@ describe("machineErrorText", () => {
   const inKorean = (key: string) => translate("ko", key);
 
   it("shows the server's sentences for an unusable PC answer in the UI language", () => {
-    for (const sentence of [new RemoteResponseTooLarge().message, new RemoteResponseInvalid().message, "Start Ovis on that PC, or start a new herdr here", "Ovis on this PC is running but not answering right now. Try it again in a moment, or start a new herdr here.",
-      "The Ovis chosen on this PC serves herdr-core from a socket that is not this SSH account's own, so it was not used. Choose again, or start a new herdr here.",
-      "Choosing this PC's Ovis server over SSH requires Linux or macOS", "Choose this PC's Ovis server or a running herdr session.",
+    for (const sentence of [new RemoteResponseTooLarge().message, new RemoteResponseInvalid().message, "Start CodingHub on that PC, or start a new herdr here", "CodingHub on this PC is running but not answering right now. Try it again in a moment, or start a new herdr here.",
+      "The CodingHub chosen on this PC serves herdr-core from a socket that is not this SSH account's own, so it was not used. Choose again, or start a new herdr here.",
+      "Choosing this PC's CodingHub server over SSH requires Linux or macOS", "Choose this PC's CodingHub server or a running herdr session.",
       "A herdr session is already running on this PC. Choose it, or start a new one.", "The herdr session chosen for this PC is no longer running. Start it on that PC and reconnect, or choose again."]) {
       const shown = machineErrorText(sentence, inKorean);
       expect(shown).toBe(translate("ko", sentence));
@@ -149,14 +149,14 @@ describe("userFailure", () => {
   });
 
   it("takes the cause from the server's own words when they name one, keeping the words", () => {
-    expect(userFailure(api(500, "disk full"))).toEqual({ kind: "refused", cause: "PC disk is full", advice: "Try again; if it keeps failing, restart Ovis on the PC.", detail: "disk full" });
+    expect(userFailure(api(500, "disk full"))).toEqual({ kind: "refused", cause: "PC disk is full", advice: "Try again; if it keeps failing, restart CodingHub on the PC.", detail: "disk full" });
     expect(userFailure(api(500, "ENOSPC: no space left on device, write")).cause).toBe("PC disk is full");
     expect(userFailure(api(500, "EACCES: permission denied, open '/x'")).cause).toBe("No permission on the PC");
     expect(userFailure(new Error("EPERM: operation not permitted")).cause).toBe("No permission on the PC");
   });
 
   it("knows no cause for any other 5xx or anything else, so the surface offers Try again", () => {
-    expect(userFailure(api(500))).toEqual({ kind: "refused", cause: null, advice: "Try again; if it keeps failing, restart Ovis on the PC.", detail: "herdr said no" });
+    expect(userFailure(api(500))).toEqual({ kind: "refused", cause: null, advice: "Try again; if it keeps failing, restart CodingHub on the PC.", detail: "herdr said no" });
     expect(userFailure(api(400, "label too long"))).toEqual({ kind: "unknown", cause: null, advice: null, detail: "label too long" });
     expect(userFailure("plain string")).toEqual({ kind: "unknown", cause: null, advice: null, detail: "plain string" });
     expect(userFailure(new Error("  ")).detail).toBeNull();
@@ -172,9 +172,9 @@ describe("userFailure", () => {
 describe("setupErrorLines", () => {
   const keyed = (key: string, params?: Record<string, string | number>): string => params === undefined ? key : `${key} ${JSON.stringify(params)}`;
 
-  it("words an older Ovis from its code and versions, a stable target as a plain update", () => {
-    expect(setupErrorLines({ error: "This PC runs its own Ovis v0.5.1, older than this app.", error_code: { code: "own_ovis_older", version: "0.5.1", target: "0.5.10" } }, keyed)).toEqual([
-      `This PC runs its own Ovis {version}, older than this app. ${JSON.stringify({ version: "v0.5.1" })} Update it to {target} to reconnect. ${JSON.stringify({ target: "v0.5.10" })}`,
+  it("words an older CodingHub from its code and versions, a stable target as a plain update", () => {
+    expect(setupErrorLines({ error: "This PC runs its own CodingHub v0.5.1, older than this app.", error_code: { code: "own_ovis_older", version: "0.5.1", target: "0.5.10" } }, keyed)).toEqual([
+      `This PC runs its own CodingHub {version}, older than this app. ${JSON.stringify({ version: "v0.5.1" })} Update it to {target} to reconnect. ${JSON.stringify({ target: "v0.5.10" })}`,
     ]);
   });
 
@@ -182,18 +182,18 @@ describe("setupErrorLines", () => {
     for (const target of ["0.5.10-beta.2", "0.5.10-preview.20"]) {
       const lines = setupErrorLines({ error: "x", error_code: { code: "own_ovis_older", version: "0.5.1", target } }, keyed);
       expect(lines).toEqual([
-        `This PC runs its own Ovis {version}, older than this app. ${JSON.stringify({ version: "v0.5.1" })} Update it to the preview version {target} to reconnect. ${JSON.stringify({ target: `v${target}` })}`,
+        `This PC runs its own CodingHub {version}, older than this app. ${JSON.stringify({ version: "v0.5.1" })} Update it to the preview version {target} to reconnect. ${JSON.stringify({ target: `v${target}` })}`,
         "A preview version is a test build, not a stable release.",
       ]);
     }
   });
 
   it("leaves out a version the PC did not name", () => {
-    expect(setupErrorLines({ error: "x", error_code: { code: "own_ovis_older", version: null, target: null } }, keyed)).toEqual(["This PC runs its own Ovis, older than this app. Update it to reconnect."]);
+    expect(setupErrorLines({ error: "x", error_code: { code: "own_ovis_older", version: null, target: null } }, keyed)).toEqual(["This PC runs its own CodingHub, older than this app. Update it to reconnect."]);
   });
 
   it("shows an error with no code in the server's words, as machineErrorText reads them", () => {
-    expect(setupErrorLines({ error: "Start Ovis on that PC, or start a new herdr here", error_code: null }, keyed)).toEqual(["Start Ovis on that PC, or start a new herdr here"]);
+    expect(setupErrorLines({ error: "Start CodingHub on that PC, or start a new herdr here", error_code: null }, keyed)).toEqual(["Start CodingHub on that PC, or start a new herdr here"]);
     expect(setupErrorLines({ error: null }, keyed)).toEqual([]);
   });
 });
@@ -204,19 +204,19 @@ describe("setupStepText", () => {
   it("words a step from its code and parameters", () => {
     expect(setupStepText({ step: "Checking the remote environment…", step_code: { code: "checking" } }, keyed)).toBe("Checking the remote environment…");
     expect(setupStepText({ step: "x", step_code: { code: "install_bundle", platform: "linux-x64" } }, keyed)).toBe(`Installing verified {platform} bundle… ${JSON.stringify({ platform: "linux-x64" })}`);
-    expect(setupStepText({ step: "x", step_code: { code: "own_update_ask", target: "0.5.10" } }, keyed)).toBe(`Asking this PC's own Ovis to update itself to {target}… ${JSON.stringify({ target: "v0.5.10" })}`);
-    expect(setupStepText({ step: "x", step_code: { code: "own_update_ask", target: null } }, keyed)).toBe("Asking this PC's own Ovis to update itself…");
+    expect(setupStepText({ step: "x", step_code: { code: "own_update_ask", target: "0.5.10" } }, keyed)).toBe(`Asking this PC's own CodingHub to update itself to {target}… ${JSON.stringify({ target: "v0.5.10" })}`);
+    expect(setupStepText({ step: "x", step_code: { code: "own_update_ask", target: null } }, keyed)).toBe("Asking this PC's own CodingHub to update itself…");
   });
 
-  it("names a prerelease an own Ovis updates to a preview, as the failure card does", () => {
-    expect(setupStepText({ step: "x", step_code: { code: "own_update_ask", target: "0.5.10-beta.2" } }, keyed)).toBe(`Asking this PC's own Ovis to update itself to the preview version {target}… ${JSON.stringify({ target: "v0.5.10-beta.2" })}`);
+  it("names a prerelease an own CodingHub updates to a preview, as the failure card does", () => {
+    expect(setupStepText({ step: "x", step_code: { code: "own_update_ask", target: "0.5.10-beta.2" } }, keyed)).toBe(`Asking this PC's own CodingHub to update itself to the preview version {target}… ${JSON.stringify({ target: "v0.5.10-beta.2" })}`);
     expect(setupStepText({ step: "x", step_code: { code: "own_update_running", target: "0.5.10-beta.2", stage: "build" } }, keyed))
-      .toBe(`This PC's own Ovis is updating itself to the preview version {target}: {stage}… ${JSON.stringify({ target: "v0.5.10-beta.2", stage: "building" })}`);
+      .toBe(`This PC's own CodingHub is updating itself to the preview version {target}: {stage}… ${JSON.stringify({ target: "v0.5.10-beta.2", stage: "building" })}`);
   });
 
-  it("words an own update's stage, and shows a stage it does not know as that Ovis said it", () => {
-    expect(setupStepText({ step: "x", step_code: { code: "own_update_running", target: null, stage: "dependencies" } }, keyed)).toBe(`This PC's own Ovis is updating itself: {stage}… ${JSON.stringify({ stage: "installing dependencies" })}`);
-    expect(setupStepText({ step: "x", step_code: { code: "own_update_running", target: null, stage: "verifying" } }, keyed)).toBe(`This PC's own Ovis is updating itself: {stage}… ${JSON.stringify({ stage: "verifying" })}`);
+  it("words an own update's stage, and shows a stage it does not know as that CodingHub said it", () => {
+    expect(setupStepText({ step: "x", step_code: { code: "own_update_running", target: null, stage: "dependencies" } }, keyed)).toBe(`This PC's own CodingHub is updating itself: {stage}… ${JSON.stringify({ stage: "installing dependencies" })}`);
+    expect(setupStepText({ step: "x", step_code: { code: "own_update_running", target: null, stage: "verifying" } }, keyed)).toBe(`This PC's own CodingHub is updating itself: {stage}… ${JSON.stringify({ stage: "verifying" })}`);
   });
 
   it("shows a step with no code, from an older server or a PC's own notice, as it came", () => {
@@ -279,7 +279,7 @@ describe("sshFailure", () => {
       "curl: (7) Failed to connect to 127.0.0.1 port 4321: Connection refused",
       "getaddrinfo: Name or service not known",
       "RTNETLINK answers: Network is unreachable",
-      "This PC's Ovis did not answer at 127.0.0.1:4321 through SSH within 15 seconds. Reconnect after checking that it runs.",
+      "This PC's CodingHub did not answer at 127.0.0.1:4321 through SSH within 15 seconds. Reconnect after checking that it runs.",
     ]) expect(sshFailure(words)).toBeNull();
   });
 

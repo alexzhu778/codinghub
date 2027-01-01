@@ -149,7 +149,7 @@ describe("deleting the account from Settings", () => {
     expect(shown()).not.toContain("for good");
     await press("Delete account");
     expect(fake.deleted(ACCOUNT)).toBe(false);
-    expect(shown()).toContain("This deletes your Ovis account for good: your sign-in methods, your list of PCs and your plan.");
+    expect(shown()).toContain("This deletes your CodingHub account for good: your sign-in methods, your list of PCs and your plan.");
     expect(shown()).toContain("Devices stay paired with your PCs until you revoke them on each PC.");
     await press("Cancel");
     expect(buttons()).toContain("Delete account");
@@ -255,7 +255,7 @@ describe("deleting the account from Settings", () => {
     await until(() => buttons().includes("Sign out"));
     expect(shown()).not.toContain("To delete your account");
     await press("Manage account");
-    expect(sheet()).toContain("To delete your account, use the Ovis phone app, the desktop app or app.ovis.sh.");
+    expect(sheet()).toContain("To delete your account, use the CodingHub phone app or the desktop app.");
     expect(document.body.querySelectorAll('button[data-action="delete-account"]')).toHaveLength(0);
     expect(fake.requests).not.toContain("DELETE /v1/account");
   });
@@ -300,7 +300,7 @@ describe("deleting the account from Settings", () => {
     expect(inSheet(button("Delete account"))).toBe(true);
     await press("Delete account");
     expect(inSheet(button("Delete account for good?"))).toBe(true);
-    expect(sheet()).toContain("This deletes your Ovis account for good");
+    expect(sheet()).toContain("This deletes your CodingHub account for good");
     await press("Cancel");
     expect(sheet()).not.toContain("for good");
     fake.subscribe(ACCOUNT);

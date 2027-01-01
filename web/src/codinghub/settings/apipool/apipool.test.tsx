@@ -1652,7 +1652,7 @@ describe("CodingHubApiPoolPage", () => {
     expect(localizedVendorLabel({ id: "glm", label: "智谱 GLM" }, "en-US")).toBe("Zhipu GLM");
     expect(localizedVendorLabel({ id: "coding-cn", label: "Coding Plan 国内" }, "en-US", "glm")).toBe("Coding Plan (China)");
     expect(localizedVendorLabel({ id: "coding-global", label: "Coding Plan 国际" }, "en-US", "glm")).toBe("Coding Plan (Global)");
-    expect(localizedVendorLabel({ id: "volcengine", label: "火山引擎" }, "en-US")).toBe("Volcengine");
+    expect(localizedVendorLabel({ id: "volcengine", label: "火山引擎" }, "en-US")).toBe("Volcengine"); expect(localizedVendorLabel({ id: "commandcode", label: "Command Code" }, "en-US")).toBe("Command Code"); expect(localizedVendorLabel({ id: "goat", label: "GOAT 及以上" }, "en-US", "commandcode")).toBe("GOAT & above"); expect(localizedVendorLabel({ id: "goat", label: "GOAT 及以上" }, "zh-CN", "commandcode")).toBe("GOAT 及以上");
     expect(localizedVendorLabel({ id: "glm", label: "智谱 GLM" }, "zh-CN")).toBe("智谱 GLM");
     expect(localizedVendorLabel({ id: "coding-cn", label: "Coding Plan 国内" }, "zh-CN", "glm")).toBe("Coding Plan 国内");
 

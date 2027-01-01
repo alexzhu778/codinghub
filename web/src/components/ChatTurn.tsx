@@ -639,7 +639,8 @@ export const Turn = memo(function Turn({ paneId, agent = null, turn, rowKey, liv
   const copyError = copyFailed && <p className="chat-copy-error" role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>;
   const copied = (ok: boolean): void => setCopyFailed(!ok);
   const metaTap = useMetaTap();
-  const time = turn.ts === null ? null : <TurnTime ts={turn.ts} />;
+  const effectiveTs = turn.end_ts ?? turn.ts;
+  const time = effectiveTs === null ? null : <TurnTime ts={effectiveTs} withSeconds approx={turn.ts_approx} />;
   const wait = turn.parts.find((part): part is GoalWait => part.kind === "goal_wait");
   if (wait !== undefined) return <GoalWaitRow wait={wait} />;
   const compact = turn.parts.find((part): part is Extract<ConversationPart, { kind: "compact" }> => part.kind === "compact");
@@ -655,7 +656,7 @@ export const Turn = memo(function Turn({ paneId, agent = null, turn, rowKey, liv
   const notice = turn.parts.find((part): part is Extract<ConversationPart, { kind: "notice" }> => part.kind === "notice");
   // a stop (Esc): a quiet line where the turn stopped, as Claude Code's own terminal draws it
   if (notice?.source === "stopped") return <p className="chat-goal-wait chat-stopped"><span>{t("Stopped|chat")}{time !== null && <> · {time}</>}</span></p>;
-  if (notice !== undefined) return <NoticeRow notice={notice} time={turn.ts === null ? null : <TurnTime ts={turn.ts} focusable={false} />} fresh={arriving} />;
+  if (notice !== undefined) return <NoticeRow notice={notice} time={effectiveTs === null ? null : <TurnTime ts={effectiveTs} focusable={false} withSeconds approx={turn.ts_approx} />} fresh={arriving} />;
   const shell = turn.parts.find((part): part is Extract<ConversationPart, { kind: "shell" }> => part.kind === "shell");
   if (shell !== undefined) {
     return <article className="chat-turn chat-turn-user chat-shell" {...metaTap}>
@@ -726,11 +727,12 @@ export const Turn = memo(function Turn({ paneId, agent = null, turn, rowKey, liv
         : <FailedRequests key={`failed:${work.at.get(item.parts[0]!)}`} at={work.at.get(item.parts[0]!)!} parts={item.parts} followed={work.at.get(item.parts.at(-1)!)! < turn.parts.length - 1} live={live} />))}
     {hasTools && <TurnFilesSummary parts={turn.parts} />}
     {answerText.length > 0 && <div className="chat-turn-meta chat-agent-meta">
+      {!live && time}
       {/* a mouse reads one copy glyph and the words "Plain text"; touch reads the two formats */}
       <CopyButton className="chat-meta-btn" text={answerText} label={t("Copy as markdown")} onResult={copied}><span className="chat-meta-fmt">MD</span></CopyButton>
       <CopyButton className="chat-meta-btn chat-meta-plain" getText={() => plainText(answerText)} label={t("Copy as plain text")} onResult={copied}><span className="chat-meta-fmt">TXT</span><span className="chat-meta-word">{t("Plain text")}</span></CopyButton>
-      {time}
     </div>}
+    {answerText.length === 0 && !live && segments.length > 0 && time !== null && <div className="chat-turn-meta chat-agent-meta">{time}</div>}
     {copyError}
   </article>;
 });

@@ -36,6 +36,7 @@ describe("deep links", () => {
     expect(readLink("?settings=voice&section=openai-key")).toMatchObject({ settings: "chat", section: "openai-key" });
     expect(readLink("?settings=remote&section=sidebar-pcs")).toMatchObject({ settings: "environments", section: "sidebar-pcs" });
     expect(readLink("?settings=voice")).toMatchObject({ settings: "chat", section: "voice" });
+    expect(readLink("?settings=browser")).toMatchObject({ settings: "chat" });
     expect(readLink("?settings=remote")).toMatchObject({ settings: "environments", section: "remote" });
     expect(readLink("?settings=devices")).toMatchObject({ settings: "environments" });
     expect(readLink("?settings=chat")).toMatchObject({ settings: "chat" });

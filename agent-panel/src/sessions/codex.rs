@@ -246,6 +246,25 @@ pub(crate) fn discover_codex_sessions_in_dir_with_profile(
         let title = event_prompt.or(response_prompt).unwrap_or(short_id);
         let (profile_name, profile_id) = resolve_profile(&path);
 
+        let rollout_provider = payload
+            .get("model_provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let parent = sessions_dir.parent()?;
+                read_codex_thread_provider_from_sqlite(parent, &sid)
+            });
+        let is_third_party_codex = rollout_provider
+            .as_deref()
+            .is_some_and(|p| !p.eq_ignore_ascii_case("openai"));
+        let (resumable, unresumable_reason) = if is_third_party_codex {
+            (false, Some("Codex 第三方 API 历史会话不支持恢复".to_string()))
+        } else {
+            (true, None)
+        };
+
         out.push(DiscoveredSession {
             agent: AgentKind::Codex,
             session_id: sid,
@@ -259,6 +278,9 @@ pub(crate) fn discover_codex_sessions_in_dir_with_profile(
             lifecycle: None,
             profile_name,
             profile_id,
+            resumable,
+            unresumable_reason,
+            resume_uses_native_account: false,
         });
         if out.len() >= limit {
             break;
@@ -307,4 +329,30 @@ pub(crate) fn delete_codex_session_in_sessions_dir(sessions_dir: &Path, sid: &st
     }
 
     Ok(removed)
+}
+
+fn read_codex_thread_provider_from_sqlite(codex_root: &Path, session_id: &str) -> Option<String> {
+    let entries = fs::read_dir(codex_root).ok()?;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let name = ent.file_name();
+        let name_s = name.to_string_lossy();
+        if p.is_file() && name_s.starts_with("state_") && name_s.ends_with(".sqlite") {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            if let Ok(conn) = rusqlite::Connection::open_with_flags(&p, flags) {
+                if let Ok(prov) = conn.query_row(
+                    "SELECT model_provider FROM threads WHERE id = ?1 LIMIT 1",
+                    rusqlite::params![session_id],
+                    |r| r.get::<_, String>(0),
+                ) {
+                    let trimmed = prov.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }

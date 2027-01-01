@@ -3199,6 +3199,12 @@ fn i164_oauth_provider_merges_with_api_card_restricted_models_in_global_response
         r#"{"openai-codex":{"models":[{"id":"gpt-store","name":"Store Codex"}]}}"#,
     )
     .unwrap();
+    // D-155: pi availableModels reads strictly from settings.json enabledModels.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        r#"{"enabledModels":["opencode-go/ocg-a","opencode-go/ocg-b","openai-codex/gpt-5-codex","openai-codex/gpt-store"]}"#,
+    )
+    .unwrap();
 
     // 生效 API 卡：opencode-go 仅限 2 个模型（密钥与 auth.json 一致）。
     let mut provider_options = HashMap::new();
@@ -3968,14 +3974,8 @@ fn global_runtime_settings_put_persists_and_clears_enabled_models() {
     );
     let val: Value =
         serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
-    assert_eq!(
-        val["enabledModels"],
-        serde_json::json!([
-            "zai-coding-cn/glm-5.4",
-            "kimi-coding/kimi-k3",
-            "deepseek/deepseek-chat",
-        ])
-    );
+    // D-155: platform never writes enabledModels into pi settings.json.
+    assert!(val.get("enabledModels").is_none());
     assert_eq!(val["defaultProvider"], "zai-coding-cn");
     assert_eq!(val["defaultModel"], "glm-5.4");
 
@@ -5124,13 +5124,13 @@ async fn pi_c676_legacy_db_official_base_url_clears_on_sync_quota_and_models_inv
     )
     .unwrap();
 
-    let cases: Vec<(&str, &str, &str, &str, crate::quota::ApiVendorQuotaTarget, bool)> = vec![
+    let cases: Vec<(&str, &str, &str, &str, Option<crate::quota::ApiVendorQuotaTarget>, bool)> = vec![
         (
             "old-glm",
             "zai-coding-cn",
             "https://open.bigmodel.cn/api/coding/paas/v4",
             "glm-5.4",
-            crate::quota::ApiVendorQuotaTarget::BigmodelCn,
+            Some(crate::quota::ApiVendorQuotaTarget::BigmodelCn),
             true,
         ),
         (
@@ -5138,7 +5138,7 @@ async fn pi_c676_legacy_db_official_base_url_clears_on_sync_quota_and_models_inv
             "kimi-coding",
             "https://api.kimi.com/coding/v1",
             "kimi-for-coding",
-            crate::quota::ApiVendorQuotaTarget::KimiCodingCn,
+            Some(crate::quota::ApiVendorQuotaTarget::KimiCodingCn),
             true,
         ),
         (
@@ -5146,7 +5146,7 @@ async fn pi_c676_legacy_db_official_base_url_clears_on_sync_quota_and_models_inv
             "opencode-go",
             "https://opencode.ai/zen/go",
             "deepseek-v4.1-flash",
-            crate::quota::ApiVendorQuotaTarget::OpenCodeGo,
+            Some(crate::quota::ApiVendorQuotaTarget::OpenCodeGo),
             true,
         ),
         (
@@ -5154,7 +5154,7 @@ async fn pi_c676_legacy_db_official_base_url_clears_on_sync_quota_and_models_inv
             "deepseek",
             "https://relay.example.com/v1",
             "deepseek-flash",
-            crate::quota::ApiVendorQuotaTarget::DeepSeek,
+            None,
             false,
         ),
     ];
@@ -5213,7 +5213,7 @@ async fn pi_c676_legacy_db_official_base_url_clears_on_sync_quota_and_models_inv
         assert_eq!(row.summary.base_url.as_deref(), Some(*old_base), "{id} pre");
         assert_eq!(
             crate::quota::resolve_api_vendor_quota_target(&row, &payload),
-            Some(*target),
+            *target,
             "{id} pre-sync quota target"
         );
         let cached = state
@@ -5286,8 +5286,8 @@ async fn pi_c676_legacy_db_official_base_url_clears_on_sync_quota_and_models_inv
         }
         assert_eq!(
             crate::quota::resolve_api_vendor_quota_target(&row, &payload),
-            Some(*target),
-            "{id} post-sync quota target must not depend on base_url"
+            *target,
+            "{id} post-sync quota target must match effective URL/provider rule"
         );
         let cached = state
             .db
@@ -6223,7 +6223,8 @@ fn update_global_runtime_settings_merges_default_model_and_keeps_empty_clearing(
     let settings_path = agent_dir.join("settings.json");
     let disk: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
-    assert_eq!(disk["enabledModels"][2], "glm-5.4");
+    // D-155: platform never writes enabledModels into pi settings.json.
+    assert!(disk.get("enabledModels").is_none());
 
     let full_list = (0..MAX_GLOBAL_ENABLED_MODELS)
         .map(|idx| om(&format!("zai-coding-cn/fill-{idx}")))
@@ -7762,7 +7763,8 @@ async fn stage137_opencode_login_terminal_argv_is_auth_login_only() {
     let guard = runs.lock().unwrap();
     assert_eq!(guard.len(), 1);
     let argv = guard[0]["argv"].clone();
-    assert_eq!(argv, json!(["opencode", "auth", "login"]));
+    // Stage 166 (M2-2 / I-378): 改为直接启动交互式 `opencode` TUI。
+    assert_eq!(argv, json!(["opencode"]));
     let joined = argv
         .as_array()
         .unwrap()
@@ -8040,4 +8042,949 @@ async fn i309_sync_zero_copy_check_cache_narrow_writes_preserve_rename() {
         after_b.summary.credential_hint.as_deref(),
         Some("fresh139@example.com")
     );
+}
+
+async fn account_env_http_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body_bytes = body.unwrap_or("");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        ));
+    }
+    req.push_str("\r\n");
+    req.push_str(body_bytes);
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    let (head, resp_body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let code: u16 = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (code, resp_body.to_string())
+}
+
+async fn account_env_spawn_server(state: AppState) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            crate::api::build_router(state)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn account_env_antigravity_sub_account_and_agy_alias_return_200() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+    let user_home = state.config.user_home.display().to_string();
+    let addr = account_env_spawn_server(state.clone()).await;
+
+    let (code, body) = account_env_http_request(
+        addr,
+        "POST",
+        "/api/v1/profiles/antigravity/accounts",
+        Some(r#"{"name":"sub-account","mode":"isolated"}"#),
+    )
+    .await;
+    assert_eq!(code, 201, "create sub account failed: {body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let id = created["profile"]["id"].as_str().unwrap().to_string();
+    let created_home = created["accountHome"].as_str().unwrap().to_string();
+    assert!(std::path::Path::new(&created_home).is_dir());
+    assert_ne!(created_home, user_home);
+
+    for path in [
+        format!("/api/v1/profiles/{id}/account-env"),
+        format!("/api/v1/profiles/{id}/agy-account"),
+    ] {
+        let (code, body) = account_env_http_request(addr, "GET", &path, None).await;
+        assert_eq!(code, 200, "GET {path} must return 200: {body}");
+        let val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["kind"], "account_home");
+        assert_eq!(val["accountHome"], created_home);
+        assert_eq!(val["accountDir"], created_home);
+        assert_eq!(val["isHostDefault"], false);
+    }
+}
+
+#[tokio::test]
+async fn account_env_native_and_builtin_host_return_host_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+    let user_home = state.config.user_home.display().to_string();
+    let addr = account_env_spawn_server(state).await;
+
+    for id in ["native", "builtin-host-antigravity"] {
+        let path = format!("/api/v1/profiles/{id}/account-env");
+        let (code, body) = account_env_http_request(addr, "GET", &path, None).await;
+        assert_eq!(code, 200, "GET {path} must return 200: {body}");
+        let val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["kind"], "native");
+        assert_eq!(val["accountHome"], user_home);
+        assert!(val["accountDir"].is_null());
+        assert_eq!(val["isHostDefault"], true);
+    }
+}
+
+#[tokio::test]
+async fn account_env_missing_profile_returns_404() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+    let addr = account_env_spawn_server(state).await;
+
+    let path = "/api/v1/profiles/00000000-0000-4000-8000-000000000000/account-env";
+    let (code, body) = account_env_http_request(addr, "GET", path, None).await;
+    assert_eq!(code, 404, "missing profile must return 404: {body}");
+    let val: Value = serde_json::from_str(&body).unwrap();
+    let err = val["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("00000000-0000-4000-8000-000000000000") && err.contains("未命中"),
+        "expected detailed missing profile error, got: {err}"
+    );
+}
+
+// I-361 复审：非宿主默认 Antigravity 副号目录已被删除时，account-env 必须 404
+// （绝不回传已不存在的幽灵目录）。
+#[tokio::test]
+async fn account_env_antigravity_deleted_sub_account_dir_returns_404() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+    let addr = account_env_spawn_server(state.clone()).await;
+
+    let (code, body) = account_env_http_request(
+        addr,
+        "POST",
+        "/api/v1/profiles/antigravity/accounts",
+        Some(r#"{"name":"deleted-sub-account","mode":"isolated"}"#),
+    )
+    .await;
+    assert_eq!(code, 201, "create sub account failed: {body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let id = created["profile"]["id"].as_str().unwrap().to_string();
+    let created_home = created["accountHome"].as_str().unwrap().to_string();
+    std::fs::remove_dir_all(&created_home).unwrap();
+    assert!(!std::path::Path::new(&created_home).exists());
+
+    let path = format!("/api/v1/profiles/{id}/account-env");
+    let (code, body) = account_env_http_request(addr, "GET", &path, None).await;
+    assert_eq!(
+        code, 404,
+        "deleted antigravity sub-account dir must return 404: {body}"
+    );
+    let val: Value = serde_json::from_str(&body).unwrap();
+    let err = val["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("deleted-sub-account")
+            && err.contains("antigravity")
+            && err.contains("无磁盘实体"),
+        "expected detailed missing dir error, got: {err}"
+    );
+}
+
+// I-361 复审：非 native 响应必须回带归属引擎 `agent`（antigravity / 非 agy 引擎
+// 各自的 agent 名），且绝不泄露任何凭据键。
+#[tokio::test]
+async fn account_env_response_includes_agent_and_no_credential_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+    let addr = account_env_spawn_server(state.clone()).await;
+
+    let forbidden_keys = [
+        "encrypted_payload",
+        "encryptedPayload",
+        "api_key",
+        "apiKey",
+        "token",
+        "refresh_token",
+        "refreshToken",
+        "access_token",
+        "accessToken",
+    ];
+    let assert_no_credential_keys = |body: &str, val: &Value| {
+        let obj = val.as_object().expect("account-env response must be a JSON object");
+        for key in forbidden_keys {
+            assert!(
+                !obj.contains_key(key),
+                "account-env response must not expose credential key {key}: {body}"
+            );
+        }
+        for needle in [
+            "encrypted_payload",
+            "api_key",
+            "refresh_token",
+            "access_token",
+        ] {
+            assert!(
+                !body.to_ascii_lowercase().contains(needle),
+                "account-env response must not contain {needle}: {body}"
+            );
+        }
+    };
+
+    // Antigravity 副号 → "agent": "antigravity"。
+    let (code, body) = account_env_http_request(
+        addr,
+        "POST",
+        "/api/v1/profiles/antigravity/accounts",
+        Some(r#"{"name":"agent-field-agy","mode":"isolated"}"#),
+    )
+    .await;
+    assert_eq!(code, 201, "create antigravity sub account failed: {body}");
+    let agy: Value = serde_json::from_str(&body).unwrap();
+    let agy_id = agy["profile"]["id"].as_str().unwrap().to_string();
+    let (code, body) = account_env_http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/profiles/{agy_id}/account-env"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "antigravity account-env must be 200: {body}");
+    let val: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["agent"], "antigravity");
+    assert_no_credential_keys(&body, &val);
+
+    // 非 agy 引擎（claude）→ "agent": "claude"。
+    let (code, body) = account_env_http_request(
+        addr,
+        "POST",
+        "/api/v1/profiles/accounts",
+        Some(r#"{"agent":"claude","name":"agent-field-claude","mode":"isolated"}"#),
+    )
+    .await;
+    assert_eq!(code, 201, "create claude zero-copy account failed: {body}");
+    let claude: Value = serde_json::from_str(&body).unwrap();
+    let claude_id = claude["profile"]["id"].as_str().unwrap().to_string();
+    let (code, body) = account_env_http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/profiles/{claude_id}/account-env"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "claude account-env must be 200: {body}");
+    let val: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["agent"], "claude");
+    assert_no_credential_keys(&body, &val);
+}
+
+
+// ==================== Stage 165 (W1-A): T-165-1 ~ T-165-5 离线验收测试 ====================
+
+#[tokio::test]
+async fn stage165_t165_1_shared_api_replica_precreated_and_atomic_sync_on_account_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+    state.config.ensure_dirs().unwrap();
+    // 1) ensure_dirs 预建 claude / codex account-api/
+    assert!(state.config.agent_api_shared_dir(AgentKind::Claude).is_dir());
+    assert!(state.config.agent_api_shared_dir(AgentKind::Codex).is_dir());
+    // 2) Kimi / Grok 不再属于 uses_shared_api_replica
+    assert!(!crate::account_dirs::uses_shared_api_replica(AgentKind::Kimi, AuthKind::ApiKey));
+    assert!(!crate::account_dirs::uses_shared_api_replica(AgentKind::Grok, AuthKind::ApiKey));
+
+    // 3) 写入两张 Codex API 卡（card_a 激活，card_b 未激活）
+    let mk_codex_api = |id: &str, name: &str, key: &str, active: bool| -> ProfileRow {
+        let payload = SecretPayload {
+            api_key: Some(key.to_string()),
+            base_url: Some("https://relay.example.invalid/v1".to_string()),
+            model: Some("gpt-5.3-codex".to_string()),
+            ..Default::default()
+        };
+        let enc = state.crypto.encrypt_json(&payload).unwrap();
+        let now = Utc::now().to_rfc3339();
+        ProfileRow {
+            summary: ProfileSummary {
+                id: id.to_string(),
+                agent: AgentKind::Codex,
+                name: name.to_string(),
+                auth_kind: AuthKind::ApiKey,
+                base_url: payload.base_url.clone(),
+                model: payload.model.clone(),
+                credential_hint: None,
+                tags: vec![],
+                notes: None,
+                is_active_default: active,
+                created_at: now.clone(),
+                updated_at: now,
+                last_checked_at: None,
+                last_check_status: None,
+                last_check_message: None,
+                quota: None,
+                runtime_settings: None,
+                cached_models: None,
+                pi_provider_id: None,
+                pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
+            },
+            encrypted_payload: enc.into_bytes(),
+        }
+    };
+    state.db.insert_profile(&mk_codex_api("codex-a", "Codex A", "sk-codex-aaa", true)).unwrap();
+    state.db.insert_profile(&mk_codex_api("codex-b", "Codex B", "sk-codex-bbb", false)).unwrap();
+
+    // 4) 对未激活卡 codex-b 调用 /account-env：必须先原子重写 account-api/ 再返回 CODEX_HOME + CODEX_SHIM_BYPASS=1
+    let Json(body) = get_profile_account_env(State(state.clone()), Path("codex-b".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(body["kind"], "api_replica");
+    let api_dir = state.config.agent_api_shared_dir(AgentKind::Codex);
+    assert_eq!(body["accountDir"], api_dir.display().to_string());
+    assert_eq!(body["env"]["CODEX_HOME"], api_dir.display().to_string());
+    assert_eq!(body["env"]["CODEX_SHIM_BYPASS"], "1");
+
+    let auth_text = std::fs::read_to_string(api_dir.join("auth.json")).unwrap();
+    assert!(auth_text.contains("sk-codex-bbb"), "account-api auth.json must reflect exact requested card codex-b");
+    let cfg_text = std::fs::read_to_string(api_dir.join("config.toml")).unwrap();
+    assert!(cfg_text.contains("model_provider"), "codex config.toml must contain model_provider");
+    // 绝不创建 instances/<name>/
+    let instances_entries: Vec<_> = std::fs::read_dir(state.config.instances_dir())
+        .unwrap()
+        .collect();
+    assert!(instances_entries.is_empty(), "must not create instances/<name>/ for shared API replica");
+}
+
+#[test]
+fn stage165_t165_3_kimi_and_grok_strict_env_dir_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+    // 宿主目录预埋模型，验证空副本严禁偷读宿主！
+    let host_kimi = state.config.user_home.join(".kimi-code");
+    std::fs::create_dir_all(&host_kimi).unwrap();
+    std::fs::write(
+        host_kimi.join("config.toml"),
+        "default_model = \"host-kimi-model\"\n[models.\"host-kimi-model\"]\nprovider = \"p\"\nmodel = \"host-kimi-model\"\n",
+    )
+    .unwrap();
+    let host_grok = state.config.user_home.join(".grok");
+    std::fs::create_dir_all(&host_grok).unwrap();
+    std::fs::write(host_grok.join("config.toml"), "model = \"host-grok-model\"\n").unwrap();
+
+    // Kimi 空副本目录
+    let kimi_empty = tmp.path().join("kimi-empty");
+    std::fs::create_dir_all(&kimi_empty).unwrap();
+    assert!(!crate::providers::kimi::KimiProvider::account_dir_is_configured(&kimi_empty));
+
+    // Kimi 仅配 config.toml API（无 OAuth）
+    let kimi_api = tmp.path().join("kimi-api");
+    std::fs::create_dir_all(&kimi_api).unwrap();
+    std::fs::write(
+        kimi_api.join("config.toml"),
+        "[providers.custom]\nbase_url = \"https://api.example.invalid/v1\"\n[models.\"kimi-custom-1\"]\nprovider = \"custom\"\nmodel = \"kimi-custom-1\"\n",
+    )
+    .unwrap();
+    assert!(crate::providers::kimi::KimiProvider::account_dir_is_configured(&kimi_api));
+
+    // Grok 空副本与仅配 config.toml API 副本
+    let grok_empty = tmp.path().join("grok-empty");
+    std::fs::create_dir_all(&grok_empty).unwrap();
+    assert!(!crate::providers::grok::GrokProvider::account_dir_is_configured(&grok_empty));
+
+    let grok_api = tmp.path().join("grok-api");
+    std::fs::create_dir_all(&grok_api).unwrap();
+    std::fs::write(
+        grok_api.join("config.toml"),
+        "[model.custom]\nmodel = \"grok-custom-9\"\n",
+    )
+    .unwrap();
+    assert!(crate::providers::grok::GrokProvider::account_dir_is_configured(&grok_api));
+
+    let mk_dir_card = |id: &str, agent: AgentKind, dir: &std::path::Path| -> ProfileRow {
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            crate::account_dirs::ACCOUNT_DIR_ENV.to_string(),
+            dir.display().to_string(),
+        );
+        let payload = SecretPayload {
+            extra_env,
+            ..Default::default()
+        };
+        let enc = state.crypto.encrypt_json(&payload).unwrap();
+        let now = Utc::now().to_rfc3339();
+        ProfileRow {
+            summary: ProfileSummary {
+                id: id.to_string(),
+                agent,
+                name: id.to_string(),
+                auth_kind: AuthKind::OAuth,
+                base_url: None,
+                model: None,
+                credential_hint: None,
+                tags: vec![],
+                notes: None,
+                is_active_default: false,
+                created_at: now.clone(),
+                updated_at: now,
+                last_checked_at: None,
+                last_check_status: None,
+                last_check_message: None,
+                quota: None,
+                runtime_settings: None,
+                cached_models: None,
+                pi_provider_id: None,
+                pi_live_enabled: None,
+                is_host_default: None,
+                host_api_remnants: None,
+            },
+            encrypted_payload: enc.into_bytes(),
+        }
+    };
+
+    let kimi_empty_row = mk_dir_card("k-empty", AgentKind::Kimi, &kimi_empty);
+    let kimi_api_row = mk_dir_card("k-api", AgentKind::Kimi, &kimi_api);
+    let grok_empty_row = mk_dir_card("g-empty", AgentKind::Grok, &grok_empty);
+    let grok_api_row = mk_dir_card("g-api", AgentKind::Grok, &grok_api);
+
+    let ke_models = resolve_profile_available_models_with_data_dir(
+        &state.db, &state.crypto, &state.config.user_home, Some(&state.config.data_dir), &kimi_empty_row,
+    ).unwrap();
+    assert!(ke_models.is_empty(), "empty kimi replica must return [], got: {ke_models:?}");
+
+    let ka_models = resolve_profile_available_models_with_data_dir(
+        &state.db, &state.crypto, &state.config.user_home, Some(&state.config.data_dir), &kimi_api_row,
+    ).unwrap();
+    assert_eq!(ka_models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["kimi-custom-1"]);
+
+    let ge_models = resolve_profile_available_models_with_data_dir(
+        &state.db, &state.crypto, &state.config.user_home, Some(&state.config.data_dir), &grok_empty_row,
+    ).unwrap();
+    assert!(ge_models.is_empty(), "empty grok replica must return [], got: {ge_models:?}");
+
+    let ga_models = resolve_profile_available_models_with_data_dir(
+        &state.db, &state.crypto, &state.config.user_home, Some(&state.config.data_dir), &grok_api_row,
+    ).unwrap();
+    assert_eq!(ga_models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["grok-custom-9"]);
+}
+
+#[tokio::test]
+async fn stage165_t165_4_and_5_single_dir_refresh_mtime_and_filter_opencode_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+    // 1) 预埋历史 OpenCode-live 脏记录
+    let payload = SecretPayload::default();
+    let enc = state.crypto.encrypt_json(&payload).unwrap();
+    let now = Utc::now().to_rfc3339();
+    let ghost = ProfileRow {
+        summary: ProfileSummary {
+            id: "opencode-live-ghost".to_string(),
+            agent: AgentKind::Opencode,
+            name: "OpenCode-live".to_string(),
+            auth_kind: AuthKind::LiveSnapshot,
+            base_url: None,
+            model: None,
+            credential_hint: None,
+            tags: vec![],
+            notes: None,
+            is_active_default: true,
+            created_at: now.clone(),
+            updated_at: now,
+            last_checked_at: None,
+            last_check_status: None,
+            last_check_message: None,
+            quota: None,
+            runtime_settings: None,
+            cached_models: None,
+            pi_provider_id: None,
+            pi_live_enabled: None,
+            is_host_default: None,
+            host_api_remnants: None,
+        },
+        encrypted_payload: enc.into_bytes(),
+    };
+    state.db.insert_profile(&ghost).unwrap();
+
+    // /account-env 必须拒绝 LiveSnapshot 幽灵卡并给出清晰报错
+    let err = get_profile_account_env(State(state.clone()), Path("opencode-live-ghost".to_string()))
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("live_snapshot") && err.message.contains("builtin-host-opencode"));
+
+    // 2) 写入 opencode.json 配置，验证 refresh-env 落盘零密钥元数据缓存 + rotate-capabilities 输出 builtin-host-opencode
+    let oc_dir = crate::providers::opencode::resolve_config_dir(&state.config.user_home);
+    std::fs::create_dir_all(&oc_dir).unwrap();
+    std::fs::write(
+        oc_dir.join("opencode.json"),
+        r#"{"model":"myvendor/alpha-1","provider":{"myvendor":{"apiKey":"sk-secret-must-not-persist","models":{"alpha-1":{"name":"Alpha 1"}}}}}"#,
+    )
+    .unwrap();
+
+    let Json(ref_body) = crate::api::system::refresh_agent_env(
+        State(state.clone()),
+        Path("opencode".to_string()),
+        axum::body::Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ref_body.agent, "opencode");
+    assert!(!ref_body.envs.is_empty());
+
+    // 零密钥验证：env_models / env_providers 与 env-summary 响应均不得包含 sk-secret-must-not-persist
+    let summary_json = serde_json::to_string(&ref_body).unwrap();
+    assert!(!summary_json.contains("sk-secret-must-not-persist"), "env-summary must contain zero secrets");
+    assert!(summary_json.contains("alpha-1"));
+    let env_models = state.db.list_env_models_for_agent("opencode").unwrap();
+    let env_models_json = serde_json::to_string(&env_models).unwrap();
+    assert!(!env_models_json.contains("sk-secret-must-not-persist"), "env_models must contain zero secrets");
+    assert!(env_models_json.contains("alpha-1"));
+
+    // rotate-capabilities 不得出现 OpenCode-live，必须输出 builtin-host-opencode
+    let caps = crate::api::system::build_rotate_capabilities_response_with_data_dir(
+        &state.db,
+        &state.crypto,
+        &state.config.user_home,
+        Some(&state.config.data_dir),
+        &|a| a == AgentKind::Opencode,
+    )
+    .unwrap();
+    let oc = caps.agents.iter().find(|a| a.agent == AgentKind::Opencode).expect("opencode native entry");
+    assert_eq!(oc.profile_id.as_deref(), Some("builtin-host-opencode"));
+    assert_eq!(oc.auth_kind, "host");
+    assert!(oc.models.iter().any(|m| m.id == "alpha-1"));
+    assert!(!serde_json::to_string(&caps).unwrap().contains("OpenCode-live"));
+
+    // 3) 修改 opencode.json 内容与 mtime，再次读 rotate-capabilities 自动轻量重扫拿到新模型 beta-2
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(
+        oc_dir.join("opencode.json"),
+        r#"{"model":"myvendor/beta-2","provider":{"myvendor":{"models":{"beta-2":{"name":"Beta 2"}}}}}"#,
+    )
+    .unwrap();
+    let caps2 = crate::api::system::build_rotate_capabilities_response_with_data_dir(
+        &state.db,
+        &state.crypto,
+        &state.config.user_home,
+        Some(&state.config.data_dir),
+        &|a| a == AgentKind::Opencode,
+    )
+    .unwrap();
+    let oc2 = caps2.agents.iter().find(|a| a.agent == AgentKind::Opencode).unwrap();
+    assert!(oc2.models.iter().any(|m| m.id == "beta-2"), "mtime change must trigger lightweight rescan");
+}
+
+#[tokio::test]
+async fn stage166_t3_muse_native_dir_kimi_no_host_fallback_and_no_if_false_in_quota_common() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+
+    // 1) Muse native dir == ~/.config/muse
+    let Json(muse_ref) = crate::api::system::refresh_agent_env(
+        State(state.clone()),
+        Path("muse".to_string()),
+        axum::body::Bytes::new(),
+    ).await.unwrap();
+    assert_eq!(muse_ref.envs.len(), 1);
+    assert_eq!(muse_ref.envs[0].env_dir, state.config.user_home.join(".config").join("muse").display().to_string());
+
+    // 2) Kimi empty replica must NOT fall back to host ~/.kimi-code/config.toml
+    let host_kimi = state.config.user_home.join(".kimi-code");
+    std::fs::create_dir_all(&host_kimi).unwrap();
+    std::fs::write(
+        host_kimi.join("config.toml"),
+        r#"[models."kimi-code/host-only"]
+provider = "kimi-code"
+model = "host-only"
+"#,
+    )
+    .unwrap();
+
+    let empty_replica = state.config.data_dir.join("kimi-accounts").join("account-2");
+    std::fs::create_dir_all(&empty_replica).unwrap();
+    let mut payload = crate::models::SecretPayload::default();
+    payload.extra_env.insert(
+        crate::account_dirs::ACCOUNT_DIR_ENV.to_string(),
+        empty_replica.display().to_string(),
+    );
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut row = ProfileRow {
+        summary: ProfileSummary {
+            id: "kimi-empty-replica".to_string(),
+            agent: AgentKind::Kimi,
+            name: "KimiEmptyReplica".to_string(),
+            auth_kind: AuthKind::OAuth,
+            base_url: None,
+            model: None,
+            credential_hint: None,
+            tags: vec![],
+            notes: None,
+            is_active_default: true,
+            created_at: now.clone(),
+            updated_at: now,
+            last_checked_at: None,
+            last_check_status: None,
+            last_check_message: None,
+            quota: None,
+            runtime_settings: None,
+            cached_models: None,
+            pi_provider_id: None,
+            pi_live_enabled: None,
+            is_host_default: Some(false),
+            host_api_remnants: None,
+        },
+        encrypted_payload: state
+            .crypto
+            .encrypt(&serde_json::to_vec(&payload).unwrap())
+            .unwrap()
+            .into_bytes(),
+    };
+    state.db.insert_profile(&row).unwrap();
+    let _ = &mut row;
+
+    let Json(summary) = crate::api::system::refresh_agent_env(
+        State(state.clone()),
+        Path("kimi".to_string()),
+        axum::body::Bytes::new(),
+    )
+    .await
+    .unwrap();
+    let rep_env = summary
+        .envs
+        .iter()
+        .find(|e| e.profile_id == "kimi-empty-replica")
+        .expect("empty kimi replica env entry");
+    assert!(rep_env.models.is_empty(), "empty kimi replica must not inherit host models: {:?}", rep_env.models);
+
+    // 3) quota/common.rs must have no `if false` dead branch (I-395)
+    let quota_common_src = include_str!("../../quota/common.rs");
+    assert!(!quota_common_src.contains("if false"), "quota/common.rs must not contain `if false`");
+}
+
+#[tokio::test]
+async fn stage166_t4_opencode_v2_readonly_db_scan_cli_models_and_tui_login() {
+    let _lock = OPENCODE_MODELS_BIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+
+    // Build OpenCode 2.x opencode.db + opencode.json
+    let oc_data = state.config.user_home.join(".local/share/opencode");
+    std::fs::create_dir_all(&oc_data).unwrap();
+    let db_path = oc_data.join("opencode.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE account (id TEXT PRIMARY KEY, email TEXT);
+             INSERT INTO account (id, email) VALUES ('acc-1', 'user@example.com');
+             CREATE TABLE credential (provider TEXT, api_key TEXT, base_url TEXT);
+             INSERT INTO credential (provider, api_key, base_url) VALUES ('oc-vendor', 'sk-oc-readonly-secret-123456', 'https://oc.example.com/v1');",
+        )
+        .unwrap();
+    }
+    let db_bytes_before = std::fs::read(&db_path).unwrap();
+    let db_mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+
+    let oc_cfg = state.config.user_home.join(".config/opencode");
+    std::fs::create_dir_all(&oc_cfg).unwrap();
+    std::fs::write(
+        oc_cfg.join("opencode.json"),
+        r#"{"provider":{"declprov":{"models":{"decl-1":{"name":"Declared 1"}}}}}"#,
+    )
+    .unwrap();
+
+    // Mock opencode CLI with recursion depth guard
+    let script = tmp.path().join("mock-opencode.sh");
+    d3_write_script(
+        &script,
+        r#"#!/bin/sh
+if [ "${MOCK_DEPTH:-0}" -gt 1 ]; then exit 2; fi
+export MOCK_DEPTH=$((${MOCK_DEPTH:-0}+1))
+printf 'oc-vendor/cli-model-1\n'
+"#,
+    );
+    let _env = Stage137EnvGuard::set(OPENCODE_MODELS_BIN_ENV, script.to_str().unwrap());
+
+    let Json(ref_resp) = crate::api::system::refresh_agent_env(
+        State(state.clone()),
+        Path("opencode".to_string()),
+        axum::body::Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ref_resp.agent, "opencode");
+    assert_eq!(ref_resp.envs.len(), 1);
+    let env0 = &ref_resp.envs[0];
+    assert!(env0.is_native);
+    assert!(env0.configured);
+    assert!(env0.models.iter().any(|m| m.id == "oc-vendor/cli-model-1"), "{:?}", env0.models);
+    assert!(env0.models.iter().any(|m| m.id == "decl-1"), "{:?}", env0.models);
+
+    // opencode.db bytes & mtime MUST be 100% unchanged!
+    assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes_before, "opencode.db bytes must not change");
+    assert_eq!(std::fs::metadata(&db_path).unwrap().modified().unwrap(), db_mtime_before, "opencode.db mtime must not change");
+
+    // GET /agents/opencode/env-summary returns identical D-103 camelCase contract
+    let Json(get_resp) = crate::api::system::get_agent_env_summary(
+        State(state.clone()),
+        Path("opencode".to_string()),
+    )
+    .await
+    .unwrap();
+    let get_val = serde_json::to_value(&get_resp).unwrap();
+    assert_eq!(get_val["agent"], "opencode");
+    assert!(get_val["envs"][0]["profileId"].is_string());
+    assert!(get_val["envs"][0]["envDir"].is_string());
+    assert_eq!(get_val["envs"][0]["isNative"], true);
+    assert_eq!(get_val["envs"][0]["configured"], true);
+    assert!(get_val["envs"][0]["sourceKind"].is_string());
+    assert!(get_val["envs"][0]["modelCount"].as_u64().unwrap() >= 2);
+    assert!(get_val["envs"][0]["scannedAt"].is_string());
+}
+
+#[tokio::test]
+async fn stage166_t6_omp_readonly_refresh_oauth_and_pool_matched_api() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+
+    // Create pool entry matching OMP API key
+    let now = chrono::Utc::now().to_rfc3339();
+    let omp_key = "sk-omp-pool-secret-555555";
+    state
+        .db
+        .insert_api_pool_entry(&crate::db::ApiPoolRow {
+            id: "pool-omp-1".to_string(),
+            name: "MyOmpPool".to_string(),
+            vendor_id: "custom".to_string(),
+            endpoint_id: String::new(),
+            provider: "custom".to_string(),
+            base_url: "https://omp.example.com/v1".to_string(),
+            custom_urls_json: "{}".to_string(),
+            encrypted_api_key: state.crypto.encrypt(omp_key.as_bytes()).unwrap(),
+            models_json: r#"["omp-m1"]"#.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+            quota_json: None,
+            models_updated_at: Some(chrono::Utc::now().to_rfc3339()),
+            models_stale: false,
+            model_details_json: None,
+        })
+        .unwrap();
+
+    // Create ~/.omp/agent/auth.json (OAuth + API) and models.yml
+    let omp_dir = state.config.user_home.join(".omp").join("agent");
+    std::fs::create_dir_all(&omp_dir).unwrap();
+    let auth_bytes = format!(
+        r#"{{"anthropic":{{"type":"oauth","access":"tok-omp"}},"myapi":{{"type":"api_key","key":"{omp_key}"}}}}"#
+    );
+    let models_yml_bytes = "providers:
+  myapi:
+    baseUrl: https://omp.example.com/v1
+    models:
+      - id: omp-m1
+";
+    std::fs::write(omp_dir.join("auth.json"), &auth_bytes).unwrap();
+    std::fs::write(omp_dir.join("models.yml"), models_yml_bytes).unwrap();
+
+    // Put mock `omp` binary in isolated PATH with recursion guard
+    let mock_bin_dir = tmp.path().join("mock-omp-bin");
+    std::fs::create_dir_all(&mock_bin_dir).unwrap();
+    let mock_omp = mock_bin_dir.join("omp");
+    d3_write_script(
+        &mock_omp,
+        r#"#!/bin/sh
+if [ "${MOCK_DEPTH:-0}" -gt 1 ]; then exit 2; fi
+export MOCK_DEPTH=$((${MOCK_DEPTH:-0}+1))
+printf '[{"provider":"myapi","id":"omp-cli-m1","name":"OMP CLI M1","reasoning":true}]\n'
+"#,
+    );
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let _path_guard = Stage137EnvGuard::set("PATH", &format!("{}:{old_path}", mock_bin_dir.display()));
+
+    let Json(summary) = crate::api::system::refresh_agent_env(
+        State(state.clone()),
+        Path("omp".to_string()),
+        axum::body::Bytes::new(),
+    )
+    .await
+    .unwrap();
+
+    // Zero writes to ~/.omp/agent/
+    assert_eq!(std::fs::read_to_string(omp_dir.join("auth.json")).unwrap(), auth_bytes);
+    assert_eq!(std::fs::read_to_string(omp_dir.join("models.yml")).unwrap(), models_yml_bytes);
+
+    assert_eq!(summary.agent, "omp");
+    assert_eq!(summary.envs.len(), 1);
+    let env0 = &summary.envs[0];
+    assert!(env0.configured);
+    assert!(
+        env0.providers.iter().any(|p| p.kind == "api" && p.matched_api_pool_name.as_deref() == Some("MyOmpPool") && p.display_label == "MyOmpPool"),
+        "omp env-summary must display matched pool name: {:?}",
+        env0.providers
+    );
+    assert!(
+        env0.providers.iter().any(|p| p.kind == "auth"),
+        "omp env-summary must include oauth provider: {:?}",
+        env0.providers
+    );
+}
+
+#[tokio::test]
+async fn stage166_t7_zero_plaintext_keys_and_pool_fingerprint_disambiguation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = d3_test_state(&tmp);
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let shared_key = "sk-super-secret-stage166-key-999999";
+    let unmatched_key = "sk-unmatched-secret-stage166-777777";
+
+    // Two pool entries sharing the SAME key with DIFFERENT endpoints (disambiguation!)
+    state
+        .db
+        .insert_api_pool_entry(&crate::db::ApiPoolRow {
+            id: "pool-ep-a".to_string(),
+            name: "PoolEndpointA".to_string(),
+            vendor_id: "custom".to_string(),
+            endpoint_id: String::new(),
+            provider: "custom".to_string(),
+            base_url: "https://ep-a.example.com/v1".to_string(),
+            custom_urls_json: "{}".to_string(),
+            encrypted_api_key: state.crypto.encrypt(shared_key.as_bytes()).unwrap(),
+            models_json: r#"["m-a"]"#.to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: now.clone(),
+            quota_json: None,
+            models_updated_at: Some(now.clone()),
+            models_stale: false,
+            model_details_json: None,
+        })
+        .unwrap();
+    state
+        .db
+        .insert_api_pool_entry(&crate::db::ApiPoolRow {
+            id: "pool-ep-b".to_string(),
+            name: "PoolEndpointB".to_string(),
+            vendor_id: "custom".to_string(),
+            endpoint_id: String::new(),
+            provider: "custom".to_string(),
+            base_url: "https://ep-b.example.com/v1".to_string(),
+            custom_urls_json: "{}".to_string(),
+            encrypted_api_key: state.crypto.encrypt(shared_key.as_bytes()).unwrap(),
+            models_json: r#"["m-b"]"#.to_string(),
+            created_at: "2026-01-02T00:00:00Z".to_string(),
+            updated_at: now,
+            quota_json: None,
+            models_updated_at: Some(chrono::Utc::now().to_rfc3339()),
+            models_stale: false,
+            model_details_json: None,
+        })
+        .unwrap();
+
+    // 1) Kimi native with endpoint B + unmatched key
+    let kimi_dir = state.config.user_home.join(".kimi-code");
+    std::fs::create_dir_all(&kimi_dir).unwrap();
+    std::fs::write(
+        kimi_dir.join("config.toml"),
+        format!(
+            r#"[providers.p_b]
+type = "openai_legacy"
+base_url = "https://ep-b.example.com/v1/"
+api_key = "{shared_key}"
+
+[providers.p_unmatched]
+type = "openai_legacy"
+base_url = "https://other.example.com/v1"
+api_key = "{unmatched_key}"
+"#
+        ),
+    )
+    .unwrap();
+
+    // 2) OpenCode 2.x without base_url -> disambiguates to earliest created_at (PoolEndpointA)
+    let oc_data = state.config.user_home.join(".local/share/opencode");
+    std::fs::create_dir_all(&oc_data).unwrap();
+    {
+        let conn = rusqlite::Connection::open(oc_data.join("opencode.db")).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE credential (provider TEXT, api_key TEXT);
+             INSERT INTO credential (provider, api_key) VALUES ('custom', '{shared_key}');"
+        ))
+        .unwrap();
+    }
+
+    let Json(kimi_sum) = crate::api::system::refresh_agent_env(
+        State(state.clone()),
+        Path("kimi".to_string()),
+        axum::body::Bytes::new(),
+    )
+    .await
+    .unwrap();
+    let Json(oc_sum) = crate::api::system::refresh_agent_env(
+        State(state.clone()),
+        Path("opencode".to_string()),
+        axum::body::Bytes::new(),
+    )
+    .await
+    .unwrap();
+
+    // Disambiguation check: Kimi matched PoolEndpointB via endpoint_origin; unmatched shows rawProvider + null pool
+    let kimi_provs = &kimi_sum.envs[0].providers;
+    assert!(
+        kimi_provs.iter().any(|p| p.raw_provider == "p_b" && p.matched_api_pool_id.as_deref() == Some("pool-ep-b") && p.display_label == "PoolEndpointB"),
+        "dual-endpoint disambiguation failed: {kimi_provs:?}"
+    );
+    assert!(
+        kimi_provs.iter().any(|p| p.raw_provider == "p_unmatched" && p.matched_api_pool_id.is_none() && p.matched_api_pool_name.is_none() && p.display_label == "p_unmatched"),
+        "unmatched API provider must have null pool and displayLabel == rawProvider: {kimi_provs:?}"
+    );
+    // OpenCode without base_url falls back to earliest created_at -> PoolEndpointA
+    let oc_provs = &oc_sum.envs[0].providers;
+    assert!(
+        oc_provs.iter().any(|p| p.matched_api_pool_id.as_deref() == Some("pool-ep-a")),
+        "opencode without base_url must disambiguate to earliest pool entry: {oc_provs:?}"
+    );
+
+    // Write rotate-capabilities.json and perform FULL zero-plaintext-key scan across ALL 4 surfaces:
+    // 1. env_models table, 2. env_providers table, 3. rotate-capabilities.json, 4. env-summary HTTP JSON
+    let _ = crate::api::system::write_rotate_capabilities_snapshot(&state);
+    let all_env_models = serde_json::to_string(&state.db.list_all_env_models().unwrap()).unwrap();
+    let all_env_provs = serde_json::to_string(&(
+        state.db.list_env_providers_for_agent("kimi").unwrap(),
+        state.db.list_env_providers_for_agent("opencode").unwrap(),
+    ))
+    .unwrap();
+    let rotate_json = std::fs::read_to_string(state.config.data_dir.join("rotate-capabilities.json")).unwrap();
+    let summary_json = serde_json::to_string(&(&kimi_sum, &oc_sum)).unwrap();
+
+    let forbidden = [
+        shared_key,
+        &shared_key[..6],
+        &shared_key[shared_key.len() - 6..],
+        unmatched_key,
+        &unmatched_key[..6],
+        &unmatched_key[unmatched_key.len() - 6..],
+    ];
+    for (surface, body) in [
+        ("env_models", &all_env_models),
+        ("env_providers", &all_env_provs),
+        ("rotate-capabilities.json", &rotate_json),
+        ("env-summary", &summary_json),
+    ] {
+        for needle in forbidden {
+            assert!(
+                !body.contains(needle),
+                "ZERO-KEY VIOLATION: surface `{surface}` leaked `{needle}`"
+            );
+        }
+    }
 }

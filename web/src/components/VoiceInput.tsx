@@ -16,7 +16,7 @@ function errorNote(t: Translate, error: VoiceError | VoiceUnavailable): string |
     case "permission": return t("Microphone access was denied; allow it in the browser's site settings (the icon beside the address bar), or type your message instead.");
     case "no_mic": return t("No microphone found");
     case "speech_unavailable": return t("Speech recognition is off or unavailable on this device");
-    case "not_configured": return t("Add an OpenAI API key in Settings > Voice input");
+    case "not_configured": return t("This browser cannot record audio");
     case "provider_auth": return t("The OpenAI key was refused");
     case "provider":
     case "network": return t("Transcription failed");

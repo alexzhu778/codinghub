@@ -1,0 +1,32 @@
+[package]
+name = "ovis-approvals-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }
+hmac = { workspace = true }
+indexmap = { workspace = true }
+js-blank = { workspace = true }
+libc = { workspace = true }
+ovis-acp-protocol = { workspace = true }
+ovis-acp-tasks = { workspace = true }
+ovis-agent-rules = { workspace = true }
+ovis-approvals-ext = { workspace = true }
+ovis-config-readers = { workspace = true }
+ovis-copilot-ops-and-skills = { workspace = true }
+ovis-dialogs-core = { workspace = true }
+ovis-launch-process-utils = { workspace = true }
+ovis-store-primitives = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -114,3 +114,35 @@ describe("createDayStore", () => {
     expect(label()).toBe("yesterday at 11:59 PM");
   });
 });
+
+describe("formatChatTimestamp withSeconds", () => {
+  const nowMs = new Date(2026, 9, 13, 15, 0, 0).getTime();
+
+  test("includes seconds for same-day timestamps when withSeconds is true", () => {
+    const ts = new Date(2026, 9, 13, 14, 5, 9).toISOString();
+    const expectedWithSeconds = new Date(ts).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const expectedCompact = new Date(ts).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+    const withSec = formatChatTimestamp(ts, nowMs, "en-US", t, { withSeconds: true });
+    const withoutSec = formatChatTimestamp(ts, nowMs, "en-US", t);
+    expect(withSec?.label).toBe(expectedWithSeconds);
+    expect(withoutSec?.label).toBe(expectedCompact);
+    expect(withSec?.full).toBe(withoutSec?.full);
+  });
+
+  test("keeps compact label without seconds for yesterday and older dates even when withSeconds is true", () => {
+    const yesterday = new Date(2026, 9, 12, 14, 5, 9).toISOString();
+    const yTime = new Date(yesterday).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+    expect(formatChatTimestamp(yesterday, nowMs, "en-US", t, { withSeconds: true })?.label).toBe(`yesterday at ${yTime}`);
+
+    const older = new Date(2026, 9, 10, 14, 5, 9).toISOString();
+    const oTime = new Date(older).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+    const oDay = new Date(older).toLocaleDateString("en-US", { month: "numeric", day: "numeric" });
+    expect(formatChatTimestamp(older, nowMs, "en-US", t, { withSeconds: true })?.label).toBe(`${oDay} ${oTime}`);
+  });
+
+  test("returns null for null or invalid timestamps", () => {
+    expect(formatChatTimestamp(null, nowMs, "en-US", t, { withSeconds: true })).toBeNull();
+    expect(formatChatTimestamp("not-a-date", nowMs, "en-US", t, { withSeconds: true })).toBeNull();
+    expect(formatChatTimestamp("", nowMs, "en-US", t, { withSeconds: true })).toBeNull();
+  });
+});

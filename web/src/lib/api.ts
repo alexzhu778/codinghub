@@ -1,3 +1,4 @@
+import { isBackendCapabilitySupported } from "../codinghub/capabilities.ts";
 import { noteLocalCatalogPlatform } from "./localPlatform.ts";
 import { apiFetch } from "./api-request-id.ts";
 import { CompactAgentsError, expandMachine, type WireMachine } from "../../shared/compact-agents.ts";
@@ -569,7 +570,10 @@ export async function fetchSystem(machineId = "local", signal?: AbortSignal): Pr
 }
 
 export async function fetchSession(machineId = "local"): Promise<SessionSnapshot> {
-  const body = await getJson<{ snapshot: SessionSnapshot }>(machinePath(machineId, "session"));
+  const body = await getJson<{ snapshot?: SessionSnapshot | null }>(machinePath(machineId, "session"));
+  if (!body || !body.snapshot || !Array.isArray(body.snapshot.panes)) {
+    throw new ApiError(machinePath(machineId, "session"), 502, "连不上终端服务（未返回会话快照）", "snapshot_failed");
+  }
   return body.snapshot;
 }
 
@@ -729,7 +733,7 @@ export function paneSessionKey(pane: Pick<HerdrPane, "agent" | "agent_session">)
  */
 export function observePaneSessions(machines: readonly { id: string; snapshot: { herdr_lifetime?: string; panes: readonly Pick<HerdrPane, "pane_id" | "agent" | "agent_session" | "cwd" | "foreground_cwd">[] } | null }[], readAfter?: number): void {
   for (const machine of machines) {
-    if (machine.snapshot === null) continue;
+    if (!machine.snapshot || !Array.isArray(machine.snapshot.panes)) continue;
     const moving = movingSessions.get(machine.id);
     if (moving !== undefined && readAfter !== undefined && readAfter >= moving.event) movingSessions.delete(machine.id);
     const listed = new Set<string>();
@@ -1108,8 +1112,8 @@ export async function fetchPaneSelection(paneId: string, anchor: PaneTextPoint, 
   return (await getJson<{ text: string }>(machinePath(machineId, `pane/selection?${query.toString()}`))).text;
 }
 
-export async function closePane(paneId: string, machineId = "local"): Promise<void> {
-  await sendJson(machinePath(machineId, "pane/close"), "POST", { pane_id: paneId });
+export async function closePane(paneId: string, machineId = "local", confirmActiveSeat = false): Promise<void> {
+  await sendJson(machinePath(machineId, "pane/close"), "POST", { pane_id: paneId, ...(confirmActiveSeat ? { confirm_active_seat: true } : {}) });
 }
 
 /** POST /api/pane/focus: herdr brings this pane and its tab/workspace to the front. */
@@ -1452,8 +1456,8 @@ export async function moveTabToWorkspace(tabId: string, workspaceId: string, mac
 }
 
 /** POST /api/tab/close: the tab and every pane in it; a workspace's last tab takes the workspace with it. */
-export async function closeTab(tabId: string, machineId = "local"): Promise<void> {
-  await sendJson(machinePath(machineId, "tab/close"), "POST", { tab_id: tabId });
+export async function closeTab(tabId: string, machineId = "local", confirmActiveSeat = false): Promise<void> {
+  await sendJson(machinePath(machineId, "tab/close"), "POST", { tab_id: tabId, ...(confirmActiveSeat ? { confirm_active_seat: true } : {}) });
 }
 
 export async function renameWorkspace(workspaceId: string, label: string, machineId = "local"): Promise<void> {
@@ -1466,8 +1470,8 @@ export async function moveWorkspace(workspaceId: string, insertIndex: number, ma
 }
 
 /** closeGroup takes the repository's open worktree workspaces with it; herdr refuses to close over them otherwise. */
-export async function closeWorkspace(workspaceId: string, machineId = "local", closeGroup = false): Promise<void> {
-  await sendJson(machinePath(machineId, "workspace/close"), "POST", { workspace_id: workspaceId, ...(closeGroup ? { close_group: true } : {}) });
+export async function closeWorkspace(workspaceId: string, machineId = "local", closeGroup = false, confirmActiveSeat = false): Promise<void> {
+  await sendJson(machinePath(machineId, "workspace/close"), "POST", { workspace_id: workspaceId, ...(closeGroup ? { close_group: true } : {}), ...(confirmActiveSeat ? { confirm_active_seat: true } : {}) });
 }
 
 export async function removeWorktree(request: RemoveWorktreeRequest, machineId = "local"): Promise<WorktreeRemoved> {
@@ -1487,6 +1491,9 @@ export async function fetchAgentCommands(agent: string, cwd: string | null, mach
 }
 
 export async function fetchPaneOmoActivity(paneId: string, machineId = "local"): Promise<{ tasks: OmoActivity["tasks"]; runs: OmoActivity["runs"]; serverTime: string | null; moreRunning: number }> {
+  if (!isBackendCapabilitySupported("omo_tasks")) {
+    return { tasks: [], runs: [], serverTime: null, moreRunning: 0 };
+  }
   const activity = await getJson<Partial<OmoActivity>>(machinePath(machineId, `pane/omo-tasks?pane_id=${encodeURIComponent(paneId)}`));
   return { tasks: activity.tasks ?? [], runs: activity.runs ?? [], serverTime: activity.server_time ?? null, moreRunning: typeof activity.more_running === "number" && activity.more_running > 0 ? activity.more_running : 0 };
 }

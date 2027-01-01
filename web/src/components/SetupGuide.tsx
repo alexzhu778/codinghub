@@ -174,7 +174,7 @@ export function SetupGuide(props: SetupGuideProps) {
           find it, as the drawer and the docked WebPanel drop theirs */}
       <section ref={surface} className="modal setup-dialog" role={hidden ? undefined : "dialog"} aria-modal={hidden ? undefined : true} aria-labelledby={hidden ? undefined : "setup-dialog-name"} tabIndex={-1}>
         <header className="modal-header setup-head">
-          <span className="setup-brand" id="setup-dialog-name"><OvisMark width={24} height={24} />{t("Set up Ovis")}</span>
+          <span className="setup-brand" id="setup-dialog-name"><OvisMark width={24} height={24} />{t("Set up CodingHub")}</span>
           {/* the steps' list sits here once the guide has more than one step */}
           {<StepList page={page} agent={catalog !== null && agentRows(catalog, ready).some((row) => installedHere(row, ready))} />}
           <button type="button" className="icon-button" aria-label={t("Close setup")} title={t("Close setup")} onClick={onClose}><X aria-hidden="true" /></button>
@@ -431,7 +431,7 @@ function Steps({ page, setPage, onEnableAlerts, notifications, settingsOpen = fa
     <>
       <div className="modal-body setup-body setup-body-single">
         <div className="setup-main">
-          <StepTitle firstFocus={firstFocus}>{t("Ovis is ready")}</StepTitle>
+          <StepTitle firstFocus={firstFocus}>{t("CodingHub is ready")}</StepTitle>
           <p className="setup-lead">{folder === HOME
             ? t("{agent} starts in your home folder.", { agent: chosen.name })
             : t("{agent} starts in {folder}.", { folder, agent: chosen.name })}</p>

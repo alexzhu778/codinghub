@@ -1182,7 +1182,7 @@ mod tests {
         assert!(!embedded_config("zcode").is_seat_engine());
 
         let kimi = embedded_config("kimi");
-        assert!(kimi.is_seat_engine());
+        assert!(!kimi.is_seat_engine());
         assert!(!kimi.declares_effort_cli());
 
         // opencode has no root `effortFlag`; its effort surface lives in
@@ -2321,6 +2321,10 @@ mod tests {
                                 .is_some(),
                             "{setting}"
                         );
+                    }
+                    ("agy", "subagent_model") => {
+                        assert_eq!(write_file, "agent-default-runtime-settings.json");
+                        continue;
                     }
                     other => panic!("unexpected supported setting {other:?}"),
                 }

@@ -204,7 +204,7 @@ function StageFailed() {
   const t = useT();
   return (
     <div className="relay-orbit-stage is-failed" role="alert">
-      <p className="settings-hint">{t("Ovis could not load. Check your connection, then try again.")}</p>
+      <p className="settings-hint">{t("CodingHub could not load. Check your connection, then try again.")}</p>
       <button type="button" className="btn" onClick={() => window.location.reload()}>{t("Reload app")}</button>
     </div>
   );
@@ -261,7 +261,7 @@ function OrbitRow({ selectedTarget, onSelectTarget, onShowList, openGate = false
   return (
     <SettingsGroup section="connection-map">
       {/* a chunk that did not come is not asked for again (lazyChunk): the row says so and offers the way out */}
-      <SettingsRow label={t("Connection map")} description={map === "failed" ? t("Ovis could not load. Check your connection, then try again.") : undefined} keywords={t("connection map orbit topology network relay direct")}>
+      <SettingsRow label={t("Connection map")} description={map === "failed" ? t("CodingHub could not load. Check your connection, then try again.") : undefined} keywords={t("connection map orbit topology network relay direct")}>
         {map === "failed" ? (
           <button type="button" className="btn" onClick={() => window.location.reload()}>{t("Reload app")}</button>
         ) : (

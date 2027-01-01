@@ -1,0 +1,28 @@
+[package]
+name = "codinghub-portal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodingHub portal HTTP API crate"
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+codinghub-engines.workspace = true
+codinghub-project.workspace = true
+codinghub-rpc-types.workspace = true
+codinghub-scaffold.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+codinghub-core = { path = "../codinghub-core" }
+http-body-util = "0.1"
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

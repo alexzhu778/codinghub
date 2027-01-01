@@ -23,6 +23,7 @@ export interface AuthStatus {
   tokenRemainingSeconds?: number;
   tokenCreatedBy?: string | null;
   isDefaultPassword?: boolean;
+  testMode?: boolean;
   username?: string;
   deviceId?: string | null;
   devices?: AuthDevice[];

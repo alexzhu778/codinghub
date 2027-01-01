@@ -650,3 +650,168 @@ pub(super) fn apply_extra_env_patch(
         }
     }
 }
+
+
+/// Stage 165 (C1): 泛化 TUI 登录终端启动端点 `POST /api/v1/agents/{agent}/login-terminal`。
+/// 支持可选 `profileId`：
+/// - 单目录原生引擎（OpenCode/Gemini/Copilot/Zcode/Devin/Muse）及原生卡：启动原生环境；
+/// - Kimi/Grok/Claude/Codex/Antigravity 副本卡：注入对应隔离目录环境变量与 `<AGENT>_SHIM_BYPASS=1`。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLoginTerminalRequest {
+    pub profile_id: Option<String>,
+}
+
+pub async fn agent_login_terminal(
+    State(state): State<AppState>,
+    Path(agent_raw): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let agent: AgentKind = agent_raw
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("不支持的 agent: {agent_raw}")))?;
+    guard_omp_config_entry(agent)?;
+    if agent == AgentKind::Pi {
+        return Err(ApiError::bad_request(
+            "Pi 登录请使用 /api/v1/agents/pi/login-terminal",
+        ));
+    }
+    let req: AgentLoginTerminalRequest = if body.is_empty() {
+        AgentLoginTerminalRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("无效的登录终端请求体: {e}")))?
+    };
+
+    if !cfg!(test) && !crate::config::is_agent_cli_installed(agent) {
+        return Err(ApiError::bad_request(format!(
+            "本机未安装 {} CLI（{}），无法打开登录终端；安装后即可使用",
+            agent,
+            agent.default_binary()
+        )));
+    }
+
+    let user_home = state.config.user_home.clone();
+    let requested_pid = req
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (target_dir, is_host_default, resolved_profile_id, resolved_profile_name) =
+        match requested_pid {
+            None | Some("native") => (
+                user_home.clone(),
+                true,
+                format!("builtin-host-{}", agent.as_str()),
+                format!("{} 原生环境", agent.as_str()),
+            ),
+            Some(pid) if pid.starts_with("builtin-host-") => (
+                user_home.clone(),
+                true,
+                pid.to_string(),
+                format!("{} 原生环境", agent.as_str()),
+            ),
+            Some(pid) => {
+                let row = state.db.get_profile(pid)?.ok_or_else(|| {
+                    ApiError::not_found(format!(
+                        "profile {pid} [{agent}] 未命中（不存在于面板数据库）"
+                    ))
+                })?;
+                if row.summary.agent != agent {
+                    return Err(ApiError::bad_request(format!(
+                        "profile {} ({}) 属于 {}，与请求路径 {} 不匹配",
+                        row.summary.name, row.summary.id, row.summary.agent, agent
+                    )));
+                }
+                if row.summary.auth_kind == AuthKind::LiveSnapshot {
+                    return Err(ApiError::bad_request(format!(
+                        "profile {} ({}) [{}] 为已废弃的 live_snapshot，请使用原生环境 builtin-host-{}",
+                        row.summary.name, row.summary.id, agent, agent
+                    )));
+                }
+                let payload = decrypt_row_payload(&state, &row)?;
+                if let Some(Ok((dir, is_host))) =
+                    crate::account_dirs::resolve_account_dir(agent, &payload, &user_home)
+                {
+                    if !is_host {
+                        let task_agent = agent;
+                        let task_dir = dir.clone();
+                        let task_home = user_home.clone();
+                        let task_data = state.config.data_dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::account_dirs::ensure_account_dir_skeleton(
+                                task_agent, &task_dir, &task_home, &task_data,
+                            )
+                        })
+                        .await;
+                    }
+                    (dir, is_host, row.summary.id.clone(), row.summary.name.clone())
+                } else {
+                    (user_home.clone(), true, row.summary.id.clone(), row.summary.name.clone())
+                }
+            }
+        };
+
+    let (env_map, _unset_env) = crate::account_dirs::build_profile_env_spec(
+        agent,
+        if is_host_default {
+            None
+        } else {
+            Some(target_dir.as_path())
+        },
+        is_host_default,
+    );
+
+    let argv: Vec<String> = match agent {
+        AgentKind::Opencode => vec![
+            opencode_login_binary(),
+            "auth".to_string(),
+            "login".to_string(),
+        ],
+        _ => vec![agent.default_binary().to_string()],
+    };
+
+    let mut labels = BTreeMap::new();
+    labels.insert("agent_panel.managed".to_string(), "true".to_string());
+    labels.insert("agent_panel.agent".to_string(), agent.as_str().to_string());
+    labels.insert("agent_panel.profile_id".to_string(), resolved_profile_id.clone());
+    labels.insert("agent_panel.profile_name".to_string(), resolved_profile_name);
+    labels.insert(
+        "agent_panel.purpose".to_string(),
+        format!("{}-login", agent.as_str()),
+    );
+    let terminal_name = format!(
+        "{}-login-{}",
+        agent.as_str(),
+        resolved_profile_id.chars().take(12).collect::<String>()
+    );
+    let term = state
+        .herdr
+        .run_terminal(RunTerminalParams {
+            argv: argv.clone(),
+            cwd: user_home.display().to_string(),
+            name: Some(terminal_name),
+            env: env_to_btree(env_map.clone()),
+            labels,
+            outlive_parent: true,
+            no_parent: true,
+            no_notify: true,
+        })
+        .await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "agent": agent.as_str(),
+        "profileId": resolved_profile_id,
+        "paneId": term.address.clone(),
+        "terminal": term.address.clone(),
+        "address": term.address,
+        "name": term.name,
+        "argv": argv,
+        "accountDir": target_dir.display().to_string(),
+        "isHostDefault": is_host_default,
+        "env": env_map,
+    })))
+}

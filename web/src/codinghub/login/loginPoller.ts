@@ -15,7 +15,7 @@ export const LOGIN_TIMEOUT_MS = 900_000;
 export const DEFAULT_LOGIN_TIMEOUT_MS = LOGIN_TIMEOUT_MS;
 export const LOGIN_POLL_TIMEOUT_MS = LOGIN_TIMEOUT_MS;
 
-export type LoginPollerStatus = "idle" | "polling" | "succeeded" | "timeout" | "closed";
+export type LoginPollerStatus = "idle" | "polling" | "succeeded" | "timeout" | "failed" | "closed";
 
 export interface LoginPollerSnapshot {
   status: LoginPollerStatus;
@@ -33,6 +33,8 @@ export interface LoginPollerStartOptions {
   profileId: string;
   label?: string;
   paneId?: string | null;
+  previousStatus?: string;
+  previousCheckedAt?: string;
   intervalMs?: number;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -41,6 +43,8 @@ export interface LoginPollerStartOptions {
 export interface StartAccountLoginOptions {
   profileId: string;
   label?: string;
+  previousStatus?: string;
+  previousCheckedAt?: string;
   onCloseSettings: () => void;
   onOpenPane: (paneId: string) => void;
   intervalMs?: number;
@@ -114,6 +118,12 @@ function start(options: LoginPollerStartOptions): void {
       ? options.timeoutMs
       : LOGIN_TIMEOUT_MS;
 
+  const startedAt = Date.now();
+  const prevStatusLower = (options.previousStatus ?? "").trim().toLowerCase();
+  const startedValid = prevStatusLower === "valid" || prevStatusLower.startsWith("valid ");
+  const prevCheckedAt = (options.previousCheckedAt ?? "").trim();
+  let sawNonValid = false;
+
   setSnapshot({
     status: "polling",
     phase: "polling",
@@ -121,9 +131,17 @@ function start(options: LoginPollerStartOptions): void {
     profileId: options.profileId,
     label: options.label ?? null,
     paneId: options.paneId ?? null,
-    startedAt: Date.now(),
+    startedAt,
     error: null,
   });
+
+  const extractCheckedAt = (rec: Record<string, unknown>): string => {
+    for (const k of ["checkedAt", "checked_at", "updatedAt", "updated_at", "lastCheckedAt", "last_checked_at"]) {
+      const v = rec[k];
+      if (typeof v === "string" && v.trim() !== "") return v.trim();
+    }
+    return "";
+  };
 
   const tick = async (): Promise<void> => {
     if (gen !== generation) return;
@@ -146,11 +164,18 @@ function start(options: LoginPollerStartOptions): void {
         body = null;
       }
       if (gen !== generation) return;
-      const status =
-        body && typeof body === "object"
-          ? (body as Record<string, unknown>).status
-          : undefined;
+      const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+      const status = rec?.status;
       if (status === "valid") {
+        if (startedValid && !sawNonValid) {
+          const checkedAt = rec ? extractCheckedAt(rec) : "";
+          const parsedTs = checkedAt ? Date.parse(checkedAt) : Number.NaN;
+          const isNewerTs =
+            checkedAt !== "" &&
+            checkedAt !== prevCheckedAt &&
+            (Number.isNaN(parsedTs) ? prevCheckedAt !== "" : parsedTs >= startedAt);
+          if (!isNewerTs) return;
+        }
         stopTimers();
         generation += 1;
         setSnapshot({
@@ -160,6 +185,8 @@ function start(options: LoginPollerStartOptions): void {
           state: "succeeded",
           error: null,
         });
+      } else if (typeof status === "string" && status.trim() !== "") {
+        sawNonValid = true;
       }
     } catch {
       // 单次检测失败不终止轮询：下个周期重试，直到成功 / 超时 / 面板关闭。
@@ -240,18 +267,46 @@ function paneIdFromLoginTerminalBody(body: unknown): string {
  *   3. `onOpenPane(paneId)`；
  *   4. `loginPoller.start({ profileId, label, paneId })`。
  */
+function errorFromLoginTerminalBody(body: unknown, status: number): string {
+  if (body && typeof body === "object") {
+    const rec = body as Record<string, unknown>;
+    for (const k of ["error", "message", "detail"]) {
+      const v = rec[k];
+      if (typeof v === "string" && v.trim() !== "") return v.trim();
+    }
+  }
+  return status > 0 ? `HTTP ${status}` : "network_error";
+}
+
 export async function startAccountLogin(
   options: StartAccountLoginOptions,
 ): Promise<string> {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  const res = await fetchImpl(
-    `/_panel/api/v1/profiles/${encodeURIComponent(options.profileId)}/login-terminal`,
-    {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-    },
-  );
+  let res: Response;
+  try {
+    res = await fetchImpl(
+      `/_panel/api/v1/profiles/${encodeURIComponent(options.profileId)}/login-terminal`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+  } catch (err) {
+    stopTimers();
+    generation += 1;
+    setSnapshot({
+      status: "failed",
+      phase: "failed",
+      state: "failed",
+      profileId: options.profileId,
+      label: options.label ?? null,
+      paneId: null,
+      startedAt: Date.now(),
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return "";
+  }
   let body: unknown = null;
   try {
     body = await res.json();
@@ -259,6 +314,24 @@ export async function startAccountLogin(
     body = null;
   }
   const paneId = paneIdFromLoginTerminalBody(body);
+  if (!res.ok || paneId === "") {
+    stopTimers();
+    generation += 1;
+    const errText = !res.ok
+      ? errorFromLoginTerminalBody(body, res.status)
+      : "no_terminal_address";
+    setSnapshot({
+      status: "failed",
+      phase: "failed",
+      state: "failed",
+      profileId: options.profileId,
+      label: options.label ?? null,
+      paneId: null,
+      startedAt: Date.now(),
+      error: errText,
+    });
+    return "";
+  }
 
   options.onCloseSettings();
   options.onOpenPane(paneId);
@@ -266,6 +339,8 @@ export async function startAccountLogin(
     profileId: options.profileId,
     label: options.label,
     paneId,
+    previousStatus: options.previousStatus,
+    previousCheckedAt: options.previousCheckedAt,
     intervalMs: options.intervalMs,
     timeoutMs: options.timeoutMs,
     fetchImpl: options.fetchImpl,

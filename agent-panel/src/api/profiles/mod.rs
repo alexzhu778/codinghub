@@ -55,6 +55,8 @@ mod login_import;
 pub use login_import::*;
 mod pi_login;
 pub use pi_login::*;
+mod pi_providers;
+pub use pi_providers::*;
 mod attach_check;
 pub use attach_check::*;
 mod runtime_settings;
@@ -72,3 +74,5 @@ pub use models_generic::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod stage207_tests;

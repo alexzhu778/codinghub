@@ -4,8 +4,8 @@
 export const MEMORY_JA: Record<string, string> = {
   "Back to memory": "メモリーに戻る",
   "Changed": "変更日時",
-  "Changed outside Ovis": "Ovis の外で変更",
-  "Command line · ovis memory add": "コマンドライン · ovis memory add",
+  "Changed outside CodingHub": "CodingHub の外で変更",
+  "Command line": "コマンドライン",
   "Confirmed": "確認済み",
   "Agents will get only notes you confirm. Unconfirmed ones go away by themselves after 14 days.": "エージェントには確認したメモだけが渡されるようになります。未確認のメモは 14 日後に自動で消えます。",
   "The list could not be refreshed, so it may be out of date.": "一覧を更新できなかったため、最新ではない可能性があります。",
@@ -64,4 +64,5 @@ export const MEMORY_JA: Record<string, string> = {
   "who typed it is not known": "誰が入力したかは不明",
   "{date} (default)": "{date} (既定)",
   "{when} · version {rev}": "{when} · 第 {rev} 版",
+  "Memory|notes": "メモリー",
 };

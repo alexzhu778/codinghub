@@ -87,6 +87,8 @@ export interface AgentDefaultRuntimeSettingsResponse {
   modelsUpdatedAt?: string | null;
   /** `modelsUpdatedAt` 的别名（后端亦可能返回 `updatedAt`）。 */
   updatedAt?: string | null;
+  /** Stage 166 D-105: 原生环境是否已配置（未返回时为 undefined，保持兼容）。 */
+  nativeConfigured?: boolean;
 }
 
 export interface RefreshAgentModelsResult {
@@ -522,6 +524,12 @@ export function normalizeAgentDefaultRuntimeSettingsResponse(
     raw.accounts ?? settingsSource.accounts ?? nestedSource?.accounts,
   );
   const maxEnabledModels = pickPositiveInt(raw, capabilities, settingsSource, nestedSource);
+  const rawNativeConfigured =
+    typeof raw.nativeConfigured === "boolean"
+      ? raw.nativeConfigured
+      : typeof raw.native_configured === "boolean"
+        ? raw.native_configured
+        : undefined;
   return {
     runtimeSettings: cropAgentDefaultRuntimeSettings(settingsSource),
     capabilities,
@@ -533,6 +541,7 @@ export function normalizeAgentDefaultRuntimeSettingsResponse(
     piEffective,
     modelsUpdatedAt,
     updatedAt: modelsUpdatedAt,
+    ...(rawNativeConfigured !== undefined ? { nativeConfigured: rawNativeConfigured } : {}),
   };
 }
 

@@ -9,7 +9,6 @@ import { lookupCodingHubTranslation } from "./i18n/index.ts";
 import { translate } from "../lib/i18n.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { withLanguages } from "../lib/test-helpers.ts";
-import type { UpdatesModel } from "../lib/updates.ts";
 import { AboutPage } from "../components/SettingsAboutPage.tsx";
 
 const webRoot = join(import.meta.dir, "..", "..");
@@ -57,8 +56,9 @@ export interface RawDialogUsage {
 }
 
 /**
- * 手写 dialog 唯一允许文件：共用弹窗外壳本身，以及顶栏用量浮动气泡
+ * 手写 dialog 白名单（文件级）：共用弹窗外壳本身，以及顶栏用量浮动气泡
  * （无输入框、非遮罩模态框）。其余任何文件出现手写 dialog 属性均视为未换用外壳。
+ * 另见下方 PluginChatView 图片灯箱的精确单点例外。
  */
 const RAW_DIALOG_ALLOWED_FILES = new Set([
   "src/codinghub/ui/CodingHubModal.tsx",
@@ -66,8 +66,47 @@ const RAW_DIALOG_ALLOWED_FILES = new Set([
 ]);
 
 /**
+ * 唯一允许的手写对话框例外：PluginChatView 的全屏图片灯箱（看图浮层，不是表单弹窗）。
+ * 只认该文件中带灯箱标记的同一个 `<div` 开标签；该文件其他位置或任何其他文件
+ * 手写 role="dialog" 仍会报红。
+ */
+const RAW_DIALOG_ALLOWED_LIGHTBOX_FILE = "src/codinghub/sidebar/PluginChatView.tsx";
+
+function isAllowedLightboxDialog(file: string, text: string, matchIndex: number): boolean {
+  if (file !== RAW_DIALOG_ALLOWED_LIGHTBOX_FILE) return false;
+  const tagStart = text.lastIndexOf("<", matchIndex);
+  if (tagStart < 0) return false;
+  let braceDepth = 0;
+  let quote: string | null = null;
+  let tagEnd = -1;
+  for (let i = tagStart; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+    } else if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+    } else if (ch === ">" && braceDepth === 0) {
+      tagEnd = i;
+      break;
+    }
+  }
+  if (tagEnd < matchIndex) return false;
+  const openTag = text.slice(tagStart, tagEnd + 1);
+  return (
+    /^<div\b/.test(openTag) &&
+    (openTag.includes('data-plugin-chat-lightbox="1"') || openTag.includes("ch-pchat-lightbox"))
+  );
+}
+
+/**
  * 全量扫描手写 dialog 用法（阶段 140 S2 静态检查）：默认扫描整个 src/codinghub，
- * 排除 *.test.tsx，并跳过 RAW_DIALOG_ALLOWED_FILES 白名单。
+ * 排除 *.test.tsx，并跳过 RAW_DIALOG_ALLOWED_FILES 白名单与灯箱精确例外。
  * 待其余批次合入后即可直接断言全量为空；本批先断言 settings 子树为空。
  */
 export function findRawDialogUsages(scanRoot = "src/codinghub"): RawDialogUsage[] {
@@ -85,6 +124,7 @@ export function findRawDialogUsages(scanRoot = "src/codinghub"): RawDialogUsage[
     const lines = text.split("\n");
     for (const match of text.matchAll(pattern)) {
       const index = match.index ?? 0;
+      if (isAllowedLightboxDialog(file, text, index)) continue;
       const line = text.slice(0, index).split("\n").length;
       usages.push({ file, line, snippet: lines[line - 1]?.trim() ?? "" });
     }
@@ -120,17 +160,13 @@ describe("brand rename", () => {
     expect(renameBrandText("Edit ~/.config/ovis/config.toml for Ovis")).toBe("Edit ~/.config/ovis/config.toml for CodingHub");
   });
 
-  it("CH-35/CH-36: ovisUpdate hidden — App gates notices and useUpdates, About shows Ovis core version verbatim without update controls", () => {
+  it("CH-35/CH-36/S230: ovisUpdate hidden — App gates notices and useUpdates, About shows CodingHub version without Ovis or update controls", () => {
     expect(HIDE_UPSTREAM.ovisUpdate).toBe(true);
     const appSource = readFileSync(join(webRoot, "src/App.tsx"), "utf8");
     expect(appSource).toContain("useUpdates(locked === false && !HIDE_UPSTREAM.ovisUpdate)");
     expect(appSource).toContain("!HIDE_UPSTREAM.ovisUpdate && <UpdateNotice");
     expect(appSource).toContain("!HIDE_UPSTREAM.ovisUpdate && <DesktopUpdateNotice");
 
-    const updatesStub = {
-      status: null, error: null, busy: false, needsReload: false, reload: null,
-      notes: null, installed: null, request: async () => undefined, failure: null, offered: null,
-    } as unknown as UpdatesModel;
     const prevAppVersion = (globalThis as Record<string, unknown>).__APP_VERSION__;
     (globalThis as Record<string, unknown>).__APP_VERSION__ = "0.5.16";
     let htmlEn = "";
@@ -139,26 +175,14 @@ describe("brand rename", () => {
       htmlEn = withLanguages(["en"], () =>
         renderToStaticMarkup(
           createElement(SettingsProvider, {
-            children: createElement(AboutPage, {
-              updates: updatesStub,
-              herdrVersion: "0.9.99",
-              herdrRuntime: "herdr",
-              herdrRuntimeFacts: null,
-              bridgesFollow: true,
-            }),
+            children: createElement(AboutPage),
           }),
         ),
       );
       htmlZh = withLanguages(["zh"], () =>
         renderToStaticMarkup(
           createElement(SettingsProvider, {
-            children: createElement(AboutPage, {
-              updates: updatesStub,
-              herdrVersion: "0.9.99",
-              herdrRuntime: "herdr",
-              herdrRuntimeFacts: null,
-              bridgesFollow: true,
-            }),
+            children: createElement(AboutPage),
           }),
         ),
       );
@@ -166,13 +190,12 @@ describe("brand rename", () => {
       if (prevAppVersion === undefined) delete (globalThis as Record<string, unknown>).__APP_VERSION__;
       else (globalThis as Record<string, unknown>).__APP_VERSION__ = prevAppVersion;
     }
-    expect(htmlEn).toContain("Ovis core 0.5.16");
-    expect(htmlEn).not.toContain("CodingHub core 0.5.16");
-    expect(htmlEn).not.toContain("0.9.99");
+    expect(htmlEn).toContain("CodingHub 0.5.16");
+    expect(htmlEn).not.toContain("Ovis");
     expect(htmlEn).not.toContain("Check for updates");
     expect(htmlEn).not.toContain("Running 0.5.16");
-    expect(htmlZh).toContain("Ovis 内核版本 0.5.16");
-    expect(htmlZh).not.toContain("CodingHub 内核版本");
+    expect(htmlZh).toContain("CodingHub 版本 0.5.16");
+    expect(htmlZh).not.toContain("Ovis");
   });
 
   it("applies through translate and the CodingHub dictionary lookup", () => {

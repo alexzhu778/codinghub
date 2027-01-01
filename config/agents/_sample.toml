@@ -31,10 +31,14 @@ panel_config = true           # 必填：面板是否提供配置（omp = false�
 # JSON null 一律省略不写。gen-engines.mjs 原样搬进 engines.json，脚本侧零改动消费。
 [engine]
 kind = "herdrNative"          # 例：引擎种类（herdrNative / customShell 等）。使用者：scripts/engines.mjs 等（经 engines.json）
-seat = true                   # 可选：是否允许作为项目席位（含初始化绑定与「换 Agent 重生」目标）。使用者：initializer/src/server.mjs / scripts/rotate.mjs 席位引擎清单
+seat = true                   # 可选：是否允许作为项目席位（含初始化绑定与「换 Agent 重生」目标）。使用者：codinghub-core / codinghub rotate 席位引擎清单
 hcAgent = "antigravity"       # 例：herdr 报的 agent 名。使用者：hc / watchdog / revive
 matchArgv = '\bagy\b'         # 例：从进程 argv 认引擎的正则；含反斜杠的串用字面串 '…'（反斜杠原样，不必双写）
 trustKeys = ["enter"]         # 例：信任确认框要按的键序列；标量数组可单行、可跨行、可带尾逗号；空数组写 []
+[engine.launchPrompt]          # 启动时直接带入首句的 CLI 参数拼装规则（D-153）
+mode = "positional"            # "positional"（位置参数）| "flag"（flag + 文本）| "no"（不支持）
+flag = ""                      # mode = "flag" 时填具体 flag（如 agy 用 "-i"），其余留空
+
 [engine.sessionStore]         # 例：嵌套对象的写法——子表；父表的标量键写在其前面
 type = "agyDb"                # 例：会话库类型。使用者：engines.mjs 的会话发现分支
 conversationsDir = "~/.gemini/antigravity-cli/conversations"  # 例：会话目录（家目录写 ~；隔离账号目录写 {account_home}/…）
@@ -82,17 +86,17 @@ visibleTimeoutMs = 10000      # 例：可见性判败时限毫秒
 
 #### engine.rotate：会话内重生活参数（阶段 092 S5）
 
-# 7 家有重生能力的引擎各写一段。键均为活参数：rotate.mjs 读取后决定 /new 路径与 id 回读方式。
+# 7 家有重生能力的引擎各写一段。键均为活参数：codinghub rotate 读取后决定 /new 路径与 id 回读方式。
 [engine.rotate]
-supportsInPlaceNew = true      # 必填：该引擎是否支持会话内 /new（false 走退出再启动回退）。使用者：scripts/rotate.mjs
-newSessionCommand = "/new"     # 必填：/new 命令原文（不支持时写空串 ""）。使用者：scripts/rotate.mjs
-postNewCommandTemplate = ""    # 必填：/new 成功后补投命令模板（{effort} 替换为档位；无则写空串 ""）。使用者：scripts/rotate.mjs
-newIdSource = "screen_regex"   # 必填：新原生会话 id 读取方式（transcript_latest / rollout_or_status / conversations_latest / session_jsonl_latest / screen_regex / relaunch）。使用者：scripts/rotate.mjs
-newIdScreenRegex = 'Started a new session \(([^)\s]+)\)'   # 可选：newIdSource=screen_regex 时的屏显正则（第 1 捕获组为新 id）。使用者：scripts/rotate.mjs
+supportsInPlaceNew = true      # 必填：该引擎是否支持会话内 /new（false 走退出再启动回退）。使用者：codinghub rotate
+newSessionCommand = "/new"     # 必填：/new 命令原文（不支持时写空串 ""）。使用者：codinghub rotate
+postNewCommandTemplate = ""    # 必填：/new 成功后补投命令模板（{effort} 替换为档位；无则写空串 ""）。使用者：codinghub rotate
+newIdSource = "screen_regex"   # 必填：新原生会话 id 读取方式（transcript_latest / rollout_or_status / conversations_latest / session_jsonl_latest / screen_regex / relaunch）。使用者：codinghub rotate
+newIdScreenRegex = 'Started a new session \(([^)\s]+)\)'   # 可选：newIdSource=screen_regex 时的屏显正则（第 1 捕获组为新 id）。使用者：codinghub rotate
 allowedEfforts = ["low", "medium", "high"]   # 必填：该引擎允许的思考档位集合（小写，非空、无重复）。使用者：engines.mjs 的 validateEngineEffort / buildModelEffortArgs
 preserveConfigYml = false       # 可选：启动带 --model 是否须保护用户 config.yml（omp 为 true）。使用者：engines.mjs 的 omp 防改写原语
 supportsCliModelFlag = true     # 可选：TUI 根命令是否接受 --model（opencode 为 false，构建参数时零输出）。使用者：engines.mjs 的 buildModelEffortArgs
-effortObservable = false        # 可选：在位 /new 后是否可从屏幕或会话记录稳定读出思考档位（true 时读不出档位亦判失败回退）。使用者：scripts/rotate.mjs
+effortObservable = false        # 可选：在位 /new 后是否可从屏幕或会话记录稳定读出思考档位（true 时读不出档位亦判失败回退）。使用者：codinghub rotate
 rawCommandChannels = ["pty"]    # 可选：常规 mail.channels 均不接受 raw-command 时的键入类通道兜底（non-empty 字符串数组、无重复；只许 [engine.mail.channel.<名>] 中 needs 含 screen / keys / paste / typing 的通道，可标 support = "no"）。使用者：mail/steps/dispatch.mjs 的 resolveRawCommandFallbackChannels
 [engine.rotate.effortDisplayLabels]   # 可选：档位 → 官方显示名后缀（如 agy 的 High）；写展示名的引擎用
 low = "Low"                     # 例：low 档位的显示名后缀

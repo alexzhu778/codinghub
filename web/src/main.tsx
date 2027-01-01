@@ -11,6 +11,7 @@ import type { Root } from "react-dom/client";
 import "./fonts/fonts.css";
 import "./styles.css";
 import { App } from "./App.tsx";
+import { installOvisdUnavailableInterceptor, OvisdUnavailableOverlay } from "./codinghub/OvisdUnavailableOverlay.tsx";
 import { AppCrash, CrashProbe } from "./components/AppCrash.tsx";
 import { LazySurface } from "./components/LazySurface.tsx";
 import { SettingsDialog } from "./components/lazySurfaces.ts";
@@ -36,6 +37,7 @@ const FileReader = lazyComponent(() => import("./components/FileReader.tsx").the
 watchSheetExits();
 startFoldRail();
 reloadRestoredAppPage();
+installOvisdUnavailableInterceptor();
 
 const container = document.getElementById("root");
 if (!container) throw new Error("#root is missing from index.html");
@@ -47,9 +49,9 @@ const reader = readerFromSearch(pageSearch());
 reloadWhenReaderChanges(reader);
 
 window.addEventListener("error", (event) => {
-  if (isReportableWindowError(event.error, event.message)) console.error("Ovis: uncaught error", event.error ?? event.message);
+  if (isReportableWindowError(event.error, event.message)) console.error("CodingHub: uncaught error", event.error ?? event.message);
 });
-window.addEventListener("unhandledrejection", (event) => console.error("Ovis: unhandled rejection", event.reason));
+window.addEventListener("unhandledrejection", (event) => console.error("CodingHub: unhandled rejection", event.reason));
 
 // A render error the parts below do not catch would unmount the whole tree and leave the page
 // blank, and an installed web app has no reload button: AppCrash offers one. It sits outside
@@ -59,6 +61,7 @@ function renderApp(): Root {
   root.render(
     <StrictMode>
       <RenderBoundary resetKey={null} fallback={(_retry, error) => <AppCrash error={error} />}>
+        <OvisdUnavailableOverlay />
         <CrashProbe region="root" />
         <SettingsProvider>
           {signInReturn !== null ? <SignInReturn params={signInReturn} /> : reader !== null ? <LazySurface mode="page"><FileReader target={reader} /></LazySurface> : <App />}

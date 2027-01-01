@@ -48,6 +48,76 @@
     {
       "sha256": "4fd5a8d71126c6bfc30b3b3e94863d04570990db3e4f3c662a4662085da23374",
       "source": "AGENTS.md.toolbox"
+    },
+    {
+      "sha256": "3f5030c2f6da3606c249ca3994c80357f508dbb19ea8d2b8fa15c4fc1838be74",
+      "source": "AGENTS.md.toolbox"
+    },
+    {
+      "sha256": "edbbfaf6f42d98facf71066ecf2e7a90bcf8a4db1fafb0d112909d9056b76a44",
+      "source": "AGENTS.md.toolbox"
+    },
+    {
+      "sha256": "2a575e1206c2c21a57baae8a3d448938c3ae61b4dccd2c9317ec93dcf3e34b10",
+      "source": "AGENTS.md.toolbox"
+    },
+    {
+      "sha256": "f5f849124baf73fba2f4d41cbb4f88d433e7cdff2e9cb2b3315de3ff36abd4fd",
+      "source": "AGENTS.md.toolbox"
+    },
+    {
+      "sha256": "a7dc5cc29b1ee3dcb3d66329a336e330f00ada7d63d9cce2ae4a65be74f624bd",
+      "source": "stage153-derived-project"
+    },
+    {
+      "sha256": "13c287a9e8ee3666ba38b5aaeb14b2f8c7bcf29d06247de9a6efc22104cb143e",
+      "source": "AGENTS.md.toolbox",
+      "note": "stage170 workflow layering header"
+    },
+    {
+      "sha256": "014ca8fedd39a254b754e8919a98cf56c51ec840a843ef23039e4ef8a9bd3ba9",
+      "source": "AGENTS.md.toolbox",
+      "note": "d120 decisions co-write"
+    },
+    {
+      "sha256": "23124de2dd366b9fd7cdb3e95e854c69df6ce5779018f9cd4f5ec28b6ada71a1",
+      "source": "d120-derived-project"
+    },
+    {
+      "sha256": "2c4d12a4f0d1e641bb036549f04af6856e279d00426f282dc5586ba492049fdf",
+      "source": "AGENTS.md.toolbox",
+      "note": "c1567 single active deploy stage parallel coding"
+    },
+    {
+      "sha256": "385f2db8f2987e14f30670a07447c3926525c29bdb131633a799af65bc1a24d0",
+      "source": "c1567-derived-project"
+    },
+    {
+      "sha256": "9f0c62dfdf1b059de58d7b109d49f853c68e6c48f1653714e39f9aab8dca8fb5",
+      "source": "AGENTS.md.toolbox",
+      "note": "s193 drop scaffold.mjs"
+    },
+    {
+      "sha256": "9a78a2d16ff9989891b4f20b01bbbc1d6b79cba53917a03a15a7d9c7f2205d5a",
+      "source": "s193-derived-project"
+    },
+    {
+      "sha256": "453617eb643cd2fbad9321c75f611f5b8ff7e0eefc79609f1f91302792e2b505",
+      "source": "AGENTS.md.toolbox",
+      "note": "s199 external cargo cache"
+    },
+    {
+      "sha256": "adfdf29dda51c455f9a7d413743b12cf43a9a5b9164e5eb019dea73688d59792",
+      "source": "s199-derived-project"
+    },
+    {
+      "sha256": "23333f83b774c078705ab5149a518f5e60fbc1fabdac2bd1ecbf105c18ef5993",
+      "source": "AGENTS.md.toolbox",
+      "note": "s233 default xdg cache root"
+    },
+    {
+      "sha256": "d84b403634e24d5e5523d61d256e3708ce0e4438eff1b50c077d9d9250f78c34",
+      "source": "s233-derived-project"
     }
   ],
   "chat": [
@@ -102,6 +172,34 @@
     {
       "sha256": "0f81e382961dfe5bc7e3b2e66771689cb0cea0788c215a56b9e20d3ed0e562e2",
       "source": "AGENTS.chat.md"
+    },
+    {
+      "sha256": "2ae8531dc641507166856b6304b9001440dfd0b7663af06b0dfffd109992fa30",
+      "source": "AGENTS.chat.md"
+    },
+    {
+      "sha256": "b77e2eb6833db72be207c26eed7fe23328ad7328c0376136fe962493e0a4a384",
+      "source": "AGENTS.chat.md"
+    },
+    {
+      "sha256": "d59992f75e3747ff7856f1ede63b48576778a67a5940ca3bb9f51b67ba41c604",
+      "source": "AGENTS.chat.md",
+      "note": "c1567 single active deploy stage parallel coding"
+    },
+    {
+      "sha256": "cd07ff5a1630c1e009dbf55a9efa1f392673c22a743ea073f3cd1444d95b215d",
+      "source": "AGENTS.chat.md",
+      "note": "s193 drop scaffold.mjs"
+    },
+    {
+      "sha256": "eeead02dc77204dcb0b7338c1a9345d18c8606afcc66d518560d8c8c24944346",
+      "source": "AGENTS.chat.md",
+      "note": "s199 external cargo cache"
+    },
+    {
+      "sha256": "b4993379ad0da11c32c3de24869762e98ca646c8d03ef0136814ec4c0415a34c",
+      "source": "AGENTS.chat.md",
+      "note": "s233 default xdg cache root"
     }
   ]
 }

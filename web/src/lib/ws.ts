@@ -1305,9 +1305,7 @@ export class HerdrSocket {
     if (this.connected) this.rawSend({ type: "role", mode });
   }
 
-  canInput(paneId: string): boolean {
-    return this.takesKey(paneId);
-  }
+  canInput(paneId: string): boolean { return this.takesKey(paneId); }
 
   /**
    * The one gate every key to a pane passes (canInput, sendInput, sendKeys). A key captured at `typedAt` (markTyped;
@@ -1318,9 +1316,11 @@ export class HerdrSocket {
    * while it waits for its pong are held.
    */
   /** whether this connection's link has been up since `typedAt` (markTyped) without a loss: a key captured then may go */
-  linkedSince(typedAt: number): boolean {
+  linkedSince(typedAt: number): boolean { this.noteNetwork(); return this.linkUpAt !== null && typedAt > this.linkUpAt; }
+
+  probingInput(paneId: string, typedAt?: number): number | null {
     this.noteNetwork();
-    return this.linkUpAt !== null && typedAt > this.linkUpAt;
+    return this.probing && this.linkUpAt !== null && (typedAt === undefined || typedAt > this.linkUpAt) && this.connected && this.mode === "interact" && this.inputReady.has(paneId) ? this.linkUpAt : null;
   }
 
   private takesKey(paneId: string, typedAt?: number): boolean {

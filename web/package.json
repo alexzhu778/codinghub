@@ -18,7 +18,7 @@
     "typecheck": "bun scripts/typecheck.ts",
     "codinghub:check": "PATH=\"$HOME/.bun/bin:$PATH\" bun src/codinghub/check.ts",
     "check": "bun scripts/check.ts",
-    "test": "bun test",
+    "test": "bun scripts/run-tests.mjs",
     "test:unit": "bun scripts/ci-tests.ts unit",
     "test:integration": "bun scripts/ci-tests.ts integration",
     "test:ui": "bun run build && bun scripts/ui-regression.ts && bun scripts/ui-terminal-regression.ts && bun scripts/ui-ime-regression.ts && bun scripts/ui-access-regression.ts && bun scripts/ui-contexts-regression.ts && bun scripts/ui-contexts-layout-regression.ts && bun scripts/sticky-modifiers-regression.ts",

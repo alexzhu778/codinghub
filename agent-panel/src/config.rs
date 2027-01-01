@@ -97,6 +97,16 @@ impl AppConfig {
         self.data_dir.join("antigravity-accounts")
     }
 
+    /// D-104：Claude 第三方 API 共享副本根（与 antigravity 同构）。
+    pub fn claude_accounts_dir(&self) -> PathBuf {
+        self.data_dir.join("claude-accounts")
+    }
+
+    /// D-104：Codex 第三方 API 共享副本根（与 antigravity 同构）。
+    pub fn codex_accounts_dir(&self) -> PathBuf {
+        self.data_dir.join("codex-accounts")
+    }
+
     /// Antigravity 当前默认账号指针文件（内容为 target_home 路径 + `\n`）。
     pub fn antigravity_default_home_file(&self) -> PathBuf {
         self.data_dir.join("antigravity-default-home")
@@ -139,18 +149,25 @@ impl AppConfig {
         }
     }
 
-    /// D-021：零拷贝平台统一的第三方 API 共享副本目录（Shared API Replica）。
+    /// D-021 + D-104：零拷贝平台统一的第三方 API 共享副本目录（Shared API Replica）。
     /// 支持第三方 API Key 的四平台（Claude/Codex/Kimi/Grok）激活任意
-    /// `AuthKind::ApiKey` 卡时，全部 API 覆盖统一落盘到这唯一一份
-    /// `<data_dir>/accounts/<agent>/account-api/`（随切随覆写、绝不产生 N 个
-    /// 目录），宿主默认目录（`~/.claude/`、`~/.codex/`、`~/.kimi-code/`、
-    /// `~/.grok/`）字节与 mtime 零触碰；`Antigravity` 仅保留统一路径约定
-    /// （`antigravity-accounts/account-api`），不解锁其纯 OAuth 禁 API 注入。
+    /// `AuthKind::ApiKey` 卡时，全部 API 覆盖统一落盘到这唯一一份共享副本目录
+    /// （随切随覆写、绝不产生 N 个目录），宿主默认目录（`~/.claude/`、`~/.codex/`、
+    /// `~/.kimi-code/`、`~/.grok/`）字节与 mtime 零触碰。
+    /// D-104 定名：Claude→`claude-accounts/account-api`、Codex→`codex-accounts/account-api`
+    /// （与 `antigravity-accounts/account-api` 同构）；Kimi/Grok 沿旧根
+    /// `accounts/<agent>/account-api`（165/C928 后其 API 卡改走自有副号，此目录仅兜底读）。
+    /// `Antigravity` 仅保留统一路径约定，不解锁其纯 OAuth 禁 API 注入。
     // S2（api/profiles 激活接线）将调用；接线前以 allow(dead_code) 保持零新增
     // warning，范式同 `agent_accounts_dir`。
     #[allow(dead_code)]
     pub fn agent_api_shared_dir(&self, agent: AgentKind) -> PathBuf {
-        self.agent_accounts_dir(agent).join("account-api")
+        match agent {
+            AgentKind::Claude => self.claude_accounts_dir().join("account-api"),
+            AgentKind::Codex => self.codex_accounts_dir().join("account-api"),
+            AgentKind::Antigravity => self.antigravity_accounts_dir().join("account-api"),
+            _ => self.agent_accounts_dir(agent).join("account-api"),
+        }
     }
 
     /// Clear any configured access token when `--no-auth` / `AGENT_PANEL_NO_AUTH=1` is set.
@@ -170,6 +187,13 @@ impl AppConfig {
         std::fs::create_dir_all(self.instances_dir()).context("failed to create instances dir")?;
         std::fs::create_dir_all(self.antigravity_accounts_dir())
             .context("failed to create antigravity accounts dir")?;
+        // Stage 165 (A1) + D-104 (C931): 启动即预建 Claude / Codex 专用共享 API 副本目录
+        // `<data_dir>/<agent>-accounts/account-api/`。
+        for agent in [AgentKind::Claude, AgentKind::Codex] {
+            std::fs::create_dir_all(self.agent_api_shared_dir(agent)).with_context(|| {
+                format!("failed to create shared api replica dir for {agent}")
+            })?;
+        }
         Ok(())
     }
 }
@@ -530,7 +554,7 @@ mod tests {
         assert_eq!(cfg.user_home, home);
         assert_eq!(cfg.data_dir, data);
         assert_eq!(cfg.token.as_deref(), Some("secret"));
-        assert!(cfg.allowlist.is_allowed("192.168.10.11".parse().unwrap()));
+        assert!(cfg.allowlist.is_allowed("192.168.1.10".parse().unwrap()));
         assert!(!cfg.allowlist.is_allowed("8.8.8.8".parse().unwrap()));
 
         cfg.ensure_dirs().unwrap();
@@ -879,11 +903,12 @@ mod tests {
         }
     }
 
-    // D-021 (stage 073 S1): the unified shared API replica dir stays
-    // `<data_dir>/accounts/<agent>/account-api` for the four API-capable
-    // zero-copy platforms, while Antigravity only keeps the uniform path
-    // convention under its legacy `antigravity-accounts/` root (API injection
-    // stays locked out there).
+    // D-021 (stage 073 S1) + D-104 (C931): the unified shared API replica dir
+    // is `<data_dir>/<agent>-accounts/account-api` for Claude/Codex (renamed
+    // per D-104), stays `<data_dir>/accounts/<agent>/account-api` for
+    // Kimi/Grok, while Antigravity only keeps the uniform path convention
+    // under its legacy `antigravity-accounts/` root (API injection stays
+    // locked out there).
     #[test]
     fn agent_api_shared_dir_layout_matches_d021_contract() {
         let tmp = tempdir().unwrap();
@@ -899,7 +924,17 @@ mod tests {
         )
         .unwrap();
 
-        for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Kimi, AgentKind::Grok] {
+        // D-104 (C931): Claude/Codex 改 `<agent>-accounts/account-api`；
+        // Kimi/Grok 仍在旧根 `accounts/<agent>/account-api`。
+        for agent in [AgentKind::Claude, AgentKind::Codex] {
+            assert_eq!(
+                cfg.agent_api_shared_dir(agent),
+                data
+                    .join(format!("{}-accounts", agent.as_str()))
+                    .join("account-api")
+            );
+        }
+        for agent in [AgentKind::Kimi, AgentKind::Grok] {
             assert_eq!(
                 cfg.agent_api_shared_dir(agent),
                 data

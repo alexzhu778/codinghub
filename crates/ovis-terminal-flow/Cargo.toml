@@ -1,0 +1,13 @@
+[package]
+name = "ovis-terminal-flow"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+
+[dependencies]
+js-blank.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+indexmap = { workspace = true }
+thiserror = { workspace = true }
+regex = { workspace = true }

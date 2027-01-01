@@ -1,0 +1,33 @@
+[package]
+name = "ovis-herdr-runtime-misc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+indexmap.workspace = true
+js-blank.workspace = true
+libc.workspace = true
+ovis-agent-rules.workspace = true
+ovis-approvals-codex.workspace = true
+ovis-approvals-ext.workspace = true
+ovis-claude-store.workspace = true
+ovis-herdr-adapter-core.workspace = true
+ovis-herdr-adapter-events.workspace = true
+ovis-herdr-client.workspace = true
+ovis-herdr-core-proto.workspace = true
+ovis-herdr-env.workspace = true
+ovis-herdr-layout.workspace = true
+ovis-launch-process-utils.workspace = true
+ovis-workspace-readers.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

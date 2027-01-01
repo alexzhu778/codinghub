@@ -18,6 +18,7 @@
 import { useEffect, useState, type JSX } from "react";
 
 import { useT } from "../../../lib/i18n.ts";
+import { collectSupportedEndpoints, filterModelsWithDefaultFallback, findCommandCodeClaudeViolation, formatEntryTimestamp as formatLocalTimestamp } from "./apiEntryModelFilter.ts";
 import { ActionButton, SettingsSection, VendorBadge } from "../ui/index.ts";
 import { CodingHubModal } from "../../ui/index.ts";
 import {
@@ -212,15 +213,6 @@ function poolFieldsFromBody(body: unknown): {
   return { models, modelsUpdatedAt, modelsStale, name, vendorId, modelDetails: collectModelDetails(body) };
 }
 
-function formatLocalTimestamp(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === "") return "";
-  const date = new Date(trimmed);
-  if (Number.isNaN(date.getTime())) return trimmed;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
 /** 阶段 136 R1 #2：统一检测已选/已映射模型是否已从可用列表消失（初次载入、重开与弹窗内刷新共用）。 */
 function computeVanishedIds(
   selected: readonly string[],
@@ -296,6 +288,7 @@ export function ApiEntrySettingsDialog(props: ApiEntrySettingsDialogProps): JSX.
   const [saveError, setSaveError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [modelDetails, setModelDetails] = useState<ModelDetailsMap>({});
+  const [endpointsByModel, setEndpointsByModel] = useState<Record<string, string[]>>({});
   const [refreshFetchedCount, setRefreshFetchedCount] = useState<number | null>(null);
 
   useEffect(() => {
@@ -318,12 +311,8 @@ export function ApiEntrySettingsDialog(props: ApiEntrySettingsDialogProps): JSX.
         : ((profile?.runtimeSettings ?? {}) as Record<string, unknown>);
       const runtimeRecord = runtime as Record<string, unknown>;
       // 逐模型等级明细：运行设置体（含 runtimeSettings.availableModels 逐模型字段）+ 档案运行设置兜底。
-      let initialModelDetails: ModelDetailsMap = {
-        ...collectModelDetails(runtimeRecord),
-        ...collectModelDetails(runtimeRes.body as unknown),
-        ...collectModelDetails(profileRes.body as unknown),
-        ...collectModelDetails((profile?.runtimeSettings ?? {}) as Record<string, unknown>),
-      };
+      let initialModelDetails: ModelDetailsMap = { ...collectModelDetails(runtimeRecord), ...collectModelDetails(runtimeRes.body as unknown), ...collectModelDetails(profileRes.body as unknown), ...collectModelDetails((profile?.runtimeSettings ?? {}) as Record<string, unknown>) };
+      let initialEndpoints: Record<string, string[]> = { ...collectSupportedEndpoints(runtimeRecord), ...collectSupportedEndpoints(runtimeRes.body), ...collectSupportedEndpoints(profileRes.body), ...collectSupportedEndpoints(profile?.runtimeSettings) };
       const defaultModelInit =
         stringValue(runtimeRecord.defaultModel) || stringValue(profile?.model) || "";
       setDefaultModel(defaultModelInit);
@@ -363,6 +352,7 @@ export function ApiEntrySettingsDialog(props: ApiEntrySettingsDialogProps): JSX.
       setEnabledIds(initEnabledIds);
 
       let models = runtimeRes.availableModels ?? [];
+      let loadedVendorId = "";
       let loadedUpdatedAt = "";
       let loadedStale = false;
       if (poolId) {
@@ -374,7 +364,8 @@ export function ApiEntrySettingsDialog(props: ApiEntrySettingsDialogProps): JSX.
               const entryRecord = entry as Record<string, unknown>;
               const poolModels = poolEntryModels(entry);
               setPoolName(stringValue(entryRecord.name) || entry.label || "");
-              setPoolVendorId(stringValue(entryRecord.vendorId));
+              loadedVendorId = stringValue(entryRecord.vendorId);
+              setPoolVendorId(loadedVendorId);
               if (typeof entryRecord.modelsUpdatedAt === "string" || typeof entryRecord.modelsUpdatedAt === "number") {
                 loadedUpdatedAt = String(entryRecord.modelsUpdatedAt);
                 setModelsUpdatedAt(loadedUpdatedAt);
@@ -382,6 +373,7 @@ export function ApiEntrySettingsDialog(props: ApiEntrySettingsDialogProps): JSX.
               loadedStale = entryRecord.modelsStale === true;
               setModelsStale(loadedStale);
               initialModelDetails = { ...initialModelDetails, ...collectModelDetails(entryRecord) };
+              initialEndpoints = { ...initialEndpoints, ...collectSupportedEndpoints(entryRecord) };
               // 阶段 136 R2（C593）：池条目已刷新过（modelsUpdatedAt 非空）时一律以池列表为准（空列表也算），仅从未刷新过才回落。
               if (loadedUpdatedAt !== "" || poolModels.length > 0) {
                 models = poolModels;
@@ -394,7 +386,8 @@ export function ApiEntrySettingsDialog(props: ApiEntrySettingsDialogProps): JSX.
       }
       if (!cancelled) {
         setModelDetails(initialModelDetails);
-        setAvailableModels(models);
+        setEndpointsByModel(initialEndpoints);
+        setAvailableModels(filterModelsWithDefaultFallback(models, loadedVendorId, agent, initialEndpoints, defaultModelInit));
         const subagentModelInit = stringValue(runtimeRecord.subagentModel);
         const initSelected = dedup([
           ...initTiers.map((tier) => tier.bare),
@@ -472,13 +465,10 @@ export function ApiEntrySettingsDialog(props: ApiEntrySettingsDialogProps): JSX.
       const fields = poolFieldsFromBody(body);
       const nextModels = fields.models ?? availableModels;
       // 只替换可用模型列表：已选映射 / 已启用 / 默认 / 子代理一律保留原样。
-      const selected = dedup([
-        ...tiers.map((tier) => tier.bare),
-        ...enabledIds,
-        defaultModel,
-        subagentModel,
-      ]);
-      setAvailableModels(nextModels);
+      const selected = dedup([...tiers.map((tier) => tier.bare), ...enabledIds, defaultModel, subagentModel]);
+      const nextEndpoints = { ...endpointsByModel, ...collectSupportedEndpoints(body) };
+      setEndpointsByModel(nextEndpoints);
+      setAvailableModels(filterModelsWithDefaultFallback(nextModels, fields.vendorId || poolVendorId, agent, nextEndpoints, defaultModel));
       if (Object.keys(fields.modelDetails).length > 0) {
         setModelDetails((prev) => ({ ...prev, ...fields.modelDetails }));
       }
@@ -575,6 +565,8 @@ export function ApiEntrySettingsDialog(props: ApiEntrySettingsDialogProps): JSX.
     if (saving || loading) return;
     setValidationError(null);
     setSaveError(null);
+    const ccViolation = findCommandCodeClaudeViolation(poolVendorId, [defaultModel, subagentModel, ...enabledIds, ...tiers.map((tier) => tier.bare)]);
+    if (ccViolation) { setValidationError(ccViolation); return; }
     if (isCodex && enabledIds.length === 0 && defaultModel.trim() === "") {
       setValidationError(t("apiEntryDialog.validationCodexEmpty"));
       return;

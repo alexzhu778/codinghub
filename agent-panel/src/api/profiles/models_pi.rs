@@ -479,11 +479,8 @@ pub(crate) fn pi_builtin_catalog_models(
 /// spawn the host binary — hermetic unit tests always run against tempdir
 /// homes without a `pi` install, so the probe is skipped there.
 pub(super) fn pi_cli_list_models_sync() -> Vec<PiCliModelRow> {
-    if cfg!(test) {
-        return Vec::new();
-    }
-    let binary = AgentKind::Pi.default_binary().to_string();
-    run_pi_cli_list_models_with_timeout(&binary, Duration::from_secs(5))
+    // T890: never block page/runtime reads on the 5s `pi --list-models` CLI probe.
+    Vec::new()
 }
 
 
@@ -799,6 +796,27 @@ pub async fn update_profile_runtime_settings(
         &state.config.user_home,
     );
     strip_unsupported_runtime_settings(&mut settings, &storage_caps);
+    crate::api::api_pool::validate_commandcode_runtime(&state, &row, &settings)?;
+
+    // Stage 165 C928：Kimi/Grok ApiKey 卡运行配置只写该卡自己的独立副本目录
+    //（与 /account-env 同一解析口径）；解析不到非宿主副本目录直接 409，
+    // 绝不在写库后落到下方宿主目录分支（硬红线：面板不写入宿主目录）。
+    let mut kimi_grok_replica_dir: Option<std::path::PathBuf> = None;
+    if matches!(agent, AgentKind::Kimi | AgentKind::Grok)
+        && row.summary.auth_kind == AuthKind::ApiKey
+    {
+        let payload = decrypt_row_payload(&state, &row)?;
+        let resolved = resolve_account_dir(agent, &payload, &state.config.user_home);
+        match resolved {
+            Some(Ok((dir, false))) => kimi_grok_replica_dir = Some(dir),
+            _ => {
+                return Err(ApiError::conflict(format!(
+                    "profile {} ({}) [{}] 该卡没有独立副本目录，面板不写入宿主目录",
+                    row.summary.name, row.summary.id, agent
+                )));
+            }
+        }
+    }
 
     // Pure-config write: only `runtime_settings_json` (+ `updated_at`) changes;
     // `encrypted_payload` is never read, decrypted, or rewritten here (AT2).
@@ -939,10 +957,34 @@ pub async fn update_profile_runtime_settings(
                 }
             }
         }
+    } else if let Some(replica_dir) = kimi_grok_replica_dir.clone() {
+        // Stage 165 C928：Kimi/Grok ApiKey 卡只写自身独立副本目录（守卫已在
+        // 写库前完成，解析不到时已返回 409），绝不写宿主目录。
+        let apply_settings = settings.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            match agent {
+                AgentKind::Kimi => {
+                    crate::providers::kimi::apply_kimi_runtime_settings(
+                        &replica_dir,
+                        &apply_settings,
+                    )?;
+                }
+                AgentKind::Grok => {
+                    crate::providers::grok::GrokProvider::apply_runtime_settings_to_dir(
+                        &replica_dir,
+                        &apply_settings,
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("apply runtime settings task failed: {e}")))??;
     } else if uses_shared_api_replica(agent, row.summary.auth_kind) && row.summary.is_active_default
     {
         // D-021：活跃 ApiKey 卡的运行配置直接写单一共享 API 副本目录
-        // `<data_dir>/accounts/<agent>/account-api/`（先确保 D-017 骨架再写），
+        // `<data_dir>/<agent>-accounts/account-api/`（D-104 定名，先确保 D-017 骨架再写），
         // 绝不写宿主默认目录（字节与 mtime 零触碰）。Codex 的
         // `default_codex_home` 传空路径，绝不误杀宿主默认 managed-daemon。
         let api_dir = state.config.agent_api_shared_dir(agent);
@@ -955,9 +997,6 @@ pub async fn update_profile_runtime_settings(
                 agent, &api_dir, &user_home, &data_dir,
             )?;
             match agent {
-                AgentKind::Kimi => {
-                    crate::providers::kimi::apply_kimi_runtime_settings(&api_dir, &apply_settings)?;
-                }
                 AgentKind::Claude => {
                     crate::providers::claude::ClaudeProvider::apply_runtime_settings_to_file(
                         &api_dir.join("settings.json"),
@@ -971,12 +1010,6 @@ pub async fn update_profile_runtime_settings(
                         &apply_settings,
                         &ctx,
                         FsPath::new(""),
-                    )?;
-                }
-                AgentKind::Grok => {
-                    crate::providers::grok::GrokProvider::apply_runtime_settings_to_dir(
-                        &api_dir,
-                        &apply_settings,
                     )?;
                 }
                 _ => {}
@@ -1558,7 +1591,7 @@ pub(super) fn parse_omp_models_json(stdout: &str) -> anyhow::Result<Vec<PiCliMod
 }
 
 
-pub(super) async fn omp_cli_list_models_with_bin(
+pub(crate) async fn omp_cli_list_models_with_bin(
     binary: &str,
     user_home: &FsPath,
 ) -> anyhow::Result<Vec<PiCliModelRow>> {

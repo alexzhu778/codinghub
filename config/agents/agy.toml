@@ -26,6 +26,13 @@ effortFlag = "--effort"
 argvIdRegex = '--conversation\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
 fullAccessFlags = ["--dangerously-skip-permissions"]
 
+[engine.activityProbe]
+tier = "certified"
+
+[engine.launchPrompt]
+mode = "flag"
+flag = "-i"
+
 [engine.sessionStore]
 type = "agyDb"
 conversationsDir = "~/.gemini/antigravity-cli/conversations"
@@ -217,8 +224,13 @@ support = "no"
 evidence = "R27 agy-opencode.md §6.1 agy·逐模型思考等级（effortByBase 无效，官方 schema 无此键）"
 
 [runtime.subagent_model]
-support = "no"
-evidence = "R27 agy-opencode.md §6.1 agy·subagent 模型（仅自定义 agent 文件的 tier，非本面板通道）"
+support = "partial"
+partial_note = "软控制：仅写入 CodingHub 自有 agent-default-runtime-settings.json，不改 ~/.gemini/antigravity-cli/settings.json；主模型选 Orchestrator 时不生效，席位启用 subcli 时不生效"
+scope = "global"
+write_file = "agent-default-runtime-settings.json"
+write_key = "subagentModel"
+write_format = "json"
+evidence = "C1730 / I-591 agy Subagent 模型（软控制）"
 
 [runtime.subagent_thinking]
 support = "no"
@@ -314,7 +326,7 @@ high = "Claude Sonnet 5.5 (High)"
 
 # 阶段 092 S5：会话内重生（C240 方案 A）——档位映射与模型显示名全部作为活参数，代码不写死。
 [engine.rotate]
-supportsInPlaceNew = true
+supportsInPlaceNew = false
 newSessionCommand = "/new"
 postNewCommandTemplate = ""
 newIdSource = "conversations_latest"
@@ -335,6 +347,7 @@ gemini-4-pro = "Gemini 4 Pro"
 gemini-4-carbon = "Gemini 4 Carbon"
 gemini-4-hydrogen = "Gemini 4 Hydrogen"
 gemini-4-flash = "Gemini 4 Flash"
+gemini-helium = "Gemini Helium"
 gemini-pro-orchestrator-neon = "Orchestrator (Neon)"
 gemini-pro-orchestrator = "Orchestrator (Carbon)"
 gemini-pro-orchestrator-argon = "Orchestrator (Argon)"

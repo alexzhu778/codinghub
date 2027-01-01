@@ -362,13 +362,22 @@ impl CodexProvider {
     /// path.
     #[cfg(test)]
     fn merge_config_toml(existing_toml: Option<&str>, payload: &SecretPayload) -> Result<String> {
-        Self::merge_config_toml_with_catalog(existing_toml, payload, None)
+        Self::merge_config_toml_with_options(existing_toml, payload, None, false)
     }
 
     fn merge_config_toml_with_catalog(
         existing_toml: Option<&str>,
         payload: &SecretPayload,
         model_catalog_path: Option<&Path>,
+    ) -> Result<String> {
+        Self::merge_config_toml_with_options(existing_toml, payload, model_catalog_path, false)
+    }
+
+    fn merge_config_toml_with_options(
+        existing_toml: Option<&str>,
+        payload: &SecretPayload,
+        model_catalog_path: Option<&Path>,
+        prune_stale_providers: bool,
     ) -> Result<String> {
         let mut doc: DocumentMut = match existing_toml {
             Some(s) if !s.trim().is_empty() => s
@@ -531,6 +540,19 @@ impl CodexProvider {
             let providers_tbl = doc["model_providers"]
                 .as_table_mut()
                 .context("model_providers must be a TOML table")?;
+
+            // D-112 (AT-D112-V5-06)：共享 `account-api/config.toml` 换挂新 API 卡时，
+            // 清理 `[model_providers]` 下不属于当前挂载卡的旧第三方残留子表。
+            if prune_stale_providers {
+                let stale_keys: Vec<String> = providers_tbl
+                    .iter()
+                    .map(|(k, _)| k.to_string())
+                    .filter(|k| k != &provider_id)
+                    .collect();
+                for k in stale_keys {
+                    providers_tbl.remove(&k);
+                }
+            }
 
             if !providers_tbl.contains_table(&provider_id) {
                 providers_tbl.insert(&provider_id, Item::Table(Table::new()));
@@ -1226,10 +1248,15 @@ impl CodexProvider {
             touched.push(catalog_path.clone());
             model_catalog_path = Some(catalog_path);
         }
-        let merged_toml = Self::merge_config_toml_with_catalog(
+        let prune_stale = codex_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == "account-api");
+        let merged_toml = Self::merge_config_toml_with_options(
             existing_toml.as_deref(),
             payload,
             model_catalog_path.as_deref(),
+            prune_stale,
         )?;
         atomic_write_file(&config_path, merged_toml.as_bytes(), true)?;
         // I-087：写完目标目录 config.toml 后，精准结束同 `CODEX_HOME` 的旧 managed-daemon
@@ -1326,6 +1353,27 @@ impl CodexProvider {
         Ok(doc.to_string())
     }
 
+    /// D-110：对已落盘的副本 config.toml 原地改写 hooks.state 键前缀
+    /// （宿主 .codex 路径 → 副本自身路径），仅当内容变化时写回；
+    /// 文件不存在/无匹配时零写入。供共享副本同步与骨架种子后调用。
+    pub(crate) fn rewrite_hooks_state_in_config_file(
+        config_path: &Path,
+        host_codex_dir: &Path,
+        session_dir: &Path,
+    ) -> Result<bool> {
+        if !config_path.is_file() {
+            return Ok(false);
+        }
+        let content = fs::read_to_string(config_path)?;
+        let rewritten = Self::rewrite_hooks_state_prefixes_for_session(
+            &content, host_codex_dir, session_dir)?;
+        if rewritten == content {
+            return Ok(false);
+        }
+        atomic_write_file(config_path, rewritten.as_bytes(), true)?;
+        Ok(true)
+    }
+
     /// Stage-094 (S4a)：隔离目录 auth/config 写入（API 卡分支共用）。auth.json
     /// 仅由卡片自身 payload/API key 生成，绝不复制宿主凭据；config.toml 以宿主
     /// 实时 config.toml 为底合并后写真实文件。
@@ -1342,8 +1390,13 @@ impl CodexProvider {
             atomic_write_file(&auth_path, &auth_json, true)?;
         }
 
+        // D-110：副本自有配置——已有实例 config.toml 时以其自身为底原地合并
+        // （agent 自写的信任/项目状态不再被宿主模板整份冲掉）；首次生成才取宿主为模板。
+        let existing_config = instance_dir.join("config.toml");
         let live_config = user_home.join(".codex").join("config.toml");
-        let base_toml = if live_config.exists() {
+        let base_toml = if existing_config.is_file() {
+            fs::read_to_string(&existing_config).ok()
+        } else if live_config.exists() {
             fs::read_to_string(&live_config).ok()
         } else {
             None
@@ -1354,10 +1407,15 @@ impl CodexProvider {
             atomic_write_file(&catalog_path, &bytes, true)?;
             model_catalog_path = Some(catalog_path);
         }
-        let merged_toml = Self::merge_config_toml_with_catalog(
+        let prune_stale = instance_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == "account-api");
+        let merged_toml = Self::merge_config_toml_with_options(
             base_toml.as_deref(),
             payload,
             model_catalog_path.as_deref(),
+            prune_stale,
         )?;
         // I-299：宿主 hooks.state 已信任条目的键由宿主 .codex 路径改写为
         // 会话目录路径（trusted_hash 原样带过去），避免会话内 hook 信任确认框。

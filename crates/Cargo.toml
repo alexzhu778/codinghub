@@ -1,0 +1,192 @@
+[workspace]
+resolver = "2"
+members = [
+    "codinghub-cli",
+    "codinghub-core",
+    "codinghub-engines",
+    "codinghub-lifecycle",
+    "codinghub-mail",
+    "codinghub-ovisd",
+    "codinghub-portal",
+    "codinghub-project",
+    "codinghub-rpc-types",
+    "codinghub-scaffold",
+    "codinghub-subcli",
+    "codinghub-webd",
+    "js-blank",
+    "ovis-acp-protocol",
+    "ovis-acp-tasks",
+    "ovis-agent-rules",
+    "ovis-approvals-codex",
+    "ovis-approvals-ext",
+    "ovis-approvals-hub",
+    "ovis-claude-history-artifacts",
+    "ovis-claude-store",
+    "ovis-claude-subagents",
+    "ovis-claude-transcript",
+    "ovis-codex-live-reader",
+    "ovis-codex-rollout-parser",
+    "ovis-codex-session-store",
+    "ovis-config-readers",
+    "ovis-conv-aux",
+    "ovis-conv-dispatcher",
+    "ovis-conv-normalize",
+    "ovis-conv-pagination",
+    "ovis-conversation-and-ledgers",
+    "ovis-conversation-delta",
+    "ovis-copilot-ops-and-skills",
+    "ovis-copilot-reader",
+    "ovis-core-composer-input",
+    "ovis-core-connections",
+    "ovis-core-status",
+    "ovis-core-terminals",
+    "ovis-devin-muse-pack",
+    "ovis-dialogs-core",
+    "ovis-dialogs-omp",
+    "ovis-dialogs-omp-form",
+    "ovis-dialogs-pi",
+    "ovis-dialogs-registry-records",
+    "ovis-file-reader",
+    "ovis-file-view-edit",
+    "ovis-git-pr-watch",
+    "ovis-grok-omp-acp-readers",
+    "ovis-herdr-adapter-core",
+    "ovis-herdr-adapter-events",
+    "ovis-herdr-client",
+    "ovis-herdr-core-proto",
+    "ovis-herdr-env",
+    "ovis-herdr-layout",
+    "ovis-herdr-runtime-misc",
+    "ovis-kimi-grok-stores",
+    "ovis-launch-process-utils",
+    "ovis-opencode-core",
+    "ovis-opencode-runtime",
+    "ovis-outcome",
+    "ovis-pane-io-helpers",
+    "ovis-pane-state",
+    "ovis-pending-leases",
+    "ovis-pending-queue",
+    "ovis-pi-codex-readers",
+    "ovis-pi-omp-stores",
+    "ovis-prompt-answer",
+    "ovis-prompt-detect",
+    "ovis-session-core",
+    "ovis-skills-scanner",
+    "ovis-store-primitives",
+    "ovis-terminal-flow",
+    "ovis-workspace-readers",
+    "pending-input",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+hmac = "0.12"
+indexmap = { version = "2", features = ["serde"] }
+libc = "0.2"
+md-5 = "0.10"
+mime_guess = "2"
+regex = "1"
+scrypt = { version = "0.11", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+agent-panel = { path = "../agent-panel" }
+codinghub-cli = { path = "codinghub-cli" }
+codinghub-engines = { path = "codinghub-engines" }
+codinghub-lifecycle = { path = "codinghub-lifecycle" }
+codinghub-mail = { path = "codinghub-mail" }
+codinghub-ovisd = { path = "codinghub-ovisd" }
+codinghub-portal = { path = "codinghub-portal" }
+codinghub-project = { path = "codinghub-project" }
+codinghub-rpc-types = { path = "codinghub-rpc-types" }
+codinghub-scaffold = { path = "codinghub-scaffold" }
+codinghub-subcli = { path = "codinghub-subcli" }
+js-blank = { path = "js-blank" }
+ovis-acp-protocol = { path = "ovis-acp-protocol" }
+ovis-acp-tasks = { path = "ovis-acp-tasks" }
+ovis-agent-rules = { path = "ovis-agent-rules" }
+ovis-approvals-codex = { path = "ovis-approvals-codex" }
+ovis-approvals-ext = { path = "ovis-approvals-ext" }
+ovis-approvals-hub = { path = "ovis-approvals-hub" }
+ovis-claude-history-artifacts = { path = "ovis-claude-history-artifacts" }
+ovis-claude-store = { path = "ovis-claude-store" }
+ovis-claude-subagents = { path = "ovis-claude-subagents" }
+ovis-claude-transcript = { path = "ovis-claude-transcript" }
+ovis-codex-live-reader = { path = "ovis-codex-live-reader" }
+ovis-codex-rollout-parser = { path = "ovis-codex-rollout-parser" }
+ovis-codex-session-store = { path = "ovis-codex-session-store" }
+ovis-config-readers = { path = "ovis-config-readers" }
+ovis-conv-aux = { path = "ovis-conv-aux" }
+ovis-conv-dispatcher = { path = "ovis-conv-dispatcher" }
+ovis-conv-normalize = { path = "ovis-conv-normalize" }
+ovis-conv-pagination = { path = "ovis-conv-pagination" }
+ovis-conversation-and-ledgers = { path = "ovis-conversation-and-ledgers" }
+ovis-conversation-delta = { path = "ovis-conversation-delta" }
+ovis-copilot-ops-and-skills = { path = "ovis-copilot-ops-and-skills" }
+ovis-copilot-reader = { path = "ovis-copilot-reader" }
+ovis-core-composer-input = { path = "ovis-core-composer-input" }
+ovis-core-connections = { path = "ovis-core-connections" }
+ovis-core-status = { path = "ovis-core-status" }
+ovis-core-terminals = { path = "ovis-core-terminals" }
+ovis-devin-muse-pack = { path = "ovis-devin-muse-pack" }
+ovis-dialogs-core = { path = "ovis-dialogs-core" }
+ovis-dialogs-omp = { path = "ovis-dialogs-omp" }
+ovis-dialogs-omp-form = { path = "ovis-dialogs-omp-form" }
+ovis-dialogs-pi = { path = "ovis-dialogs-pi" }
+ovis-dialogs-registry-records = { path = "ovis-dialogs-registry-records" }
+ovis-file-reader = { path = "ovis-file-reader" }
+ovis-file-view-edit = { path = "ovis-file-view-edit" }
+ovis-git-pr-watch = { path = "ovis-git-pr-watch" }
+ovis-grok-omp-acp-readers = { path = "ovis-grok-omp-acp-readers" }
+ovis-herdr-adapter-core = { path = "ovis-herdr-adapter-core" }
+ovis-herdr-adapter-events = { path = "ovis-herdr-adapter-events" }
+ovis-herdr-client = { path = "ovis-herdr-client" }
+ovis-herdr-core-proto = { path = "ovis-herdr-core-proto" }
+ovis-herdr-env = { path = "ovis-herdr-env" }
+ovis-herdr-layout = { path = "ovis-herdr-layout" }
+ovis-herdr-runtime-misc = { path = "ovis-herdr-runtime-misc" }
+ovis-kimi-grok-stores = { path = "ovis-kimi-grok-stores" }
+ovis-launch-process-utils = { path = "ovis-launch-process-utils" }
+ovis-opencode-core = { path = "ovis-opencode-core" }
+ovis-opencode-runtime = { path = "ovis-opencode-runtime" }
+ovis-outcome = { path = "ovis-outcome" }
+ovis-pane-io-helpers = { path = "ovis-pane-io-helpers" }
+ovis-pane-state = { path = "ovis-pane-state" }
+ovis-pending-leases = { path = "ovis-pending-leases" }
+ovis-pending-queue = { path = "ovis-pending-queue" }
+ovis-pi-codex-readers = { path = "ovis-pi-codex-readers" }
+ovis-pi-omp-stores = { path = "ovis-pi-omp-stores" }
+ovis-prompt-answer = { path = "ovis-prompt-answer" }
+ovis-prompt-detect = { path = "ovis-prompt-detect" }
+ovis-session-core = { path = "ovis-session-core" }
+ovis-skills-scanner = { path = "ovis-skills-scanner" }
+ovis-store-primitives = { path = "ovis-store-primitives" }
+ovis-terminal-flow = { path = "ovis-terminal-flow" }
+ovis-workspace-readers = { path = "ovis-workspace-readers" }
+pending-input = { path = "pending-input" }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+strip = "debuginfo"

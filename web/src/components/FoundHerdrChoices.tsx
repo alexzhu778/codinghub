@@ -34,7 +34,7 @@ export function FoundHerdrChoices({ sessions, ownOvis = [], error, busy, onChoos
   return <div className={`machine-action${question ? " is-setup" : ""}`} role="status">
     {reason !== null && <p className="machine-action-text"><strong>{reason}</strong></p>}
     {ownOvis.map((found, at) => <button key={found.socket_path} type="button" className={`btn machine-action-choice${question ? " btn-primary" : ""}`} disabled={busy} onClick={() => onChoose({ own_ovis: found.socket_path, herdr_socket: undefined, start_new_herdr: undefined })}>
-      {ownOvis.length > 1 && found.port ? t("Use Ovis on this PC (herdr-core) on port {port}", { port: found.port }) : t("Use Ovis on this PC (herdr-core)")}{nth(ownOvis, at, (a, b) => ownOvis.length > 1 && a.port === b.port)}
+      {ownOvis.length > 1 && found.port ? t("Use CodingHub on this PC (herdr-core) on port {port}", { port: found.port }) : t("Use CodingHub on this PC (herdr-core)")}{nth(ownOvis, at, (a, b) => ownOvis.length > 1 && a.port === b.port)}
       {found.newer_than_app && ` ${t("(update this app first)")}`}
     </button>)}
     {ownOvis.length ? !foldedAbove && <details className="machine-action-more"><summary>{t("Advanced settings")}</summary>{herdrChoices}</details> : <>

@@ -176,26 +176,26 @@ export function BrowserToolRow({ agent, label, mark }: { agent: BrowserToolAgent
   const holders = useBrowserHolders(local && builtIn && own === null && !elsewhere && inDesktopApp(), agent);
   if (!local || (offered.length === 0 && shown === undefined)) return null;
   // each offered tool by the name its choice shows: a search finds the row by it too
-  const toolName = (known: (typeof offered)[number]): string => known !== BUILT_IN_BROWSER_TOOL ? BROWSER_TOOLS[known].name : own !== null ? t("Your {browser}", { browser: own.name }) : t("Ovis built-in browser");
+  const toolName = (known: (typeof offered)[number]): string => known !== BUILT_IN_BROWSER_TOOL ? BROWSER_TOOLS[known].name : own !== null ? t("Your {browser}", { browser: own.name }) : t("CodingHub built-in browser");
   return (
     <SettingsRow icon={Globe} mark={mark} label={label ?? t("Browser tool")} keywords={[t("None"), ...offered.map(toolName)].join(" ")} htmlFor={id} wide resetAlso={{ changed: tool !== undefined, restore: () => choose() }}
       description={builtIn && own !== null
-        ? t("The agent drives windows of its own in {browser}, signed in as you: Ovis adds Playwright MCP pointed at them, and gives the agent their address for a browser tool of its own. Your blocked sites apply. Applies from the next start; an agent started from a terminal is not changed.", { browser: own.name })
+        ? t("The agent drives windows of its own in {browser}, signed in as you: CodingHub adds Playwright MCP pointed at them, and gives the agent their address for a browser tool of its own. Your blocked sites apply. Applies from the next start; an agent started from a terminal is not changed.", { browser: own.name })
         : builtIn && serverBrowser
-        ? t("The agent drives tabs of its own in the browser this PC runs for it: Ovis adds Playwright MCP pointed at them, and gives the agent their address for a browser tool of its own. Your blocked sites apply. Applies from the next start; an agent started from a terminal is not changed.")
+        ? t("The agent drives tabs of its own in the browser this PC runs for it: CodingHub adds Playwright MCP pointed at them, and gives the agent their address for a browser tool of its own. Your blocked sites apply. Applies from the next start; an agent started from a terminal is not changed.")
         : builtIn
-        ? t("The agent drives tabs of its own in this app's built-in browser: Ovis adds Playwright MCP pointed at them, and gives the agent their address for a browser tool of its own. Your blocked sites apply, and its tabs keep cookies apart from yours. Applies from the next start; an agent started from a terminal is not changed.")
-        : t("A browser the agent can drive: Ovis adds an MCP server at a fixed version when it starts this agent. That browser uses a profile of its own, without your sign-ins, and Ovis does not watch or limit it. Applies from the next start; an agent started from a terminal is not changed.")}
+        ? t("The agent drives tabs of its own in this app's built-in browser: CodingHub adds Playwright MCP pointed at them, and gives the agent their address for a browser tool of its own. Your blocked sites apply, and its tabs keep cookies apart from yours. Applies from the next start; an agent started from a terminal is not changed.")
+        : t("A browser the agent can drive: CodingHub adds an MCP server at a fixed version when it starts this agent. That browser uses a profile of its own, without your sign-ins, and CodingHub does not watch or limit it. Applies from the next start; an agent started from a terminal is not changed.")}
       // where the tool's start command was: Ovis adds the tool only to an agent it starts (the built-in browser's with an
       // endpoint and token it fills in then), so a copied command did nothing; the line says which agents get it instead.
       // An agent typed in a terminal reaches the built-in browser through the `ovis browser` command.
       condition={shown === undefined ? undefined : <>
         <span className="settings-condition">{builtIn
-          ? t("Agents Ovis starts get it as tools; one typed in a terminal uses ovis browser.")
-          : t("Only agents Ovis starts (+, New worktree) get it: {command} typed in a terminal does not.", { command: agent })}</span>
+          ? t("Agents CodingHub starts get it as tools.")
+          : t("Only agents CodingHub starts (+, New worktree) get it: {command} typed in a terminal does not.", { command: agent })}</span>
         {holders !== null && <span className="settings-condition" role="status">{holders > 0
           ? t("Running now with this browser: {count}", { count: holders })
-          : t("None running has it yet: start a new one from Ovis.")}</span>}
+          : t("None running has it yet: start a new one from CodingHub.")}</span>}
       </>}>
       <SettingsSelect id={id} value={shown ?? (tool === "none" ? tool : "")} onChange={(event) => {
         const value = event.target.value;
@@ -204,7 +204,7 @@ export function BrowserToolRow({ agent, label, mark }: { agent: BrowserToolAgent
         <option value="" hidden disabled>{t("None")}</option>
         <option value="none">{t("None")}</option>
         {offered.map((known) => <option key={known} value={known}>{toolName(known)}</option>)}
-        {elsewhere && <option value={BUILT_IN_BROWSER_TOOL} disabled>{t("Ovis built-in browser")}</option>}
+        {elsewhere && <option value={BUILT_IN_BROWSER_TOOL} disabled>{t("CodingHub built-in browser")}</option>}
       </SettingsSelect>
     </SettingsRow>
   );
@@ -294,7 +294,7 @@ function IntegrationRow({ integration, label }: { integration: AgentIntegration;
   };
   const state = integration.state === "outdated" ? t("Installed, but older than this herdr: run this to update it") : t("Not installed");
   return (
-    <SettingsRow icon={History} label={label} description={t("herdr's own integration for resuming this agent's session. Installing it changes the agent's settings, so Ovis shows the command to run and does not install it itself.")} keywords={state} wide condition={<span className="settings-condition">{state}</span>}>
+    <SettingsRow icon={History} label={label} description={t("herdr's own integration for resuming this agent's session. Installing it changes the agent's settings, so CodingHub shows the command to run and does not install it itself.")} keywords={state} wide condition={<span className="settings-condition">{state}</span>}>
       <span className="settings-integration-action">
         <code ref={commandRef} className="settings-integration-command">{command}</code>
         <button type="button" className="btn" aria-label={t("Copy the command for {name}", { name })} onClick={() => void copy()}>{t(copied ? "Copied" : "Copy")}</button>
@@ -410,9 +410,9 @@ function AgentItem({ mode = "accordion", entry, open, onToggle, allProviders, re
         : null;
   const signIn = agent.sign_in;
   const details = <>
-      {agent.state.meets_min_version === false && agent.min_version !== null && <p className="agents-detail-note settings-condition">{t("Ovis needs {version} or later.", { version: agent.min_version.version })}</p>}
+      {agent.state.meets_min_version === false && agent.min_version !== null && <p className="agents-detail-note settings-condition">{t("CodingHub needs {version} or later.", { version: agent.min_version.version })}</p>}
       {!usesGeminiApiKey && provider !== null && (read ? <>
-        {entry.missing !== null && <p className="agents-detail-note settings-condition" role="status">{t("Ovis reads {agent}'s sign-in from the desktop keyring with {command}, which this PC does not have. Install it (the libsecret-tools package on Debian and Ubuntu, libsecret on Fedora and Arch), then open this page again.", { agent: agent.name, command: entry.missing })}</p>}
+        {entry.missing !== null && <p className="agents-detail-note settings-condition" role="status">{t("CodingHub reads {agent}'s sign-in from the desktop keyring with {command}, which this PC does not have. Install it (the libsecret-tools package on Debian and Ubuntu, libsecret on Fedora and Arch), then open this page again.", { agent: agent.name, command: entry.missing })}</p>}
         <div className="agents-detail-head">
           <span>{t("Accounts")} <span className="usage-account-count">{accounts.length}</span></span>
           {!watching && <button type="button" className="btn btn-ghost" onClick={() => onAddAccount(provider)}><Plus aria-hidden="true" />{t("Add account")}</button>}
@@ -420,8 +420,8 @@ function AgentItem({ mode = "accordion", entry, open, onToggle, allProviders, re
         {(entry.missing === null || accounts.length > 0) && <ProviderAccounts id={provider} providers={allProviders} removed={removed} onLocalLogin={watching ? undefined : onLocalLogin} onFollow={onFollow} />}
       </> : <p className="agents-detail-note" role="status">{limitsOn ? t("Loading…") : t("Turn on plan limits to see accounts.")}</p>)}
       {!usesGeminiApiKey && provider === null && signIn !== null && (local && signIn.provider === null
-        ? <p className="agents-detail-note">{signIn.in_agent !== null ? t("{agent} signs in inside the agent ({how}). Ovis cannot read that sign-in, so it shows none here.", { agent: agent.name, how: signIn.in_agent }) : t("Ovis cannot read {agent}'s sign-in, so it shows none here.", { agent: agent.name })}</p>
-        : !local && signIn.provider !== null ? <p className="agents-detail-note">{t("Accounts are read on the PC Ovis runs on: they are under Other accounts.")}</p> : null)}
+        ? <p className="agents-detail-note">{signIn.in_agent !== null ? t("{agent} signs in inside the agent ({how}). CodingHub cannot read that sign-in, so it shows none here.", { agent: agent.name, how: signIn.in_agent }) : t("CodingHub cannot read {agent}'s sign-in, so it shows none here.", { agent: agent.name })}</p>
+        : !local && signIn.provider !== null ? <p className="agents-detail-note">{t("Accounts are read on the PC CodingHub runs on: they are under Other accounts.")}</p> : null)}
       {local && <AgentRuntimeRows agent={agent} />}
       {entry.integration !== null
         ? <div className="settings-card agents-detail-card"><IntegrationRow integration={entry.integration} label={t("Session resume")} /></div>
@@ -524,7 +524,7 @@ export function AgentsSettings({ watching, onLocalLogin, onOpenPane, onOpenGuide
       (answer) => setCatalog({ machineId, agents: answer.agents, pathProblem: answer.path_problem ?? null, windows: answer.platform === "windows" }),
       (reason: unknown) => {
         if (abort.signal.aborted) return;
-        setCatalogError(reason instanceof ApiError && reason.status === 404 ? { message: t("This PC's Ovis cannot install agents yet. Update it, then try again."), detail: null } : userErrorMessage(reason));
+        setCatalogError(reason instanceof ApiError && reason.status === 404 ? { message: t("This PC's CodingHub cannot install agents yet. Update it, then try again."), detail: null } : userErrorMessage(reason));
       },
     ).finally(() => { if (!abort.signal.aborted) setChecking(false); });
     return () => abort.abort();
@@ -594,11 +594,11 @@ export function AgentsSettings({ watching, onLocalLogin, onOpenPane, onOpenGuide
           {/* aria-disabled, not disabled: a press keeps the focus it had instead of dropping it to the page */}
           <button type="button" ref={checkAgain} className="btn btn-ghost agents-check-again" aria-disabled={checking || undefined} aria-busy={checking || undefined} onClick={() => { if (!checking) setReads((count) => count + 1); }}><RotateCw aria-hidden="true" />{t(checking ? "Checking…" : "Check again")}</button>
         </SectionHead>
-        {catalog !== null && catalog.machineId === machineId && catalog.pathProblem !== null && <p className="settings-hint agents-note" role="status">{t("An agent your shell's startup file (.zshrc) puts on PATH may be missing here: Ovis could not read that PATH. Check again reads it once more.")}<br /><code>{catalog.pathProblem}</code></p>}
+        {catalog !== null && catalog.machineId === machineId && catalog.pathProblem !== null && <p className="settings-hint agents-note" role="status">{t("An agent your shell's startup file (.zshrc) puts on PATH may be missing here: CodingHub could not read that PATH. Check again reads it once more.")}<br /><code>{catalog.pathProblem}</code></p>}
         {catalogError !== null && <p className="settings-hint agents-note" role="alert">{catalogError.message}{catalogError.detail !== null && <><br /><code>{catalogError.detail}</code></>}</p>}
         {agents === null ? catalogError === null && <div className="settings-card"><p className="settings-item settings-hint" role="status">{t("Loading…")}</p></div>
           : page === null ? null
-            : page.rows.length === 0 ? <div className="settings-card"><p className="settings-item settings-hint">{page.installsUnknown ? t("Ovis cannot tell which agents this PC has. Install them from a terminal on it.") : t("None on this PC yet.")}</p></div>
+            : page.rows.length === 0 ? <div className="settings-card"><p className="settings-item settings-hint">{page.installsUnknown ? t("CodingHub cannot tell which agents this PC has. Install them from a terminal on it.") : t("None on this PC yet.")}</p></div>
               : split ? (() => {
                 const chosen = page.rows.find((entry) => entry.agent.id === picked) ?? page.rows[0]!;
                 return <div className="agents-split">
@@ -627,7 +627,7 @@ export function AgentsSettings({ watching, onLocalLogin, onOpenPane, onOpenGuide
       {accountsView && <section className="settings-section" data-section="other-accounts" tabIndex={-1} aria-label={t("Other accounts")}>
         <SettingsGroup>
           <SettingsRow icon={Users} label={t("Other accounts")} description={t("Accounts of providers that none of the agents listed above signs in to, such as Cursor or an agent this PC does not have.")}
-            condition={!local ? <span className="settings-condition">{t("Accounts are read on the PC Ovis runs on.")}</span> : undefined}>
+            condition={!local ? <span className="settings-condition">{t("Accounts are read on the PC CodingHub runs on.")}</span> : undefined}>
             {!watching ? <button ref={addButton} className="btn btn-ghost" type="button" onClick={() => setDialog({ kind: "add", provider: null })}><Plus aria-hidden="true" />{t("Add account")}</button> : <span />}
           </SettingsRow>
         </SettingsGroup>

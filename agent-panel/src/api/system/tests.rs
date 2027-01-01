@@ -639,8 +639,8 @@
         assert!(claude.supports_effort_cli);
         assert!(!claude.models.is_empty());
 
-        // 换门禁：只放行 kimi 且 kimi 激活默认 -> 只剩 kimi，且
-        // supportsEffortCli=false（Kimi 无 effort 旗标）。
+        // D-141：kimi 非正席（seat = false），即便激活默认且门禁放行也不进入换 Agent 列表；
+        // 换门禁只放行正席 codex（前文已置激活默认）-> 只剩 codex。
         state
             .db
             .set_active_default(AgentKind::Kimi, "kimi-off", TEST_STAMP)
@@ -653,26 +653,37 @@
             &only_kimi,
         )
         .unwrap();
+        assert!(response.agents.is_empty());
+
+        let only_codex = |agent: AgentKind| agent == AgentKind::Codex;
+        let response = build_rotate_capabilities_response(
+            &state.db,
+            &state.crypto,
+            &state.config.user_home,
+            &only_codex,
+        )
+        .unwrap();
         assert_eq!(response.agents.len(), 1);
-        let kimi = &response.agents[0];
-        assert_eq!(kimi.engine, "kimi");
-        assert_eq!(kimi.binary, "kimi");
-        assert!(!kimi.supports_effort_cli);
+        let codex = &response.agents[0];
+        assert_eq!(codex.engine, "codex");
+        assert_eq!(codex.binary, "codex");
+        assert!(codex.supports_effort_cli);
     }
 
-    // C231 / I-215：换 Agent 重生候选清单由配置动态生成（engines.json 的
-    // seat 由 config/agents/*.toml 生成），不再是写死五家。含开源三家
-    // （pi / omp / opencode），排除 seat = false 的 zcode 与无 [engine] 的 grok。
+    // C231 / I-215 / D-141：换 Agent 重生候选清单由配置动态生成（engines.json 的
+    // seat 由 config/agents/*.toml 生成）。含开源三家（pi / omp / opencode），
+    // 排除 seat = false 的 zcode、kimi 与无 [engine] 的 grok。
     #[test]
     fn rotate_capabilities_platforms_are_generated_from_config_seat_flags() {
         let platforms = rotate_platforms_for_paths(FsPath::new(""), FsPath::new(""));
         let engines: Vec<&str> = platforms.iter().map(|p| p.engine.as_str()).collect();
         assert_eq!(
             engines,
-            vec!["claude", "codex", "agy", "pi", "kimi", "opencode", "omp"],
-            "seat engines must follow registry_order and contain all open-source three"
+            vec!["claude", "codex", "agy", "pi", "opencode", "omp"],
+            "seat engines must follow registry_order and exclude non-seat kimi/zcode"
         );
         assert!(!engines.contains(&"zcode"), "zcode has seat = false");
+        assert!(!engines.contains(&"kimi"), "kimi has seat = false (D-141)");
         assert!(!engines.contains(&"grok"), "grok has no [engine] seat");
         // AgentKind mapping and labels (claude keeps the historical label).
         let claude = platforms
@@ -682,10 +693,7 @@
         assert_eq!(claude.agent, AgentKind::Claude);
         assert_eq!(claude.label, "Claude Code");
         assert!(claude.supports_effort_cli);
-        // Kimi declares no effort flag; opencode's effort surface is
-        // `[engine.subcli].effortFormat = "hashVariant"`.
-        let kimi = platforms.iter().find(|p| p.engine == "kimi").unwrap();
-        assert!(!kimi.supports_effort_cli);
+        // opencode's effort surface is `[engine.subcli].effortFormat = "hashVariant"`.
         let opencode = platforms.iter().find(|p| p.engine == "opencode").unwrap();
         assert!(opencode.supports_effort_cli);
         let omp = platforms.iter().find(|p| p.engine == "omp").unwrap();
@@ -881,21 +889,32 @@
             &all,
         )
         .unwrap();
-        let kimi = response
-            .agents
-            .iter()
-            .find(|a| a.agent == AgentKind::Kimi)
-            .unwrap();
-        let k3 = kimi
-            .models
+        // D-141：kimi 非正席，不进入 rotate-capabilities；直接核验 kimi 宿主
+        // config.toml 模型/档位解析链路仍完好。
+        assert!(!response.agents.iter().any(|a| a.agent == AgentKind::Kimi));
+        let parsed = crate::api::profiles::kimi_models_from_config_toml(cfg_toml);
+        let resolved: Vec<_> = parsed.into_iter().map(|c| c.option).collect();
+        let kimi_caps = crate::api::profiles::runtime_capabilities_for_paths(
+            AgentKind::Kimi,
+            Some(AuthKind::LiveSnapshot),
+            None,
+            &state.config.data_dir,
+            &state.config.user_home,
+        );
+        let kimi_models = kimi_rotate_models(
+            &kimi_caps,
+            Some(&state.config.user_home.join(".kimi-code")),
+            resolved,
+            None,
+        );
+        let k3 = kimi_models
             .iter()
             .find(|m| m.id == "kimi-code/k3")
             .unwrap();
         assert_eq!(k3.label, "K3");
         assert_eq!(k3.efforts, vec!["low".to_string(), "high".to_string()]);
         assert_eq!(k3.default_effort.as_deref(), Some("high"));
-        let fast = kimi
-            .models
+        let fast = kimi_models
             .iter()
             .find(|m| m.id == "kimi-code/fast")
             .unwrap();
@@ -1188,11 +1207,11 @@
         let state = rotate_test_state(&tmp);
         state
             .db
-            .insert_profile(&rotate_profile_row("kimi-corrupt", AgentKind::Kimi))
+            .insert_profile(&rotate_profile_row("claude-corrupt", AgentKind::Claude))
             .unwrap();
         state
             .db
-            .set_active_default(AgentKind::Kimi, "kimi-corrupt", TEST_STAMP)
+            .set_active_default(AgentKind::Claude, "claude-corrupt", TEST_STAMP)
             .unwrap();
 
         let all = |_: AgentKind| true;
@@ -1203,12 +1222,12 @@
             &all,
         )
         .unwrap();
-        let kimi = response
+        let claude = response
             .agents
             .iter()
-            .find(|a| a.agent == AgentKind::Kimi)
+            .find(|a| a.agent == AgentKind::Claude)
             .expect("解密失败按卡降级，卡片仍在端点里");
-        assert!(kimi.models.is_empty(), "解密失败降级为空模型列表");
+        assert!(claude.models.is_empty(), "解密失败降级为空模型列表");
     }
 
     // ---- I-056 / V1-001：能力清单 profileName 邮箱零泄露（纯脱敏单测）----
@@ -1957,3 +1976,104 @@
         assert_eq!(pi.models[1].label, "GPT-5 Codex · openai-codex");
         assert_eq!(pi.profile_id.as_deref(), Some("pi-zai-i164"));
     }
+
+#[test]
+fn stage156_rotate_capabilities_filters_stale_pi_models_refreshes_label_and_prunes_global() {
+    let tmp = tempdir().unwrap();
+    let state = rotate_test_state(&tmp);
+    write_pi_host_auth(
+        &state,
+        r#"{"zai-coding-cn": {"type":"api_key","key":"sk-zai-i164"}}"#,
+    );
+    make_i164_zai_card(&state);
+    // 更新该 Pi 卡的 cached_models 为最新模型清单（仅含 glm-5.4 且带新显示名）
+    let fresh_opts = vec![RuntimeModelOption {
+        id: "glm-5.4".into(),
+        name: Some("GLM 5.4 Fresh".into()),
+        context_window: None,
+        reasoning_levels: None,
+    }];
+    state
+        .db
+        .set_profile_cached_models("pi-zai-i164", Some(&fresh_opts))
+        .unwrap();
+
+    // 模拟旧版全局配置仍残留已下线模型 1017 及旧 label
+    let global = ProfileRuntimeSettings {
+        default_model: Some("zai-coding-cn/1017".into()),
+        enabled_models: Some(vec![
+            RuntimeModelOption {
+                id: "zai-coding-cn/1017".into(),
+                name: Some("Legacy 1017".into()),
+                context_window: None,
+                reasoning_levels: None,
+            },
+            RuntimeModelOption {
+                id: "zai-coding-cn/glm-5.4".into(),
+                name: Some("GLM 5.4 Old".into()),
+                context_window: None,
+                reasoning_levels: None,
+            },
+        ]),
+        ..Default::default()
+    };
+    crate::api::profiles::save_global_pi_family_runtime_settings(
+        &state.config.data_dir,
+        AgentKind::Pi,
+        &global,
+    )
+    .unwrap();
+
+    let all = |_: AgentKind| true;
+    let resp = build_rotate_capabilities_response_with_data_dir(
+        &state.db,
+        &state.crypto,
+        &state.config.user_home,
+        Some(&state.config.data_dir),
+        &all,
+    )
+    .unwrap();
+    let pi = resp
+        .agents
+        .iter()
+        .find(|a| a.agent == AgentKind::Pi)
+        .expect("Pi agent present");
+    let ids: Vec<&str> = pi.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["zai-coding-cn/glm-5.4"], "stale 1017 model must be filtered");
+    assert_eq!(pi.models[0].label, "GLM 5.4 Fresh · zai-coding-cn", "label must refresh from active card");
+    assert_eq!(pi.default_model.as_deref(), Some("zai-coding-cn/glm-5.4"));
+
+    // 级联清理函数应同步剔除 1017 并刷新 label
+    let valid_ids: std::collections::BTreeSet<String> =
+        ["zai-coding-cn/glm-5.4".to_string()].into_iter().collect();
+    let latest_labels: std::collections::HashMap<String, String> =
+        [("zai-coding-cn/glm-5.4".to_string(), "GLM 5.4 Fresh".to_string())]
+            .into_iter()
+            .collect();
+    let changed = crate::api::profiles::prune_stale_pi_models_for_provider(
+        &state.config.data_dir,
+        "zai-coding-cn",
+        &valid_ids,
+        &latest_labels,
+    )
+    .unwrap();
+    assert!(changed);
+    let reloaded = crate::api::profiles::load_global_pi_family_runtime_settings(
+        &state.config.data_dir,
+        AgentKind::Pi,
+    )
+    .unwrap();
+    assert_eq!(reloaded.default_model.as_deref(), Some("zai-coding-cn/glm-5.4"));
+    let saved_ids: Vec<&str> = reloaded
+        .enabled_models
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(saved_ids, vec!["zai-coding-cn/glm-5.4"]);
+    assert_eq!(
+        reloaded.enabled_models.as_ref().unwrap()[0].name.as_deref(),
+        Some("GLM 5.4 Fresh")
+    );
+}

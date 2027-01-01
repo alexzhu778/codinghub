@@ -1,0 +1,16 @@
+mod auth_panel_tests;
+mod c1606_mobile_revoked;
+mod c1615_security;
+mod core_forwards_tests;
+mod embed_191_tests;
+mod ovis_boot_sync_tests;
+mod plugin_registry_tests;
+mod s193_c1640_blockers;
+mod s193_i548_close_guard;
+mod s193_i549_auth_before_body;
+mod s193_i552_revoke_ws;
+mod s193_i553_http_name_lock;
+mod session_preview_tests;
+mod static_compression_tests;
+mod webd_tests;
+mod ws_ovis_tests;

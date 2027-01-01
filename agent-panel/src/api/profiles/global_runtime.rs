@@ -54,6 +54,121 @@ pub(crate) fn save_global_pi_family_runtime_settings(
 /// （无已保存配置时零写该文件）与 `<agent_dir>/settings.json`（缺失/无关条目
 /// 零写入；049 不变式不变 —— 本函数仅由撤卡路径调用）。快照刷新由调用方在
 /// 级联完成后统一 `refresh_rotate_snapshot_best_effort`。
+/// Stage 156 (S1c): 当某 Pi 厂商的活跃 API 卡模型集合更新（API 池保存/探测）时，
+/// 级联清理 `<data_dir>/pi-family-runtime-settings.json["pi"]` 中该厂商下已下线的旧模型，
+/// 刷新保留模型的显示名 `label`，若 `default_model` 指向已下线模型则回落首项或清空。
+/// 若从未保存过全局 Pi 配置或有效模型集为空则零写入。
+pub(crate) fn prune_stale_pi_models_for_provider(
+    data_dir: &FsPath,
+    provider_id: &str,
+    valid_model_ids: &BTreeSet<String>,
+    latest_labels: &HashMap<String, String>,
+) -> anyhow::Result<bool> {
+    let pid = provider_id.trim();
+    if pid.is_empty() || valid_model_ids.is_empty() {
+        return Ok(false);
+    }
+    let Some(mut global) = load_global_pi_family_runtime_settings(data_dir, AgentKind::Pi) else {
+        return Ok(false);
+    };
+    let pid_lower = pid.to_ascii_lowercase();
+    let mut valid_lower: BTreeSet<String> = BTreeSet::new();
+    for raw in valid_model_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        valid_lower.insert(lower.clone());
+        if let Some((_, bare)) = lower.split_once('/') {
+            valid_lower.insert(bare.to_string());
+        } else {
+            valid_lower.insert(format!("{pid_lower}/{lower}"));
+        }
+    }
+    let mut labels_lower: HashMap<String, String> = HashMap::new();
+    for (k, v) in latest_labels {
+        let kt = k.trim().to_ascii_lowercase();
+        let vt = v.trim();
+        if kt.is_empty() || vt.is_empty() {
+            continue;
+        }
+        labels_lower.insert(kt.clone(), vt.to_string());
+        if let Some((_, bare)) = kt.split_once('/') {
+            labels_lower.entry(bare.to_string()).or_insert_with(|| vt.to_string());
+        } else {
+            labels_lower
+                .entry(format!("{pid_lower}/{kt}"))
+                .or_insert_with(|| vt.to_string());
+        }
+    }
+
+    let belongs_to_pid = |id: &str| -> bool {
+        id.split_once('/')
+            .is_some_and(|(p, _)| p.trim().eq_ignore_ascii_case(pid))
+    };
+    let is_valid_id = |id: &str| -> bool {
+        let lower = id.trim().to_ascii_lowercase();
+        if valid_lower.contains(&lower) {
+            return true;
+        }
+        lower
+            .split_once('/')
+            .is_some_and(|(_, bare)| valid_lower.contains(bare))
+    };
+
+    let mut changed = false;
+    if let Some(enabled) = global.enabled_models.as_mut() {
+        let before_len = enabled.len();
+        enabled.retain(|opt| !belongs_to_pid(&opt.id) || is_valid_id(&opt.id));
+        if enabled.len() != before_len {
+            changed = true;
+        }
+        for opt in enabled.iter_mut() {
+            if !belongs_to_pid(&opt.id) {
+                continue;
+            }
+            let lower = opt.id.trim().to_ascii_lowercase();
+            let bare_lower = lower
+                .split_once('/')
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_else(|| lower.clone());
+            if let Some(fresh) = labels_lower
+                .get(&lower)
+                .or_else(|| labels_lower.get(&bare_lower))
+            {
+                if opt.name.as_deref() != Some(fresh.as_str()) {
+                    opt.name = Some(fresh.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if let Some(dm) = global.default_model.as_deref() {
+        if belongs_to_pid(dm) && !is_valid_id(dm) {
+            global.default_model = global
+                .enabled_models
+                .as_ref()
+                .and_then(|list| list.first().map(|m| m.id.clone()));
+            changed = true;
+        }
+    }
+
+    let before_tl = global.model_thinking_levels.len();
+    global
+        .model_thinking_levels
+        .retain(|k, _| !belongs_to_pid(k) || is_valid_id(k));
+    if global.model_thinking_levels.len() != before_tl {
+        changed = true;
+    }
+
+    if changed {
+        save_global_pi_family_runtime_settings(data_dir, AgentKind::Pi, &global)?;
+    }
+    Ok(changed)
+}
+
 pub(super) fn prune_pi_family_provider_cascade(
     user_home: &FsPath,
     data_dir: &FsPath,
@@ -161,7 +276,7 @@ pub(super) fn merge_runtime_model_option(
 /// live cards configure zero models is deliberately absent from the map
 /// so callers keep the full catalog fallback for it; unreadable cards
 /// are skipped, never fatal.
-pub(super) fn pi_live_card_configured_models_by_provider(
+pub(crate) fn pi_live_card_configured_models_by_provider(
     db: &Db,
     crypto: &CryptoService,
     user_home: &FsPath,
@@ -376,13 +491,7 @@ pub(super) fn build_global_runtime_settings_response(
         });
     let card_restricted =
         pi_live_card_configured_models_by_provider(&state.db, &state.crypto, &user_home, agent);
-    let available_models = pi_family_active_provider_models(
-        &user_home,
-        agent,
-        &active_providers,
-        &card_restricted,
-        &[],
-    );
+    let available_models = if agent == AgentKind::Pi { resolve_pi_scoped_models(&user_home) } else { pi_family_active_provider_models(&user_home, agent, &active_providers, &card_restricted, &[]) };
     let pi_subagents_installed = (agent == AgentKind::Pi)
         .then(|| crate::providers::pi::detect_pi_subagents_in_agent_dir(&dir).installed);
     GlobalRuntimeSettingsResponse {
@@ -556,20 +665,13 @@ pub async fn update_global_runtime_settings(
         pi_subagents_installed: Some(pi_subagents_installed),
         ..Default::default()
     };
-    // I-071: the global save owns the shared `enabledModels` key — an absent
-    // list (`null`) must clear stale disk state exactly like an explicit
-    // `[]`, so normalize before the pure-config apply. The persisted
-    // panel-side copy above keeps the original payload verbatim.
+    // T890 invariant: preserve `enabledModels` for Pi; OMP keeps exact baseline clearing behavior.
     let mut apply_settings = settings.clone();
-    if apply_settings.enabled_models.is_none() {
-        apply_settings.enabled_models = Some(Vec::new());
-    }
-    tokio::task::spawn_blocking(move || {
-        crate::providers::pi::apply_runtime_settings_to_settings_path(
-            &settings_path,
-            &apply_settings,
-            &ctx,
-        )
+    if agent == AgentKind::Pi { apply_settings.enabled_models = None; } else if apply_settings.enabled_models.is_none() { apply_settings.enabled_models = Some(Vec::new()); }
+    tokio::task::spawn_blocking(move || if agent == AgentKind::Pi {
+        crate::providers::pi::apply_pi_runtime_settings_to_settings_path(&settings_path, &apply_settings, &ctx)
+    } else {
+        crate::providers::pi::apply_runtime_settings_to_settings_path(&settings_path, &apply_settings, &ctx)
     })
     .await
     .map_err(|e| ApiError::internal(format!("global runtime-settings apply task failed: {e}")))?
@@ -822,19 +924,14 @@ pub(crate) async fn update_global_runtime_settings_patch(
         field_mask: Some(mask),
         ..Default::default()
     };
-    // enabledModels 被提交且为 null/[] 时归一为 Some(vec![]) 以清除磁盘键；
-    // 未提交时写盘通道因掩码跳过整段，磁盘列表原样保留。
+    // T890 invariant: preserve `enabledModels` for Pi; OMP keeps exact baseline clearing behavior.
     let mut apply_settings = merged.clone();
-    if mask.enabled_models && apply_settings.enabled_models.is_none() {
-        apply_settings.enabled_models = Some(Vec::new());
-    }
+    if agent == AgentKind::Pi { apply_settings.enabled_models = None; } else if mask.enabled_models && apply_settings.enabled_models.is_none() { apply_settings.enabled_models = Some(Vec::new()); }
     let settings_path_for_apply = settings_path.clone();
-    let apply_outcome = tokio::task::spawn_blocking(move || {
-        crate::providers::pi::apply_runtime_settings_to_settings_path(
-            &settings_path_for_apply,
-            &apply_settings,
-            &ctx,
-        )
+    let apply_outcome = tokio::task::spawn_blocking(move || if agent == AgentKind::Pi {
+        crate::providers::pi::apply_pi_runtime_settings_to_settings_path(&settings_path_for_apply, &apply_settings, &ctx)
+    } else {
+        crate::providers::pi::apply_runtime_settings_to_settings_path(&settings_path_for_apply, &apply_settings, &ctx)
     })
     .await;
     let apply_result = apply_outcome
@@ -877,7 +974,7 @@ pub(super) async fn pi_family_cli_rows_for_refresh(
     agent: AgentKind,
     user_home: &FsPath,
 ) -> (Vec<PiCliModelRow>, Option<String>) {
-    if cfg!(test) {
+    if cfg!(test) || agent == AgentKind::Pi {
         return (Vec::new(), None);
     }
     let cmd_label = if agent == AgentKind::Omp {
@@ -912,6 +1009,10 @@ pub async fn refresh_global_runtime_models(
 ) -> Result<Json<RefreshRuntimeModelsResponse>, ApiError> {
     let agent = global_runtime_settings_agent(&agent_raw)?;
     let user_home = state.config.user_home.clone();
+    if agent == AgentKind::Pi {
+        let models = tokio::task::spawn_blocking(move || resolve_pi_scoped_models(&user_home)).await.map_err(|e| ApiError::internal(format!("pi scoped model scan task failed: {e}")))?;
+        return Ok(Json(RefreshRuntimeModelsResponse { models, source: "pi-scoped-models".to_string(), warning: None, is_fallback: Some(false), cached_at: None }));
+    }
     let active_providers = pi_family_active_providers(&user_home, agent);
     if active_providers.is_empty() {
         return Ok(Json(RefreshRuntimeModelsResponse {

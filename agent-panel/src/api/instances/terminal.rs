@@ -542,11 +542,6 @@ pub(crate) const ISOLATED_SWITCH_ALLOW_AGENTS: &[AgentKind] = &[
     AgentKind::Antigravity,
     AgentKind::Claude,
     AgentKind::Codex,
-    AgentKind::Gemini,
-    AgentKind::Grok,
-    AgentKind::Kimi,
-    AgentKind::Devin,
-    AgentKind::Muse,
 ];
 
 /// I-076：Deny 绝对优先于 Allow 的双表守卫——命中 Deny 表即使同时命中 Allow

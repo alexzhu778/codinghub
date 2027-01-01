@@ -12,6 +12,7 @@ import { SettingsRow, Toggle } from "../../components/SettingsControls.tsx";
 import { translate, useT } from "../../lib/i18n.ts";
 import { SettingsProvider, useSettings } from "../../lib/settings.ts";
 import { fetchEngines, type EngineInstalledInfo } from "./api.ts";
+import { balanceColorTone, balanceToneClass, resolveBalanceText } from "./balance.ts";
 import {
   buildUsageRows,
   displayPercentValue,
@@ -19,6 +20,7 @@ import {
   formatResetCountdown,
   formatUsagePercent,
   isAgyAgent,
+  isQuotaAuthExpired,
   isWindowResetPassed,
   normalizeUsageCount,
   quotaStatusLabel,
@@ -64,6 +66,18 @@ function agentLabel(agent: string): string {
 }
 
 function WindowLine({ win, count, now, t }: { win: NormalizedQuotaWindow; count: ReturnType<typeof normalizeUsageCount>; now: number; t: UsageTranslator }) {
+  const balance = resolveBalanceText(win);
+  if (balance !== null) {
+    return (
+      <span className={`ch-usage-win-line ch-usage-win-balance${balanceToneClass(win)}`} data-usage-window-line="balance" data-balance-tone={balanceColorTone(win)}>
+        <span className="ch-usage-win-line-head">
+          <span>{windowBucketLabel(win)}</span>
+          <span className="ch-usage-win-line-pct" data-usage-balance="1">{balance}</span>
+        </span>
+        {win.detail ? <span className="ch-usage-win-line-meta">{win.detail}</span> : null}
+      </span>
+    );
+  }
   const resetPassed = isWindowResetPassed(win, now);
   // 已重置：剩余模式进度 100、已用模式进度 0（displayPercentValue 按当前时间判定）。
   const pct = displayPercentValue(win, count, now);
@@ -96,12 +110,16 @@ interface RowLineProps {
 
 function UsageRowLine({ row, count, now, disabled, refreshingThis, onRefresh, t }: RowLineProps) {
   const quota = row.quota;
+  const staleTime = quota?.updatedAt ? formatLocalTime(quota.updatedAt) : null;
+  const staleAuthExpired = row.staleError && isQuotaAuthExpired(quota);
+  const authExpiredText = staleAuthExpired ? t("usage.statusAuthExpired") : null;
+  const errHasAuthExpired = Boolean(authExpiredText && quota?.error?.includes(authExpiredText));
   const staleTitle = row.staleError
-    ? [quota?.error ?? null, quota?.updatedAt ? formatLocalTime(quota.updatedAt) : null].filter(Boolean).join(" · ")
+    ? [quotaStatusLabel("stale", t), errHasAuthExpired ? null : authExpiredText, quota?.error ?? null, staleTime].filter(Boolean).join(" · ")
     : undefined;
   const displayName = row.groupLabel ? `${row.name} · ${row.groupLabel}` : row.name;
   const effectiveReset = row.windows.length > 0 && row.windows.every((w) => isWindowResetPassed(w, now));
-  const status = effectiveReset ? "reset" as const : quota?.status ?? "no-data";
+  const status = effectiveReset ? "reset" as const : row.staleError ? "stale" as const : quota?.status ?? "no-data";
   const isLowEffective = !effectiveReset && row.windows.some((w) => w.isLow && !isWindowResetPassed(w, now));
   return (
     <div
@@ -120,7 +138,7 @@ function UsageRowLine({ row, count, now, disabled, refreshingThis, onRefresh, t 
         )}
         <span className="ch-usage-line-name">{displayName}</span>
         <span className="ch-usage-line-status" data-usage-status={status}>
-          {quotaStatusLabel(status, t)}
+          {status === "stale" ? [quotaStatusLabel("stale", t), authExpiredText, staleTime].filter(Boolean).join(" · ") : quotaStatusLabel(status, t)}
         </span>
         <ActionButton
           data-usage-refresh={row.key}

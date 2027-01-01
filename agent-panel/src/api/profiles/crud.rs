@@ -61,6 +61,292 @@ pub async fn get_profile(
 }
 
 
+/// Read-only account environment resolution for a profile.
+/// Zero network, zero disk writes, zero plaintext credential exposure:
+/// returns only the resolved isolated directory / host-default metadata.
+/// Stage 165 (A2 / A3): 将指定 `Claude` / `Codex` 面板 API 池卡的凭据与配置
+/// 原子同步写入专用共享副本目录 `<data_dir>/<agent>-accounts/account-api/`（D-104 定名，仅 Claude/Codex），
+/// 绝不触碰宿主原生目录，也绝不创建 `instances/<name>/`。
+pub(crate) async fn sync_shared_api_replica_for_row(
+    state: &AppState,
+    row: &ProfileRow,
+) -> Result<PathBuf, ApiError> {
+    let agent = row.summary.agent;
+    if !uses_shared_api_replica(agent, row.summary.auth_kind) {
+        return Err(ApiError::bad_request(format!(
+            "profile {} ({}) [{}] 不属于 Claude/Codex 专用共享 API 副本范围",
+            row.summary.name, row.summary.id, agent
+        )));
+    }
+    let runtime_settings = ensure_api_runtime_settings_seeded(state, row)?;
+    let mut payload = decrypt_row_payload(state, row)?;
+    if let Some(settings) = runtime_settings.as_ref() {
+        if supports_runtime_settings_agent(agent) {
+            apply_runtime_settings_overlay_to_api_view(
+                agent,
+                settings,
+                &mut payload.model,
+                &mut payload.provider_options,
+            );
+        }
+    }
+    let api_dir = state.config.agent_api_shared_dir(agent);
+    let task_api_dir = api_dir.clone();
+    let task_user_home = state.config.user_home.clone();
+    let task_data_dir = state.config.data_dir.clone();
+    let task_payload = payload;
+    let task_settings = runtime_settings;
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        std::fs::create_dir_all(&task_api_dir)?;
+        crate::account_dirs::ensure_account_dir_skeleton(
+            agent,
+            &task_api_dir,
+            &task_user_home,
+            &task_data_dir,
+        )?;
+        match agent {
+            AgentKind::Claude => {
+                crate::providers::claude::ClaudeProvider
+                    .apply_to_dir(&task_api_dir, &task_payload)?;
+                // D-110：副本 .claude.json 首次以宿主为模板生成、之后只改审批键。
+                crate::providers::claude::ClaudeProvider::ensure_shared_replica_claude_json(
+                    &task_api_dir,
+                    &task_user_home,
+                    &task_payload,
+                )?;
+            }
+            AgentKind::Codex => {
+                crate::providers::codex::CodexProvider.apply_to_dir(
+                    &task_api_dir,
+                    &task_payload,
+                    FsPath::new(""),
+                )?;
+                // D-110/I-405：hooks.state 键改写为副本自身路径（此前恒错传空目录从未改写）。
+                crate::providers::codex::CodexProvider::rewrite_hooks_state_in_config_file(
+                    &task_api_dir.join("config.toml"),
+                    &task_user_home.join(".codex"),
+                    &task_api_dir,
+                )?;
+            }
+            _ => {}
+        }
+        if let Some(settings) = task_settings.as_ref() {
+            let ctx = runtime_apply_context(agent, &task_payload);
+            match agent {
+                AgentKind::Claude => {
+                    crate::providers::claude::ClaudeProvider::apply_runtime_settings_to_file(
+                        &task_api_dir.join("settings.json"),
+                        settings,
+                        &ctx,
+                    )?;
+                }
+                AgentKind::Codex => {
+                    crate::providers::codex::CodexProvider::apply_runtime_settings_to_dir(
+                        &task_api_dir,
+                        settings,
+                        &ctx,
+                        FsPath::new(""),
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("sync shared api replica task failed: {e}")))?
+    .map_err(|e| ApiError::internal(format!("failed to sync shared api replica: {e}")))?;
+    Ok(api_dir)
+}
+
+pub async fn get_profile_account_env(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_home = state.config.user_home.clone();
+    if id == "native" || id.starts_with("builtin-host-") {
+        let parsed_agent = id
+            .strip_prefix("builtin-host-")
+            .and_then(|raw| raw.parse::<AgentKind>().ok());
+        let (env, unset_env) = match parsed_agent {
+            Some(a) => crate::account_dirs::build_profile_env_spec(a, None, true),
+            None => (
+                HashMap::new(),
+                crate::account_dirs::ENGINE_CONFIG_DIR_ENV_VARS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            ),
+        };
+        return Ok(Json(json!({
+            "ok": true,
+            "kind": "native",
+            "agent": parsed_agent.map(|a| a.as_str()),
+            "accountHome": user_home.display().to_string(),
+            "accountDir": Value::Null,
+            "isHostDefault": true,
+            "env": env,
+            "unsetEnv": unset_env,
+        })));
+    }
+    let row = state.db.get_profile(&id)?.ok_or_else(|| {
+        ApiError::not_found(format!(
+            "profile {id} 未命中（面板数据库中不存在该 profile）"
+        ))
+    })?;
+    let agent = row.summary.agent;
+    // Stage 165 (C2): 彻底拦截已废弃的 LiveSnapshot（OpenCode-live）幽灵记录。
+    if row.summary.auth_kind == AuthKind::LiveSnapshot {
+        return Err(ApiError::not_found(format!(
+            "profile {} ({}) [{}] 为已废弃的 live_snapshot 幽灵记录（无磁盘实体），请改用 builtin-host-{}",
+            row.summary.name, row.summary.id, agent, agent
+        )));
+    }
+
+    // Stage 165 (A2): Claude / Codex 专用共享 API 副本——先按请求精确 profileId
+    // 原子同步写入 `<data_dir>/<agent>-accounts/account-api/`（D-104，仅 Claude/Codex；Kimi/Grok 共享兜底仍旧根），再返回单一真源 env，
+    // 绝不创建或回落到 `instances/<name>/`。
+    if uses_shared_api_replica(agent, row.summary.auth_kind) {
+        let api_dir = sync_shared_api_replica_for_row(&state, &row).await?;
+        let (env, unset_env) =
+            crate::account_dirs::build_profile_env_spec(agent, Some(&api_dir), false);
+        return Ok(Json(json!({
+            "ok": true,
+            "kind": "api_replica",
+            "agent": agent.as_str(),
+            "accountHome": api_dir.display().to_string(),
+            "accountDir": api_dir.display().to_string(),
+            "isHostDefault": false,
+            "env": env,
+            "unsetEnv": unset_env,
+        })));
+    }
+
+    let payload = decrypt_row_payload(&state, &row)?;
+
+    if agent == AgentKind::Antigravity {
+        let (target_home, is_host_default) = resolve_account_home(&payload, &user_home)
+            .map_err(|_| {
+                ApiError::not_found(format!(
+                    "profile {} ({}) [{}] 无磁盘实体（account env directory not found）",
+                    row.summary.name, row.summary.id, agent
+                ))
+            })?;
+        // I-361：非宿主默认副号目录必须真实存在（已删除目录一律 404，绝不回传幽灵路径）。
+        if !is_host_default && !target_home.is_dir() {
+            return Err(ApiError::not_found(format!(
+                "profile {} ({}) [{}] 无磁盘实体（account env directory not found）",
+                row.summary.name, row.summary.id, agent
+            )));
+        }
+        let kind = if is_host_default {
+            "native"
+        } else {
+            "account_home"
+        };
+        let (env, unset_env) =
+            crate::account_dirs::build_profile_env_spec(agent, Some(&target_home), is_host_default);
+        return Ok(Json(json!({
+            "ok": true,
+            "kind": kind,
+            "agent": agent.as_str(),
+            "accountHome": target_home.display().to_string(),
+            "accountDir": target_home.display().to_string(),
+            "isHostDefault": is_host_default,
+            "env": env,
+            "unsetEnv": unset_env,
+        })));
+    }
+
+    // Non-antigravity engines: prefer the existing zero-copy account dir
+    // resolver, then explicit path-ish payload keys that point at a real dir.
+    if let Some(result) =
+        crate::account_dirs::resolve_account_dir(agent, &payload, &user_home)
+    {
+        if let Ok((dir, is_host_default)) = result {
+            if is_host_default || dir.is_dir() {
+                let kind = if is_host_default {
+                    "native"
+                } else {
+                    "account_home"
+                };
+                let (env, unset_env) =
+                    crate::account_dirs::build_profile_env_spec(agent, Some(&dir), is_host_default);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "kind": kind,
+                    "agent": agent.as_str(),
+                    "accountHome": dir.display().to_string(),
+                    "accountDir": dir.display().to_string(),
+                    "isHostDefault": is_host_default,
+                    "env": env,
+                    "unsetEnv": unset_env,
+                })));
+            }
+        }
+    }
+
+    const PATH_KEYS: [&str; 6] = [
+        "accountDir",
+        "account_dir",
+        "configDir",
+        "config_dir",
+        "accountHome",
+        "account_home",
+    ];
+    for map in [&payload.provider_options, &payload.extra_env] {
+        for key in PATH_KEYS {
+            let Some(raw) = map.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let dir = PathBuf::from(raw);
+            if dir.is_dir() {
+                let (env, unset_env) =
+                    crate::account_dirs::build_profile_env_spec(agent, Some(&dir), false);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "kind": "account_home",
+                    "agent": agent.as_str(),
+                    "accountHome": dir.display().to_string(),
+                    "accountDir": dir.display().to_string(),
+                    "isHostDefault": false,
+                    "env": env,
+                    "unsetEnv": unset_env,
+                })));
+            }
+        }
+    }
+
+    // Fallback: latest non-empty existing instance profile_dir for this profile.
+    let instances = state.db.list_instances()?;
+    if let Some(dir) = instances
+        .iter()
+        .filter(|inst| inst.profile_id == id)
+        .map(|inst| inst.profile_dir.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .find(|dir| dir.is_dir())
+    {
+        let (env, unset_env) =
+            crate::account_dirs::build_profile_env_spec(agent, Some(&dir), false);
+        return Ok(Json(json!({
+            "ok": true,
+            "kind": "instance",
+            "agent": agent.as_str(),
+            "accountHome": dir.display().to_string(),
+            "accountDir": dir.display().to_string(),
+            "isHostDefault": false,
+            "env": env,
+            "unsetEnv": unset_env,
+        })));
+    }
+
+    Err(ApiError::not_found(format!(
+        "profile {} ({}) [{}] 无磁盘实体或凭据目录缺失（account env directory not found）",
+        row.summary.name, row.summary.id, agent
+    )))
+}
+
 pub async fn reveal_profile_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -597,9 +883,7 @@ pub async fn update_profile(
     // `merge_api_payload_into_runtime_settings` 合并调用，`update_profile`
     // 的 model/providerOptions 只落 payload 与列，不再回写 runtime_settings。
     // R3: 落盘前剔除临时键，`claudeAutoCompactWindowClear` 永不进密文 payload。
-    payload
-        .provider_options
-        .remove("claudeAutoCompactWindowClear");
+    payload.provider_options.remove("claudeAutoCompactWindowClear"); crate::api::api_pool::validate_commandcode_profile(payload.model.as_deref(), &payload.provider_options)?;
 
     // C676 #3: Pi card synced on edit — an official-default builtin
     // base_url stored by an older version clears to None here (and counts
@@ -1020,7 +1304,7 @@ pub async fn activate_profile(
     // 第三方 API 默认卡。必须先于 `agent_switch_lock`（TokioMutex 不可重入）。
     // D-021：四平台 ApiKey 卡（uses_shared_api_replica）不在此处交还宿主 ——
     // 它们改道下方串行锁内的单一共享 API 副本目录分支（指针写向
-    // `<data_dir>/accounts/<agent>/account-api/`，宿主默认目录零触碰）。
+    // `<data_dir>/<agent>-accounts/account-api/`（D-104，仅 Claude/Codex；Kimi/Grok 共享兜底仍旧根），宿主默认目录零触碰）。
     if matches!(
         agent,
         AgentKind::Claude | AgentKind::Codex | AgentKind::Kimi | AgentKind::Grok
@@ -1159,7 +1443,7 @@ pub async fn activate_profile(
     }
 
     // D-021：四平台 ApiKey 卡（uses_shared_api_replica）激活统一落盘单一
-    // 共享 API 副本目录 `<data_dir>/accounts/<agent>/account-api/`（全部第三方
+    // 共享 API 副本目录 `<data_dir>/<agent>-accounts/account-api/`（D-104，仅 Claude/Codex；Kimi/Grok 共享兜底仍旧根）（全部第三方
     // API 卡共用这 1 个副本、随切随覆写、绝不产生 N 个目录），原子写平台默认
     // 指针指向该目录（薄 shim 透明注入 CLAUDE_CONFIG_DIR / CODEX_HOME /
     // KIMI_CODE_HOME / GROK_HOME）；宿主默认目录（`~/.codex/`、`~/.claude/`、
@@ -1202,12 +1486,22 @@ pub async fn activate_profile(
                     AgentKind::Claude => {
                         crate::providers::claude::ClaudeProvider
                             .apply_to_dir(&task_api_dir, &task_payload)?;
+                        crate::providers::claude::ClaudeProvider::ensure_shared_replica_claude_json(
+                            &task_api_dir,
+                            &task_user_home,
+                            &task_payload,
+                        )?;
                     }
                     AgentKind::Codex => {
                         crate::providers::codex::CodexProvider.apply_to_dir(
                             &task_api_dir,
                             &task_payload,
                             FsPath::new(""),
+                        )?;
+                        crate::providers::codex::CodexProvider::rewrite_hooks_state_in_config_file(
+                            &task_api_dir.join("config.toml"),
+                            &task_user_home.join(".codex"),
+                            &task_api_dir,
                         )?;
                     }
                     AgentKind::Kimi => {

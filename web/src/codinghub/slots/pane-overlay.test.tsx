@@ -3,14 +3,24 @@ import { act, createElement, type ReactNode } from "react";
 
 import { openPage, type Page } from "../../lib/page.fixture.ts";
 import { SettingsProvider } from "../../lib/settings.ts";
-import { CodingHubStatusProvider } from "../status/context.tsx";
-import type { ActiveRotateEntry } from "../status/types.ts";
+import {
+  CodingHubStatusProvider,
+  useCodingHubStatus,
+} from "../status/context.tsx";
+import type { ActiveRotateEntry, MailPaneState } from "../status/types.ts";
 import { CodingHubPaneOverlay } from "./pane-overlay.tsx";
+
+let statusCtx: ReturnType<typeof useCodingHubStatus> | null = null;
+function StatusProbe() {
+  statusCtx = useCodingHubStatus();
+  return null;
+}
 
 describe("CodingHubPaneOverlay subcli readonly (阶段 134 S1b)", () => {
   const descriptors = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   let rotateEntries: ActiveRotateEntry[] = [];
+  let mailPanes: Record<string, MailPaneState> = {};
   const originalFetch = globalThis.fetch;
 
   const fakeResponse = (payload: unknown, status = 200) =>
@@ -22,6 +32,8 @@ describe("CodingHubPaneOverlay subcli readonly (阶段 134 S1b)", () => {
 
   beforeEach(() => {
     rotateEntries = [];
+    mailPanes = {};
+    statusCtx = null;
     page = openPage("https://codinghub.example/");
     page.window.localStorage.setItem(
       "ovis:settings",
@@ -29,6 +41,7 @@ describe("CodingHubPaneOverlay subcli readonly (阶段 134 S1b)", () => {
     );
     for (const [key, value] of Object.entries({
       HTMLElement: page.window.HTMLElement,
+      Node: page.window.Node,
       Event: page.window.Event,
       localStorage: page.window.localStorage,
       sessionStorage: page.window.sessionStorage,
@@ -54,7 +67,7 @@ describe("CodingHubPaneOverlay subcli readonly (阶段 134 S1b)", () => {
         return fakeResponse({ active: rotateEntries, locks: [] });
       }
       if (url.includes("/_portal/api/mail/state")) {
-        return fakeResponse({ panes: {} });
+        return fakeResponse({ panes: mailPanes });
       }
       if (url.includes("/_init/api/alerts")) {
         return fakeResponse({ alerts: [] });
@@ -191,10 +204,332 @@ describe("CodingHubPaneOverlay subcli readonly (阶段 134 S1b)", () => {
     const banner = bannerFor("t1xm");
     expect(banner).not.toBeNull();
     expect(banner!.classList.contains("rotating_blocked")).toBe(true);
-    expect(banner!.textContent ?? "").toContain("重生已阻塞");
+    expect(banner!.textContent ?? "").toContain("当前会话重生失败，请点击「取消重生」解除阻塞");
 
     // paneId="leader"（hcTerm 名字）：绝不误显该条目的横幅，且全页恰一张横幅
     expect(bannerFor("leader")).toBeNull();
     expect(page.container.querySelectorAll('[data-ch-rotate-banner="1"]').length).toBe(1);
+  });
+
+  it("C1680 #5: 有真实 address 时不按 role 跨窗格误显，无 address 时按 role 兜底仅限同一项目", async () => {
+    // 1) Entry WITHOUT real address -> role fallback must require same project
+    rotateEntries = [
+      {
+        lifecycle: "rotating_blocked",
+        hcTerm: "t-old",
+        role: "leader",
+        project: "proj-a",
+        dir: "/proj/a",
+      },
+    ];
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(CodingHubStatusProvider, {
+          key: "case-1",
+          children: createElement(
+            "div",
+            null,
+            createElement(
+              "div",
+              { "data-layout-pane": "1", "data-pane-under-test": "proj-a-drifted" },
+              createElement(CodingHubPaneOverlay, {
+                paneId: "t-a-new",
+                view: "terminal" as const,
+                active: true,
+                hasFrameHead: true,
+                labels: { "codinghub.role": "leader", "ovis.workspace": "proj-a" },
+              }),
+            ),
+            createElement(
+              "div",
+              { "data-layout-pane": "1", "data-pane-under-test": "proj-b-leader" },
+              createElement(CodingHubPaneOverlay, {
+                paneId: "t-b-leader",
+                view: "terminal" as const,
+                active: true,
+                hasFrameHead: true,
+                labels: { "codinghub.role": "leader", "ovis.workspace": "proj-b" },
+              }),
+            ),
+            createElement(
+              "div",
+              { "data-layout-pane": "1", "data-pane-under-test": "no-proj-leader" },
+              createElement(CodingHubPaneOverlay, {
+                paneId: "t-anon-leader",
+                view: "terminal" as const,
+                active: true,
+                hasFrameHead: true,
+                labels: { "codinghub.role": "leader" },
+              }),
+            ),
+          ),
+        }),
+      }),
+    );
+    for (let i = 0; i < 8; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+    }
+    const bannerFor = (key: string) =>
+      page.container
+        .querySelector(`[data-pane-under-test="${key}"]`)!
+        .querySelector('[data-ch-rotate-banner="1"]');
+    expect(bannerFor("proj-a-drifted")).not.toBeNull();
+    expect(bannerFor("proj-b-leader")).toBeNull();
+    expect(bannerFor("no-proj-leader")).toBeNull();
+
+    // 2) Entry WITH real address -> match ONLY by address (never by hcTerm or role on another pane)
+    rotateEntries = [
+      {
+        lifecycle: "rotating_blocked",
+        hcTerm: "leader",
+        address: "t-a-real",
+        role: "leader",
+        project: "proj-a",
+        dir: "/proj/a",
+      },
+    ];
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(CodingHubStatusProvider, {
+          key: "case-2",
+          children: createElement(
+            "div",
+            null,
+            createElement(
+              "div",
+              { "data-layout-pane": "1", "data-pane-under-test": "real-addr" },
+              createElement(CodingHubPaneOverlay, {
+                paneId: "t-a-real",
+                view: "terminal" as const,
+                active: true,
+                hasFrameHead: true,
+                labels: { "codinghub.role": "leader", "ovis.workspace": "proj-a" },
+              }),
+            ),
+            createElement(
+              "div",
+              { "data-layout-pane": "1", "data-pane-under-test": "same-proj-other-pane" },
+              createElement(CodingHubPaneOverlay, {
+                paneId: "t-a-other",
+                view: "terminal" as const,
+                active: true,
+                hasFrameHead: true,
+                labels: { "codinghub.role": "leader", "ovis.workspace": "proj-a" },
+              }),
+            ),
+          ),
+        }),
+      }),
+    );
+    for (let i = 0; i < 8; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+    }
+    expect(bannerFor("real-addr")).not.toBeNull();
+    expect(bannerFor("same-proj-other-pane")).toBeNull();
+  });
+
+  const renderGuardedPanes = async (paneIds: string[]) => {
+    let ancestorContextMenus = 0;
+    const paneFor = (paneId: string) =>
+      createElement(
+        "div",
+        { "data-layout-pane": "1", "data-pane-under-test": paneId },
+        createElement(
+          "div",
+          { "data-pane-body": "1" },
+          createElement(CodingHubPaneOverlay, {
+            paneId,
+            view: "terminal" as const,
+            active: true,
+            hasFrameHead: true,
+          }),
+        ),
+      );
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(CodingHubStatusProvider, {
+          children: createElement(
+            "div",
+            {
+              "data-ancestor-capture": "1",
+              onContextMenuCapture: () => {
+                ancestorContextMenus += 1;
+              },
+            },
+            createElement(StatusProbe),
+            paneIds.map((id) => createElement("div", { key: id }, paneFor(id))),
+          ),
+        }),
+      }),
+    );
+    for (let i = 0; i < 8; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+    }
+    const paneOf = (id: string) =>
+      page.container.querySelector(
+        `[data-pane-under-test="${id}"]`,
+      ) as unknown as HTMLElement;
+    const bodyOf = (id: string) =>
+      page.container.querySelector(
+        `[data-pane-under-test="${id}"] [data-pane-body="1"]`,
+      ) as unknown as HTMLElement;
+    return {
+      paneOf,
+      bodyOf,
+      ancestorContextMenus: () => ancestorContextMenus,
+    };
+  };
+
+  const dispatchLockedEvents = (target: HTMLElement) => {
+    const results: Array<[string, boolean]> = [];
+    const fire = (type: string, create: () => Event) => {
+      const ev = create();
+      target.dispatchEvent(ev);
+      results.push([type, ev.defaultPrevented]);
+    };
+    fire("contextmenu", () =>
+      new page.window.MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        button: 2,
+      }) as unknown as Event);
+    fire("mousedown", () =>
+      new page.window.MouseEvent("mousedown", {
+        bubbles: true,
+        cancelable: true,
+        button: 2,
+      }) as unknown as Event);
+    fire("pointerdown", () =>
+      new page.window.PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 2,
+      }) as unknown as Event);
+    fire("auxclick", () =>
+      new page.window.MouseEvent("auxclick", {
+        bubbles: true,
+        cancelable: true,
+        button: 1,
+      }) as unknown as Event);
+    fire("paste", () =>
+      new page.window.Event("paste", {
+        bubbles: true,
+        cancelable: true,
+      }) as unknown as Event);
+    fire("drop", () =>
+      new page.window.Event("drop", {
+        bubbles: true,
+        cancelable: true,
+      }) as unknown as Event);
+    fire("keydown", () =>
+      new page.window.KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "a",
+      }) as unknown as Event);
+    return results;
+  };
+
+  it("I-362: 重生锁屏在 document 捕获期拦截右键/指针/粘贴/键盘且不触达祖先 React 捕获", async () => {
+    rotateEntries = [
+      {
+        lifecycle: "rotating",
+        hcTerm: "leader",
+        address: "t1",
+        role: "leader",
+        project: "codinghub",
+      },
+    ];
+    const { paneOf, bodyOf, ancestorContextMenus } =
+      await renderGuardedPanes(["t1"]);
+
+    expect(paneOf("t1").getAttribute("data-ch-pty-locked")).toBe("1");
+    expect(
+      page.container.querySelector('[data-ch-pty-lock-overlay="1"]'),
+    ).not.toBeNull();
+
+    const results = dispatchLockedEvents(bodyOf("t1"));
+    for (const [type, prevented] of results) {
+      expect(`${type}:${prevented}`).toBe(`${type}:true`);
+    }
+    expect(ancestorContextMenus()).toBe(0);
+
+    // 解锁后立刻恢复：移除锁监听并允许祖先右键捕获正常触发
+    rotateEntries = [];
+    await act(async () => {
+      await statusCtx!.refreshRotates();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(paneOf("t1").hasAttribute("data-ch-pty-locked")).toBe(false);
+    const unlocked = new page.window.MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      button: 2,
+    }) as unknown as Event;
+    bodyOf("t1").dispatchEvent(unlocked);
+    expect(unlocked.defaultPrevented).toBe(false);
+    expect(ancestorContextMenus()).toBe(1);
+  });
+
+  it("I-362: 邮局投递锁屏（mail locked）同样拦截全部事件且不触达祖先 React 捕获", async () => {
+    mailPanes = { t1: { phase: "locked" } };
+    const { paneOf, bodyOf, ancestorContextMenus } =
+      await renderGuardedPanes(["t1"]);
+
+    expect(paneOf("t1").getAttribute("data-ch-pty-locked")).toBe("1");
+    const results = dispatchLockedEvents(bodyOf("t1"));
+    for (const [type, prevented] of results) {
+      expect(`${type}:${prevented}`).toBe(`${type}:true`);
+    }
+    expect(ancestorContextMenus()).toBe(0);
+
+    mailPanes = {};
+    await act(async () => {
+      await statusCtx!.refreshMailState();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(paneOf("t1").hasAttribute("data-ch-pty-locked")).toBe(false);
+    const unlocked = new page.window.MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      button: 2,
+    }) as unknown as Event;
+    bodyOf("t1").dispatchEvent(unlocked);
+    expect(unlocked.defaultPrevented).toBe(false);
+    expect(ancestorContextMenus()).toBe(1);
+  });
+
+  it("I-362: rotating_blocked 不加锁，祖先右键回调正常触发", async () => {
+    rotateEntries = [
+      {
+        lifecycle: "rotating_blocked",
+        hcTerm: "leader",
+        address: "t1",
+        role: "leader",
+        project: "codinghub",
+      },
+    ];
+    const { paneOf, bodyOf, ancestorContextMenus } =
+      await renderGuardedPanes(["t1"]);
+
+    expect(paneOf("t1").hasAttribute("data-ch-pty-locked")).toBe(false);
+    const ev = new page.window.MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      button: 2,
+    }) as unknown as Event;
+    bodyOf("t1").dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(false);
+    expect(ancestorContextMenus()).toBe(1);
   });
 });

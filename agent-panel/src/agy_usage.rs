@@ -169,6 +169,8 @@ async fn query_profile_quota_with_options(
                 slot: task_slot,
                 published: false,
             };
+            // C1328 H3 去重：失败日志统一由 api::usage::process_one_target 输出
+            // （含 consecutive_failures），此处不再重复打一行。
             let result = query_profile_quota_once(&task_state, &task_row, &task_options).await;
             let stored = result
                 .as_ref()
@@ -676,7 +678,7 @@ pub(crate) fn parse_official_usage(
                 group: (!group_display.is_empty()).then_some(group_display.clone()),
                 remaining_percent: remaining,
                 reset_at,
-                detail,
+                detail, balance_text: None,
             });
         }
     }
@@ -781,9 +783,9 @@ fn is_key_boundary_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
-/// 日志/错误文案脱敏：Bearer 令牌、常见凭据字段值、邮箱 token 全部替换为
-/// 受控占位符；随后压缩空白（保留可检索的结构文本）。
-fn sanitize_error_text(text: &str) -> String {
+/// 日志/错误文案脱敏：Bearer 令牌、常见凭据字段值、账号/家目录路径与邮箱 token
+/// 全部替换为受控占位符；随后压缩空白（保留可检索的结构文本）。
+pub(crate) fn sanitize_error_text(text: &str) -> String {
     let without_bearer = redact_bearer_tokens(text);
     let mut without_keys = without_bearer;
     for key in SENSITIVE_KEY_NAMES {
@@ -794,12 +796,40 @@ fn sanitize_error_text(text: &str) -> String {
         .map(|token| {
             if contains_email_token(token) {
                 "<redacted-email>".to_string()
+            } else if looks_like_sensitive_path(token) {
+                "<redacted-path>".to_string()
             } else {
                 token.to_string()
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn looks_like_sensitive_path(token: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "/home/",
+        "/Users/",
+        "/root/",
+        "/working_dir/",
+        "/tmp/",
+        "~/",
+    ];
+    // 除裸路径 token 外，也处理 `key=/path`、`key:/path`、`"key":"/path"` 粘连形态：
+    // 取最后一个 `=`/`:` 之后的片段再判敏感前缀，避免 `dir=/tmp/...` 绕过脱敏。
+    let glued = token.rsplit(['=', ':']).next().unwrap_or(token);
+    for candidate in [token, glued] {
+        let trimmed = candidate.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':')
+        });
+        if PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+            return true;
+        }
+        if trimmed.contains("/.codinghub/") || trimmed.contains("/accounts/") {
+            return true;
+        }
+    }
+    false
 }
 
 /// `Bearer <token>` → `Bearer <redacted>`（大小写不敏感；令牌后若还有
@@ -2125,5 +2155,25 @@ mod tests {
             .await
             .unwrap();
         assert!(!roster.exists(), "无 server 时也必须删除旧名单");
+    }
+
+    #[test]
+    fn sanitizer_redacts_account_directory_paths_email_and_tokens() {
+        let raw = "failed reading /home/alice/.codinghub/accounts/acc-123/creds.json and /Users/bob/.agy/token and ~/.config/agy/auth.json for user@example.com Authorization: Bearer SECRET_TOK_999 access_token=TOK_ABC";
+        let sanitized = sanitize_error_text(raw);
+        for leaked in [
+            "/home/alice",
+            "acc-123",
+            "/Users/bob",
+            ".config/agy",
+            "user@example.com",
+            "SECRET_TOK_999",
+            "TOK_ABC",
+        ] {
+            assert!(!sanitized.contains(leaked), "脱敏后仍含 {leaked}: {sanitized}");
+        }
+        assert!(sanitized.contains("<redacted-path>"), "{sanitized}");
+        assert!(sanitized.contains("<redacted-email>"), "{sanitized}");
+        assert!(sanitized.contains("<redacted>"), "{sanitized}");
     }
 }

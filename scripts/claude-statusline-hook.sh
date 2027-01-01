@@ -42,10 +42,19 @@ head -c 262144 > "$payload_file" || true
 # 目标目录与原版 claude CLI 同源（`CLAUDE_CONFIG_DIR` 优先）。
 target_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 
-# 仅当 node 可用时解析落盘并输出一行额度：payload 无 `rate_limits` 或解析失败时
-# 绝不覆盖已有读数、输出空行并静默退出 0，绝不阻断本钩子或下游状态栏。
-if command -v node >/dev/null 2>&1; then
-    CODINGHUB_SL_DIR="$target_dir" node -e 'const fs=require("fs");let raw="";try{raw=fs.readFileSync(0,"utf8")}catch(e){process.stdout.write("\n");process.exit(0)}let v=null;try{v=JSON.parse(raw)}catch(e){process.stdout.write("\n");process.exit(0)}const rl=(v&&typeof v==="object")?v.rate_limits:null;if(!rl||typeof rl!=="object"){process.stdout.write("\n");process.exit(0)}const finite=(x)=>typeof x==="number"&&Number.isFinite(x);const win={};for(const k of ["five_hour","seven_day"]){const e=rl[k];if(e&&typeof e==="object"&&finite(e.used_percentage)){const w={used_percentage:e.used_percentage};if(e.resets_at!==undefined&&e.resets_at!==null){w.resets_at=e.resets_at}win[k]=w}}if(Object.keys(win).length===0){process.stdout.write("\n");process.exit(0)}const parts=[];if(win.five_hour){parts.push("5h "+Math.round(Math.max(0,Math.min(100,win.five_hour.used_percentage)))+"%")}if(win.seven_day){parts.push("7d "+Math.round(Math.max(0,Math.min(100,win.seven_day.used_percentage)))+"%")}process.stdout.write(parts.join(" · ")+"\n");const dir=process.env.CODINGHUB_SL_DIR||"";if(!dir){process.exit(0)}try{fs.mkdirSync(dir,{recursive:true})}catch(e){}const base=dir+"/codinghub-rate-limits.json";const tmp=base+".tmp-"+process.pid+"-"+String(Math.random()).slice(2);try{fs.writeFileSync(tmp,JSON.stringify({rate_limits:win,updated_at:new Date().toISOString()}),{mode:0o600});fs.renameSync(tmp,base)}catch(e){try{fs.unlinkSync(tmp)}catch(e2){}}' < "$payload_file" || true
+# 调用 codinghub claude-statusline-render 解析落盘并输出一行额度：子命令缺失、
+# payload 无 `rate_limits` 或解析失败时绝不覆盖已有读数、输出空行并静默退出 0，
+# 绝不阻断本钩子或下游状态栏（Stage 192 去 Node）。
+ch_bin=""
+if [ -n "${CODINGHUB_BIN:-}" ] && [ -x "$CODINGHUB_BIN" ]; then
+    ch_bin="$CODINGHUB_BIN"
+elif ch_found=$(command -v codinghub 2>/dev/null) && [ -n "$ch_found" ] && [ -x "$ch_found" ]; then
+    ch_bin="$ch_found"
+elif [ -x "${HOME:-}/.local/bin/codinghub" ]; then
+    ch_bin="$HOME/.local/bin/codinghub"
+fi
+if [ -n "$ch_bin" ] && sl_out=$("$ch_bin" claude-statusline-render --dir "$target_dir" < "$payload_file" 2>/dev/null); then
+    printf '%s\n' "$sl_out"
 else
     printf '\n'
 fi

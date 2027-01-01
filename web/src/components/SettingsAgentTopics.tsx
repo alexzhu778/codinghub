@@ -102,7 +102,7 @@ export function PermissionsPage({ watching }: { watching: boolean }) {
         {ordered.filter((agent) => rank(agent.id) < 2).map(row)}
         {failed ? <CatalogFailed retry={retry} /> : agents === null && <p className="settings-item settings-hint" role="status">{t("Loading…")}</p>}
       </SettingsGroup>
-      {confirming && <ConfirmDialog title={t("Skip confirmations for every agent")} body={t("Every agent started from Ovis will run commands without asking. Each row's reset puts it back.")}
+      {confirming && <ConfirmDialog title={t("Skip confirmations for every agent")} body={t("Every agent started from CodingHub will run commands without asking. Each row's reset puts it back.")}
         confirmLabel={t("Apply")} onConfirm={async () => { skipAll(); setConfirming(false); }} onClose={() => setConfirming(false)} />}
     </SettingsBare.Provider>
   );

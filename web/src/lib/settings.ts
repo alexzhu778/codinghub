@@ -189,7 +189,7 @@ export interface Settings {
   releasePaneAway: boolean;
   /** a plain drag in a Codex pane is Codex's, which selects and scrolls its own history (lib/useTerminalMount.ts);
    *  off: Ovis's selection, which stops at the screen's edge but copies on every device */
-  codexDrag: boolean;
+  codexDrag: boolean; codexDragDisabled?: boolean;
   /** Settings lists the Memory page, whose notes agents do not get yet (an Experimental switch until they do) */
   memoryNotes: boolean;
   /** this device opens the pane herdr's own focus moves to (a `pane-focused` frame from the selected PC), as
@@ -385,7 +385,7 @@ export const SETTING_SCOPE = {
   terminalMirrorWrap: "device",
   // a desk that follows herdr's focus must not move a phone open on another pane
   followHerdrFocus: "device",
-  codexDrag: "device",
+  codexDrag: "device", codexDragDisabled: "device",
   memoryNotes: "device",
   sidebarPeek: "device",
   sidebarBackgroundWorkspaces: "device",
@@ -483,7 +483,7 @@ export const DEFAULT_SETTINGS: Settings = {
   terminalMirrorWrap: null,
   releasePaneAway: false,
   followHerdrFocus: false,
-  codexDrag: false,
+  codexDrag: false, codexDragDisabled: false,
   memoryNotes: false,
   sidebarPeek: false,
   sidebarBackgroundWorkspaces: false,
@@ -736,7 +736,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     terminalMirrorWrap: typeof record["terminalMirrorWrap"] === "boolean" ? record["terminalMirrorWrap"] : null,
     releasePaneAway: typeof record["releasePaneAway"] === "boolean" ? record["releasePaneAway"] : DEFAULT_SETTINGS.releasePaneAway,
     followHerdrFocus: typeof record["followHerdrFocus"] === "boolean" ? record["followHerdrFocus"] : DEFAULT_SETTINGS.followHerdrFocus,
-    codexDrag: record["codexDrag"] === true,
+    codexDrag: record["codexDrag"] === true, codexDragDisabled: record["codexDragDisabled"] === true,
     memoryNotes: record["memoryNotes"] === true,
     sidebarPeek: record["sidebarPeek"] === true,
     sidebarBackgroundWorkspaces: record["sidebarBackgroundWorkspaces"] === true,
@@ -772,7 +772,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     usagePinned: usagePinnedKeys(record["usagePinned"]),
     voiceInput: voiceButton(record["voiceInput"]),
     voiceLanguage: isDictationLanguage(record["voiceLanguage"]) ? record["voiceLanguage"] : DEFAULT_SETTINGS.voiceLanguage,
-    voiceEngine: VOICE_ENGINES.includes(record["voiceEngine"] as VoiceEngineChoice) ? record["voiceEngine"] as VoiceEngineChoice : DEFAULT_SETTINGS.voiceEngine,
+    voiceEngine: record["voiceEngine"] === "server" ? "browser" : VOICE_ENGINES.includes(record["voiceEngine"] as VoiceEngineChoice) ? record["voiceEngine"] as VoiceEngineChoice : DEFAULT_SETTINGS.voiceEngine,
     voicePolishChat: typeof record["voicePolishChat"] === "boolean" ? record["voicePolishChat"] : DEFAULT_SETTINGS.voicePolishChat,
     voicePolishTerminal: typeof record["voicePolishTerminal"] === "boolean" ? record["voicePolishTerminal"] : DEFAULT_SETTINGS.voicePolishTerminal,
     wrapCode: typeof record["wrapCode"] === "boolean" ? record["wrapCode"] : DEFAULT_SETTINGS.wrapCode,
@@ -1006,9 +1006,8 @@ export function enterSendsOn(settings: Pick<Settings, "enterSends">, touch: bool
   return settings.enterSends ?? !touch;
 }
 
-export function secretFieldOn(settings: Pick<Settings, "terminalSecretField">, touch: boolean): boolean {
-  return settings.terminalSecretField ?? touch;
-}
+export function secretFieldOn(settings: Pick<Settings, "terminalSecretField">, touch: boolean): boolean { return settings.terminalSecretField ?? touch; }
+export function codexDragEffective(settings: Pick<Settings, "codexDragDisabled">, canWriteClipboard: boolean): boolean { return settings.codexDragDisabled !== true && canWriteClipboard; }
 
 export function loadSettings(): Settings {
   const stored = readStoredAppearance(() => window.localStorage);

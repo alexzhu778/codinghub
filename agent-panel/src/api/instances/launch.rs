@@ -48,6 +48,45 @@ pub(crate) fn is_test_full_copy_profile(row: &crate::db::ProfileRow) -> bool {
 }
 
 /// 阶段 137 S2：claude/codex API 卡（非 test-full-copy）资格（与挂载表同口径）。
+/// Stage 166 (M1-2): 为 Claude/Codex 共享 `account-api/` 副本构造纯净启动环境变量。
+/// 凭据已由 `sync_shared_api_replica_for_row` 原子落盘至 `account-api/`，此处只传目录指针与旁路标记，
+/// 绝不创建或写入 `instances/<name>/`。
+pub(super) fn build_shared_api_launch_env(
+    agent: AgentKind,
+    shared_api_dir: &FsPath,
+    payload: &crate::models::SecretPayload,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    match agent {
+        AgentKind::Claude => {
+            env.insert(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                shared_api_dir.display().to_string(),
+            );
+            env.insert("CLAUDE_SHIM_BYPASS".to_string(), "1".to_string());
+        }
+        AgentKind::Codex => {
+            env.insert(
+                "CODEX_HOME".to_string(),
+                shared_api_dir.display().to_string(),
+            );
+            env.insert("CODEX_SHIM_BYPASS".to_string(), "1".to_string());
+        }
+        _ => {}
+    }
+    for (k, v) in &payload.extra_env {
+        let kt = k.trim();
+        if kt.is_empty()
+            || kt == "CLAUDE_CONFIG_DIR"
+            || kt == "CODEX_HOME"
+        {
+            continue;
+        }
+        env.insert(kt.to_string(), v.clone());
+    }
+    env
+}
+
 pub(super) fn is_api_environment_eligible_profile(
     agent: AgentKind,
     auth_kind: AuthKind,
@@ -203,6 +242,16 @@ pub(super) async fn launch_native_host_instance(
     } else {
         cmd
     };
+    // C810/S5（M5）：`/bin/bash -lc` 会加载 `/etc/profile`，其中的 PATH 重置
+    // 会冲掉非标准目录（如 `~/.local/bin`、nvm 等），导致目标 CLI 报 127。
+    // 在命令自身开头把当前进程有效 PATH（及解析到的可执行文件父目录）安全
+    // 前置回 `$PATH`，保证 profile 执行后仍能找到目标 CLI。
+    let path_prefix = native_login_shell_path_prefix(&argv, &cwd_path);
+    let exec_cmd = if path_prefix.is_empty() {
+        exec_cmd
+    } else {
+        format!("{path_prefix}{exec_cmd}")
+    };
     // T140/C656 #3：四家原生启动前条件剥离面板副本路径变量（共用
     // STRIP_ENV_KEYS 一字不改，用户自设在 data_dir 之外的值保留）。
     let exec_cmd = prepend_native_conditional_strip(exec_cmd, req.agent, &state.config.data_dir);
@@ -283,7 +332,12 @@ pub(super) async fn launch_native_host_instance(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let _ = state.herdr.send_text(&term.address, prompt).await;
+        spawn_deferred_initial_prompt(
+            state.herdr.clone(),
+            term.address.clone(),
+            req.agent,
+            prompt.to_string(),
+        );
     }
 
     let record = StoredInstanceRecord {
@@ -389,23 +443,28 @@ pub async fn launch_instance(
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let is_host_default = matches!(host_default_target, Some((_, true)));
 
-    let instance_dir = state.config.instances_dir().join(&instance_name);
-    // 阶段 137 S2（C597 #2）：claude/codex ApiKey 卡启动前先查实例目录占用
-    //（写 instance_dir 之前）：CLI 本体在跑 → 409「同名会话正在运行」零写入；
-    // 仅剩孤儿 Codex daemon → 清理后继续。
+    let is_shared_api_replica = !is_host_default
+        && is_api_environment_eligible_profile(req.agent, row.summary.auth_kind, &row.summary.tags);
+    let instance_dir = if is_shared_api_replica {
+        state.config.agent_api_shared_dir(req.agent)
+    } else {
+        state.config.instances_dir().join(&instance_name)
+    };
+    // Stage 166 (M1-2): Claude/Codex 非 test-full-copy API 卡复用共享 `account-api/`，
+    // 支持多终端并发启动，不创建 `instances/<name>/`、不走单目录占用门禁。
     if !is_host_default
-        && is_api_environment_eligible_profile(req.agent, row.summary.auth_kind, &row.summary.tags)
-    {
-        guard_instance_dir_not_in_use_by_cli(&state, req.agent, &instance_dir).await?;
-    } else if !is_host_default
+        && !is_shared_api_replica
         && matches!(req.agent, AgentKind::Claude | AgentKind::Codex)
         && row.summary.auth_kind == AuthKind::ApiKey
     {
-        // test-full-copy ApiKey 卡同样只排除孤儿 daemon 误报，CLI 本体占用仍拦截
-        //（#3 仅限定 claude/codex API 卡；test-full-copy 的挂载排除不豁免占用门禁）。
+        // test-full-copy ApiKey 卡仍走单实例目录与占用门禁。
         guard_instance_dir_not_in_use_by_cli(&state, req.agent, &instance_dir).await?;
     }
-    let dir_existed_before = instance_dir.exists();
+    let dir_existed_before = if is_shared_api_replica {
+        true
+    } else {
+        instance_dir.exists()
+    };
     // S2 单源：ApiKey 卡先在内存 payload 副本上做运行配置视图投影——运行配置里
     // 清掉的参数（主模型 / 子代理槽位 / Codex 思考档位 / Compact 窗口）不会从旧
     // encrypted_payload 复活进隔离目录。
@@ -429,16 +488,23 @@ pub async fn launch_instance(
     let engine_table =
         crate::engines::load_for_paths(&state.config.data_dir, &state.config.user_home)
             .unwrap_or_else(|_| crate::engines::load_default());
-    let (launch_me_args, ignored) = engine_table.translate_launch_model_effort(
-        req.agent,
-        req.model.as_deref(),
-        req.effort.as_deref(),
-        &user_extra_args,
-    );
+    let (launch_me_args, ignored) = if req.agent == AgentKind::Antigravity {
+        if has_agy_model_override(&user_extra_args) && req.model.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+            (Vec::new(), vec!["model:overridden".to_string()])
+        } else {
+            (agy_settings_args_from_model_effort_with_cache(req.model.as_deref(), req.effort.as_deref(), row.summary.cached_models.as_deref()), Vec::new())
+        }
+    } else {
+        engine_table.translate_launch_model_effort(req.agent, req.model.as_deref(), req.effort.as_deref(), &user_extra_args)
+    };
     let mut override_args = launch_me_args.clone();
     override_args.extend(user_extra_args.iter().cloned());
 
-    let mut env_map = if is_host_default && req.agent == AgentKind::Antigravity {
+    let mut env_map = if is_shared_api_replica {
+        // Stage 166 (M1-2): 同步共享 `account-api/` 副本，不创建 `instances/<name>/`。
+        let shared_dir = crate::api::profiles::sync_shared_api_replica_for_row(&state, &row).await?;
+        build_shared_api_launch_env(req.agent, &shared_dir, &payload)
+    } else if is_host_default && req.agent == AgentKind::Antigravity {
         // I-137: host-default agy launch does not create an unused isolated dir.
         let mut env = crate::providers::antigravity::build_account_env(&state.config.user_home, true);
         for (k, v) in &payload.extra_env {
@@ -459,7 +525,9 @@ pub async fn launch_instance(
     };
 
     let mut launch_extra_args = Vec::new();
-    if is_host_default {
+    if is_shared_api_replica {
+        // Stage 166 (M1-2): runtime_settings 已由 sync_shared_api_replica_for_row 写入 account-api/。
+    } else if is_host_default {
         // I-137: never create an unused isolated dir or overwrite host ~/.codex / ~/.claude
         // config files; apply runtime settings cleanly via CLI flags / process env.
         if let Some(settings) = runtime_settings.as_ref() {
@@ -512,19 +580,16 @@ pub async fn launch_instance(
     );
     // 092 S8 panel 路径：宿主默认与隔离实例两种形态都合入邮局注入
     // （argv 直传 run_terminal；env_map 作为 RunTerminalParams.env；files 落到 cwd）。
-    apply_panel_mail_inject_to_launch(
-        &state.config,
-        req.agent,
-        &instance_name,
-        &cwd_path,
-        &mut argv,
-        &mut env_map,
+    let mail_inject = apply_panel_mail_inject_to_launch(
+        &state.config, req.agent, &instance_name, &cwd_path, &mut argv, &mut env_map,
     ).await;
+    let agy_post_ready_prompt = extract_agy_post_ready_prompt(req.agent, mail_inject.as_ref());
 
     // 阶段 137 S2（#4）：claude/codex ApiKey 新建会话与 resume 一样落
     // `run-session.sh`（0600，key 只进文件不进 argv/日志）并经 shell wrapper
     // 启动，保证 revive/rotate 重跑原脚本保留原快照、不退回原生账号。
     let argv = if !is_host_default
+        && !is_shared_api_replica
         && matches!(req.agent, AgentKind::Claude | AgentKind::Codex)
         && row.summary.auth_kind == AuthKind::ApiKey
     {
@@ -630,8 +695,14 @@ pub async fn launch_instance(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let _ = state.herdr.send_text(&term.address, prompt).await;
+        spawn_deferred_initial_prompt(
+            state.herdr.clone(),
+            term.address.clone(),
+            req.agent,
+            prompt.to_string(),
+        );
     }
+    spawn_agy_post_ready_prompt(state.herdr.clone(), term.address.clone(), agy_post_ready_prompt);
 
     let created_at = Utc::now().to_rfc3339();
     let record = StoredInstanceRecord {
@@ -654,25 +725,35 @@ pub async fn launch_instance(
     // 绝不让已忽略的字段在后续重启中复活。
     let model_ignored = ignored.iter().any(|s| s.starts_with("model:"));
     let effort_ignored = ignored.iter().any(|s| s.starts_with("effort:"));
-    let effective_launch_model = if model_ignored {
-        None
+    // I-403：字段被 extraArgs 覆盖（*:overridden）或未给字段时，从 extraArgs
+    // 提取实际生效的模型/档位补存，保证重启/换号续接不丢档。
+    let (extra_model, extra_effort) = extract_model_effort_from_extra_args(&record.extra_args);
+    let effective_launch_model: Option<String> = if model_ignored {
+        extra_model
     } else {
         req.model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(extra_model)
     };
-    let effective_launch_effort = if effort_ignored {
-        None
+    let effective_launch_effort: Option<String> = if effort_ignored {
+        extra_effort
     } else {
-        req.effort.as_deref().map(str::trim).filter(|s| {
-            !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "auto" | "default")
-        })
+        req.effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "auto" | "default")
+            })
+            .map(str::to_string)
+            .or(extra_effort)
     };
     if let Err(err) = state.db.upsert_instance_with_launch_override(
         &record,
-        effective_launch_model,
-        effective_launch_effort,
+        effective_launch_model.as_deref(),
+        effective_launch_effort.as_deref(),
     ) {
         return Err(cleanup_new_terminal_and_format_db_error(
             &state.herdr,
@@ -691,6 +772,99 @@ pub async fn launch_instance(
             ignored,
         }),
     ))
+}
+
+/// I-403（C941）：新建时调用方把模型/档位写进 `extraArgs`（如 `--effort low`、
+/// `--settings {"effortLevel":"low"}`）而非 model/effort 字段时，translate 会记
+/// `*:overridden` 且两列存 NULL、重启续接丢档。此处从 extraArgs 只读提取实际
+/// 生效的模型/档位值补存两列（来源仍只限本实例的 launch 记录范围）。
+pub(super) fn extract_model_effort_from_extra_args(
+    args: &[String],
+) -> (Option<String>, Option<String>) {
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].trim();
+        let take_next = |i: &mut usize| -> Option<String> {
+            if *i + 1 < args.len() {
+                *i += 1;
+                Some(args[*i].clone())
+            } else {
+                None
+            }
+        };
+        if a == "--model" || a == "-m" {
+            if let Some(v) = take_next(&mut i) {
+                model = Some(v);
+            }
+        } else if let Some(v) = a.strip_prefix("--model=").or_else(|| a.strip_prefix("-m=")) {
+            model = Some(v.to_string());
+        } else if a == "-c" {
+            if let Some(v) = take_next(&mut i) {
+                if let Some(eq) = v.find("model_reasoning_effort=") {
+                    effort = Some(v[eq + "model_reasoning_effort=".len()..].to_string());
+                }
+            }
+        } else if a == "--effort" {
+            if let Some(v) = take_next(&mut i) {
+                effort = Some(v);
+            }
+        } else if let Some(v) = a.strip_prefix("--effort=") {
+            effort = Some(v.to_string());
+        } else if a == "--settings" {
+            if let Some(raw) = take_next(&mut i) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if effort.is_none() {
+                        // I-403（C943）：--settings 内嵌 env.CLAUDE_CODE_EFFORT_LEVEL 优先于顶层 effortLevel。
+                        let from_env = val
+                            .get("env")
+                            .and_then(|e| e.get("CLAUDE_CODE_EFFORT_LEVEL"))
+                            .and_then(|x| x.as_str());
+                        let from_top = val.get("effortLevel").and_then(|x| x.as_str());
+                        if let Some(e) = from_env.or(from_top) {
+                            effort = Some(e.to_string());
+                        }
+                    }
+                    if model.is_none() {
+                        if let Some(m) = val.get("model").and_then(|x| x.as_str()) {
+                            model = Some(m.to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(raw) = a.strip_prefix("--settings=") {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+                if effort.is_none() {
+                    let from_env = val
+                        .get("env")
+                        .and_then(|e| e.get("CLAUDE_CODE_EFFORT_LEVEL"))
+                        .and_then(|x| x.as_str());
+                    let from_top = val.get("effortLevel").and_then(|x| x.as_str());
+                    if let Some(e) = from_env.or(from_top) {
+                        effort = Some(e.to_string());
+                    }
+                }
+                if model.is_none() {
+                    if let Some(m) = val.get("model").and_then(|x| x.as_str()) {
+                        model = Some(m.to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let clean = |v: Option<String>| {
+        v.and_then(|s| {
+            let s = s.trim().to_string();
+            if s.is_empty() || matches!(s.to_ascii_lowercase().as_str(), "auto" | "default") {
+                None
+            } else {
+                Some(s)
+            }
+        })
+    };
+    (clean(model), clean(effort))
 }
 
 pub(super) fn build_zero_copy_account_roots(state: &AppState) -> Vec<crate::sessions::ZeroCopyAccountRoot> {
@@ -945,6 +1119,95 @@ pub(super) fn prepend_native_conditional_strip(
     format!("{}{}", native_conditional_strip_prefix(data_dir), cmd)
 }
 
+/// C810/S5（M5）：只读解析目标可执行文件在显式 `PATH` 中的绝对路径并返回其
+/// 父目录（不修改进程环境，便于单测注入临时 PATH）。已是带路径分隔符的
+/// 相对/绝对路径时直接取父目录；裸名用 `which::which_in` 在给定 PATH 中查找。
+pub(super) fn resolve_executable_parent_in_path(
+    binary: &str,
+    path_value: &str,
+    cwd: &FsPath,
+) -> Option<PathBuf> {
+    let binary = binary.trim();
+    if binary.is_empty() {
+        return None;
+    }
+    if binary.contains('/') {
+        return PathBuf::from(binary)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(FsPath::to_path_buf);
+    }
+    which::which_in(binary, Some(path_value.to_string()), cwd)
+        .ok()
+        .and_then(|found| found.parent().map(FsPath::to_path_buf))
+}
+
+/// C810/S5（M5）：构造登录 shell 启动命令开头的 PATH 恢复片段。`/bin/bash -lc`
+/// 会先执行 `/etc/profile` 重置 PATH，仅靠继承环境里的非标准目录会丢失；
+/// 把解析到的可执行文件父目录与当前进程有效 PATH 安全前置回 `$PATH`
+///（单引号转义，无命令注入面），再拼上 profile 后的 `$PATH` 兜底。
+pub(super) fn login_shell_path_prefix(
+    path_value: &str,
+    executable_parent: Option<&FsPath>,
+) -> String {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |value: PathBuf| {
+        if value.as_os_str().is_empty() {
+            return;
+        }
+        if !entries.iter().any(|existing| existing == &value) {
+            entries.push(value);
+        }
+    };
+    if let Some(parent) = executable_parent {
+        push_unique(parent.to_path_buf());
+    }
+    for dir in std::env::split_paths(path_value) {
+        push_unique(dir);
+    }
+    if entries.is_empty() {
+        return String::new();
+    }
+    let Ok(joined) = std::env::join_paths(&entries) else {
+        return String::new();
+    };
+    let joined = joined.to_string_lossy().to_string();
+    format!("export PATH={}:\"$PATH\"; ", shell_quote(&joined))
+}
+
+/// C810/S5（M5）：目标 CLI 在 profile 执行后若已可解析（例如用户
+/// `.bash_profile`/`.profile` 自行补回目录）则保持其既有 PATH 优先级；
+/// 仅当 `command -v` 找不到目标 CLI（典型 127 场景）时才前置恢复路径，
+/// 避免无条件覆盖用户/登录 profile 显式配置的 PATH 顺序。
+pub(super) fn conditional_login_shell_path_prefix(
+    binary: &str,
+    path_value: &str,
+    executable_parent: Option<&FsPath>,
+) -> String {
+    let assignment = login_shell_path_prefix(path_value, executable_parent);
+    if assignment.is_empty() {
+        return String::new();
+    }
+    let binary = binary.trim();
+    if binary.is_empty() {
+        return assignment;
+    }
+    format!(
+        "if ! command -v {} >/dev/null 2>&1; then {assignment}fi; ",
+        shell_quote(binary)
+    )
+}
+
+/// C810/S5（M5）：原生直启路径的组合 helper——用当前进程有效 PATH 解析
+/// `argv[0]` 所在目录并生成条件 PATH 恢复前缀；与启动命令的
+/// `env -u STRIP_ENV_KEYS` 剥离链相互独立、互不覆盖。
+pub(super) fn native_login_shell_path_prefix(argv: &[String], cwd: &FsPath) -> String {
+    let effective_path = std::env::var("PATH").unwrap_or_default();
+    let binary = argv.first().map(String::as_str).unwrap_or("");
+    let resolved_parent = resolve_executable_parent_in_path(binary, &effective_path, cwd);
+    conditional_login_shell_path_prefix(binary, &effective_path, resolved_parent.as_deref())
+}
+
 pub(crate) fn build_host_default_shell_cmd_with_env(
     user_home: &FsPath,
     cwd: &FsPath,
@@ -1149,4 +1412,414 @@ pub(super) async fn find_herdr_space_for_cwd(
         }
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialPromptOutcome {
+    Sent,
+    SentFallback,
+    AbortedFinished,
+    AbortedTerminalGone,
+    TimedOutBareShell,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InitialPromptTiming {
+    poll_interval: std::time::Duration,
+    max_wait: std::time::Duration,
+    settle_status: std::time::Duration,
+    settle_no_status: std::time::Duration,
+    settle_pi_fallback: std::time::Duration,
+}
+
+impl Default for InitialPromptTiming {
+    fn default() -> Self {
+        Self {
+            poll_interval: std::time::Duration::from_millis(250),
+            max_wait: std::time::Duration::from_secs(20),
+            settle_status: std::time::Duration::from_millis(600),
+            settle_no_status: std::time::Duration::from_millis(2500),
+            settle_pi_fallback: std::time::Duration::from_secs(6),
+        }
+    }
+}
+
+fn agent_reports_herdr_status(agent: AgentKind) -> bool {
+    matches!(
+        agent,
+        AgentKind::Claude
+            | AgentKind::Codex
+            | AgentKind::Kimi
+            | AgentKind::Antigravity
+            | AgentKind::Opencode
+            | AgentKind::Omp
+            | AgentKind::Pi
+    )
+}
+
+fn is_bare_shell_foreground(term: &crate::herdr::HerdrTerminal) -> bool {
+    let Some(fg) = term.foreground.as_ref().and_then(serde_json::Value::as_object) else {
+        return term.status_app().is_none();
+    };
+    let name = fg
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fg.get("argv")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| std::path::Path::new(s).file_name())
+                .and_then(|s| s.to_str())
+        })
+        .unwrap_or("");
+    let base = name.trim_start_matches('-').to_ascii_lowercase();
+    let is_shell = matches!(base.as_str(), "bash" | "sh" | "zsh" | "fish" | "dash" | "");
+    if !is_shell {
+        return false;
+    }
+    // Wrapped launch (`bash -c "bash '.../run-session.sh'; exec /bin/bash"`) is not an idle bare shell
+    // while `run-session.sh` is executing the agent inside it.
+    let argv = fg
+        .get("argv")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let is_wrapper = argv.iter().any(|a| *a == "-c")
+        && argv.iter().any(|a| a.contains("run-session.sh"));
+    !is_wrapper
+}
+
+async fn deliver_initial_prompt_when_ready<FGet, FutGet, FSend, FutSend>(
+    agent: AgentKind,
+    timing: InitialPromptTiming,
+    mut get_details: FGet,
+    mut send_prompt: FSend,
+) -> InitialPromptOutcome
+where
+    FGet: FnMut() -> FutGet,
+    FutGet: std::future::Future<Output = anyhow::Result<crate::herdr::HerdrTerminalDetails>>,
+    FSend: FnMut() -> FutSend,
+    FutSend: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let reports_status = agent_reports_herdr_status(agent);
+    let started = std::time::Instant::now();
+    let mut non_bare_since: Option<std::time::Instant> = None;
+    let mut last_non_bare = false;
+
+    loop {
+        match get_details().await {
+            Ok(details) => {
+                if details.terminal.state.eq_ignore_ascii_case("finished") {
+                    return InitialPromptOutcome::AbortedFinished;
+                }
+                let non_bare = !is_bare_shell_foreground(&details.terminal)
+                    || details.terminal.status_app().is_some();
+                last_non_bare = non_bare;
+                if non_bare {
+                    non_bare_since.get_or_insert_with(std::time::Instant::now);
+                } else {
+                    non_bare_since = None;
+                }
+                let status_ready = details
+                    .terminal
+                    .status_word()
+                    .as_deref()
+                    .is_some_and(|s| {
+                        s.eq_ignore_ascii_case("idle") || s.eq_ignore_ascii_case("done")
+                    });
+
+                if non_bare && status_ready {
+                    if !timing.settle_status.is_zero() {
+                        tokio::time::sleep(timing.settle_status).await;
+                    }
+                    if let Err(err) = send_prompt().await {
+                        tracing::warn!(?err, ?agent, "deferred initialPrompt send failed");
+                    }
+                    return InitialPromptOutcome::Sent;
+                }
+                if !reports_status
+                    && non_bare_since
+                        .is_some_and(|since| since.elapsed() >= timing.settle_no_status)
+                {
+                    if let Err(err) = send_prompt().await {
+                        tracing::warn!(?err, ?agent, "deferred initialPrompt send failed");
+                    }
+                    return InitialPromptOutcome::Sent;
+                }
+                if agent == AgentKind::Pi
+                    && non_bare_since
+                        .is_some_and(|since| since.elapsed() >= timing.settle_pi_fallback)
+                {
+                    if let Err(err) = send_prompt().await {
+                        tracing::warn!(?err, ?agent, "deferred initialPrompt fallback send failed");
+                    }
+                    return InitialPromptOutcome::SentFallback;
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                if msg.contains("no terminal")
+                    || msg.contains("not_found")
+                    || msg.contains("not found")
+                {
+                    return InitialPromptOutcome::AbortedTerminalGone;
+                }
+            }
+        }
+
+        if started.elapsed() >= timing.max_wait {
+            if last_non_bare {
+                let _ = send_prompt().await;
+                return InitialPromptOutcome::SentFallback;
+            }
+            return InitialPromptOutcome::TimedOutBareShell;
+        }
+        tokio::time::sleep(timing.poll_interval).await;
+    }
+}
+
+/// I-356 / C794 / C796: Waits in the background until the launched agent TUI is ready (`idle`/`done`
+/// + 600ms settle for status-reporting engines including `pi`, with a 6s non-shell fallback for `pi`
+/// without `herdr-web-ui.js`, or 2500ms non-shell settle for non-status engines), then delivers
+/// `initialPrompt` (`pi` uses non-resizing bracketed paste + 150ms + `Enter`; others use `send_text`)
+/// without blocking HTTP `201`.
+fn spawn_deferred_initial_prompt(
+    herdr: crate::herdr::HerdrClient,
+    addr: String,
+    agent: AgentKind,
+    prompt: String,
+) {
+    tokio::spawn(async move {
+        let addr_get = addr.clone();
+        let herdr_get = herdr.clone();
+        let outcome = deliver_initial_prompt_when_ready(
+            agent,
+            InitialPromptTiming::default(),
+            move || {
+                let h = herdr_get.clone();
+                let a = addr_get.clone();
+                async move { h.get_terminal_details(&a).await }
+            },
+            move || {
+                let h = herdr.clone();
+                let a = addr.clone();
+                let p = prompt.clone();
+                async move {
+                    if agent == AgentKind::Pi {
+                        h.send_paste_and_enter(&a, &p, std::time::Duration::from_millis(150))
+                            .await?;
+                    } else {
+                        let _ = h.send_text(&a, &p).await?;
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        tracing::debug!(?outcome, ?agent, "deferred initialPrompt delivery finished");
+    });
+}
+
+#[cfg(test)]
+mod initial_prompt_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn mk_details(state: &str, fg_name: &str, status: Option<serde_json::Value>) -> crate::herdr::HerdrTerminalDetails {
+        crate::herdr::HerdrTerminalDetails {
+            terminal: crate::herdr::HerdrTerminal {
+                address: "t-test".to_string(),
+                name: None,
+                labels: Default::default(),
+                argv: vec![],
+                agent: Some("codex".to_string()),
+                cwd: "/tmp".to_string(),
+                state: state.to_string(),
+                status,
+                turn: None,
+                created_ms: None,
+                pid: Some(1234),
+                foreground: Some(serde_json::json!({ "name": fg_name, "argv": [fg_name] })),
+            },
+            exit_code: None,
+            signal: None,
+            reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn c794_deferred_initial_prompt_waits_for_idle_status_then_sends() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let p_c = Arc::clone(&polls);
+        let s_c = Arc::clone(&sent);
+
+        let timing = InitialPromptTiming {
+            poll_interval: std::time::Duration::from_millis(10),
+            max_wait: std::time::Duration::from_secs(2),
+            settle_status: std::time::Duration::from_millis(20),
+            settle_no_status: std::time::Duration::from_millis(50),
+            settle_pi_fallback: std::time::Duration::from_secs(1),
+        };
+        let outcome = deliver_initial_prompt_when_ready(
+            AgentKind::Codex,
+            timing,
+            move || {
+                let n = p_c.fetch_add(1, Ordering::SeqCst);
+                let det = match n {
+                    0 => mk_details("live", "bash", None),
+                    1 => mk_details("live", "codex", Some(serde_json::json!({ "app": "codex", "state": "working" }))),
+                    _ => mk_details("live", "codex", Some(serde_json::json!({ "app": "codex", "state": "idle" }))),
+                };
+                async move { Ok(det) }
+            },
+            move || {
+                s_c.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await;
+
+        assert_eq!(outcome, InitialPromptOutcome::Sent);
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn c794_deferred_initial_prompt_aborts_immediately_on_fast_exit_or_missing_terminal() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let s1 = Arc::clone(&sent);
+        let timing = InitialPromptTiming {
+            poll_interval: std::time::Duration::from_millis(10),
+            max_wait: std::time::Duration::from_secs(1),
+            settle_status: std::time::Duration::from_millis(10),
+            settle_no_status: std::time::Duration::from_millis(20),
+            settle_pi_fallback: std::time::Duration::from_millis(200),
+        };
+
+        let out_finished = deliver_initial_prompt_when_ready(
+            AgentKind::Kimi,
+            timing,
+            || async { Ok(mk_details("finished", "kimi", None)) },
+            move || {
+                s1.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await;
+        assert_eq!(out_finished, InitialPromptOutcome::AbortedFinished);
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+
+        let s2 = Arc::clone(&sent);
+        let out_gone = deliver_initial_prompt_when_ready(
+            AgentKind::Kimi,
+            timing,
+            || async { Err(anyhow::anyhow!("no terminal found")) },
+            move || {
+                s2.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await;
+        assert_eq!(out_gone, InitialPromptOutcome::AbortedTerminalGone);
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn c796_pi_initial_prompt_uses_fast_idle_path() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let p_c = Arc::clone(&polls);
+        let s_c = Arc::clone(&sent);
+
+        let timing = InitialPromptTiming {
+            poll_interval: std::time::Duration::from_millis(10),
+            max_wait: std::time::Duration::from_secs(2),
+            settle_status: std::time::Duration::from_millis(15),
+            settle_no_status: std::time::Duration::from_millis(50),
+            settle_pi_fallback: std::time::Duration::from_secs(1),
+        };
+        let started = std::time::Instant::now();
+        let outcome = deliver_initial_prompt_when_ready(
+            AgentKind::Pi,
+            timing,
+            move || {
+                let n = p_c.fetch_add(1, Ordering::SeqCst);
+                let det = match n {
+                    0 => mk_details("live", "bash", None),
+                    1 => mk_details("live", "pi", Some(serde_json::json!({ "app": "pi", "state": "working" }))),
+                    _ => mk_details("live", "pi", Some(serde_json::json!({ "app": "pi", "state": "idle" }))),
+                };
+                async move { Ok(det) }
+            },
+            move || {
+                s_c.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await;
+
+        assert_eq!(outcome, InitialPromptOutcome::Sent);
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn c796_pi_initial_prompt_falls_back_without_status_but_ignores_bare_shell() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let s1 = Arc::clone(&sent);
+        let timing = InitialPromptTiming {
+            poll_interval: std::time::Duration::from_millis(10),
+            max_wait: std::time::Duration::from_secs(2),
+            settle_status: std::time::Duration::from_millis(10),
+            settle_no_status: std::time::Duration::from_millis(20),
+            settle_pi_fallback: std::time::Duration::from_millis(60),
+        };
+
+        let started = std::time::Instant::now();
+        let out_fallback = deliver_initial_prompt_when_ready(
+            AgentKind::Pi,
+            timing,
+            || async { Ok(mk_details("live", "pi", None)) },
+            move || {
+                s1.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await;
+        assert_eq!(out_fallback, InitialPromptOutcome::SentFallback);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+
+        // Bare shell must NOT trigger pi fallback and must time out as TimedOutBareShell.
+        let s2 = Arc::clone(&sent);
+        let bare_timing = InitialPromptTiming {
+            poll_interval: std::time::Duration::from_millis(10),
+            max_wait: std::time::Duration::from_millis(120),
+            settle_status: std::time::Duration::from_millis(10),
+            settle_no_status: std::time::Duration::from_millis(20),
+            settle_pi_fallback: std::time::Duration::from_millis(40),
+        };
+        let out_bare = deliver_initial_prompt_when_ready(
+            AgentKind::Pi,
+            bare_timing,
+            || async { Ok(mk_details("live", "bash", None)) },
+            move || {
+                s2.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await;
+        assert_eq!(out_bare, InitialPromptOutcome::TimedOutBareShell);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
 }

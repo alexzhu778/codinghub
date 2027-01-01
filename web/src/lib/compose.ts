@@ -15,6 +15,7 @@ import { knownStatus, STATUS_WORD } from "./status.ts";
 import { t, type Vars } from "./i18n.ts";
 import type { ActiveTrigger } from "./mentions.ts";
 import { bracketTextForPaste, withoutPasteMarkers } from "./terminalInput/clipboard.ts";
+import { agyInputRow, isAgyTrayInteractiveLine } from "../../shared/input-row.ts";
 import { AGENT_INPUT_DRAFT_MESSAGE, CLAUDE_FOLDED_DRAFT_MESSAGE, GROK_QUEUED_MESSAGE, GROK_SEND_UNCONFIRMED_MESSAGE, grokQueuedAhead, NO_AGENT_MESSAGE, submitNotTyped } from "../../shared/submit-outcome.ts";
 export { submitNotTyped } from "../../shared/submit-outcome.ts";
 
@@ -62,14 +63,20 @@ export function pendingActionUncertain(code: string, state: string): boolean {
 export type DraftRefusal = { note: string; draft: string } | { note: string; anyway: true; plain?: boolean };
 
 export function submitRefusal(code: string, message: string, draft?: string, box?: string, agent?: string | null): string | DraftRefusal {
-  if (code === "input_draft" && draft) return { note: t("Not sent: Claude Code's input box in the terminal already holds “{draft}”.", { draft }), draft };
-  if (code === "input_draft" && box) return { note: t("Not sent: Claude Code's input box in the terminal may not be empty. It shows “{box}”.", { box }), anyway: true };
+  if (code === "input_draft" && (draft || box)) {
+    const label = agent && agent !== "claude" ? agentDisplayLabel(agent) : "Claude Code";
+    const note = draft
+      ? t("Not sent: Claude Code's input box in the terminal already holds “{draft}”.", { draft })
+      : t("Not sent: Claude Code's input box in the terminal may not be empty. It shows “{box}”.", { box: box! });
+    const text = label === "Claude Code" ? note : note.replace("Claude Code", label);
+    return draft ? { note: text, draft } : { note: text, anyway: true };
+  }
   return submitNote(code, message, agent);
 }
 
-export function draftSendNote(result: string | DraftRefusal, draft: string): string | DraftRefusal {
+export function draftSendNote(result: string | DraftRefusal, draft: string, agent?: string | null): string | DraftRefusal {
   if (typeof result !== "string" && "draft" in result) return result;
-  const note = typeof result === "string" ? result : "plain" in result && result.plain === true ? result.note : submitNote("input_draft", result.note);
+  const note = typeof result === "string" ? result : "plain" in result && result.plain === true ? result.note : submitNote("input_draft", result.note, agent);
   return `${note}\n${t("Draft: “{draft}”", { draft })}`;
 }
 
@@ -141,7 +148,8 @@ export function submitNote(code: string, message: string, agent?: string | null)
   if (code === "input_draft" && message === CLAUDE_FOLDED_DRAFT_MESSAGE) return t("Not sent: Claude Code's input box in the terminal holds a paste or image it folded, whose lines are not shown here, so it cannot be sent over. Send or clear it there, then send this message.");
   // any other agent's box, refused only over text typed there (server/core/composer.ts freeAgentInput); its message
   // names it also where the pane is labelled Claude Code (an OmO with its Claude SDK child)
-  if (code === "input_draft" && (message === AGENT_INPUT_DRAFT_MESSAGE || (agent != null && agent !== "claude"))) return t("Not sent: the agent's input box in the terminal holds text typed there. Send or clear it there, then send this message.");
+  if (code === "input_draft" && agent && agent !== "claude" && agent !== "hermes") return t("Not sent: Claude Code's input box in the terminal is not empty. Send or clear it there, then send this message.").replace("Claude Code", agentDisplayLabel(agent));
+  if (code === "input_draft" && message === AGENT_INPUT_DRAFT_MESSAGE) return t("Not sent: the agent's input box in the terminal holds text typed there. Send or clear it there, then send this message.");
   if (code === "input_draft") return t("Not sent: Claude Code's input box in the terminal is not empty. Send or clear it there, then send this message.");
   if (code === "rewind_dialog_open") return t("Not sent: Claude Code's rewind dialog is open in the terminal. Finish or close it there (Esc), then send this message.");
   if (code === "pending_input_unsupported") return t("Update this PC to send messages in the next turn. Your draft stayed here.");
@@ -424,14 +432,18 @@ export function composerSendShown(state: { working: boolean; text: string }): bo
   return !state.working || state.text.trim().length > 0;
 }
 
+export function escapeLeadingChatTrigger(text: string): string {
+  return /^\s*[/!]/u.test(text) ? `.${text}` : text;
+}
+
 /**
  * `cardWaits`: the PC's server also shows a pane blocked while it reads a card its agent did not report (herdr-core,
  * server/card-waits.ts). That agent may still be working, and nothing the page gets tells such a wait from the
  * agent's own blocked: a message for it waits as one for a working agent does. An agent that reports blocked
  * itself takes no message either way: the server refuses it at once or queued alike.
  */
-export function composerDelivery(agent: string | null, status?: AgentStatus, cardWaits = false): "queue" | "immediate" {
-  return agent !== null && (status === "working" || (cardWaits && status === "blocked")) ? "queue" : "immediate";
+export function composerDelivery(agent: string | null, status?: AgentStatus, _cardWaits = false): "queue" | "immediate" {
+  return agent !== null && status === "blocked" ? "queue" : "immediate";
 }
 
 /**
@@ -458,6 +470,51 @@ export function claudeMainAtRest(row: string | null, lines: readonly string[]): 
     if (/^\s*[*·✢✳✶✻✽●◐◓◑◒]\s+\S.*(?:…|\.{3}|\(\d+(?:\.\d+)?[smh](?:\s|[)·]))/u.test(line)) return false;
   }
   return true;
+}
+
+/** Agy's active-turn status line: an interrupt/cancel hint or a line starting with its spinner frames. */
+const AGY_ACTIVE = /esc to (?:interrupt|cancel)/i;
+const AGY_ACTIVE_SPINNER = /^\s*[\u2801-\u28ff◐◓◑◒◴◵◶◷✢✳✶✻✽](?:\s+|$)/u;
+const agyTurnActive = (line: string): boolean => AGY_ACTIVE.test(line) || AGY_ACTIVE_SPINNER.test(line);
+
+/** The upper and lower rules of Agy's empty `>` box, as `agyInputRow` reads them. */
+function agyBoxBounds(lines: readonly string[]): { upper: number; lower: number } | null {
+  const filled = lines.map((text, index) => ({ text, index })).filter(({ text }) => text.trim() !== "");
+  const rules = filled.filter(({ text }) => /^─{10,}$/.test(text)).map(({ index }) => index);
+  for (let position = rules.length - 1; position >= 1; position--) {
+    const upper = rules[position - 1]!;
+    const lower = rules[position]!;
+    const box = filled.filter(({ index }) => index > upper && index < lower);
+    if (box.length === 0 || !box[0]!.text.startsWith(">") || !box.slice(1).every(({ text }) => text.startsWith("  "))) continue;
+    if (box[0]!.text.trim() !== ">" || box.length > 1) return null;
+    return { upper, lower };
+  }
+  return null;
+}
+
+/**
+ * Whether Agy can take a message now, whatever herdr reports. An idle Agy draws an empty `>` row
+ * between two full-width rules, with `? for shortcuts` under it (agyInputRow); a background
+ * watcher it started (or herdr's own reading) may still have it marked working. The screen tail is
+ * only read as idle when that box is ready and neither its footer nor the last few non-empty rows
+ * above the box show a turn in progress (an interrupt/cancel hint or an active spinner line). The
+ * background task tray below the box and ordinary words in the reply history above it are not the
+ * current turn's state; every other screen fails safe.
+ */
+export function agyMainAtRest(tail: readonly string[]): boolean {
+  if (tail.length === 0) return false;
+  const texts = tail.map((text) => text.trimEnd());
+  const screen = { cols: 0, rows: texts.map((text) => ({ text, cells: [] })) };
+  if (agyInputRow(screen) !== "ready") return false;
+  const bounds = agyBoxBounds(texts);
+  if (bounds === null) return false;
+  const filled = texts.map((text, index) => ({ text, index })).filter(({ text }) => text.trim() !== "");
+  const below = filled.filter(({ index }) => index > bounds.lower);
+  if (below.some(({ text }) => AGY_ACTIVE.test(text) || isAgyTrayInteractiveLine(text))) return false;
+  const footer = below.at(-1)?.text;
+  if (footer === undefined) return false;
+  const above = filled.filter(({ index }) => index < bounds.upper).slice(-3).map(({ text }) => text);
+  return ![footer, ...above].some(agyTurnActive);
 }
 
 export const COMPOSER_CHARS_WARNING = 200;

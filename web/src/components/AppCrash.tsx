@@ -54,7 +54,7 @@ export function AppLoadFailed({ retry }: { retry: () => void }) {
   return (
     <main className="app-crash">
       <div className="app-crash-card error-state" role="alert">
-        <p className="error-message">{t("Ovis could not load. Check your connection, then try again.")}</p>
+        <p className="error-message">{t("CodingHub could not load. Check your connection, then try again.")}</p>
         <div className="app-crash-actions">
           <button type="button" className="btn btn-primary" onClick={retry}>{t("Try again")}</button>
         </div>

@@ -205,15 +205,29 @@ function reloadList(store: Store, opts: ReloadListOptions = {}): Promise<ListRel
   return run;
 }
 
-/** 自动 tick：页面隐藏跳过；可见时触发 maxAge 600 的刷新再读列表。失败静默（不写 manualError）。 */
+/** 自动刷新等待后台轮次结束的最大轮询次数（1s × 35 = 35s）。 */
+export const USAGE_AUTO_STATUS_POLL_MAX = 35;
+
+/** 自动 tick：页面隐藏跳过；可见时触发 maxAge 600 的刷新，若后台仍在运行则等其结束后强制重读列表。失败静默（不写 manualError）。 */
 async function autoTick(store: Store): Promise<void> {
   if (pageHidden()) return;
+  let forceReload = false;
   try {
-    await triggerUsageRefresh(USAGE_AUTO_MAX_AGE_SECONDS, store.fetchImpl);
+    const triggered = await triggerUsageRefresh(USAGE_AUTO_MAX_AGE_SECONDS, store.fetchImpl);
+    if (triggered.ok && triggered.running && triggered.total > 0) {
+      forceReload = true;
+      let status: UsageRefreshStatus = triggered;
+      let attempts = 0;
+      while (status.running && attempts < USAGE_AUTO_STATUS_POLL_MAX) {
+        attempts += 1;
+        await delay(store.refreshStatusPollMs);
+        status = await getUsageRefreshStatus(store.fetchImpl);
+      }
+    }
   } catch {
-    /* 触发失败不阻塞读列表，也不打扰用户 */
+    /* 触发或轮询失败不阻塞读列表，也不打扰用户 */
   }
-  await reloadList(store);
+  await reloadList(store, forceReload ? { force: true } : undefined);
 }
 
 /** 全部刷新（手动）：POST {0}，running 时轮询 GET 进度；触发/读表失败写入 manualError 供页面提示。 */

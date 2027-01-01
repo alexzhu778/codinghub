@@ -1,0 +1,41 @@
+# Command Code 供应商预设（GOAT 及以上套餐）。
+# 由 GET /api/v1/system/vendor-presets 读取；字段 snake_case 与 config/agents/*.toml 对齐。
+# Command Code 无思考档（与火山一致不配置模型思考档），且两侧候选均排除 claude- 前缀模型。
+
+schema_version = 1
+
+id = "commandcode"
+order = 6
+label = "Command Code"
+label_en = "Command Code"
+short_label = "Command Code"
+short_label_en = "Command Code"
+description = "Command Code 供应商端点（GOAT 及以上套餐，仅支持 Claude / Codex）"
+description_en = "Command Code provider endpoints (GOAT & above plans, Claude / Codex only)"
+api_key_placeholder = "user_..."
+pinned = true
+
+[[variants]]
+id = "goat"
+label = "GOAT 及以上"
+label_en = "GOAT & above"
+
+[variants.claude]
+base_url = "https://api.commandcode.ai/provider"
+default_model = "deepseek/deepseek-v4.1-flash"
+models = ["deepseek/deepseek-v4.1-flash"]
+default_subagent_model = "deepseek/deepseek-v4.1-flash"
+claude_model_slot = "deepseek/deepseek-v4.1-flash"
+claude_sonnet_model = "deepseek/deepseek-v4.1-flash"
+claude_fable_model = "deepseek/deepseek-v4.1-flash"
+claude_auth_mode = "auth_token"
+hint = "Command Code Anthropic 端点 (/provider) · GOAT 及以上 · 全槽位默认 deepseek/deepseek-v4.1-flash"
+
+[variants.codex]
+base_url = "https://api.commandcode.ai/provider/v1"
+default_model = "deepseek/deepseek-v4.1-flash"
+models = ["deepseek/deepseek-v4.1-flash"]
+default_subagent_model = "deepseek/deepseek-v4.1-flash"
+provider_id = "commandcode"
+codex_wire_api = "responses"
+hint = "Command Code Responses 端点 (/provider/v1) · wire_api=responses · GOAT 及以上"

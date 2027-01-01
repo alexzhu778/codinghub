@@ -27,6 +27,7 @@ const VENDOR_ABBREVIATION: Readonly<Record<string, string>> = {
   siliconflow: "SF",
   anthropic: "AN",
   openai: "OA",
+  commandcode: "CC",
   custom: "CU",
 };
 

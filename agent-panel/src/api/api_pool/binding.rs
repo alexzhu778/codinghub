@@ -51,8 +51,71 @@ pub(super) fn dedup_models(models: Vec<String>) -> Vec<String> {
     out
 }
 
+pub(crate) const COMMANDCODE_CLAUDE_FORBIDDEN_MSG: &str = "Command Code 上不能用 Claude 模型，会耗尽额度";
+
+pub(crate) fn is_commandcode_claude_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("claude-") || m.starts_with("anthropic/claude-")
+}
+
+pub(crate) fn validate_commandcode_profile(model: Option<&str>, opts: &HashMap<String, String>) -> Result<(), ApiError> {
+    if !opts.get("presetId").is_some_and(|v| v.trim().eq_ignore_ascii_case("commandcode")) { return Ok(()); }
+    let bad = model.is_some_and(is_commandcode_claude_model) || ["claudeOpusModel","claudeSonnetModel","claudeHaikuModel","claudeFableModel","claudeSmallFastModel","claudeSubagentModel","subagentModel"].iter().any(|k| opts.get(*k).is_some_and(|v| is_commandcode_claude_model(v)));
+    if bad { return Err(ApiError::bad_request(COMMANDCODE_CLAUDE_FORBIDDEN_MSG)); }
+    Ok(())
+}
+
+pub(crate) fn validate_commandcode_runtime(state: &AppState, row: &crate::db::ProfileRow, settings: &crate::models::ProfileRuntimeSettings) -> Result<(), ApiError> {
+    if !matches!(row.summary.agent, AgentKind::Claude | AgentKind::Codex) || row.summary.auth_kind != AuthKind::ApiKey { return Ok(()); }
+    let payload = profiles::decrypt_row_payload(state, row)?;
+    if !payload.provider_options.get("presetId").is_some_and(|v| v.trim().eq_ignore_ascii_case("commandcode")) { return Ok(()); }
+    let bad = settings.default_model.as_deref().is_some_and(is_commandcode_claude_model) || settings.subagent_model.as_deref().is_some_and(is_commandcode_claude_model) || settings.enabled_models.as_deref().is_some_and(|l| l.iter().any(|m| is_commandcode_claude_model(&m.id))) || settings.model_thinking_levels.keys().any(|k| is_commandcode_claude_model(k));
+    if bad { return Err(ApiError::bad_request(COMMANDCODE_CLAUDE_FORBIDDEN_MSG)); }
+    Ok(())
+}
+
+pub(super) fn is_commandcode_excluded_model(vendor_id: &str, model_id: &str) -> bool {
+    vendor_id.trim().eq_ignore_ascii_case("commandcode") && is_commandcode_claude_model(model_id)
+}
+
 pub(super) fn entry_models(row: &ApiPoolRow) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(&row.models_json).unwrap_or_default()
+    serde_json::from_str::<Vec<String>>(&row.models_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| !is_commandcode_excluded_model(&row.vendor_id, id))
+        .collect()
+}
+
+/// Unified per-agent model filter (I-638 / I-641):
+/// excludes Command Code `claude-` / `anthropic/claude-` models, filters by
+/// `supported_endpoints` compatibility for `agent`, and falls back to
+/// `fallback_default` if the filtered list is empty.
+pub(crate) fn filter_models_for_agent(
+    vendor_id: &str,
+    agent: AgentKind,
+    details: &[ModelDetailView],
+    fallback_default: Option<&str>,
+) -> Vec<ModelDetailView> {
+    let mut out: Vec<ModelDetailView> = details
+        .iter()
+        .filter(|d| {
+            !is_commandcode_excluded_model(vendor_id, &d.id)
+                && crate::vendor_query::model_supports_agent(agent, &d.supported_endpoints)
+        })
+        .cloned()
+        .collect();
+    if out.is_empty() {
+        if let Some(def) = fallback_default.map(str::trim).filter(|s| !s.is_empty()) {
+            if !is_commandcode_excluded_model(vendor_id, def) {
+                out.push(ModelDetailView {
+                    id: def.to_string(),
+                    reasoning_levels: None,
+                    supported_endpoints: Vec::new(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// 池条目逐模型思考等级明细视图（阶段 137 S1，I-284）：与 `models` 同序，
@@ -62,6 +125,8 @@ pub(super) fn entry_models(row: &ApiPoolRow) -> Vec<String> {
 pub struct ModelDetailView {
     pub id: String,
     pub reasoning_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_endpoints: Vec<String>,
 }
 
 /// 规范化思考等级列表：trim、lowercase、保序去重；全空返回 `None`。
@@ -112,44 +177,35 @@ pub(super) fn vendor_reasoning_levels(
 /// 上游/已存等级缺失（`null`/空）时用兜底表补齐，仍无则为 `null`。
 pub(super) fn entry_model_details(row: &ApiPoolRow, presets: &[VendorPresetFile]) -> Vec<ModelDetailView> {
     let models = entry_models(row);
-    let stored: std::collections::HashMap<String, Option<Vec<String>>> = row
+    let stored_vec: Vec<ModelDetailView> = row
         .model_details_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Vec<ModelDetailView>>(raw).ok())
-        .map(|details| {
-            details
-                .into_iter()
-                .map(|d| (d.id, d.reasoning_levels))
-                .collect()
-        })
         .unwrap_or_default();
-    models
-        .into_iter()
+    let stored: std::collections::HashMap<String, (Option<Vec<String>>, Vec<String>)> = stored_vec
+        .iter()
+        .map(|d| (d.id.clone(), (d.reasoning_levels.clone(), d.supported_endpoints.clone())))
+        .collect();
+    let mut ids: Vec<String> = Vec::new();
+    for id in stored_vec.into_iter().map(|d| d.id).chain(models.into_iter()) {
+        if !id.is_empty() && !is_commandcode_excluded_model(&row.vendor_id, &id) && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids.into_iter()
         .map(|id| {
-            let reasoning_levels = stored
-                .get(&id)
-                .and_then(|levels| levels.as_ref().and_then(|v| normalize_reasoning_levels(v)))
+            let entry = stored.get(&id);
+            let reasoning_levels = entry
+                .and_then(|(levels, _)| levels.as_ref().and_then(|v| normalize_reasoning_levels(v)))
                 .or_else(|| vendor_reasoning_levels(&row.vendor_id, &id, presets));
+            let supported_endpoints = entry
+                .map(|(_, eps)| eps.clone())
+                .unwrap_or_default();
             ModelDetailView {
                 id,
                 reasoning_levels,
+                supported_endpoints,
             }
-        })
-        .collect()
-}
-
-/// 由池条目明细生成受管卡 `cached_models_json` 的模型选项（携带
-/// `reasoning_levels`，供逐模型思考等级校验/展示使用）。
-pub(super) fn runtime_options_from_entry_details(
-    row: &ApiPoolRow,
-    presets: &[VendorPresetFile],
-) -> Vec<RuntimeModelOption> {
-    entry_model_details(row, presets)
-        .into_iter()
-        .map(|detail| RuntimeModelOption {
-            id: detail.id,
-            reasoning_levels: detail.reasoning_levels,
-            ..Default::default()
         })
         .collect()
 }
@@ -246,7 +302,7 @@ pub(super) fn key_masked(state: &AppState, row: &ApiPoolRow) -> String {
 /// `omp`/`kimi`/`copilot`/`muse`/`grok` 等其他 agent 的旧受管卡不删除、
 /// 只是不再计入，也绝不再导致 409（I-287）。
 pub fn is_agent_supported_for_pool(agent: AgentKind) -> bool {
-    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Pi)
+    matches!(agent, AgentKind::Claude | AgentKind::Codex)
 }
 
 /// 受管卡共用过滤：`notes` 引用指定池条目且 agent 属于池支持范围。
@@ -603,4 +659,18 @@ pub(super) fn validate_vendor_and_endpoint(
     resolve_variant(vendor, endpoint_id)
         .map(|v| v.id.clone())
         .ok_or_else(|| ApiError::bad_request(format!("供应商 {vendor_id_l} 不存在端点 {endpoint_id}")))
+}
+
+#[cfg(test)]
+mod c1962_commandcode_filter_tests {
+    use super::*;
+
+    #[test]
+    fn commandcode_excludes_claude_prefix_models_only_for_commandcode() {
+        assert!(is_commandcode_excluded_model("commandcode", "claude-sonnet-4-5"));
+        assert!(is_commandcode_excluded_model("CommandCode", "CLAUDE-haiku-4-5"));
+        assert!(!is_commandcode_excluded_model("commandcode", "deepseek/deepseek-v4.1-flash"));
+        assert!(!is_commandcode_excluded_model("commandcode", "gpt-5.4"));
+        assert!(!is_commandcode_excluded_model("custom", "claude-sonnet-4-5"));
+    }
 }

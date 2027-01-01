@@ -40,7 +40,7 @@ function flagName(t: Translate, flag: MemoryFlag): string {
 }
 
 function writer(t: Translate, origin: MemoryOrigin, withTurn = true): string {
-  if (origin.by === "human") return origin.surface === "cli" ? t("Command line · ovis memory add") : t("You · written on a screen");
+  if (origin.by === "human") return origin.surface === "cli" ? t("Command line") : t("You · written on a screen");
   const agent = [origin.harness ?? t("Agent"), origin.harness_version].filter(Boolean).join(" ");
   return origin.turn === undefined || !withTurn ? agent : `${agent} · ${t("turn {turn}", { turn: origin.turn })}`;
 }
@@ -104,7 +104,7 @@ function useAct(reload: () => Promise<void>) {
 
 function NoteRow({ item, view, watching, onOpen, onRemove }: { item: MemoryItem; view: MemoryView; watching: boolean; onOpen: () => void; onRemove: () => void }) {
   const t = useT();
-  const status = item.state === "stale" ? t("Expired · not given") : item.state === "changed" ? t("Changed outside Ovis") : t("Confirmed");
+  const status = item.state === "stale" ? t("Expired · not given") : item.state === "changed" ? t("Changed outside CodingHub") : t("Confirmed");
   return (
     <div className={`memory-note is-${item.state}`}>
       <button type="button" className="memory-note-main" onClick={onOpen}>
@@ -199,7 +199,7 @@ function Inbox({ view, watching, reload }: { view: MemoryView; watching: boolean
               </>}
               <div className="memory-card-chips">
                 <span className="memory-chip">{item.scope === "project" && item.project !== null ? `${t("Project")} · ${projectLabel(item.project)}` : scopeName(t, item.scope)}</span>
-                {item.state === "changed" && <span className="memory-chip is-warn">{t("Changed outside Ovis")}</span>}
+                {item.state === "changed" && <span className="memory-chip is-warn">{t("Changed outside CodingHub")}</span>}
                 {item.flags.map((flag) => <span key={flag} className="memory-chip is-warn">{flagName(t, flag)}</span>)}
                 {item.origin.turn !== undefined && <span className="memory-card-turn">{t("turn {turn}", { turn: item.origin.turn })}</span>}
               </div>

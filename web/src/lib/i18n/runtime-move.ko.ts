@@ -42,10 +42,10 @@ export const RUNTIME_MOVE_KO: Record<string, string> = {
   "Ending the agents in herdr": "herdr의 에이전트 종료 중",
   "Rebuilding the workspaces, tabs and splits on herdr-core": "herdr-core에 워크스페이스·탭·분할 다시 만드는 중",
   "Reopening the agents on herdr-core": "herdr-core에서 에이전트 다시 여는 중",
-  "Switching Ovis to herdr-core": "Ovis를 herdr-core로 전환하는 중",
+  "Switching CodingHub to herdr-core": "CodingHub를 herdr-core로 전환하는 중",
 
   "Now running on herdr-core. To go back to herdr, switch the runtime again.": "이제 herdr-core에서 돌고 있습니다. herdr로 돌아가려면 런타임을 다시 바꾸면 됩니다.",
-  "Could not move. Ovis put back what it could; anything it could not is listed below.": "옮기지 못했습니다. 되돌릴 수 있는 것은 되돌렸고, 못 한 것은 아래에 있습니다.",
+  "Could not move. CodingHub put back what it could; anything it could not is listed below.": "옮기지 못했습니다. 되돌릴 수 있는 것은 되돌렸고, 못 한 것은 아래에 있습니다.",
   "Not reopened in herdr:": "herdr에서 다시 열지 못한 것:",
 
   "A server stopped partway; nothing was put back. Check the agents listed below.": "서버가 도중에 멈춰 아무것도 되돌리지 않았습니다. 아래 에이전트를 확인해 주세요.",
@@ -67,4 +67,5 @@ export const RUNTIME_MOVE_KO: Record<string, string> = {
   "The server was switching its runtime.": "서버가 런타임을 전환하는 중이었습니다.",
   "An agent did not reopen its conversation on herdr-core.": "에이전트가 herdr-core에서 같은 대화를 다시 열지 못했습니다.",
   "Every workspace, tab and agent reopens on herdr-core, all at once, after a list shows what moves. Scrollback and programs running in shells do not come along.": "모든 워크스페이스, 탭, 에이전트를 한 번에 herdr-core에서 다시 열며, 옮길 내용을 먼저 목록으로 보여 줍니다. 이전 출력(스크롤백)과 셸에서 실행 중인 프로그램은 옮겨지지 않습니다.",
+  "Installing…": "설치하는 중…",
 };

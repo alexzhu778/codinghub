@@ -165,11 +165,164 @@ pub(super) struct ProfileSnapshotSwitchPlan {
     pub(super) extra_resume_args: Vec<String>,
     pub(super) mail_inject: Option<PanelMailInject>,
     pub(super) base_labels: BTreeMap<String, String>,
-    /// I-310 / C643 #1：新建会话时明确指定的临时模型/等级，必须由调用方
-    /// 显式传入——仅 API 卡「同条目重启」传入实例记录里的
-    /// `(launch_model, launch_effort)`；换号调用点一律 `None`（清空两列、
-    /// 不带参数）。函数内部绝不自行判断来源，避免换号误带。
+    /// I-310 / C643 #1 / I-403（C941）：新建会话时明确指定的临时模型/等级，
+    /// 由调用方显式传入实例记录里的 `(launch_model, launch_effort)`。
+    /// C948：执行函数内按环境类重定目标——同类原样保留并去重携带；跨类换号
+    /// 模型按目标环境（丢弃原模型）、档位保留原会话的（钳制到目标模型支持范围）。
     pub(super) launch_override: Option<(Option<String>, Option<String>)>,
+}
+
+/// C945：launch override 的环境类——原生宿主默认（builtin-host-*）、
+/// 第三方 API 卡、其他隔离卡三类。跨类换号时原环境显式模型对目标端点
+/// 无效（如原生 GPT 模型带到 DeepSeek API），必须以目标环境为准。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LaunchEnvClass {
+    HostDefault,
+    Api,
+    Isolated,
+}
+
+pub(super) fn launch_env_class(profile_id: &str, is_api_auth: bool) -> LaunchEnvClass {
+    if crate::api::system::is_builtin_host_profile_id(profile_id) {
+        LaunchEnvClass::HostDefault
+    } else if is_api_auth {
+        LaunchEnvClass::Api
+    } else {
+        LaunchEnvClass::Isolated
+    }
+}
+
+/// C948（leader 定）：跨环境类换号时**模型按目标环境、档位保留原会话的**——
+/// 丢弃原模型、保留原档位（经目标模型支持范围钳制）；同类续接原样保留。
+/// 原绑定类未知时按跨类处理（保留档位、丢弃模型）。无 override 返回 None。
+pub(super) fn retarget_launch_override_for_env(
+    bound_class: Option<LaunchEnvClass>,
+    target_class: LaunchEnvClass,
+    launch_override: Option<(Option<String>, Option<String>)>,
+    agent: AgentKind,
+    target_model: Option<&str>,
+    cached_models: Option<&[crate::models::RuntimeModelOption]>,
+) -> Option<(Option<String>, Option<String>)> {
+    let (orig_model, orig_effort) = launch_override?;
+    if bound_class == Some(target_class) {
+        return Some((orig_model, orig_effort));
+    }
+    let clamped = orig_effort
+        .as_deref()
+        .and_then(|e| closest_supported_effort(agent, target_model, e, cached_models));
+    if let (Some(orig), Some(chosen)) = (orig_effort.as_deref(), clamped.as_deref()) {
+        if !orig.trim().eq_ignore_ascii_case(chosen) {
+            eprintln!(
+                "[agent-panel] C948 跨环境换号：目标模型 {} 不支持原档位 {}，改用最接近档位 {}",
+                target_model.unwrap_or("(未指定)"),
+                orig.trim(),
+                chosen
+            );
+        }
+    }
+    match clamped {
+        Some(effort) => Some((None, Some(effort))),
+        None => None,
+    }
+}
+
+/// 通用档位排序（none<minimal<low<medium<high<xhigh<max<ultra），未知词返回 None。
+fn effort_universal_rank(level: &str) -> Option<i32> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(0),
+        "minimal" => Some(1),
+        "low" => Some(2),
+        "medium" => Some(3),
+        "high" => Some(4),
+        "xhigh" => Some(5),
+        "max" => Some(6),
+        "ultra" => Some(7),
+        _ => None,
+    }
+}
+
+/// C948：把原档位钳制到目标模型支持范围内的最接近一档。
+/// 支持列表来源：目标条目 cached_models 中该模型 `reasoning_levels`，缺失时回退引擎档位梯。
+/// 返回 None 仅当原档位为空/auto/default（无显式档位）；自定义不可排序档位原样保留；
+/// 无已知支持列表（未知引擎且无缓存）同样原样保留。距离相同取较低一档。
+pub(super) fn closest_supported_effort(
+    agent: AgentKind,
+    target_model: Option<&str>,
+    effort: &str,
+    cached_models: Option<&[crate::models::RuntimeModelOption]>,
+) -> Option<String> {
+    let trimmed = effort.trim();
+    let norm = trimmed.to_ascii_lowercase();
+    if norm.is_empty() || matches!(norm.as_str(), "auto" | "default") {
+        return None;
+    }
+    let mut supported: Vec<String> = Vec::new();
+    if let (Some(model), Some(cache)) = (target_model, cached_models) {
+        if let Some(entry) = cache.iter().find(|m| m.id.eq_ignore_ascii_case(model.trim())) {
+            if let Some(levels) = entry.reasoning_levels.as_ref() {
+                supported = levels
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+    }
+    if supported.is_empty() {
+        let ladder: &[&str] = match agent {
+            AgentKind::Claude => crate::providers::claude::CLAUDE_GLOBAL_EFFORT_LEVELS,
+            AgentKind::Codex => crate::api::profiles::CODEX_RUNTIME_EFFORT_LEVELS,
+            AgentKind::Antigravity => crate::providers::antigravity::AGY_RUNTIME_THINKING_LEVELS,
+            AgentKind::Pi => crate::providers::pi::PI_THINKING_LEVELS,
+            _ => &[],
+        };
+        supported = ladder.iter().map(|s| s.to_string()).collect();
+    }
+    if supported.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    if let Some(hit) = supported.iter().find(|s| s.eq_ignore_ascii_case(&norm)) {
+        return Some(hit.clone());
+    }
+    let Some(want) = effort_universal_rank(&norm) else {
+        return Some(trimmed.to_string());
+    };
+    let mut ranked: Vec<(i32, String)> = supported
+        .iter()
+        .filter_map(|s| effort_universal_rank(s).map(|r| (r, s.clone())))
+        .collect();
+    if ranked.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    ranked.sort_by_key(|(r, _)| *r);
+    let mut best: Option<(i32, i32, String)> = None; // (distance, rank, level)
+    for (rank, level) in ranked {
+        let dist = (rank - want).abs();
+        let better = match &best {
+            None => true,
+            Some((bd, br, _)) => dist < *bd || (dist == *bd && rank < *br),
+        };
+        if better {
+            best = Some((dist, rank, level));
+        }
+    }
+    best.map(|(_, _, level)| level)
+}
+
+/// C945：由 DB 记录的原绑定条目解析其环境类（内置宿主坑位直接命中；
+/// 其余查条目表按鉴权类型判定；查不到返回 None）。
+pub(super) fn bound_launch_env_class(
+    state: &AppState,
+    db_rec: Option<&StoredInstanceRecord>,
+) -> Option<LaunchEnvClass> {
+    let rec = db_rec?;
+    if crate::api::system::is_builtin_host_profile_id(&rec.profile_id) {
+        return Some(LaunchEnvClass::HostDefault);
+    }
+    let row = state.db.get_profile(&rec.profile_id).ok().flatten()?;
+    let is_api = row.summary.auth_kind == AuthKind::ApiKey
+        || row.summary.base_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+    Some(launch_env_class(&row.summary.id, is_api))
 }
 
 /// C646 #2：真机 `codex-cli 0.177.4` 实测不可在 `[model_providers.<id>]` 中重定义为
@@ -219,6 +372,14 @@ pub(super) fn read_codex_session_model_provider(
     instance_dir: &FsPath,
     user_home: &FsPath,
 ) -> Option<String> {
+    let roots = [instance_dir.to_path_buf(), user_home.join(".codex")];
+    read_codex_session_model_provider_in_roots(session_id, &roots)
+}
+
+pub(super) fn read_codex_session_model_provider_in_roots(
+    session_id: &str,
+    roots: &[PathBuf],
+) -> Option<String> {
     fn read_provider_from_rollout_first_line(path: &FsPath, session_id: &str) -> Option<String> {
         use std::io::BufRead;
         let file = std::fs::File::open(path).ok()?;
@@ -264,8 +425,7 @@ pub(super) fn read_codex_session_model_provider(
         None
     }
 
-    let roots = [instance_dir.to_path_buf(), user_home.join(".codex")];
-    for root in &roots {
+    for root in roots {
         let sessions_dir = root.join("sessions");
         if sessions_dir.is_dir() {
             if let Some(found) = find_single_rollout_provider(&sessions_dir, session_id) {
@@ -273,7 +433,7 @@ pub(super) fn read_codex_session_model_provider(
             }
         }
     }
-    for root in &roots {
+    for root in roots {
         if let Ok(entries) = std::fs::read_dir(root) {
             for ent in entries.flatten() {
                 let p = ent.path();
@@ -517,6 +677,39 @@ pub(super) async fn execute_profile_snapshot_switch(
         .runtime_settings
         .clone()
         .filter(|s| !s.is_empty());
+    // C948：跨环境类换号（原生↔API 等）——模型按目标环境（丢弃原模型）、
+    // 档位保留原会话的（钳制到目标模型支持范围，不支持时取最接近档并记日志）。
+    let target_env_class = if is_host_default {
+        LaunchEnvClass::HostDefault
+    } else if target_is_api_card {
+        LaunchEnvClass::Api
+    } else {
+        LaunchEnvClass::Isolated
+    };
+    let clamp_target_model: Option<String> = runtime_settings
+        .as_ref()
+        .and_then(|s| s.default_model.as_deref())
+        .or(payload.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bound_class = bound_launch_env_class(state, db_rec.as_ref());
+    // D-112：官方鉴权环境互切（原生 HostDefault ↔ 官方副本 Isolated，或无 DB 绑定的原生活会话切官方副本）
+    // 均属同厂商官方鉴权，一律全传原模型与原思考等级。
+    let launch_override = if target_env_class != LaunchEnvClass::Api
+        && bound_class != Some(LaunchEnvClass::Api)
+    {
+        launch_override
+    } else {
+        retarget_launch_override_for_env(
+            bound_class,
+            target_env_class,
+            launch_override,
+            agent,
+            clamp_target_model.as_deref(),
+            row.summary.cached_models.as_deref(),
+        )
+    };
     // I-310：调用方显式传入的新建时临时模型/等级 → 经 translator 重新带上，
     // 优先于卡片默认值；无 override（换号/目标已换）时为空、不带任何参数。
     let launch_args: Vec<String> = match &launch_override {
@@ -541,13 +734,20 @@ pub(super) async fn execute_profile_snapshot_switch(
         let mut trial_args: Vec<String> = Vec::new();
         if is_host_default {
             if let Some(settings) = runtime_settings.as_ref() {
+                // C945 去重：launch_args 已含模型/档位时，宿主默认旗标不得再生成一份
+                // （--model 重复会让 codex 直接拒绝启动），把 launch 词元作既有覆盖传入。
+                let existing_tokens: Vec<String> = launch_args
+                    .iter()
+                    .chain(extra_resume_args.iter())
+                    .cloned()
+                    .collect();
                 trial_args = build_host_default_runtime_cli_flags(
                     state,
                     agent,
                     &row.summary.id,
                     row.summary.cached_models.as_deref(),
                     settings,
-                    &[],
+                    &existing_tokens,
                     &mut scratch_env,
                 );
             }
@@ -655,13 +855,21 @@ pub(super) async fn execute_profile_snapshot_switch(
         let mut resume_tokens: Vec<String> = Vec::new();
         if is_host_default {
             if let Some(settings) = runtime_settings.as_ref() {
+                // C945 去重（同 trial）：launch 覆盖优先且只出现一次，宿主默认
+                // 同名参数（--model / 档位）由 build_runtime_flag_args 的既有覆盖
+                // 检测跳过；跨类换号时 launch_args 为空，纯目标宿主默认参数。
+                let existing_tokens: Vec<String> = launch_args
+                    .iter()
+                    .chain(extra_resume_args.iter())
+                    .cloned()
+                    .collect();
                 resume_tokens = build_host_default_runtime_cli_flags(
                     state,
                     agent,
                     &row.summary.id,
                     row.summary.cached_models.as_deref(),
                     settings,
-                    &[],
+                    &existing_tokens,
                     &mut env_map,
                 );
             }

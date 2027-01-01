@@ -50,6 +50,7 @@ export const SIDEBAR_ZH: Record<string, string> = {
   "Delete the checkout of {name}?": "删除 {name} 的检出？",
   "The folder at {path} is deleted and the workspace closes. The branch stays.": "{path} 文件夹将被删除，工作区随之关闭。分支保留。",
   "Delete anyway": "仍然删除",
+  "Close anyway": "仍然关闭",
   "{n} panes and {m} worktree workspaces close with it; the agents in them stop, and the checkouts stay.": "{n} 个窗格和 {m} 个工作树工作区会一同关闭，其中的代理会停止；检出保留。",
   "{n} pane and {m} worktree workspaces close with it; the agents in them stop, and the checkouts stay.": "{n} 个窗格和 {m} 个工作树工作区会一同关闭，其中的代理会停止；检出保留。",
   "{n} panes and {m} worktree workspace close with it; the agents in them stop, and the checkout stays.": "{n} 个窗格和 {m} 个工作树工作区会一同关闭，其中的代理会停止；检出保留。",

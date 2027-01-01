@@ -1,0 +1,23 @@
+[package]
+name = "codinghub-scaffold"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodingHub project scaffold implementation (roster/render/templates/allowlist)"
+
+[dependencies]
+codinghub-rpc-types.workspace = true
+codinghub-project.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

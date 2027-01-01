@@ -64,7 +64,7 @@ export function moveStepText(t: Translate, step: Extract<MoveStatus, { state: "m
     case "ending_agents": return t("Ending the agents in herdr");
     case "building": return t("Rebuilding the workspaces, tabs and splits on herdr-core");
     case "starting_agents": return t("Reopening the agents on herdr-core");
-    case "switching": return t("Switching Ovis to herdr-core");
+    case "switching": return t("Switching CodingHub to herdr-core");
     default: return unreachable(step);
   }
 }

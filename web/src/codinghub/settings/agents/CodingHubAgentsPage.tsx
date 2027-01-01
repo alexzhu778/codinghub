@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "./agents.css";
 
 import { AgentMark } from "../../../components/AgentMark.tsx";
+import { SettingsRow, Toggle } from "../../../components/SettingsControls.tsx";
 import { useT, type Translate } from "../../../lib/i18n.ts";
+import { useSettings } from "../../../lib/settings.ts";
 import { copyText, selectContents } from "../../../lib/clipboard.ts";
 import { startAccountLogin } from "../../login/loginPoller.ts";
 import {
@@ -21,15 +23,19 @@ import {
   createApiPoolAgentEntry,
   deleteProfile,
   extractProfilePoolId,
+  fetchAgentEnvSummary,
   fetchApiEnvironment,
   fetchApiPool,
   fetchEngines,
   fetchGlobalRuntimeSettings,
-  fetchOmpProviders,
+  fetchOmpProviders, fetchPiProviders,
   fetchProfiles,
+  formatEnvProviderLabel,
   mountApiEnvironment,
   pollPiAuthCheck,
   renameProfile,
+  startAgentLoginTerminal,
+  refreshAgentEnv,
   startOpencodeLoginTerminal,
   startPiLoginTerminal,
   PI_OAUTH_PROVIDERS,
@@ -41,13 +47,19 @@ import {
   profileHintText,
   profilePath,
   profileStatusText,
+  type AgentEnvSummary,
   type AgentProfile,
   type ApiEnvironment,
   type ApiPoolEntry,
   type EngineInfo,
+  type EnvSummaryItem,
   type OmpProviderEntry,
 } from "./api.ts";
-import { accessGroupOf } from "./accessGroup.ts";
+import {
+  accessGroupOf,
+  hasThirdPartyApiSection,
+  usesEnvSummarySection,
+} from "./accessGroup.ts";
 import {
   isUserVendorId,
   sortByAgentDisplayOrder,
@@ -80,7 +92,7 @@ function errorTextOf(error: string | null, status: number): string {
 }
 
 /** C568-reply：仅这三家在预设表中有接入地址，其余 agent 仅 custom 池条目可选。 */
-const PRESET_ADDRESS_AGENTS = new Set(["claude", "codex", "pi"]);
+const PRESET_ADDRESS_AGENTS = new Set(["claude", "codex"]);
 
 export type ApiEntryBlockReason = "no-preset" | "missing-url" | null;
 
@@ -206,38 +218,48 @@ function poolEndpointTextForAgent(
   return poolEndpointText(entry);
 }
 
-/** 检测状态 → AccountRow 徽标（tone 语义与原始状态文本并存，检测详情不丢失）。 */
-function statusBadgeFor(rawStatus: string, profileId: string, t: Translate): AccountBadge | null {
+/** 检测状态 → AccountRow 徽标（只按规范化状态枚举判色，详情文字不参与分类）。 */
+export function statusBadgeFor(
+  rawStatus: string,
+  profileId: string,
+  t: Translate,
+  explicitDetail?: string,
+): AccountBadge | null {
   const raw = rawStatus.trim();
   if (raw === "") return null;
-  const lower = raw.toLowerCase();
+  const spaceIdx = raw.search(/\s/);
+  const statusToken = (spaceIdx === -1 ? raw : raw.slice(0, spaceIdx)).toLowerCase();
+  const inlineDetail = spaceIdx === -1 ? "" : raw.slice(spaceIdx).trim();
+  const detail = (explicitDetail ?? inlineDetail).trim();
   const dataAttr = { "data-profile-status": profileId };
-  if (/valid|success|passed|ok/.test(lower)) {
-    const rest = raw.replace(/^(valid|success|passed|ok)\s*/i, "").trim();
+  if (
+    statusToken === "valid" ||
+    statusToken === "success" ||
+    statusToken === "passed" ||
+    statusToken === "ok"
+  ) {
     return {
-      label:
-        rest !== "" && rest !== raw
-          ? t("agents.statusValidWithDetail", { detail: rest })
-          : t("agents.statusValid"),
+      label: detail !== "" ? t("agents.statusValidWithDetail", { detail }) : t("agents.statusValid"),
       tone: "success",
       dataAttr,
     };
   }
-  if (/invalid|expired|failed|error/.test(lower)) {
-    const rest = raw.replace(/^(invalid|expired|failed|error)\s*/i, "").trim();
+  if (
+    statusToken === "invalid" ||
+    statusToken === "expired" ||
+    statusToken === "failed" ||
+    statusToken === "error"
+  ) {
     return {
-      label:
-        rest !== "" && rest !== raw
-          ? t("agents.statusInvalidWithDetail", { detail: rest })
-          : t("agents.statusInvalid"),
+      label: detail !== "" ? t("agents.statusInvalidWithDetail", { detail }) : t("agents.statusInvalid"),
       tone: "danger",
       dataAttr,
     };
   }
-  if (/warning|warn/.test(lower)) {
-    return { label: raw, tone: "warning", dataAttr };
+  if (statusToken === "warning" || statusToken === "warn") {
+    return { label: detail !== "" ? `${statusToken} ${detail}` : raw, tone: "warning", dataAttr };
   }
-  return { label: raw, tone: "neutral", dataAttr };
+  return { label: detail !== "" ? `${raw} ${detail}`.trim() : raw, tone: "neutral", dataAttr };
 }
 
 interface PiUnbindPending {
@@ -255,13 +277,13 @@ export function CodingHubAgentsPage(props: {
 }) {
   const { onOpenPane, onCloseSettings } = props;
   const watching = props.watching === true;
-  const t = useT();
+  const t = useT(); const { settings, update } = useSettings();
 
   const [profiles, setProfiles] = useState<AgentProfile[]>([]);
   const [engines, setEngines] = useState<Record<string, EngineInfo>>({});
   const [poolEntries, setPoolEntries] = useState<ApiPoolEntry[]>([]);
   const [bindings, setBindings] = useState<Record<string, string[]>>({});
-  const [ompProviders, setOmpProviders] = useState<OmpProviderEntry[]>([]);
+  const [ompProviders, setOmpProviders] = useState<OmpProviderEntry[]>([]); const [piProviders, setPiProviders] = useState<OmpProviderEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -285,12 +307,16 @@ export function CodingHubAgentsPage(props: {
   } | null>(null);
   const [piUnbindPending, setPiUnbindPending] = useState<PiUnbindPending | null>(null);
   const [apiEnvironments, setApiEnvironments] = useState<Record<string, ApiEnvironment>>({});
+  const [apiEnvErrors, setApiEnvErrors] = useState<Record<string, string>>({});
+  const [envSummaries, setEnvSummaries] = useState<Record<string, AgentEnvSummary>>({});
+  const [apiPoolError, setApiPoolError] = useState<string | null>(null);
+  const [ompProvidersError, setOmpProvidersError] = useState<string | null>(null); const [piProvidersError, setPiProvidersError] = useState<string | null>(null);
   const [mountNotices, setMountNotices] = useState<Record<string, string>>({});
   const [piProvider, setPiProvider] = useState(PI_OAUTH_PROVIDERS[0] ?? "anthropic");
   const [piReplacePending, setPiReplacePending] = useState<{ provider: string } | null>(null);
   const [piLoginStatus, setPiLoginStatus] = useState<{
     provider: string;
-    state: "polling" | "ready";
+    state: "polling" | "ready" | "timeout";
     reused?: boolean;
   } | null>(null);
   const [opencodeLoginReused, setOpencodeLoginReused] = useState(false);
@@ -306,21 +332,45 @@ export function CodingHubAgentsPage(props: {
     const singleApiAgents = AGENT_CAPABILITY_LIST.filter(
       (cap) => accessGroupOf(cap.id) === "single_api",
     );
-    const [enginesRes, profilesRes, poolRes, ompRes, presetsRes, ...envResults] = await Promise.all([
-      fetchEngines(),
-      fetchProfiles(),
-      fetchApiPool(),
-      fetchOmpProviders(),
-      fetchVendorPresets().catch(() => null),
-      ...singleApiAgents.map((cap) => fetchApiEnvironment(cap.id)),
-    ]);
+    const envSummaryAgents = AGENT_CAPABILITY_LIST.filter((cap) =>
+      usesEnvSummarySection(cap.id),
+    );
+    const [enginesRes, profilesRes, poolRes, ompRes, piRes, presetsRes, singleEnvResults, summaryResults] =
+      await Promise.all([
+        fetchEngines(),
+        fetchProfiles(),
+        fetchApiPool(),
+        fetchOmpProviders(), fetchPiProviders().catch(() => null),
+        fetchVendorPresets().catch(() => null),
+        Promise.all(singleApiAgents.map((cap) => fetchApiEnvironment(cap.id))),
+        Promise.all(
+          envSummaryAgents.map((cap) =>
+            fetchAgentEnvSummary(cap.id).catch(() => null),
+          ),
+        ),
+      ]);
     if (presetsRes?.ok && presetsRes.presets) setVendorPresets(presetsRes.presets);
     const envs: Record<string, ApiEnvironment> = {};
+    const nextEnvErrors: Record<string, string> = {};
     singleApiAgents.forEach((cap, idx) => {
-      const res = envResults[idx];
-      if (res) envs[cap.id] = res.environment;
+      const res = singleEnvResults[idx];
+      if (!res) return;
+      if (res.ok) {
+        envs[cap.id] = res.environment;
+      } else {
+        nextEnvErrors[cap.id] = errorTextOf(res.error, res.status);
+      }
     });
     setApiEnvironments(envs);
+    setApiEnvErrors(nextEnvErrors);
+    const nextSummaries: Record<string, AgentEnvSummary> = {};
+    envSummaryAgents.forEach((cap, idx) => {
+      const res = summaryResults[idx];
+      if (res?.ok && res.hasEnvs) {
+        nextSummaries[cap.id] = res.summary;
+      }
+    });
+    setEnvSummaries(nextSummaries);
     setEngines(enginesRes.engines);
     if (profilesRes.ok) {
       setProfiles(profilesRes.profiles);
@@ -330,10 +380,27 @@ export function CodingHubAgentsPage(props: {
         t("agents.loadFailed", { err: errorTextOf(profilesRes.error, profilesRes.status) }),
       );
     }
-    // api-pool 404/空已在 api 层降级为空列表，这里恒可渲染。
-    setPoolEntries(poolRes.entries);
-    setBindings(poolRes.bindings);
-    if (ompRes.ok) setOmpProviders(ompRes.providers);
+    if (poolRes.ok) {
+      setPoolEntries(poolRes.entries);
+      setBindings(poolRes.bindings);
+      setApiPoolError(null);
+    } else if (poolRes.status === 404) {
+      setPoolEntries([]);
+      setBindings({});
+      setApiPoolError(null);
+    } else {
+      setPoolEntries([]);
+      setBindings({});
+      setApiPoolError(errorTextOf(poolRes.error, poolRes.status));
+    }
+    if (ompRes.ok) {
+      setOmpProviders(ompRes.providers);
+      setOmpProvidersError(null);
+    } else {
+      setOmpProviders([]);
+      setOmpProvidersError(errorTextOf(ompRes.error, ompRes.status));
+    }
+    setPiProviders(piRes?.ok ? piRes.providers : []); setPiProvidersError(piRes && !piRes.ok ? errorTextOf(piRes.error, piRes.status) : null);
     setLoading(false);
   }, [t]);
 
@@ -341,21 +408,90 @@ export function CodingHubAgentsPage(props: {
     void loadAll();
   }, [loadAll]);
 
+  const applyEnvSummaryUpdate = (
+    agentId: string,
+    summary: AgentEnvSummary,
+    profileId?: string,
+  ) => {
+    setEnvSummaries((prev) => {
+      const existing = prev[agentId];
+      if (profileId && existing && existing.envs.length > 0 && summary.envs.length === 1) {
+        const updated = summary.envs[0]!;
+        const exists = existing.envs.some((item) => item.profileId === updated.profileId);
+        return {
+          ...prev,
+          [agentId]: {
+            agent: summary.agent || agentId,
+            envs: exists
+              ? existing.envs.map((item) => (item.profileId === updated.profileId ? updated : item))
+              : [...existing.envs, updated],
+          },
+        };
+      }
+      return { ...prev, [agentId]: summary };
+    });
+  };
+
   const refreshOmpProviders = async () => {
+    const envRes = await refreshAgentEnv("omp").catch(() => null);
+    if (envRes?.ok && envRes.hasEnvs) {
+      applyEnvSummaryUpdate("omp", envRes.summary);
+      setOmpProvidersError(null);
+      setErrorMessage(null);
+      return;
+    }
     const res = await fetchOmpProviders();
     if (res.ok) {
       setOmpProviders(res.providers);
+      setOmpProvidersError(null);
       setErrorMessage(null);
     } else {
-      setErrorMessage(
-        t("agents.actionFailed", { err: errorTextOf(res.error, res.status) }),
-      );
+      const errText = errorTextOf(res.error, res.status);
+      setOmpProvidersError(errText);
+      setErrorMessage(t("agents.actionFailed", { err: errText }));
+    }
+  };
+
+  const retryApiPool = async () => {
+    const res = await fetchApiPool();
+    if (res.ok) {
+      setPoolEntries(res.entries);
+      setBindings(res.bindings);
+      setApiPoolError(null);
+    } else if (res.status === 404) {
+      setPoolEntries([]);
+      setBindings({});
+      setApiPoolError(null);
+    } else {
+      setApiPoolError(errorTextOf(res.error, res.status));
+    }
+  };
+
+  const retryApiEnvironment = async (agentId: string) => {
+    const res = await fetchApiEnvironment(agentId);
+    if (res.ok) {
+      setApiEnvironments((prev) => ({ ...prev, [agentId]: res.environment }));
+      setApiEnvErrors((prev) => {
+        const next = { ...prev };
+        delete next[agentId];
+        return next;
+      });
+    } else {
+      setApiEnvErrors((prev) => ({ ...prev, [agentId]: errorTextOf(res.error, res.status) }));
     }
   };
 
   const launchLogin = async (profileId: string, label: string) => {
     if (watching) return;
-    await startAccountLogin({ profileId, label, onCloseSettings, onOpenPane });
+    const target = profiles.find((p) => p.id === profileId);
+    const previousStatus = checkResults[profileId] ?? target?.lastCheckStatus ?? "";
+    await startAccountLogin({
+      profileId,
+      label,
+      previousStatus,
+      onCloseSettings,
+      onOpenPane,
+    });
   };
 
   const onCheck = async (profile: AgentProfile) => {
@@ -664,6 +800,8 @@ export function CodingHubAgentsPage(props: {
       if (piPollGenerationRef.current !== generation) return;
       if (result.completed) {
         setPiLoginStatus({ provider, state: "ready" });
+      } else {
+        setPiLoginStatus({ provider, state: "timeout" });
       }
     })();
   };
@@ -718,6 +856,54 @@ export function CodingHubAgentsPage(props: {
       setOpencodeLoginReused(res.reused);
       onCloseSettings();
       if (res.paneId !== "") onOpenPane(res.paneId);
+    } catch (err) {
+      setErrorMessage(
+        t("agents.actionFailed", { err: err instanceof Error ? err.message : String(err) }),
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const onAgentTuiLogin = async (agentId: string) => {
+    if (watching || busyKey !== null) return;
+    setBusyKey(`agent-login:${agentId}`);
+    setErrorMessage(null);
+    try {
+      const res = await startAgentLoginTerminal(agentId);
+      if (!res.ok) {
+        setErrorMessage(
+          t("agents.actionFailed", { err: errorTextOf(res.error, res.status) }),
+        );
+        return;
+      }
+      onCloseSettings();
+      if (res.paneId !== "") onOpenPane(res.paneId);
+    } catch (err) {
+      setErrorMessage(
+        t("agents.actionFailed", { err: err instanceof Error ? err.message : String(err) }),
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const onRefreshAgentEnv = async (agentId: string, profileId?: string) => {
+    if (watching || busyKey !== null) return;
+    setBusyKey(`refresh-env:${agentId}${profileId ? `:${profileId}` : ""}`);
+    setErrorMessage(null);
+    try {
+      const res = await refreshAgentEnv(agentId, profileId);
+      if (!res.ok) {
+        setErrorMessage(
+          t("agents.actionFailed", { err: errorTextOf(res.error, res.status) }),
+        );
+        return;
+      }
+      if (res.hasEnvs) {
+        applyEnvSummaryUpdate(agentId, res.summary, profileId);
+      }
+      await reloadProfiles();
     } catch (err) {
       setErrorMessage(
         t("agents.actionFailed", { err: err instanceof Error ? err.message : String(err) }),
@@ -1010,6 +1196,116 @@ export function CodingHubAgentsPage(props: {
     );
   };
 
+  const envItemForProfile = (agentId: string, profile: AgentProfile): EnvSummaryItem | undefined => {
+    const summary = envSummaries[agentId];
+    if (!summary) return undefined;
+    const direct = summary.envs.find((item) => item.profileId === profile.id);
+    if (direct) return direct;
+    if (isHostDefaultProfile(profile)) {
+      return summary.envs.find((item) => item.isNative);
+    }
+    return undefined;
+  };
+
+  const renderEnvMeta = (envItem: EnvSummaryItem, keyId: string) => {
+    const providerLabels = envItem.providers
+      .map((provider) => formatEnvProviderLabel(provider, t("agents.tuiCustomSuffix")))
+      .filter((label) => label !== "");
+    return (
+      <div className="ch-agents-env-meta" data-env-meta={keyId}>
+        <span data-env-providers={keyId}>
+          {t("agents.envProvidersLabel", {
+            providers:
+              providerLabels.length > 0 ? providerLabels.join(" · ") : t("agents.envNoProviders"),
+          })}
+        </span>
+        <span data-env-model-count={keyId}>
+          {t("agents.modelCount", { count: envItem.modelCount })}
+        </span>
+      </div>
+    );
+  };
+
+  const renderMultiEnvRow = (
+    cap: AgentCapability,
+    profile: AgentProfile,
+    options: { removable: boolean; builtinHint: boolean },
+  ) => {
+    const subtitle = officialSubtitleFor(profile);
+    const editing = renamingId === profile.id;
+    const notInstalled = isNotInstalledAgent(cap.id);
+    const envItem = envItemForProfile(cap.id, profile);
+    const badges: AccountBadge[] = [];
+    if (envItem) {
+      badges.push({
+        label: envItem.configured ? t("agents.envConfigured") : t("agents.envUnconfigured"),
+        tone: envItem.configured ? "success" : "neutral",
+        dataAttr: { "data-env-status": profile.id },
+      });
+    }
+    badges.push(...officialBadgesFor(profile, options.builtinHint));
+    return (
+      <AccountRow
+        key={profile.id}
+        data-profile-row={profile.id}
+        data-profile-id={profile.id}
+        data-env-row={profile.id}
+        leading={<AgentMark agent={agentMarkId(cap.id)} size={18} />}
+        title={editing ? renameInputFor(profile) : profile.name}
+        subtitle={subtitle !== "" ? subtitle : undefined}
+        badges={badges}
+        extraMeta={envItem ? renderEnvMeta(envItem, profile.id) : undefined}
+        active={isActiveProfile(profile)}
+        actions={
+          editing ? (
+            renameActionsFor(profile)
+          ) : (
+            <>
+              {renameButtonFor(profile)}
+              {!notInstalled && (
+                <>
+                  <ActionButton
+                    data-action="launch-tui"
+                    data-profile-action="relogin"
+                    disabled={writeDisabled || busyKey !== null}
+                    onClick={() => void launchLogin(profile.id, profile.name)}
+                  >
+                    {t("agents.launchTui")}
+                  </ActionButton>
+                  <ActionButton
+                    data-action="refresh-agent-env"
+                    data-refresh-agent={cap.id}
+                    data-refresh-profile={profile.id}
+                    disabled={watching || busyKey !== null}
+                    onClick={() => void onRefreshAgentEnv(cap.id, profile.id)}
+                  >
+                    {t("agents.refresh")}
+                  </ActionButton>
+                </>
+              )}
+              {options.removable && (
+                <ActionButton
+                  variant="danger"
+                  data-action="remove"
+                  data-profile-action="remove"
+                  disabled={writeDisabled || busyKey !== null}
+                  onClick={() => {
+                    setCopiedPath(false); setCopyPathFailed(false);
+                    setRemoveCandidate(profile);
+                  }}
+                >
+                  {t("agents.remove")}
+                </ActionButton>
+              )}
+            </>
+          )
+        }
+      >
+        {pathTraceFor(profile)}
+      </AccountRow>
+    );
+  };
+
   const orderedCaps = sortByAgentDisplayOrder(AGENT_CAPABILITY_LIST, (cap) => cap.id);
   const displayCaps = enginesProbeKnown
     ? [
@@ -1061,9 +1357,17 @@ export function CodingHubAgentsPage(props: {
           const accessGroup = accessGroupOf(cap.id);
           const isSingleApi = accessGroup === "single_api";
           const isMultiApi = accessGroup === "multi_api";
+          const isMultiEnvTui = accessGroup === "multi_env_tui";
+          const isNativeTui = accessGroup === "native_tui";
+          const showThirdPartySection = hasThirdPartyApiSection(cap.id);
           const apiEnvironment = apiEnvironments[cap.id];
+          const agentEnvSummary = envSummaries[cap.id];
+          const nativeEnvSummary =
+            agentEnvSummary?.envs.find((item) => item.isNative) ?? agentEnvSummary?.envs[0];
           const officialCount = cap.ompReadOnly
-            ? ompProviders.length
+            ? nativeEnvSummary
+              ? nativeEnvSummary.providers.length
+              : ompProviders.length
             : showZeroCopy
               ? (hostProfile ? 1 : 0) + replicas.length
               : READONLY_EXISTING_AGENTS.has(cap.id)
@@ -1077,24 +1381,85 @@ export function CodingHubAgentsPage(props: {
           );
           const defaultAuthName =
             activeAuthProfile?.name ?? hostProfile?.name ?? t("agents.unspecified");
-          const mountedApiName = apiEnvironment?.mountedProfileId
-            ? (apiEnvironment.mountedName ??
-              apiProfiles.find((p) => p.id === apiEnvironment.mountedProfileId)?.name ??
-              apiEnvironment.mountedProfileId)
-            : t("agents.apiEnvironmentUnmounted");
+          const apiEnvErr = apiEnvErrors[cap.id];
+          const mountedApiName = apiEnvErr
+            ? t("agents.readFailed")
+            : apiEnvironment?.mountedProfileId
+              ? (apiEnvironment.mountedName ??
+                apiProfiles.find((p) => p.id === apiEnvironment.mountedProfileId)?.name ??
+                apiEnvironment.mountedProfileId)
+              : t("agents.apiEnvironmentUnmounted");
           const effectiveName = activeProfile ? activeProfile.name : t("agents.unspecified");
-          const summary = isSingleApi
-            ? t("agents.summarySingleApi", {
-                authCount: officialCount,
-                apiCount,
-                defaultAuthName,
-                mountedApiName,
-              })
-            : t("agents.summaryActive", {
-                authCount: officialCount,
-                apiCount,
-                effectiveName,
-              });
+          const ompSummary = (() => {
+            if (nativeEnvSummary) {
+              if (nativeEnvSummary.providers.length === 0) return t("agents.ompSummaryEmpty");
+              let oauthCount = 0;
+              let apiKeyCount = 0;
+              let otherCount = 0;
+              for (const p of nativeEnvSummary.providers) {
+                const kind = (p.kind ?? "").toLowerCase();
+                if (kind === "auth" || kind === "oauth") oauthCount += 1;
+                else if (kind === "api" || kind === "api_key") apiKeyCount += 1;
+                else otherCount += 1;
+              }
+              if (otherCount > 0) {
+                return t("agents.ompSummaryWithOther", { oauthCount, apiKeyCount, otherCount });
+              }
+              return t("agents.ompSummary", { oauthCount, apiKeyCount });
+            }
+            if (ompProvidersError) return t("agents.ompSummaryReadFailed");
+            if (ompProviders.length === 0) return t("agents.ompSummaryEmpty");
+            let oauthCount = 0;
+            let apiKeyCount = 0;
+            let otherCount = 0;
+            for (const p of ompProviders) {
+              const kind = (p.authType ?? "").toLowerCase();
+              if (kind === "oauth") oauthCount += 1;
+              else if (kind === "api_key") apiKeyCount += 1;
+              else otherCount += 1;
+            }
+            if (otherCount > 0) {
+              return t("agents.ompSummaryWithOther", { oauthCount, apiKeyCount, otherCount });
+            }
+            return t("agents.ompSummary", { oauthCount, apiKeyCount });
+          })();
+          const summary = cap.ompReadOnly
+            ? ompSummary
+            : isSingleApi
+              ? t("agents.summarySingleApi", {
+                  authCount: officialCount,
+                  apiCount,
+                  defaultAuthName,
+                  mountedApiName,
+                })
+              : isMultiEnvTui
+                ? (() => {
+                    const summaryEnvs = agentEnvSummary?.envs ?? [];
+                    const envCount = summaryEnvs.length > 0 ? summaryEnvs.length : officialCount;
+                    const configuredCount = summaryEnvs.filter((item) => item.configured).length;
+                    const modelCount = summaryEnvs.reduce((acc, item) => acc + item.modelCount, 0);
+                    return t("agents.summaryEnvDirs", {
+                      envCount,
+                      configuredCount,
+                      modelCount,
+                    });
+                  })()
+                : isNativeTui
+                  ? t("agents.summaryNativeEnv", {
+                      status: nativeEnvSummary
+                        ? nativeEnvSummary.configured
+                          ? t("agents.envConfigured")
+                          : t("agents.envUnconfigured")
+                        : readonlyProfiles.length > 0
+                          ? t("agents.envConfigured")
+                          : t("agents.envUnconfigured"),
+                      modelCount: nativeEnvSummary?.modelCount ?? 0,
+                    })
+                  : t("agents.summaryActive", {
+                      authCount: officialCount,
+                      apiCount,
+                      effectiveName,
+                    });
 
           const officialFooter = showZeroCopy && !capNotInstalled ? (
             <div className="ch-agents-add-replica">
@@ -1172,7 +1537,17 @@ export function CodingHubAgentsPage(props: {
               <div className="ch-agents-expand-body">
                 <SettingsSection
                   nested
-                  title={cap.id === "pi" ? t("agents.piThirdPartyLoginTitle") : t("agents.officialAuthTitle")}
+                  title={
+                    cap.id === "pi"
+                      ? t("agents.piThirdPartyLoginTitle")
+                      : cap.ompReadOnly
+                        ? t("agents.ompProvidersTitle")
+                        : isMultiEnvTui
+                          ? t("agents.envDirsTitle")
+                          : isNativeTui
+                            ? t("agents.nativeEnvTitle")
+                            : t("agents.officialAuthTitle")
+                  }
                   data-agent-section="official-auth"
                   footer={cap.id === "pi" ? undefined : officialFooter}
                 >
@@ -1205,14 +1580,29 @@ export function CodingHubAgentsPage(props: {
                       {piLoginStatus && (
                         <p
                           className="ch-agents-note"
-                          role="status"
+                          role={piLoginStatus.state === "timeout" ? "alert" : "status"}
                           data-pi-login-status={piLoginStatus.provider}
+                          data-pi-login-state={piLoginStatus.state}
                         >
                           {piLoginStatus.state === "ready"
                             ? t("agents.piLoginReady")
-                            : piLoginStatus.reused
-                              ? t("agents.piLoginReused")
-                              : t("agents.piLoginPolling")}
+                            : piLoginStatus.state === "timeout"
+                              ? t("agents.piLoginTimeout")
+                              : piLoginStatus.reused
+                                ? t("agents.piLoginReused")
+                                : t("agents.piLoginPolling")}
+                          {piLoginStatus.state === "timeout" && (
+                            <>
+                              {" "}
+                              <ActionButton
+                                data-action="pi-login-retry"
+                                disabled={watching || busyKey !== null}
+                                onClick={() => void onPiLogin(piLoginStatus.provider)}
+                              >
+                                {t("agents.piLoginRetry")}
+                              </ActionButton>
+                            </>
+                          )}
                         </p>
                       )}
                     </>
@@ -1220,11 +1610,49 @@ export function CodingHubAgentsPage(props: {
                     <>
                       <p className="ch-agents-note">{t("agents.ompRefreshHint")}</p>
                       <div className="ch-agents-pad-row">
-                        <ActionButton data-action="omp-refresh" onClick={() => void refreshOmpProviders()}>
+                        <ActionButton
+                          data-action="omp-refresh"
+                          data-refresh-agent="omp"
+                          onClick={() => void refreshOmpProviders()}
+                        >
                           {t("agents.ompRefresh")}
                         </ActionButton>
+                        {nativeEnvSummary && (
+                          <span className="ch-agents-muted" data-env-model-count={nativeEnvSummary.profileId}>
+                            {t("agents.modelCount", { count: nativeEnvSummary.modelCount })}
+                          </span>
+                        )}
                       </div>
-                      {ompProviders.length === 0 ? (
+                      {nativeEnvSummary ? (
+                        nativeEnvSummary.providers.length === 0 ? (
+                          <p className="ch-agents-note">{t("agents.ompEmpty")}</p>
+                        ) : (
+                          <ul className="ch-agents-provider-list" data-env-providers={nativeEnvSummary.profileId}>
+                            {nativeEnvSummary.providers.map((provider, idx) => {
+                              const label = formatEnvProviderLabel(provider, t("agents.tuiCustomSuffix"));
+                              return (
+                                <li
+                                  key={`${provider.rawProvider}-${idx}`}
+                                  data-omp-provider={provider.rawProvider}
+                                  data-env-provider={provider.rawProvider}
+                                >
+                                  <span>{label}</span>
+                                  {provider.kind ? (
+                                    <span className="ch-agents-muted"> · {provider.kind}</span>
+                                  ) : null}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )
+                      ) : ompProvidersError ? (
+                        <p className="ch-agents-warning" role="alert" data-omp-providers-error="1">
+                          {t("agents.readFailed")}（{ompProvidersError}）{" "}
+                          <ActionButton data-action="omp-retry" onClick={() => void refreshOmpProviders()}>
+                            {t("agents.retry")}
+                          </ActionButton>
+                        </p>
+                      ) : ompProviders.length === 0 ? (
                         <p className="ch-agents-note">{t("agents.ompEmpty")}</p>
                       ) : (
                         <ul className="ch-agents-provider-list">
@@ -1239,35 +1667,94 @@ export function CodingHubAgentsPage(props: {
                         </ul>
                       )}
                     </>
-                  ) : READONLY_EXISTING_AGENTS.has(cap.id) ? (
+                  ) : isNativeTui ? (
                     <>
                       {readonlyProfiles.length > 0 ? (
                         readonlyProfiles.map((profile) => renderReadonlyProfileRow(cap, profile))
-                      ) : (
+                      ) : !nativeEnvSummary ? (
                         <p className="ch-agents-note">—</p>
+                      ) : null}
+                      {nativeEnvSummary && (
+                        <div className="ch-agents-env-summary" data-env-summary={cap.id}>
+                          <span className="ch-agents-badge" data-env-status={nativeEnvSummary.profileId}>
+                            {nativeEnvSummary.configured
+                              ? t("agents.envConfigured")
+                              : t("agents.envUnconfigured")}
+                          </span>
+                          {renderEnvMeta(nativeEnvSummary, nativeEnvSummary.profileId)}
+                        </div>
                       )}
-                      {cap.id === "opencode" && !capNotInstalled && (
+                      {!capNotInstalled && (
                         <>
                           <div className="ch-agents-pad-row">
                             <ActionButton
-                              data-action="opencode-login"
+                              data-action={cap.id === "opencode" ? "opencode-login" : "agent-login"}
+                              data-agent-login={cap.id}
                               disabled={watching || busyKey !== null}
-                              onClick={() => void onOpencodeLogin()}
+                              onClick={() =>
+                                void (cap.id === "opencode"
+                                  ? onOpencodeLogin()
+                                  : onAgentTuiLogin(cap.id))
+                              }
                             >
-                              {t("agents.login")}
+                              {t("agents.launchNativeCli")}
+                            </ActionButton>
+                            <ActionButton
+                              data-action="refresh-agent-env"
+                              data-refresh-agent={cap.id}
+                              disabled={watching || busyKey !== null}
+                              onClick={() => void onRefreshAgentEnv(cap.id)}
+                            >
+                              {t("agents.refresh")}
                             </ActionButton>
                           </div>
-                          <p className="ch-agents-note">{t("agents.opencodeLoginHint")}</p>
-                          {opencodeLoginReused && (
-                            <p
-                              className="ch-agents-note"
-                              role="status"
-                              data-opencode-login-status="reused"
-                            >
-                              {t("agents.opencodeLoginReused")}
-                            </p>
+                          {cap.id === "opencode" && (
+                            <>
+                              <p className="ch-agents-note">{t("agents.opencodeLoginHint")}</p>
+                              {opencodeLoginReused && (
+                                <p
+                                  className="ch-agents-note"
+                                  role="status"
+                                  data-opencode-login-status="reused"
+                                >
+                                  {t("agents.opencodeLoginReused")}
+                                </p>
+                              )}
+                            </>
                           )}
                         </>
+                      )}
+                    </>
+                  ) : isMultiEnvTui ? (
+                    <>
+                      {hostProfile ? (
+                        renderMultiEnvRow(cap, hostProfile, {
+                          removable: !isBuiltinHostProfile(hostProfile),
+                          builtinHint: isBuiltinHostProfile(hostProfile),
+                        })
+                      ) : capNotInstalled ? (
+                        <p className="ch-agents-note">—</p>
+                      ) : (
+                        <div className="ch-agents-pad-row">
+                          <ActionButton
+                            data-action="login-native"
+                            disabled={writeDisabled || busyKey !== null}
+                            onClick={() => void onLoginNative(cap)}
+                          >
+                            {t("agents.loginNative")}
+                          </ActionButton>
+                          <ActionButton
+                            data-action="refresh-agent-env"
+                            data-refresh-agent={cap.id}
+                            disabled={watching || busyKey !== null}
+                            onClick={() => void onRefreshAgentEnv(cap.id)}
+                          >
+                            {t("agents.refresh")}
+                          </ActionButton>
+                        </div>
+                      )}
+                      {replicas.map((profile) =>
+                        renderMultiEnvRow(cap, profile, { removable: true, builtinHint: false }),
                       )}
                     </>
                   ) : showZeroCopy ? (
@@ -1299,9 +1786,10 @@ export function CodingHubAgentsPage(props: {
                   )}
                 </SettingsSection>
 
+                {showThirdPartySection && (
                 <SettingsSection
                   nested
-                  title={t("agents.apiTitle")}
+                  title={cap.id === "pi" ? t("agents.piProvidersTitle") : t("agents.apiTitle")}
                   data-agent-section="third-party-api"
                   dataSection={isSingleApi ? "account-api" : isMultiApi ? "api" : undefined}
                   {...(isSingleApi
@@ -1329,23 +1817,35 @@ export function CodingHubAgentsPage(props: {
                     <>
                       <div className="ch-agents-api-environment" data-api-environment={cap.id}>
                         <span>{t("agents.apiEnvironmentTitle")}</span>
-                        <span>
-                          {apiEnvironment?.mountedProfileId
-                            ? t("agents.apiEnvironmentMounted", {
-                                name:
-                                  apiEnvironment.mountedName ??
-                                  apiProfiles.find((p) => p.id === apiEnvironment.mountedProfileId)
-                                    ?.name ??
-                                  apiEnvironment.mountedProfileId,
-                              })
-                            : apiProfiles.length > 0 &&
-                                apiProfiles.every(
-                                  (p) => Array.isArray(p.tags) && p.tags.includes("test-full-copy"),
-                                )
-                              ? t("agents.apiEnvironmentUnmountedTestOnly")
-                              : t("agents.apiEnvironmentUnmounted")}
-                        </span>
-                        {(apiEnvironment?.sessions.length ?? 0) > 0 && (
+                        {apiEnvErr ? (
+                          <span role="alert" data-api-env-error={cap.id}>
+                            {t("agents.readFailed")}（{apiEnvErr}）{" "}
+                            <ActionButton
+                              data-action="retry-api-env"
+                              onClick={() => void retryApiEnvironment(cap.id)}
+                            >
+                              {t("agents.retry")}
+                            </ActionButton>
+                          </span>
+                        ) : (
+                          <span>
+                            {apiEnvironment?.mountedProfileId
+                              ? t("agents.apiEnvironmentMounted", {
+                                  name:
+                                    apiEnvironment.mountedName ??
+                                    apiProfiles.find((p) => p.id === apiEnvironment.mountedProfileId)
+                                      ?.name ??
+                                    apiEnvironment.mountedProfileId,
+                                })
+                              : apiProfiles.length > 0 &&
+                                  apiProfiles.every(
+                                    (p) => Array.isArray(p.tags) && p.tags.includes("test-full-copy"),
+                                  )
+                                ? t("agents.apiEnvironmentUnmountedTestOnly")
+                                : t("agents.apiEnvironmentUnmounted")}
+                          </span>
+                        )}
+                        {!apiEnvErr && (apiEnvironment?.sessions.length ?? 0) > 0 && (
                           <span>
                             {t("agents.apiEnvironmentInUse", {
                               count: apiEnvironment?.sessions.length ?? 0,
@@ -1466,8 +1966,19 @@ export function CodingHubAgentsPage(props: {
                       );
                     })}
                     </>
+                  ) : cap.id === "pi" ? (
+                    piProvidersError ? (<p className="ch-agents-warning" role="alert" data-pi-providers-error="1">{t("agents.piSummaryReadFailed")}（{piProvidersError}）</p>)
+                    : piProviders.length === 0 ? (<p className="ch-agents-note">{t("agents.piSummaryEmpty")}</p>)
+                    : (<ul className="ch-agents-provider-list" data-pi-providers-readonly="1">{piProviders.map((p) => (<li key={p.providerId} data-pi-provider={p.providerId}><span>{p.displayName}</span>{p.authType ? <span className="ch-agents-muted"> · {p.authType}</span> : null}</li>))}</ul>)
                   ) : isMultiApi ? (
-                    poolEntries.map((entry) => {
+                    apiPoolError ? (
+                      <p className="ch-agents-warning" role="alert" data-api-pool-error={cap.id}>
+                        {t("agents.readFailed")}（{apiPoolError}）{" "}
+                        <ActionButton data-action="retry-api-pool" onClick={() => void retryApiPool()}>
+                          {t("agents.retry")}
+                        </ActionButton>
+                      </p>
+                    ) : poolEntries.map((entry) => {
                       const endpointText = poolEndpointTextForAgent(entry, cap.id, vendorPresets, t);
                       return (
                       <AccountRow
@@ -1499,19 +2010,12 @@ export function CodingHubAgentsPage(props: {
                     <p className="ch-agents-note">{t("agents.officialAuthOnly")}</p>
                   )}
                 </SettingsSection>
+                )}
+                {cap.id === "codex" && <SettingsRow label={t("agents.codexDragLabel")} description={t("agents.codexDragDesc")} reset={["codexDragDisabled"]}><Toggle label={t("agents.codexDragLabel")} checked={settings.codexDragDisabled !== true} onChange={(enabled) => update({ codexDragDisabled: !enabled })} /></SettingsRow>}
               </div>
             </ExpandableAgentRow>
           );
         })}
-
-        <article
-          data-agent-card="command-code"
-          data-agent-id="command-code"
-          className="ch-agents-command-code"
-        >
-          <AgentMark agent="cmd" size={18} />
-          <p>{t("agents.commandCodePending")}</p>
-        </article>
       </div>
 
       {addApiFor && (
@@ -1526,7 +2030,14 @@ export function CodingHubAgentsPage(props: {
           dialogProps={{ "data-add-api-entry-dialog": addApiFor.id, "data-ch-agents": "1" }}
         >
           <h4>{t("agents.addApiEntry")}</h4>
-          {poolEntries.length === 0 ? (
+          {apiPoolError ? (
+            <p className="ch-agents-warning" role="alert" data-add-api-pool-error="1">
+              {t("agents.readFailed")}（{apiPoolError}）{" "}
+              <ActionButton data-action="retry-api-pool" onClick={() => void retryApiPool()}>
+                {t("agents.retry")}
+              </ActionButton>
+            </p>
+          ) : poolEntries.length === 0 ? (
             <p className="ch-agents-muted">{t("agents.addApiEntryEmpty")}</p>
           ) : (
             poolEntries.map((entry) => {

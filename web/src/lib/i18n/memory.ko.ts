@@ -4,8 +4,8 @@
 export const MEMORY_KO: Record<string, string> = {
   "Back to memory": "메모리로 돌아가기",
   "Changed": "고친 때",
-  "Changed outside Ovis": "Ovis 밖에서 바뀜",
-  "Command line · ovis memory add": "명령줄 · ovis memory add",
+  "Changed outside CodingHub": "CodingHub 밖에서 바뀜",
+  "Command line": "명령줄",
   "Confirmed": "확인됨",
   "Agents will get only notes you confirm. Unconfirmed ones go away by themselves after 14 days.": "나중에 에이전트에게는 확인한 메모만 넣습니다. 확인하지 않은 메모는 14일이 지나면 저절로 사라집니다.",
   "The list could not be refreshed, so it may be out of date.": "목록을 새로 고치지 못해 최신이 아닐 수 있습니다.",
@@ -64,4 +64,5 @@ export const MEMORY_KO: Record<string, string> = {
   "who typed it is not known": "누가 쳤는지는 모름",
   "{date} (default)": "{date} (기본)",
   "{when} · version {rev}": "{when} · {rev}번째 판",
+  "Memory|notes": "메모리",
 };

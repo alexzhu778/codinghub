@@ -338,6 +338,7 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
       if (method === "GET" && url === "/_panel/api/v1/agents/omp/providers") {
         return jsonResponse({ providers: ompProvidersData, configSummary: { modelRoles: {}, enabledModels: [] } });
       }
+      if (method === "GET" && url === "/_panel/api/v1/agents/pi/providers") return jsonResponse({ providers: [{ providerId: "anthropic", displayName: "Anthropic", authType: "oauth" }, { providerId: "openai", displayName: "OpenAI", authType: "api_key" }] });
       if (method === "POST" && url === "/_panel/api/v1/profiles/accounts") {
         const agent = String(body?.agent ?? "");
         if (body?.mode === "host_default") {
@@ -569,7 +570,7 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     await flush();
   };
 
-  it("renders capability-driven cards in AGENT_DISPLAY_ORDER, hides zcode, ends with Command Code grey card", async () => {
+  it("renders capability-driven cards in AGENT_DISPLAY_ORDER and hides zcode", async () => {
     await renderPage();
     const cardIds = [...page.container.ownerDocument.querySelectorAll<HTMLElement>("[data-agent-card]")].map(
       (el) => el.dataset.agentCard,
@@ -587,7 +588,6 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
       "copilot",
       "gemini",
       "devin",
-      "command-code",
     ]);
     expect(page.container.ownerDocument.body.textContent ?? "").not.toContain("ZCode 档案");
 
@@ -599,16 +599,13 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     expect(officialSection("claude").textContent ?? "").not.toContain("Claude API 卡");
     expect(thirdPartySection("claude").textContent ?? "").toContain("Claude API 卡");
 
-    const command = card("command-code");
-    expect(command.textContent ?? "").toContain("Command Code（暂未接入）");
-    expect(command.querySelectorAll("button, input, select")).toHaveLength(0);
-
     // 接口确实被拉取（engines 可选、profiles、api-pool、omp providers）。
     const urls = calls.map((c) => c.url);
     expect(urls).toContain("/_panel/api/v1/system/engines");
     expect(urls).toContain("/_panel/api/v1/profiles");
     expect(urls).toContain("/_panel/api/v1/api-pool");
     expect(urls).toContain("/_panel/api/v1/agents/omp/providers");
+    expect(urls).toContain("/_panel/api/v1/agents/pi/providers");
   });
 
   it("builtin host shows no remove button and the builtin hint; manual host is removable", async () => {
@@ -743,18 +740,10 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     expect(codexSection.querySelector('[data-api-entry-active="codex-api-1"]')).toBeNull();
     expect(buttonByText(codexSection, "挂载")).not.toBeUndefined();
 
-    // kimi 为 simple：无从 API 池添加按钮，历史 api_key 条目只读仅留删除。
-    const kimiSection = thirdPartySection("kimi");
-    expect(kimiSection).not.toBeNull();
-    expect(kimiSection.textContent ?? "").toContain("请自行在 Kimi CLI 的 TUI 内登录 / 配置");
-    expect(buttonByText(kimiSection, "从 API 池添加")).toBeUndefined();
-    const kimiOldRow = kimiSection.querySelector<HTMLElement>('[data-api-entry="kimi-api-old"]')!;
-    expect(kimiOldRow).not.toBeNull();
-    expect(kimiOldRow.textContent ?? "").toContain("Kimi 历史 API 卡");
-    expect(buttonByText(kimiOldRow, "删除")).toBeDefined();
-    expect(buttonByText(kimiOldRow, "挂载")).toBeUndefined();
-    expect(buttonByText(kimiOldRow, "设置")).toBeUndefined();
-    expect(buttonByText(kimiOldRow, "添加 API 条目")).toBeUndefined();
+    // Stage 166 D-105：kimi 归入 multi_env_tui，合并为单一「环境目录」区块，移除多余第二「第三方 API」区块。
+    expect(thirdPartySection("kimi")).toBeNull();
+    expect(officialSection("kimi").textContent ?? "").toContain("环境目录");
+    expect(buttonByText(card("kimi"), "从 API 池添加")).toBeUndefined();
   });
 
   it("auth default badge stays 生效中 while mounted API entry badge is 当前挂载 (D-060)", async () => {
@@ -810,9 +799,10 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     );
     await click(buttonByText(codexDialog, "取消")!);
 
-    // simple 组（kimi）已收掉从 API 池添加入口，不再提供添加 API 条目。
+    // multi_env_tui 组（kimi）已移除第三方 API 区块，不提供从 API 池添加入口。
     await expandAgent("kimi");
-    expect(buttonByText(thirdPartySection("kimi"), "从 API 池添加")).toBeUndefined();
+    expect(thirdPartySection("kimi")).toBeNull();
+    expect(buttonByText(card("kimi"), "从 API 池添加")).toBeUndefined();
   });
 
   it("cc-switch activate posts api-environment/mount {profileId} and refreshes the active tag; delete confirms then DELETE keepDir=true", async () => {
@@ -1148,132 +1138,22 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     ).toBeGreaterThan(profilesBeforeSave);
   });
 
-  it("pi multi-bind: checking binds immediately; unchecking asks confirmation showing affected default models before bind", async () => {
+  it("pi providers: read-only list, no API-pool bind controls", async () => {
     await renderPage();
     await expandAgent("pi");
-    const pi = card("pi");
-    expect(pi.querySelector('[data-section="native"]')).toBeNull();
-    expect(pi.querySelector('[data-section="replica"]')).toBeNull();
-    expect(officialSection("pi")).not.toBeNull();
+    expect(card("pi").querySelector('[data-section="native"]')).toBeNull();
     expect(officialSection("pi").textContent ?? "").toContain("第三方账号登录");
-    expect(thirdPartySection("pi").querySelectorAll('input[data-api-pool]')).toHaveLength(4);
-    const piPool1 = pi.querySelector<HTMLInputElement>('input[data-api-pool="pool-1"]')!;
-    const piPool2 = pi.querySelector<HTMLInputElement>('input[data-api-pool="pool-2"]')!;
-    expect(piPool1.checked).toBe(false);
-    expect(piPool2.checked).toBe(true);
-
-    await click(piPool1);
-    let bindCalls = calls.filter((c) => c.url === "/_panel/api/v1/api-pool/bind");
-    expect(bindCalls.at(-1)?.body).toEqual({ agent: "pi", poolIds: ["pool-2", "pool-1"] });
-
-    // 取消勾选 pool-2：先弹确认框并展示受影响默认模型，不直接发 bind。
-    const piPool2Now = card("pi").querySelector<HTMLInputElement>('input[data-api-pool="pool-2"]')!;
-    await click(piPool2Now);
-    const confirmDialog = page.container.ownerDocument.querySelector<HTMLElement>("[data-pi-unbind-confirm]")!;
-    expect(confirmDialog).not.toBeNull();
-    expect(confirmDialog.textContent ?? "").toContain("pool-2/model-two");
-    expect(confirmDialog.textContent ?? "").toContain("pool-2/sub-model");
-    expect(calls.some((c) => c.method === "GET" && c.url === "/_panel/api/v1/agents/pi/global-runtime-settings")).toBe(true);
-    bindCalls = calls.filter((c) => c.url === "/_panel/api/v1/api-pool/bind");
-    expect(bindCalls).toHaveLength(1);
-
-    await click(buttonByText(confirmDialog, "取消")!);
-    expect(page.container.ownerDocument.querySelector("[data-pi-unbind-confirm]")).toBeNull();
-    expect(calls.filter((c) => c.url === "/_panel/api/v1/api-pool/bind")).toHaveLength(1);
-
-    await click(card("pi").querySelector<HTMLInputElement>('input[data-api-pool="pool-2"]')!);
-    const confirm2 = page.container.ownerDocument.querySelector<HTMLElement>("[data-pi-unbind-confirm]")!;
-    await click(buttonByText(confirm2, "确认卸下")!);
-    bindCalls = calls.filter((c) => c.url === "/_panel/api/v1/api-pool/bind");
-    expect(bindCalls.at(-1)?.body).toEqual({ agent: "pi", poolIds: ["pool-1"] });
-    expect(page.container.ownerDocument.querySelector("[data-pi-unbind-confirm]")).toBeNull();
+    const third = thirdPartySection("pi");
+    expect(third.querySelector('[data-pi-providers-readonly="1"]')).not.toBeNull();
+    expect(third.querySelectorAll('input[data-api-pool]')).toHaveLength(0);
   });
 
-  it("pi cards: empty-baseUrl builtin entries show Pi built-in endpoint and can be checked; custom-url entries show their custom url (C676/C677/I-331)", async () => {
-    poolEntriesData = [
-      ...poolEntriesData,
-      {
-        id: "pool-pi-builtin",
-        name: "Pi Builtin Pool",
-        vendorId: "opencode",
-        endpointId: "go",
-        provider: "opencode-go",
-        providerId: "opencode-go",
-        piNativeBuiltin: true,
-        baseUrl: "",
-        models: ["deepseek-v4.1-flash"],
-        customUrls: null,
-      },
-      {
-        id: "pool-pi-custom",
-        name: "Pi Custom Pool",
-        vendorId: "opencode",
-        endpointId: "go",
-        provider: "opencode-go",
-        providerId: "opencode-go",
-        piNativeBuiltin: true,
-        baseUrl: "https://relay.example.test/pi/v1",
-        models: ["deepseek-v4.1-flash"],
-        customUrls: null,
-      },
-      {
-        id: "pool-pi-glm",
-        name: "Pi GLM Pool",
-        vendorId: "glm",
-        endpointId: "coding-cn",
-        provider: "glm",
-        baseUrl: "",
-        models: ["glm-5.4"],
-        customUrls: null,
-      },
-    ];
+  it("pi third-party section calls pi/providers and stays read-only", async () => {
     await renderPage();
     await expandAgent("pi");
-    const piSection = thirdPartySection("pi");
-    expect(piSection.querySelectorAll('input[data-api-pool]')).toHaveLength(7);
-
-    const rowTextContaining = (checkbox: HTMLInputElement, label: string): string => {
-      let node: Element | null = checkbox;
-      while (node) {
-        node = node.parentElement;
-        if (!node) break;
-        const text = node.textContent ?? "";
-        if (text.includes(label)) return text;
-      }
-      return "";
-    };
-
-    // baseUrl 为空的自带 pi 条目（条目自身 piNativeBuiltin/providerId，或 glm 预设绑定）显示自带地址文案。
-    const builtinCheckbox = piSection.querySelector<HTMLInputElement>(
-      'input[data-api-pool="pool-pi-builtin"]',
-    )!;
-    expect(builtinCheckbox).not.toBeNull();
-    const builtinRowText = rowTextContaining(builtinCheckbox, "Pi Builtin Pool");
-    expect(builtinRowText).toContain("使用 pi 自带地址");
-    expect(builtinRowText).not.toContain("relay.example.test");
-
-    const glmRowText = rowTextContaining(
-      piSection.querySelector<HTMLInputElement>('input[data-api-pool="pool-pi-glm"]')!,
-      "Pi GLM Pool",
-    );
-    expect(glmRowText).toContain("使用 pi 自带地址");
-
-    // 既有 pool-1（glm/coding-cn、无 baseUrl）同样显示自带地址文案。
-    expect(piSection.textContent ?? "").toContain("使用 pi 自带地址");
-
-    // 自定义 baseUrl 的 pi 条目照常显示该自定义地址，不显示自带地址文案。
-    const customCheckbox = piSection.querySelector<HTMLInputElement>(
-      'input[data-api-pool="pool-pi-custom"]',
-    )!;
-    const customRowText = rowTextContaining(customCheckbox, "Pi Custom Pool");
-    expect(customRowText).toContain("https://relay.example.test/pi/v1");
-    expect(customRowText).not.toContain("使用 pi 自带地址");
-
-    // 空地址自带条目可正常勾选绑定（不被缺地址逻辑拦截），绑定请求照常发出。
-    expect(builtinCheckbox.disabled).toBe(false);
-    await click(builtinCheckbox);
-    const bindCalls = calls.filter((c) => c.url === "/_panel/api/v1/api-pool/bind");
-    expect(bindCalls.at(-1)?.body).toEqual({ agent: "pi", poolIds: ["pool-2", "pool-pi-builtin"] });
+    const sec = thirdPartySection("pi");
+    expect(calls.some((c) => c.url === "/_panel/api/v1/agents/pi/providers")).toBe(true);
+    expect(sec.querySelector('[data-pi-providers-readonly="1"]')?.textContent ?? "").toContain("Anthropic");
   });
 
   it("omp card is read-only: providers + refresh + hint, zero write controls", async () => {
@@ -1281,7 +1161,7 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     await expandAgent("omp");
     const omp = card("omp");
     const ompOfficial = officialSection("omp");
-    const ompThirdParty = thirdPartySection("omp");
+    expect(thirdPartySection("omp")).toBeNull();
     expect(omp.textContent ?? "").toContain("请在 omp CLI 内登录后点刷新");
     expect(omp.textContent ?? "").toContain("OpenAI");
     expect(omp.textContent ?? "").toContain("Anthropic");
@@ -1290,7 +1170,6 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     expect(omp.querySelector('[data-section="replica"]')).toBeNull();
     expect(omp.querySelector('[data-section="api"]')).toBeNull();
     expect(omp.querySelectorAll("input, select")).toHaveLength(0);
-    expect(ompThirdParty.querySelectorAll("button, input, select")).toHaveLength(0);
     expect(ompOfficial.querySelectorAll("[data-omp-provider]")).toHaveLength(2);
     expect(buttonsIn(ompOfficial).map((b) => (b.textContent ?? "").trim())).toEqual(["刷新"]);
 
@@ -1309,26 +1188,20 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     await expandAgent("opencode");
     await expandAgent("copilot");
     const oc = card("opencode");
-    expect(thirdPartySection("opencode").textContent ?? "").toContain(
-      "请自行在 OpenCode 的 TUI 内登录 / 配置",
-    );
-    expect(buttonByText(thirdPartySection("opencode"), "从 API 池添加")).toBeUndefined();
+    // Stage 166 D-105：opencode / copilot 归入 native_tui，合并为单一「原生环境」区块，无第二「第三方 API」区块。
+    expect(thirdPartySection("opencode")).toBeNull();
+    expect(thirdPartySection("copilot")).toBeNull();
+    expect(buttonByText(oc, "从 API 池添加")).toBeUndefined();
     expect(oc.querySelector("select")).toBeNull();
     expect(oc.textContent ?? "").toContain("OpenCode 账户");
+    expect(officialSection("opencode").textContent ?? "").toContain("原生环境");
     expect(officialSection("opencode").textContent ?? "").toContain("OpenCode 账户");
     const row = profileRow(oc, "opencode-1");
     // 只读鉴权行仅保留「改名」（无检测/重登录/移除）。
     expect([...row.querySelectorAll("button")].map((b) => (b.textContent ?? "").trim())).toEqual(["改名"]);
     expect(card("copilot").textContent ?? "").toContain("Copilot 账户");
+    expect(officialSection("copilot").textContent ?? "").toContain("原生环境");
     expect(officialSection("copilot").textContent ?? "").toContain("Copilot 账户");
-    // copilot 历史 API 条目只读仅留删除。
-    const copilotOld = thirdPartySection("copilot").querySelector<HTMLElement>(
-      '[data-api-entry="copilot-api-old"]',
-    )!;
-    expect(copilotOld).not.toBeNull();
-    expect(buttonByText(copilotOld, "删除")).toBeDefined();
-    expect(buttonByText(copilotOld, "挂载")).toBeUndefined();
-    expect(buttonByText(copilotOld, "设置")).toBeUndefined();
   });
 
   it("check button posts /check and displays the result", async () => {
@@ -1412,12 +1285,12 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     expect(buttonByText(apiEntryRow, "挂载")!.disabled).toBe(true);
     expect(buttonByText(apiEntryRow, "设置")!.disabled).toBe(true);
     expect(buttonByText(apiEntryRow, "删除")!.disabled).toBe(true);
-    expect(card("pi").querySelector<HTMLInputElement>('input[data-api-pool="pool-1"]')!.disabled).toBe(true);
+    expect(thirdPartySection("pi").querySelectorAll('input[data-api-pool]')).toHaveLength(0);
     expect(officialSection("pi").querySelector<HTMLButtonElement>('button[data-action="pi-login"]')!.disabled).toBe(true);
     await expandAgent("opencode");
     expect(officialSection("opencode").querySelector<HTMLButtonElement>('button[data-action="opencode-login"]')!.disabled).toBe(true);
-    const kimiOldRow = thirdPartySection("kimi").querySelector<HTMLElement>('[data-api-entry="kimi-api-old"]')!;
-    expect(buttonByText(kimiOldRow, "删除")!.disabled).toBe(true);
+    expect(officialSection("opencode").querySelector<HTMLButtonElement>('button[data-action="refresh-agent-env"]')!.disabled).toBe(true);
+    expect(thirdPartySection("kimi")).toBeNull();
     expect(buttonByText(officialSection("omp"), "刷新")!.disabled).toBe(false);
     expect(card("claude").textContent ?? "").toContain("副号A");
   });
@@ -1442,7 +1315,7 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     expect(card("claude").textContent ?? "").toContain("副号A");
   });
 
-  it("every agent row including Command Code renders a logo (.agent-mark)", async () => {
+  it("every agent row renders a logo (.agent-mark)", async () => {
     await renderPage();
     const ids = [
       "antigravity",
@@ -1457,13 +1330,11 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
       "pi",
       "opencode",
       "omp",
-      "command-code",
     ];
     for (const id of ids) {
       expect(card(id).querySelector(".agent-mark"), `${id} 应有 logo`).not.toBeNull();
     }
     expect(card("antigravity").querySelector(".agent-mark.agy")).not.toBeNull();
-    expect(card("command-code").querySelector(".agent-mark.cmd")).not.toBeNull();
   });
 
   it("rows default collapsed; expanding Claude shows exactly official-auth then third-party-api with summary counts", async () => {
@@ -1481,7 +1352,7 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
       "鉴权 1 · API 1 · 默认：手动原生 · API 挂载：未挂载",
     );
     expect(page.container.ownerDocument.querySelector('[data-expand-toggle="kimi"]')!.textContent ?? "").toContain(
-      "鉴权 0 · API 0 · 生效：未指定",
+      "环境 0 · 已配置 0 · 模型 0",
     );
 
     await expandAgent("claude");
@@ -1543,21 +1414,18 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     expect(agyThird.querySelectorAll("button, input, select")).toHaveLength(0);
     expect(officialSection("antigravity").textContent ?? "").toContain("Agy 宿主");
 
-    const ompThird = thirdPartySection("omp");
-    expect(ompThird.textContent ?? "").toContain("请在 omp CLI 内登录后点刷新");
-    expect(ompThird.querySelectorAll("button, input, select")).toHaveLength(0);
+    expect(thirdPartySection("omp")).toBeNull();
     expect(officialSection("omp").querySelectorAll("[data-omp-provider]")).toHaveLength(2);
-    expect(officialSection("omp").textContent ?? "").toContain("官方鉴权");
+    expect(officialSection("omp").textContent ?? "").toContain("供应商");
 
     const piThird = thirdPartySection("pi");
-    expect(piThird.querySelectorAll('input[data-api-pool][data-api-bind="pi"]')).toHaveLength(4);
-    expect(piThird.querySelector('[data-action="add-api-entry"]')).toBeNull();
-    expect(piThird.textContent ?? "").toContain("Pool One");
+    expect(piThird.querySelector('[data-pi-providers-readonly="1"]')).not.toBeNull();
+    expect(piThird.querySelectorAll('input[data-api-pool]')).toHaveLength(0);
+    expect(piThird.textContent ?? "").toContain("Anthropic");
     expect(officialSection("pi")).not.toBeNull();
 
-    expect(thirdPartySection("opencode").textContent ?? "").toContain(
-      "请自行在 OpenCode 的 TUI 内登录 / 配置",
-    );
+    expect(thirdPartySection("opencode")).toBeNull();
+    expect(officialSection("opencode").textContent ?? "").toContain("原生环境");
   });
 
   it("all 12 agents render third-party-api by access group", async () => {
@@ -1585,59 +1453,33 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
       expect(sec.textContent ?? "", id).toContain("API 专用环境");
       expect(buttonByText(sec, "从 API 池添加"), id).toBeDefined();
     }
-    // multi_api
+    // pi: read-only providers list
     const piSec = thirdPartySection("pi");
-    expect(piSec.querySelectorAll('input[data-api-pool][data-api-bind="pi"]')).toHaveLength(4);
-    expect(piSec.querySelector('[data-action="add-api-entry"]')).toBeNull();
-    // simple
-    const simpleLabels: Record<string, string> = {
-      gemini: "Gemini CLI",
-      copilot: "GitHub Copilot",
-      grok: "Grok CLI",
-      kimi: "Kimi CLI",
-      devin: "Devin CLI",
-      opencode: "OpenCode",
-    };
-    for (const [id, label] of Object.entries(simpleLabels)) {
-      const sec = thirdPartySection(id);
-      expect(sec.textContent ?? "", id).toContain(
-        `请自行在 ${label} 的 TUI 内登录 / 配置`,
-      );
-      expect(buttonByText(sec, "从 API 池添加"), id).toBeUndefined();
-      expect(sec.querySelector('[data-api-environment]'), id).toBeNull();
+    expect(piSec.querySelector('[data-pi-providers-readonly="1"]')).not.toBeNull();
+    expect(piSec.querySelectorAll('input[data-api-pool]')).toHaveLength(0);
+    // multi_env_tui (kimi / grok): 单一「环境目录」区块，无第二「第三方 API」区块
+    for (const id of ["kimi", "grok"]) {
+      expect(thirdPartySection(id), id).toBeNull();
+      expect(officialSection(id).textContent ?? "", id).toContain("环境目录");
+      expect(buttonByText(card(id), "从 API 池添加"), id).toBeUndefined();
     }
-    // kimi / copilot 历史条目只读可删
-    for (const [agent, entryId] of [
-      ["kimi", "kimi-api-old"],
-      ["copilot", "copilot-api-old"],
-    ] as const) {
-      const row = thirdPartySection(agent).querySelector<HTMLElement>(
-        `[data-api-entry="${entryId}"]`,
-      )!;
-      expect(row, entryId).not.toBeNull();
-      expect(buttonByText(row, "删除")).toBeDefined();
-      expect(buttonByText(row, "挂载")).toBeUndefined();
-      expect(buttonByText(row, "设置")).toBeUndefined();
+    // native_tui (opencode / gemini / copilot / devin / muse): 单一「原生环境」区块，无第二「第三方 API」区块
+    for (const id of ["opencode", "gemini", "copilot", "devin", "muse"]) {
+      expect(thirdPartySection(id), id).toBeNull();
+      expect(officialSection(id).textContent ?? "", id).toContain("原生环境");
+      expect(buttonByText(card(id), "从 API 池添加"), id).toBeUndefined();
+      expect(card(id).querySelector("select"), id).toBeNull();
     }
-    // auth_only
-    for (const id of ["antigravity", "muse"]) {
-      const sec = thirdPartySection(id);
-      expect(sec.textContent ?? "", id).toContain("不提供第三方 API");
-      expect(buttonByText(sec, "从 API 池添加"), id).toBeUndefined();
-      expect(sec.querySelector("select"), id).toBeNull();
-    }
-    const museOld = thirdPartySection("muse").querySelector<HTMLElement>(
-      '[data-api-entry="muse-api-old"]',
-    )!;
-    expect(museOld).not.toBeNull();
-    expect(buttonByText(museOld, "删除")).toBeDefined();
-    expect(buttonByText(museOld, "挂载")).toBeUndefined();
-    expect(buttonByText(museOld, "设置")).toBeUndefined();
-    // readonly
-    const ompSec = thirdPartySection("omp");
-    expect(ompSec.textContent ?? "").toContain("请在 omp CLI 内登录后点刷新");
-    expect(buttonByText(ompSec, "从 API 池添加")).toBeUndefined();
-    expect(ompSec.querySelectorAll("input[data-api-pool]")).toHaveLength(0);
+    // auth_only (antigravity): 保持既有 UI 100% 不动
+    const agySec = thirdPartySection("antigravity");
+    expect(agySec.textContent ?? "").toContain("不提供第三方 API");
+    expect(buttonByText(agySec, "从 API 池添加")).toBeUndefined();
+    expect(agySec.querySelector("select")).toBeNull();
+    // readonly (omp): 单一只读「供应商」区块，无第二「第三方 API」区块
+    expect(thirdPartySection("omp")).toBeNull();
+    expect(officialSection("omp").textContent ?? "").toContain("请在 omp CLI 内登录后点刷新");
+    expect(buttonByText(card("omp"), "从 API 池添加")).toBeUndefined();
+    expect(card("omp").querySelectorAll("input[data-api-pool]")).toHaveLength(0);
   });
 
   it("pi third-party login: 409 confirmReplace resend and oauth-only auth-check polling", async () => {
@@ -1892,7 +1734,7 @@ describe("CodingHubAgentsPage (Stage 135 S1b + Stage 136 S2.2)", () => {
     // 已安装/未知在上（显示序），未安装在下（显示序 claude < antigravity < pi）。
     expect(cardIds).toEqual([
       "codex", "grok", "muse", "kimi", "opencode", "omp", "copilot", "gemini", "devin",
-      "claude", "antigravity", "pi", "command-code",
+      "claude", "antigravity", "pi",
     ]);
     const claudeBadge = page.container.ownerDocument.querySelector<HTMLElement>('[data-not-installed-badge="claude"]')!;
     expect(claudeBadge).not.toBeNull();

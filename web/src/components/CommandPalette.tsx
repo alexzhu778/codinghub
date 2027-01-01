@@ -42,6 +42,7 @@ import { worktreeLabel } from "../lib/worktreeName.ts";
 import { browseEntries, folderQuery, folderQueryFor, homeRelative, matchFolders, pinnedFolders, requestFilesFolder } from "../lib/paletteFolders.ts";
 import { currentSidebarPins, subscribeSidebarPins } from "../lib/sidebarPins.ts";
 import { recentDirectories } from "../lib/recent-directories.ts";
+import { isBackendCapabilitySupported } from "../codinghub/capabilities.ts";
 import { HIDE_UPSTREAM } from "../codinghub/config.ts";
 
 import { availableTarget, groupMachinePanes, loadRecentTargets, rankMachinePanes, recentTargets, rememberTarget, targetKey, RECENT_KEY, RECENT_SHOWN, type MachineBranches, type MachinePane, type RecentPane } from "../lib/machinePalette.ts";
@@ -282,13 +283,7 @@ export function CommandPalette({ open, initialQuery = "", onClose, machines, onS
     setRunning(null);
     setPluginError(null);
     if (!open || !online) { setPlugins([]); return; }
-    const alive = claims.claim();
-    void api.fetchPluginActions().then(
-      (list) => { if (alive()) setPlugins(list); },
-      () => { if (alive()) setPlugins([]); },
-    );
-    // also on unmount: App keys the palette by PC, and the answer of the PC left behind must
-    // not select its pane ID on the PC now shown, nor close that PC's palette
+    setPlugins([]);
     return () => claims.end();
   }, [open, online, api]);
 
@@ -330,7 +325,7 @@ export function CommandPalette({ open, initialQuery = "", onClose, machines, onS
       { id: "new-worktree", label: t("New worktree"), icon: GitBranch, run: () => actions.openWorktree?.("create") },
       { id: "open-worktree", label: t("Open worktree…"), icon: FolderOpen, run: () => actions.openWorktree?.("open") },
     ] satisfies PaletteAction[] : []),
-    ...(historyHere ? [{ id: "session-history", label: t("Earlier sessions…"), icon: History, run: () => actions.openSessionHistory() }] satisfies PaletteAction[] : []),
+    ...(historyHere && isBackendCapabilitySupported("session_history") ? [{ id: "session-history", label: t("Earlier sessions…"), icon: History, run: () => actions.openSessionHistory() }] satisfies PaletteAction[] : []),
     ...(selectedPaneId !== null && tabShown && renameOffered ? [{ id: "rename-tab", label: t("Rename tab"), icon: Pencil, shortcut: "rename-tab", run: actions.renameTab }] satisfies PaletteAction[] : []),
     // herdr's prefix+v and prefix+-: the new pane is opened here only when asked, as herdr's --focus
     ...(splitPane ? [

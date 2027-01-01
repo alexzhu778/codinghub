@@ -84,6 +84,27 @@ export function LoginToast(props: LoginToastProps) {
     );
   }
 
+  if (snap.status === "failed") {
+    const errText =
+      snap.error === "no_terminal_address" || !snap.error
+        ? t("login.failedNoAddress")
+        : snap.error;
+    return (
+      <div data-login-toast="failed" role="alert" style={toastStyle}>
+        <span>{t("login.failed", { err: errText })}</span>
+        <button
+          type="button"
+          data-login-toast-action="dismiss"
+          aria-label={t("login.dismiss")}
+          style={buttonStyle}
+          onClick={dismiss}
+        >
+          {t("login.dismiss")}
+        </button>
+      </div>
+    );
+  }
+
   if (snap.status === "timeout") {
     return (
       <div data-login-toast="timeout" role="status" style={toastStyle}>

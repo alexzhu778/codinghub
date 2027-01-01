@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import { Window } from "happy-dom";
 
 import type { HerdrPane } from "../../../shared/protocol.ts";
@@ -70,6 +70,8 @@ describe("CodingHub SessionRow session info (S6b / T564)", () => {
   let instanceCalls = 0;
   let storageCalls = 0;
   let storageUrls: string[] = [];
+  let storageMode: "ok" | "network" | "http" | "empty" = "ok";
+  let storageLabel = "12.5 MB";
   let account: { label: string | null; source: string | null };
 
   const saveDescriptor = (key: string) => {
@@ -99,6 +101,8 @@ describe("CodingHub SessionRow session info (S6b / T564)", () => {
       if (url.startsWith("/_portal/api/sessions/storage")) {
         storageCalls += 1;
         storageUrls.push(url);
+        if (storageMode === "network") throw new Error("storage network failure");
+        if (storageMode === "http") return { ok: false, status: 500, json: async () => ({ ok: false }) };
         return {
           ok: true,
           status: 200,
@@ -106,7 +110,7 @@ describe("CodingHub SessionRow session info (S6b / T564)", () => {
             ok: true,
             engine: "claude",
             nativeId: LONG_NATIVE_ID,
-            displayLabel: "12.5 MB",
+            displayLabel: storageMode === "empty" ? "" : storageLabel,
             bytes: 12_500_000,
             cached: false,
           }),
@@ -120,6 +124,8 @@ describe("CodingHub SessionRow session info (S6b / T564)", () => {
     instanceCalls = 0;
     storageCalls = 0;
     storageUrls = [];
+    storageMode = "ok";
+    storageLabel = "12.5 MB";
     account = { label: "副本·work", source: "panel" };
     page = openPage("https://codinghub.example/");
     for (const [key, value] of Object.entries({
@@ -148,6 +154,12 @@ describe("CodingHub SessionRow session info (S6b / T564)", () => {
   const flush = async (rounds = 5) => {
     for (let i = 0; i < rounds; i += 1) {
       await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    }
+  };
+
+  const settle = async (rounds = 20) => {
+    for (let i = 0; i < rounds; i += 1) {
+      await act(async () => { await Promise.resolve(); });
     }
   };
 
@@ -353,6 +365,75 @@ describe("CodingHub SessionRow session info (S6b / T564)", () => {
     expect(menuItem.disabled).toBe(true);
 
     expect(extractHerdrPaneId({ pane_id: "leader", label: "leader" })).toBeNull();
+  });
+
+  it("I-595 refetches storage every 300000 ms only after first hover and reuses cached result on re-hover", async () => {
+    await renderRow();
+    const row = bodyEl().querySelector<HTMLElement>('[data-session-row="p-leader-1"]')!;
+    jest.useFakeTimers();
+    try {
+      // Unhovered row must not start the 5-minute refresh timer.
+      await act(async () => { jest.advanceTimersByTime(300_000); });
+      await settle();
+      expect(storageCalls).toBe(0);
+
+      await act(async () => {
+        row.dispatchEvent(new page.window.MouseEvent("mouseover", { bubbles: true }) as unknown as Event);
+      });
+      await act(async () => { jest.advanceTimersByTime(550); });
+      await settle();
+      expect(storageCalls).toBe(1);
+      expect(bodyEl().querySelector('[data-hover-storage="1"]')?.textContent).toContain("12.5 MB");
+
+      storageLabel = "25.0 MB";
+      await act(async () => { jest.advanceTimersByTime(300_000); });
+      await settle();
+      expect(storageCalls).toBe(2);
+      expect(bodyEl().querySelector('[data-hover-storage="1"]')?.textContent).toContain("25.0 MB");
+
+      // Re-hovering after leaving reuses the cached info instead of requesting again.
+      await act(async () => {
+        row.dispatchEvent(new page.window.MouseEvent("mouseout", { bubbles: true }) as unknown as Event);
+      });
+      await settle();
+      expect(bodyEl().querySelector('[data-session-hover-card="1"]')).toBeNull();
+      await act(async () => {
+        row.dispatchEvent(new page.window.MouseEvent("mouseover", { bubbles: true }) as unknown as Event);
+      });
+      await act(async () => { jest.advanceTimersByTime(550); });
+      await settle();
+      expect(storageCalls).toBe(2);
+      expect(bodyEl().querySelector('[data-hover-storage="1"]')?.textContent).toContain("25.0 MB");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("I-595 keeps the previous storage label when the 5-minute refresh fails", async () => {
+    await renderRow();
+    const row = bodyEl().querySelector<HTMLElement>('[data-session-row="p-leader-1"]')!;
+    jest.useFakeTimers();
+    try {
+      await act(async () => {
+        row.dispatchEvent(new page.window.MouseEvent("mouseover", { bubbles: true }) as unknown as Event);
+      });
+      await act(async () => { jest.advanceTimersByTime(550); });
+      await settle();
+      expect(storageCalls).toBe(1);
+      expect(bodyEl().querySelector('[data-hover-storage="1"]')?.textContent).toContain("12.5 MB");
+
+      for (const mode of ["network", "http", "empty"] as const) {
+        storageMode = mode;
+        await act(async () => { jest.advanceTimersByTime(300_000); });
+        await settle();
+        const storageEl = bodyEl().querySelector('[data-hover-storage="1"]');
+        expect(storageEl?.textContent).toContain("12.5 MB");
+        expect(storageEl?.textContent).not.toContain("—");
+      }
+      expect(storageCalls).toBe(4);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("short local time format is shared by history/trash (I-319)", () => {

@@ -44,7 +44,7 @@ function failureText(t: Translate, usage: ProviderUsage, name: string): string {
   switch (usage.failure) {
     case "upstream": return t("{name} is busy or down. Try again later.", { name });
     case "timeout": return t("{name} took too long to answer.", { name });
-    case "bad_response": return t("{name} sent an answer Ovis cannot read.", { name });
+    case "bad_response": return t("{name} sent an answer CodingHub cannot read.", { name });
     case "network": return t("This PC could not connect to {name}.", { name });
     case "hub": return t("Hub could not read this account.");
     case undefined: return t("{name} could not be reached.", { name });

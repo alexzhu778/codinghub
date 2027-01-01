@@ -414,7 +414,7 @@ export function FileViewer({ path: asked, paneId, onClose, onOpen, keyboardActiv
   const shownSaveNote = saveNote !== null && saveNote.path === savePath ? saveNote.state : null;
   const saveNoteLine = shownSaveNote === null ? null : shownSaveNote === "saved"
     ? <p className="file-viewer-note is-done" role="status">{t("Saved to Downloads.")}</p>
-    : <p className="file-viewer-note" role="alert">{shownSaveNote === "update" ? t("Update the Ovis app to download files.")
+    : <p className="file-viewer-note" role="alert">{shownSaveNote === "update" ? t("Update the CodingHub app to download files.")
       : shownSaveNote === "too-large" ? t("Too large to save on the phone - download on the PC") : t("Couldn't save the file.")}</p>;
   const modes = <div className="segmented file-viewer-modes" role="group" aria-label={t("Show the HTML file as")}>
     <button type="button" aria-pressed={!source} onClick={() => setSource(false)}>{t("Page")}</button>

@@ -45,8 +45,7 @@ export type VendorPresetId =
   | 'kimi'
   | 'deepseek'
   | 'opencode'
-  | 'volcengine'
-  | 'custom';
+  | 'volcengine' | 'commandcode' | 'custom';
 
 /** 目标 Agent 的协议分组（决定落盘端点与 providerOptions 形态） */
 export type VendorProtocolGroup = 'claude' | 'codex' | 'pi' | 'generic';
@@ -1022,7 +1021,12 @@ export const VENDOR_PRESETS: VendorPreset[] = [
   },
 
   // ==========================================================================
-  // 6. 自定义（空模板手填，兼容所有 supportsApiPreset 平台）
+  // 6. Command Code（GOAT 及以上套餐，仅支持 Claude / Codex）
+  // ==========================================================================
+  { id: 'commandcode', label: 'Command Code', shortLabel: 'Command Code', description: 'Command Code 供应商端点（GOAT 及以上套餐，仅支持 Claude / Codex）', apiKeyPlaceholder: 'user_...', dotClass: 'bg-sky-500', accentClass: 'border-sky-300 dark:border-sky-700', pinned: true, models: [{ id: 'deepseek/deepseek-v4.1-flash' }], variants: [{ id: 'goat', label: 'GOAT 及以上', claude: { baseUrl: 'https://api.commandcode.ai/provider', defaultModel: 'deepseek/deepseek-v4.1-flash', defaultSubagentModel: 'deepseek/deepseek-v4.1-flash', models: ['deepseek/deepseek-v4.1-flash'], claudeAuthMode: 'auth_token', hint: 'Command Code Anthropic 端点 (/provider) · GOAT 及以上 · 全槽位默认 deepseek/deepseek-v4.1-flash' }, codex: { baseUrl: 'https://api.commandcode.ai/provider/v1', defaultModel: 'deepseek/deepseek-v4.1-flash', defaultSubagentModel: 'deepseek/deepseek-v4.1-flash', models: ['deepseek/deepseek-v4.1-flash'], providerId: 'commandcode', codexWireApi: 'responses', hint: 'Command Code Responses 端点 (/provider/v1) · wire_api=responses · GOAT 及以上' } }] },
+
+  // ==========================================================================
+  // 7. 自定义（空模板手填，兼容所有 supportsApiPreset 平台）
   // ==========================================================================
   {
     id: 'custom',

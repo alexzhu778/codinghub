@@ -1,0 +1,23 @@
+[package]
+name = "ovis-codex-session-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+indexmap.workspace = true
+js-blank.workspace = true
+libc.workspace = true
+ovis-agent-rules.workspace = true
+ovis-codex-rollout-parser.workspace = true
+ovis-pane-state.workspace = true
+ovis-skills-scanner.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

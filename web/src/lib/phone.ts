@@ -59,8 +59,8 @@ export function tailscalePlan(access: RemoteAccess | null): Exclude<PhonePlan, {
 export function deviceLabel(userAgent: string, maxTouchPoints = 0, inApp = false): string {
   const ua = userAgent;
   const device = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) || (/Macintosh/.test(ua) && maxTouchPoints > 1) ? "iPad" : /Android/.test(ua) ? "Android" : /Macintosh/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /CrOS/.test(ua) ? "Chromebook" : /Linux/.test(ua) ? "Linux" : "Device";
-  if (inApp || /\bOvisMac\//.test(ua)) return t("Ovis app ({device})", { device });
-  if (/\bElectron\//.test(ua)) return t("Ovis Desktop ({device})", { device });
+  if (inApp || /\bOvisMac\//.test(ua)) return t("CodingHub app ({device})", { device });
+  if (/\bElectron\//.test(ua)) return t("CodingHub Desktop ({device})", { device });
   const browser = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\/|Chromium\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : null;
   return browser ? `${browser} (${device})` : device;
 }
@@ -69,7 +69,7 @@ const DEVICES = ["iPhone", "iPad", "Android", "Mac", "Windows", "Chromebook", "L
 type NamedDevice = (typeof DEVICES)[number];
 const BROWSERS = ["Edge", "Firefox", "Chrome", "Safari"];
 /** "Ovis app" and "Ovis Desktop" in each language a device may have paired in */
-const APP_NAMES = ["Ovis app ({device})", "Ovis Desktop ({device})", ...[APP_NAMES_KO, APP_NAMES_JA, APP_NAMES_ZH].flatMap((names) => Object.values(names))]
+const APP_NAMES = ["CodingHub app ({device})", "CodingHub Desktop ({device})", ...[APP_NAMES_KO, APP_NAMES_JA, APP_NAMES_ZH].flatMap((names) => Object.values(names))]
   .map((name) => name.replace(/ \(\{device\}\)$/, ""));
 
 /**

@@ -93,6 +93,8 @@ pub struct AgentDefaultRuntimeSettingsResponse {
     pub runtime_settings_alias: Option<ProfileRuntimeSettings>,
     pub capabilities: AgentRuntimeCapabilities,
     pub available_models: Vec<RuntimeModelOption>,
+    /// Stage 166 (M4-1 / D-103): 宿主原生环境是否已配置（来自 `env_models` 原生行）。
+    pub native_configured: bool,
     pub account_count: usize,
     pub accounts: Vec<AccountRuntimeSettingsView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -614,6 +616,7 @@ fn merge_model_options(out: &mut Vec<RuntimeModelOption>, incoming: Vec<RuntimeM
 /// 汇总某 Agent 的可选模型列表：官方精选目录打底，再逐卡并入既有只读解析链
 /// （官方模型缓存 / 卡片缓存模型 / payload 目录）的结果，按 id 去重。逐卡解析
 /// 失败只跳过该卡，绝不让 GET 因单卡脏数据整体 500。
+#[allow(dead_code)]
 fn aggregate_available_models(
     state: &AppState,
     agent: AgentKind,
@@ -830,7 +833,21 @@ fn build_get_response(
         .cloned()
         .collect();
     let account_count = filtered.len();
-    let available_models = aggregate_available_models(state, agent, &rows);
+    // Stage 166 (M4-1 / D-103): 仅读取原生 env_models 行（缺行时惰性只读扫描原生目录），
+    // 绝不跨隔离副本或 account-api/ 聚合模型。
+    let native_env = crate::api::system::ensure_native_env_model_scanned_sync(
+        &state.db,
+        &state.crypto,
+        agent,
+        &state.config.user_home,
+        Some(&state.config.data_dir),
+    );
+    let available_models = if agent == AgentKind::Antigravity {
+        aggregate_available_models(state, agent, &rows)
+    } else {
+        native_env.models
+    };
+    let native_configured = native_env.configured;
     let accounts = build_account_views(state, &filtered);
     let runtime_settings = effective_runtime_settings(state, agent, &accounts);
     Ok(AgentDefaultRuntimeSettingsResponse {
@@ -845,6 +862,7 @@ fn build_get_response(
             &state.config.user_home,
         ),
         available_models,
+        native_configured,
         account_count,
         accounts,
         applied_count: None,
@@ -864,10 +882,23 @@ pub async fn get_agent_default_runtime_settings(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let agent = parse_agent(&agent_raw)?;
     if matches!(agent, AgentKind::Pi | AgentKind::Omp) {
+        let native_env = crate::api::system::ensure_native_env_model_scanned_sync(
+            &state.db,
+            &state.crypto,
+            agent,
+            &state.config.user_home,
+            Some(&state.config.data_dir),
+        );
         let Json(resp) =
             profiles::get_global_runtime_settings(State(state), Path(agent_raw.clone())).await?;
-        let value =
+        let mut value =
             serde_json::to_value(&resp).map_err(|e| ApiError::internal(e.to_string()))?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "nativeConfigured".to_string(),
+                serde_json::Value::Bool(native_env.configured),
+            );
+        }
         return Ok(Json(attach_pi_effective(
             agent,
             value,
@@ -1014,7 +1045,7 @@ enum ApplyTarget {
     },
     /// Antigravity 账号 home（配置文件在其 `.gemini/antigravity-cli/` 下）。
     AntigravityHome { home: PathBuf },
-    /// 活跃 `api-shared` 共享副本目录（`accounts/<agent>/account-api`）。
+    /// 活跃 `api-shared` 共享副本目录（D-104：`<agent>-accounts/account-api`，仅 Claude/Codex）。
     SharedApiDir { dir: PathBuf },
     /// 无 per-card 文件的 Agent 走既有宿主通道（仅活跃卡下发时适用）。
     HostOnly,
@@ -1124,12 +1155,24 @@ fn build_account_plan(
         let payload = profiles::decrypt_row_payload(state, row)?;
         let (home, is_host) = crate::providers::antigravity::resolve_account_home(&payload, user_home)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let app_dir = home.join(".gemini").join("antigravity-cli");
-        (
-            ApplyTarget::AntigravityHome { home },
-            vec![app_dir.join("settings.json"), app_dir.join(".codinghub-env")],
-            is_host,
-        )
+        let only_subagent_model = field_mask.as_ref().is_some_and(|m| {
+            m.subagent_model
+                && !m.default_model
+                && !m.default_thinking_level
+                && !m.auto_compact_enabled
+                && !m.auto_compact_trigger_tokens
+                && !m.auto_compact_trigger_expr
+        });
+        if only_subagent_model {
+            (ApplyTarget::NoFileWrite, Vec::new(), is_host)
+        } else {
+            let app_dir = home.join(".gemini").join("antigravity-cli");
+            (
+                ApplyTarget::AntigravityHome { home },
+                vec![app_dir.join("settings.json"), app_dir.join(".codinghub-env")],
+                is_host,
+            )
+        }
     } else if matches!(
         agent,
         AgentKind::Claude | AgentKind::Codex | AgentKind::Kimi | AgentKind::Grok
@@ -1446,14 +1489,30 @@ where
             "{agent} 暂不支持运行配置调优，无法设置默认运行设置"
         )));
     }
-    // C569：批量下发目标收集先剔除一切 ApiKey 卡（单一 API agent），
-    // 后续计划 / 快照 / 备份 / 逐卡写入与 appliedCount 均只覆盖官方卡，
-    // ApiKey 卡的 DB 与 api-shared 磁盘文件绝不触碰。
+    // Stage 166 (M4-1 / D-103): 严格仅下发到宿主原生账户，绝不修改任何隔离副本或 account-api/；
+    // 校验模型集合也严格取自原生 env_models 行。
     let rows: Vec<ProfileRow> = load_agent_rows(state, agent)?
         .into_iter()
-        .filter(|row| !should_skip_api_key_card(agent, row.summary.auth_kind))
+        .filter(|row| {
+            !should_skip_api_key_card(agent, row.summary.auth_kind)
+                && (matches!(
+                    agent,
+                    AgentKind::Antigravity | AgentKind::Claude | AgentKind::Codex
+                ) || account_is_native(state, row))
+        })
         .collect();
-    let available_models = aggregate_available_models(state, agent, &rows);
+    let available_models = if agent == AgentKind::Antigravity {
+        aggregate_available_models(state, agent, &rows)
+    } else {
+        crate::api::system::ensure_native_env_model_scanned_sync(
+            &state.db,
+            &state.crypto,
+            agent,
+            &state.config.user_home,
+            Some(&state.config.data_dir),
+        )
+        .models
+    };
     profiles::validate_runtime_settings_with_models(agent, &capabilities, &available_models, &settings)?;
     // 默认值文件落盘内容：补丁形态为「既有文件 ∪ 本次提交」（全局能力不支持
     // 的已提交字段丢弃、保留文件原值）；全量形态为裁剪后的整份设置。
@@ -1752,6 +1811,201 @@ pub(crate) fn seed_profile_defaults_if_configured(state: &AppState, summary: &mu
     }
     if let Some(Ok((dir, is_host))) = resolve_account_dir(agent, &payload, &state.config.user_home) {
         let _ = dispatch_dir_apply(agent, &dir, is_host, &settings, &ctx);
+    }
+}
+
+#[cfg(test)]
+mod i591_tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::crypto::CryptoService;
+    use crate::db::Db;
+    use crate::herdr::HerdrClient;
+    use crate::models::{AuthKind, RuntimeModelOption, SecretPayload};
+
+    fn mk_state(tmp: &tempfile::TempDir) -> (AppState, PathBuf, PathBuf) {
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let crypto = CryptoService::load_or_create(&data).unwrap();
+        let db = Db::open(&data.join("agent_panel.db")).unwrap();
+        let state = AppState {
+            config: AppConfig::resolve(
+                Some(data.clone()),
+                Some(home.clone()),
+                "127.0.0.1".to_string(),
+                0,
+                None,
+                Vec::new(),
+            )
+            .unwrap(),
+            herdr: HerdrClient::new(home.clone()),
+            oauth: crate::oauth::OAuthManager::new(db.clone(), crypto.clone()),
+            db,
+            crypto,
+        };
+        (state, data, home)
+    }
+
+    fn mk_profile(
+        state: &AppState,
+        id: &str,
+        agent: AgentKind,
+        auth_kind: AuthKind,
+        bind_dir: &FsPath,
+        is_host_default: bool,
+        cached_models: Option<Vec<RuntimeModelOption>>,
+    ) {
+        let now = Utc::now().to_rfc3339();
+        let mut payload = SecretPayload::default();
+        payload.extra_env.insert(
+            crate::account_dirs::ACCOUNT_DIR_ENV.to_string(),
+            bind_dir.to_string_lossy().into_owned(),
+        );
+        if agent == AgentKind::Antigravity {
+            payload.extra_env.insert(
+                "AGY_ACCOUNT_HOME".to_string(),
+                bind_dir.to_string_lossy().into_owned(),
+            );
+        }
+        let encrypted_payload = state.crypto.encrypt_json(&payload).unwrap().into_bytes();
+        let summary = crate::models::ProfileSummary {
+            id: id.to_string(),
+            agent,
+            name: id.to_string(),
+            auth_kind,
+            base_url: None,
+            model: None,
+            credential_hint: None,
+            tags: Vec::new(),
+            notes: None,
+            is_active_default: is_host_default,
+            created_at: now.clone(),
+            updated_at: now,
+            last_checked_at: None,
+            last_check_status: None,
+            last_check_message: None,
+            quota: None,
+            runtime_settings: None,
+            cached_models,
+            pi_provider_id: None,
+            pi_live_enabled: None,
+            is_host_default: Some(is_host_default),
+            host_api_remnants: None,
+        };
+        state
+            .db
+            .insert_profile(&crate::db::ProfileRow {
+                summary,
+                encrypted_payload,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn i591_claude_writes_native_and_official_replicas_skips_api_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, data, home) = mk_state(&dir);
+
+        let native_dir = home.join(".claude");
+        let official_dir = data.join("claude-accounts/official-2");
+        let api_dir = data.join("claude-accounts/account-api");
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::create_dir_all(&official_dir).unwrap();
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::write(native_dir.join("settings.json"), "{}\n").unwrap();
+        std::fs::write(official_dir.join("settings.json"), "{}\n").unwrap();
+        let api_before = br#"{"env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":"keep-api"}}"#;
+        std::fs::write(api_dir.join("settings.json"), api_before).unwrap();
+
+        mk_profile(&state, "claude-native", AgentKind::Claude, AuthKind::OAuth, &native_dir, true, None);
+        mk_profile(&state, "claude-official-2", AgentKind::Claude, AuthKind::OAuth, &official_dir, false, None);
+        mk_profile(&state, "claude-api", AgentKind::Claude, AuthKind::ApiKey, &api_dir, false, None);
+
+        let mut patch = ProfileRuntimeSettings::default();
+        patch.subagent_model = Some("claude-haiku-4-5".to_string());
+        let mask = RuntimeFieldMask {
+            subagent_model: true,
+            ..Default::default()
+        };
+
+        // Failure on 2nd profile must roll back 1st profile byte-for-byte
+        let err = apply_agent_defaults_patch_with_hook(
+            &state,
+            AgentKind::Claude,
+            patch.clone(),
+            Some(mask),
+            |pid, _| {
+                if pid == "claude-official-2" {
+                    Err("injected failure".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("已回滚"));
+        assert_eq!(std::fs::read_to_string(native_dir.join("settings.json")).unwrap(), "{}\n");
+        assert_eq!(std::fs::read(api_dir.join("settings.json")).unwrap(), api_before);
+
+        // Success writes native + official replica, leaves API replica untouched
+        let out = apply_agent_defaults_patch_with_hook(
+            &state,
+            AgentKind::Claude,
+            patch,
+            Some(mask),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(out.applied_count, 2);
+        assert!(std::fs::read_to_string(native_dir.join("settings.json")).unwrap().contains("claude-haiku-4-5"));
+        assert!(std::fs::read_to_string(official_dir.join("settings.json")).unwrap().contains("claude-haiku-4-5"));
+        assert_eq!(std::fs::read(api_dir.join("settings.json")).unwrap(), api_before);
+    }
+
+    #[test]
+    fn i591_agy_subagent_model_saves_to_defaults_only_without_touching_official_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, data, home) = mk_state(&dir);
+        let agy_dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let official_bytes = br#"{"model":"Gemini 4 Neon (High)"}"#;
+        std::fs::write(agy_dir.join("settings.json"), official_bytes).unwrap();
+
+        mk_profile(
+            &state,
+            "agy-native",
+            AgentKind::Antigravity,
+            AuthKind::OAuth,
+            &home,
+            true,
+            Some(vec![RuntimeModelOption {
+                id: "Gemini 4 Hydrogen (High)".to_string(),
+                name: Some("Gemini 4 Hydrogen (High)".to_string()),
+                context_window: None,
+                reasoning_levels: None,
+            }]),
+        );
+
+        let mut patch = ProfileRuntimeSettings::default();
+        patch.subagent_model = Some("Gemini 4 Hydrogen".to_string());
+        let mask = RuntimeFieldMask {
+            subagent_model: true,
+            ..Default::default()
+        };
+        apply_agent_defaults_patch_with_hook(
+            &state,
+            AgentKind::Antigravity,
+            patch,
+            Some(mask),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(agy_dir.join("settings.json")).unwrap(), official_bytes);
+        let saved = load_agent_default_settings(&data, AgentKind::Antigravity).unwrap();
+        assert_eq!(saved.subagent_model.as_deref(), Some("Gemini 4 Hydrogen"));
     }
 }
 

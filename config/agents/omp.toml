@@ -25,6 +25,13 @@ effortFlag = "--thinking"
 argvIdRegex = '(?:^|\s)(?:--resume(?:=|\s+)|-r\s+)([A-Za-z0-9._-]+)'
 fullAccessFlags = ["--auto-approve"]
 
+[engine.activityProbe]
+tier = "degraded"
+
+[engine.launchPrompt]
+mode = "no"
+flag = ""
+
 [engine.sessionStore]
 type = "piSessions"
 sessionsDir = "~/.omp/agent/sessions"

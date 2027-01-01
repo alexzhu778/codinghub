@@ -42,10 +42,10 @@ export const RUNTIME_MOVE_ZH: Record<string, string> = {
   "Ending the agents in herdr": "正在退出 herdr 中的 Agent",
   "Rebuilding the workspaces, tabs and splits on herdr-core": "正在 herdr-core 上重建工作区、标签页和分屏",
   "Reopening the agents on herdr-core": "正在 herdr-core 上重新打开 Agent",
-  "Switching Ovis to herdr-core": "正在把 Ovis 切换到 herdr-core",
+  "Switching CodingHub to herdr-core": "正在把 CodingHub 切换到 herdr-core",
 
   "Now running on herdr-core. To go back to herdr, switch the runtime again.": "现在运行在 herdr-core 上。要回到 herdr，再次切换运行时即可。",
-  "Could not move. Ovis put back what it could; anything it could not is listed below.": "迁移失败。能恢复的已恢复，未能恢复的列在下方。",
+  "Could not move. CodingHub put back what it could; anything it could not is listed below.": "迁移失败。能恢复的已恢复，未能恢复的列在下方。",
   "Not reopened in herdr:": "未能在 herdr 中重新打开：",
 
   "A server stopped partway; nothing was put back. Check the agents listed below.": "服务器中途停止，未做任何恢复。请检查下方列出的代理。",
@@ -67,4 +67,5 @@ export const RUNTIME_MOVE_ZH: Record<string, string> = {
   "The server was switching its runtime.": "服务器正在切换运行时。",
   "An agent did not reopen its conversation on herdr-core.": "有代理未能在 herdr-core 上重新打开同一对话。",
   "Every workspace, tab and agent reopens on herdr-core, all at once, after a list shows what moves. Scrollback and programs running in shells do not come along.": "所有工作区、标签页和 Agent 会一次性在 herdr-core 上重新打开，开始前会先列出要迁移的内容。历史输出（回滚缓冲）和 Shell 中运行的程序不会迁移。",
+  "Installing…": "正在安装…",
 };

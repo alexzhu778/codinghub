@@ -477,17 +477,14 @@ pub(super) async fn fetch_codex_quota(
 
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Codex 配额请求失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), access_token)
-                )),
+                error: Some(quota_connect_error("codex")),
                 updated_at,
             });
         }
@@ -498,31 +495,27 @@ pub(super) async fn fetch_codex_quota(
         .await
         .unwrap_or_default();
     if !status.is_success() {
-        let safe_body = sanitize_vendor_error_text(&body, access_token);
         return Ok(QuotaSnapshot {
             supported: true,
             plan_tier: None,
             account_email: email,
             windows: Vec::new(),
             is_forbidden: status.as_u16() == 403,
-            error: Some(format!("Codex 配额查询失败 ({status}): {safe_body}")),
+            error: Some(quota_http_error("codex", status)),
             updated_at,
         });
     }
 
     let usage_json: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
-        Err(e) => {
+        Err(_) => {
             return Ok(QuotaSnapshot {
                 supported: true,
                 plan_tier: None,
                 account_email: email,
                 windows: Vec::new(),
                 is_forbidden: false,
-                error: Some(format!(
-                    "Codex 配额响应解析失败: {}",
-                    sanitize_vendor_error_text(&e.to_string(), access_token)
-                )),
+                error: Some(quota_parse_error("codex")),
                 updated_at,
             });
         }
@@ -591,6 +584,6 @@ pub(super) fn parse_codex_window(w: &Value, id: &str, label: &str) -> Option<Quo
         group: None,
         remaining_percent,
         reset_at,
-        detail: None,
+        detail: None, balance_text: None,
     })
 }

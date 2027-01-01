@@ -13,8 +13,8 @@ export interface SplitTurn {
 }
 
 const isProse = (part: ConversationPart): part is TextPart => part.kind === "text" && part.text.trim().length > 0;
-const isAnswer = (part: ConversationPart): part is TextPart => isProse(part) && part.phase !== "commentary";
-const isWork = (part: ConversationPart): boolean => part.kind !== "text" || (isProse(part) && part.phase === "commentary");
+const isAnswer = (part: ConversationPart): part is TextPart => isProse(part);
+const isWork = (part: ConversationPart): boolean => part.kind !== "text";
 
 export function splitTurn(parts: ConversationPart[]): SplitTurn {
   return { work: parts.filter(isWork), answer: parts.filter(isAnswer) };
@@ -84,11 +84,8 @@ export function foldedRequestsMatch(turn: ConversationTurn, match: string): numb
   return null;
 }
 
-export function workStartsOpen(live: boolean, parts: ConversationPart[]): boolean {
-  if (live) return true;
-  const lastAnswer = splitTurn(parts).answer.at(-1);
-  const after = lastAnswer === undefined ? 0 : parts.lastIndexOf(lastAnswer) + 1;
-  return parts.slice(after).some((part) => part.kind === "text" && part.text.trim().length > 0);
+export function workStartsOpen(live: boolean, _parts: ConversationPart[]): boolean {
+  return live;
 }
 
 export function workBlockStartsOpen(block: { live: boolean; waiting: boolean; last: boolean }, parts: ConversationPart[], foldWork: boolean): boolean {

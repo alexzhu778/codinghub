@@ -12,7 +12,8 @@
  * 归一化时一并接受别名，但以真实后端字段为准。
  */
 import type { UsageCount, UsageGlance } from "../../lib/settings.ts";
-import { zh } from "../i18n/zh.ts";
+import { CODINGHUB_ZH as zh } from "../i18n/index.ts";
+import { extractLegacyBalanceText, isBalanceWindow, isLowBalanceWindow, isUnreadableQuota, resolveBalanceText } from "./balance.ts";
 import { agentDisplayRank } from "../settings/agents/displayOrder.ts";
 import { VENDOR_PRESETS } from "../settings/apipool/vendorRegistry.ts";
 
@@ -43,7 +44,7 @@ export type UsageGlanceMode = UsageGlance;
 export type QuotaWindowKind = "fiveHour" | "weekly" | "monthly" | "other";
 /** 窗口短档：5h → 7d → 30d → 其他（other 的短标取 label/id）。 */
 export type QuotaWindowBucket = "5h" | "7d" | "30d" | "other";
-export type UsageQuotaStatus = "ok" | "expired" | "failed" | "reset" | "no-data";
+export type UsageQuotaStatus = "ok" | "stale" | "expired" | "failed" | "reset" | "no-data" | "no-plan" | "unreadable";
 
 export interface NormalizedQuotaWindow {
   kind: QuotaWindowKind;
@@ -56,6 +57,7 @@ export interface NormalizedQuotaWindow {
   usedPercent: number | null;
   resetsAt: string | null;
   detail: string | null;
+  balanceText: string | null;
   /** 重置时间已到（或后端 detail 标「已重置」）：窗口已重新开始计。 */
   resetPassed: boolean;
   /** 剩余 ≤ 20%（提示色）。 */
@@ -243,7 +245,9 @@ export function bucketOfKind(kind: QuotaWindowKind): QuotaWindowBucket {
 
 /** 任一窗口剩余 ≤ 20% 即低额度（已重置的窗口不算低）。 */
 export function isLowWindow(win: NormalizedQuotaWindow | null | undefined): boolean {
-  return !!win && win.remainingPercent !== null && win.remainingPercent <= 20 && !win.resetPassed;
+  if (!win) return false;
+  if (isBalanceWindow(win)) return isLowBalanceWindow(win);
+  return win.remainingPercent !== null && win.remainingPercent <= 20 && !win.resetPassed;
 }
 
 /** 本地时间：绝不直接展示原始 ISO 字符串。 */
@@ -278,14 +282,10 @@ export function formatRemainingShort(resetsAt: string | null | undefined, now: n
  * 首页双格文本：如 `70% 2h•30m/5h`、`22% 5d•7h/7d`、`10% 12d•9h/30d`。
  * 已过重置时间写「已重置」，无数据写「—」；百分比沿用 usageCount（剩余/已用）。
  */
-export function formatWindowCell(
-  win: NormalizedQuotaWindow | null | undefined,
-  count: UsageCountMode,
-  now: number = Date.now(),
-  translate?: UsageTranslator,
-): string {
+export function formatWindowCell(win: NormalizedQuotaWindow | null | undefined, count: UsageCountMode, now: number = Date.now(), translate?: UsageTranslator): string {
   if (!win) return "—";
-  // 已重置判定只看显式布尔/时间，绝不拿文案字符串做判断。
+  const balance = resolveBalanceText(win);
+  if (balance !== null) return balance;
   if (isWindowResetPassed(win, now)) return tr(translate, "usage.resetDone");
   const pct = formatUsagePercent(win, count, now, translate);
   if (pct === "—") return "—";
@@ -298,7 +298,9 @@ export function formatWindowCell(
 export function homeWindowPair(windows: readonly NormalizedQuotaWindow[]): [NormalizedQuotaWindow | null, NormalizedQuotaWindow | null] {
   const first = windows.find((w) => w.bucket === "5h") ?? null;
   const second = windows.find((w) => w.bucket === "7d") ?? windows.find((w) => w.bucket === "30d") ?? null;
-  return [first, second];
+  if (first || second) return [first, second];
+  const list = windows.some(isBalanceWindow) ? windows.filter(isBalanceWindow) : windows;
+  return [list[0] ?? null, list[1] ?? null];
 }
 
 /** agy 判定：后端 agent 名 antigravity 与别名 agy 都算。 */
@@ -319,13 +321,18 @@ export function agyGroupLabel(group: string | null | undefined): string | null {
 export function quotaStatusLabel(status: UsageQuotaStatus, translate?: UsageTranslator): string {
   switch (status) {
     case "ok": return tr(translate, "usage.statusOk");
+    case "stale": return tr(translate, "usage.statusStale");
     case "expired": return tr(translate, "usage.statusExpired");
     case "failed": return tr(translate, "usage.statusFailed");
     case "reset": return tr(translate, "usage.resetDone");
     case "no-data": return tr(translate, "usage.statusNoData");
+    case "no-plan": return tr(translate, "usage.statusNoPlan");
+    case "unreadable": return tr(translate, "usage.statusUnreadable");
   }
 }
-
+export function isQuotaAuthExpired(q: NormalizedQuota | null | undefined): boolean {
+  return Boolean(q && (q.isForbidden || explicitStatus(q.error) === "expired"));
+}
 /* ------------------------------------------------------- quota normalize */
 
 interface WindowCandidate {
@@ -402,38 +409,22 @@ function normalizeWindow(raw: Rec, kind: QuotaWindowKind, now: number): Normaliz
     })();
   if (remaining !== null) remaining = clampPercent(Math.round(remaining));
   const resetMs = parseTimeMs(resetsAt);
-  const detailReset = detail !== null && detail.includes("已重置");
-  const resetPassed = detailReset || (resetMs !== null && resetMs <= now);
+  const resetPassed = (detail !== null && detail.includes("已重置")) || (resetMs !== null && resetMs <= now);
   if (resetPassed) remaining = 100;
-  return {
-    kind,
-    bucket: bucketOfKind(kind),
-    group,
-    id,
-    label,
-    remainingPercent: remaining,
-    usedPercent: remaining === null ? null : clampPercent(100 - remaining),
-    resetsAt,
-    detail,
-    resetPassed,
-    isLow: remaining !== null && remaining <= 20 && !resetPassed,
+  const balanceText = strOf(raw, "balanceText", "balance_text") ?? extractLegacyBalanceText(id, detail);
+  const win: NormalizedQuotaWindow = {
+    kind, bucket: bucketOfKind(kind), group, id, label,
+    remainingPercent: remaining, usedPercent: remaining === null ? null : clampPercent(100 - remaining),
+    resetsAt, detail, balanceText, resetPassed, isLow: false,
   };
+  win.isLow = isLowWindow(win);
+  return win;
 }
 
 function emptyQuota(status: UsageQuotaStatus = "no-data"): NormalizedQuota {
   return {
-    supported: false,
-    planTier: null,
-    accountEmail: null,
-    fiveHour: null,
-    weekly: null,
-    monthly: null,
-    windows: [],
-    isForbidden: false,
-    error: null,
-    updatedAt: null,
-    status,
-    staleError: false,
+    supported: false, planTier: null, accountEmail: null, fiveHour: null, weekly: null, monthly: null,
+    windows: [], isForbidden: false, error: null, updatedAt: null, status, staleError: false,
   };
 }
 
@@ -441,9 +432,11 @@ function explicitStatus(rawText: string | null): UsageQuotaStatus | null {
   if (!rawText) return null;
   const s = rawText.trim().toLowerCase();
   if (s === "ok" || s === "normal" || s === "active" || s === "正常") return "ok";
-  if (/expired|expire|forbidden|unauthor|invalid.*token|token.*invalid|sign-?in.*expired|已过期|过期/.test(s)) return "expired";
+  if (/expired|expire|forbidden|unauthor|invalid.*token|token.*invalid|sign-?in.*expired|http\s*(?:401|403)\b|已过期|过期/.test(s)) return "expired";
   if (/reset|started over|已重置|重置/.test(s)) return "reset";
+  if (/unreadable|读不到/.test(s)) return "unreadable";
   if (/fail|error|unreachable|timeout|busy|失败|错误/.test(s)) return "failed";
+  if (/no[-_ ]?plan|没有可查的套餐/.test(s)) return "no-plan";
   if (/no[-_ ]?data|nodata|empty|missing|unsupported|unknown|none|无数据|不支持/.test(s)) return "no-data";
   return null;
 }
@@ -517,18 +510,20 @@ export function normalizeQuotaSnapshot(raw: unknown, now: number = Date.now()): 
   let status: UsageQuotaStatus;
   if (isForbidden) {
     status = "expired";
-  } else if (rawStatus === "expired" || rawStatus === "failed") {
+  } else if (rawStatus === "expired" || rawStatus === "failed" || rawStatus === "unreadable") {
     status = rawStatus;
+  } else if (windows.length === 0 && isUnreadableQuota({ supported, error, windows })) {
+    status = "unreadable";
   } else if (supportedExplicit === false && windows.length === 0) {
     status = "no-data";
   } else if (error !== null && windows.length === 0) {
-    status = errorStatus === "expired" ? "expired" : "failed";
+    status = errorStatus === "expired" || errorStatus === "no-plan" ? errorStatus : "failed";
   } else if (windows.length === 0) {
     status = "no-data";
   } else if (windows.every((w) => w.resetPassed)) {
     status = "reset";
-  } else if (rawStatus === "reset" && windows.every((w) => w.resetPassed)) {
-    status = "reset";
+  } else if (error !== null && windows.length > 0) {
+    status = "stale";
   } else {
     status = "ok";
   }
@@ -1244,8 +1239,7 @@ function serializeQuota(q: NormalizedQuota): Rec {
       group: w.group ?? undefined,
       label: w.label,
       remainingPercent: w.remainingPercent ?? undefined,
-      resetAt: w.resetsAt ?? undefined,
-      detail: w.detail ?? undefined,
+      resetAt: w.resetsAt ?? undefined, detail: w.detail ?? undefined, balanceText: w.balanceText ?? undefined,
     })),
   };
 }

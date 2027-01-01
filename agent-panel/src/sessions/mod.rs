@@ -14,6 +14,7 @@ use url::Url;
 
 mod antigravity;
 mod claude;
+pub(crate) use claude::claude_transcript_tail_uses_third_party_model;
 mod codex;
 mod common;
 mod kimi;

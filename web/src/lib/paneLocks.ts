@@ -5,9 +5,7 @@
  * still close the pane.
  */
 
-import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { useSettings } from "./settings.ts";
-import { currentSidebarPins, sidebarPinKey, subscribeSidebarPins } from "./sidebarPins.ts";
+import { useCallback } from "react";
 
 export function lockedPinKeys(locks: readonly string[], pins: readonly string[], enabled = true): ReadonlySet<string> {
   if (!enabled) return new Set();
@@ -31,9 +29,6 @@ export function locksAfterPinToggle(locks: readonly string[], pins: readonly str
   return locks.filter((held) => held !== key && pinned.has(held));
 }
 
-export function usePaneLocked(machineId: string): (paneId: string) => boolean {
-  const pins = useSyncExternalStore(subscribeSidebarPins, currentSidebarPins, currentSidebarPins);
-  const { settings } = useSettings();
-  const locked = useMemo(() => lockedPinKeys(settings.lockedAgents, pins, settings.agentLocks), [settings.lockedAgents, pins, settings.agentLocks]);
-  return useCallback((paneId: string) => locked.has(sidebarPinKey(machineId, paneId)), [locked, machineId]);
+export function usePaneLocked(_machineId: string): (paneId: string) => boolean {
+  return useCallback((_paneId: string) => false, []);
 }

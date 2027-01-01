@@ -28,6 +28,8 @@ pub(crate) fn effective_account_data_dir(user_home: &Path) -> PathBuf {
 /// D-017 S3 返工：面板创建的独立副号目录固定为
 /// `<data_dir>/accounts/<agent>/account-*`，据此从 account_dir 反推真实
 /// panel data_dir —— CLI 以自定义 `--data-dir` 启动时热更清单依然生效。
+/// D-104 (C931)：共享 API 副本新布局 `<data_dir>/<agent>-accounts/account-api`
+/// （basename 同为 `account-*`）同样可反推（父级即 data_dir）。
 /// 非面板层级（含宿主默认哨兵解析出的 `~/.claude` 等，basename 不满足
 /// `account-*`）回退 `effective_account_data_dir`，绝不做无依据猜测。
 fn path_tail_name(p: &Path) -> Option<&str> {
@@ -46,6 +48,16 @@ pub(crate) fn panel_data_dir_for_account_dir(
         && accounts_dir.is_some_and(|p| path_tail_name(p) == Some("accounts"));
     if is_panel_layout {
         if let Some(data_dir) = accounts_dir.and_then(Path::parent) {
+            return data_dir.to_path_buf();
+        }
+    }
+    // D-104 新布局：`<data_dir>/<agent>-accounts/account-api` → 父父级即 data_dir。
+    let is_d104_layout = path_tail_name(account_dir).is_some_and(|n| n.starts_with("account-"))
+        && agent_dir.is_some_and(|p| {
+            path_tail_name(p) == Some(format!("{}-accounts", agent.as_str()).as_str())
+        });
+    if is_d104_layout {
+        if let Some(data_dir) = accounts_dir {
             return data_dir.to_path_buf();
         }
     }
@@ -288,7 +300,7 @@ impl ClaudeProvider {
         }
     }
 
-    fn collect_claude_env_pairs(payload: &SecretPayload) -> Vec<(String, String)> {
+    pub(crate) fn collect_claude_env_pairs(payload: &SecretPayload) -> Vec<(String, String)> {
         let enable_1m = payload
             .provider_options
             .get("claudeEnable1mSuffix")
@@ -394,16 +406,10 @@ impl ClaudeProvider {
                 Self::apply_1m_suffix_if_enabled(val, enable_1m),
             ));
         }
-        if payload
-            .provider_options
-            .get("claudeDisableTelemetry")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-        {
-            pairs.push((
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
-                "1".to_string(),
-            ));
+        if payload.provider_options.get("claudeDisableTelemetry").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) {
+            pairs.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(), "1".to_string()));
         }
+        if payload.provider_options.get("presetId").is_some_and(|v| v.trim().eq_ignore_ascii_case("commandcode")) { let fb = "deepseek/deepseek-v4.1-flash"; for k in ["ANTHROPIC_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_FABLE_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL_NAME","ANTHROPIC_DEFAULT_SONNET_MODEL_NAME","ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME","ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"] { if let Some((_, v)) = pairs.iter_mut().find(|(pk, _)| pk == k) { let l = v.trim().to_ascii_lowercase(); if l.is_empty() || l.starts_with("claude-") || l.starts_with("anthropic/claude-") { *v = fb.into(); } } else { pairs.push((k.into(), fb.into())); } } }
         pairs
     }
 
@@ -575,13 +581,40 @@ impl ClaudeProvider {
         // 覆盖）并写入 hasCompletedOnboarding；无 snippet → strip=true 连宿主
         // oauthAccount 一并剥离，仅保留 theme/projects 等非身份偏好；宿主无
         // 模板或净化后为空对象时不造文件。
+        // D-110：已有实例 `.claude.json` 时以其自身为底（agent 自写的项目信任/
+        // 状态长期保留），仅覆盖面板负责键（oauthAccount snippet / 审批键）；
+        // 宿主模板只在首次生成时使用。
         let oauth_account = payload
             .files
             .get(OAUTH_ACCOUNT_KEY)
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|snippet| snippet.get("oauthAccount").cloned());
         let claude_json_path = instance_dir.join(".claude.json");
-        let mut root_opt: Option<Value> = if let Some(oauth_account) = oauth_account {
+        if fs::symlink_metadata(&claude_json_path).is_ok() {
+            Self::ensure_not_symlink(&claude_json_path)?;
+        }
+        let existing_claude_json = if claude_json_path.is_file() {
+            parse_existing_json_object(
+                read_existing_file_bytes(&claude_json_path)?.as_deref(),
+                "existing .claude.json is not valid JSON",
+            )?
+        } else {
+            json!({})
+        };
+        let has_existing_claude_json = existing_claude_json
+            .as_object()
+            .is_some_and(|o| !o.is_empty());
+        let mut root_opt: Option<Value> = if has_existing_claude_json {
+            let mut root = existing_claude_json;
+            if let Some(oauth_account) = oauth_account.clone() {
+                let obj = root
+                    .as_object_mut()
+                    .context(".claude.json root must be a JSON object")?;
+                obj.insert("oauthAccount".to_string(), oauth_account);
+                obj.insert("hasCompletedOnboarding".to_string(), Value::Bool(true));
+            }
+            Some(root)
+        } else if let Some(oauth_account) = oauth_account {
             // Preserve host's trusted project dialogs and UI/terminal preferences from ~/.claude.json
             let template_path = user_home.join(".claude.json");
             let mut root = parse_existing_json_object(
@@ -651,8 +684,14 @@ impl ClaudeProvider {
             atomic_write_file(&claude_json_path, &content, true)?;
         }
 
-        let base_settings_path = Self::resolve_live_settings_path(user_home);
-        let base_bytes = read_existing_file_bytes(&base_settings_path)?;
+        // D-110：settings.json 同理——实例已有文件为底原地合并，首次才取宿主模板。
+        let existing_settings_path = instance_dir.join("settings.json");
+        let base_bytes = if existing_settings_path.is_file() {
+            read_existing_file_bytes(&existing_settings_path)?
+        } else {
+            let base_settings_path = Self::resolve_live_settings_path(user_home);
+            read_existing_file_bytes(&base_settings_path)?
+        };
         let merged = Self::merge_settings_json(base_bytes.as_deref(), payload, true)?;
         atomic_write_file(&instance_dir.join("settings.json"), &merged, true)?;
         Ok(())
@@ -1204,6 +1243,12 @@ impl ClaudeProvider {
             Self::cleanup_stale_model_settings(obj, settings);
         }
 
+        if ctx.provider_id.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("commandcode")) || Self::env_map_mut(obj).and_then(|e| e.get("ANTHROPIC_BASE_URL")).and_then(Value::as_str).is_some_and(|u| u.to_ascii_lowercase().contains("api.commandcode.ai")) {
+            let env = Self::env_map_or_create(obj);
+            for k in ["ANTHROPIC_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_FABLE_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL_NAME","ANTHROPIC_DEFAULT_SONNET_MODEL_NAME","ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME","ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"] {
+                if env.get(k).and_then(Value::as_str).is_none_or(|v| { let l = v.trim().to_ascii_lowercase(); l.is_empty() || l.starts_with("claude-") || l.starts_with("anthropic/claude-") }) { env.insert(k.to_string(), Value::String("deepseek/deepseek-v4.1-flash".to_string())); }
+            }
+        }
         let obj_after = root.as_object().expect("root is a JSON object");
         if obj_after.is_empty() && !had_file {
             return Ok(false);
@@ -1327,6 +1372,52 @@ impl ClaudeProvider {
         touched.push(settings_path);
 
         Ok(touched)
+    }
+
+    /// D-110：共享 API 副本（account-api）`.claude.json` 自有化——
+    /// 首次生成以宿主 `~/.claude.json` 为模板并净化（剥 oauthAccount/userID
+    /// 等身份指纹，保留 projects 信任等偏好），使首启零弹框；此后只原地确保
+    /// 面板负责的 `customApiKeyResponses` 审批键（API-key 模式写本卡后缀、
+    /// auth-token 模式移除），其余 agent 自写状态（项目信任等）一概不碰；
+    /// 无变化时零写入（字节不变）。
+    pub(crate) fn ensure_shared_replica_claude_json(
+        claude_dir: &Path,
+        user_home: &Path,
+        payload: &SecretPayload,
+    ) -> Result<()> {
+        let path = claude_dir.join(".claude.json");
+        Self::ensure_not_symlink(&path)?;
+        let mut root: Value = if path.is_file() {
+            parse_existing_json_object(
+                read_existing_file_bytes(&path)?.as_deref(),
+                "existing .claude.json is not valid JSON",
+            )?
+        } else {
+            let template = user_home.join(".claude.json");
+            if template.is_file() {
+                let mut root = parse_existing_json_object(
+                    read_existing_file_bytes(&template)?.as_deref(),
+                    "existing .claude.json is not valid JSON",
+                )?;
+                crate::account_dirs::sanitize_claude_json_value(&mut root, true);
+                root
+            } else {
+                json!({})
+            }
+        };
+        let before = root.clone();
+        if let Some(suffix) = Self::approved_api_key_suffix(payload) {
+            Self::apply_custom_api_key_approval(&mut root, &suffix)?;
+        } else if Self::effective_anthropic_auth_token_present(payload) {
+            if let Some(obj) = root.as_object_mut() {
+                obj.remove("customApiKeyResponses");
+            }
+        }
+        if root != before {
+            let content = serde_json::to_vec_pretty(&root)?;
+            atomic_write_file(&path, &content, true)?;
+        }
+        Ok(())
     }
 
 }

@@ -54,15 +54,6 @@ export interface AddPcSheetProps {
   onRetry?: () => void; onOpenPc?: () => void; onCancel: () => void; onClose: () => void;
 }
 
-const APPROVE_COMMAND = "ovis pair --approve";
-
-/** A sentence with a command in it, the command kept on one line as code. */
-function withCommand(sentence: string, command: string): ReactNode {
-  const at = sentence.indexOf(command);
-  if (at < 0) return sentence;
-  return <>{sentence.slice(0, at)}<code className="add-pc-command">{command}</code>{sentence.slice(at + command.length)}</>;
-}
-
 export function AddPcSheet({ mode, pc, state, onJoin, onPair, onMatch, onRetry, onOpenPc, onCancel, onClose }: AddPcSheetProps) {
   const t = useT(), locale = useLocale(), phone = useMediaQuery(SHEET_QUERY);
   const id = useId();
@@ -226,13 +217,6 @@ export function AddPcSheet({ mode, pc, state, onJoin, onPair, onMatch, onRetry, 
           )}
           <footer className="modal-footer add-pc-footer">{asking ? pairActions(cancel, <button key="primary" type="button" className="btn btn-primary" data-sheet-primary onClick={onPair}>{t("Ask to join")}</button>)
             : pressing ? pairActions(cancel, <button key="primary" type="button" className="btn btn-primary" data-sheet-primary onClick={() => onMatch()}>{t("The numbers match")}</button>) : cancel}</footer>
-          {/* a first join is the PC's alone to approve: no other way to point at */}
-          {state.kind === "compare" && state.approveOn === undefined && (
-            <details className="add-pc-other">
-              <summary>{t("Another way")}</summary>
-              <p className="relay-shell-detail">{withCommand(t("In the PC's terminal: ovis pair --approve"), APPROVE_COMMAND)}</p>
-            </details>
-          )}
         </div>
       </div>,
       document.body,

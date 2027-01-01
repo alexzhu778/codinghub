@@ -1043,139 +1043,21 @@ fn pi_runtime_settings_isolated_dir_gets_same_channel() {
 
 #[test]
 fn pi_runtime_settings_enabled_models_syncs_models_json_in_place() {
+    // D-155: platform never writes pi models.json or auth.json from enabled_models.
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let agent_dir = home.join(".pi").join("agent");
     fs::create_dir_all(&agent_dir).unwrap();
-    fs::write(
-        agent_dir.join("auth.json"),
-        r#"{"zai-coding-cn":{"key":"sk-secret-keep"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        agent_dir.join("models.json"),
-        r#"{"providers":{"zai-coding-cn":{"baseUrl":"https://keep.test","apiKey":"sk-keep-123456","api":"anthropic-messages","models":[{"id":"glm-5.4","name":"GLM 5.4","reasoning":true,"input":["text","image"],"maxTokens":131072,"compat":{"envFlags":["keep-me"]}},{"id":"glm-5.3","name":"GLM 5.3","reasoning":false}]}}}"#,
-    )
-    .unwrap();
+    fs::write(agent_dir.join("auth.json"), r#"{"zai-coding-cn":{"key":"sk-secret-keep"}}"#).unwrap();
+    let orig_models = r#"{"providers":{"zai-coding-cn":{"baseUrl":"https://keep.test","apiKey":"sk-keep-123456","api":"anthropic-messages","models":[{"id":"glm-5.4"},{"id":"glm-5.3"}]}}}"#;
+    fs::write(agent_dir.join("models.json"), orig_models).unwrap();
     let auth_before = file_stamp(&agent_dir.join("auth.json"));
-
-    let ctx = RuntimeApplyContext {
-        is_third_party_api: true,
-        provider_id: Some("zai-coding-cn".into()),
-        model_windows: HashMap::new(),
-        ..Default::default()
-    };
-    // Only enabled_models is set: the settings.json channel stays a no-op
-    // (no file, nothing to clear), so models.json is the only touch.
-    let settings = ProfileRuntimeSettings {
-        enabled_models: Some(vec![
-            RuntimeModelOption {
-                id: "glm-5.4".into(),
-                name: None,
-                context_window: None,
-                reasoning_levels: None,
-            },
-            RuntimeModelOption {
-                id: "glm-new".into(),
-                name: Some("GLM New".into()),
-                context_window: Some(200_000),
-                reasoning_levels: None,
-            },
-            RuntimeModelOption {
-                id: "glm-zero".into(),
-                name: Some("GLM Zero".into()),
-                context_window: Some(0),
-                reasoning_levels: None,
-            },
-        ]),
-        ..Default::default()
-    };
-    let touched = PiProvider
-        .apply_runtime_settings_only(&home, &settings, &ctx)
-        .unwrap();
-    assert_eq!(touched, vec![agent_dir.join("models.json")]);
-
-    let val: Value = serde_json::from_str(
-        &fs::read_to_string(agent_dir.join("models.json")).unwrap(),
-    )
-    .unwrap();
-    let provider = &val["providers"]["zai-coding-cn"];
-    // Auth siblings stay untouched: apiKey / baseUrl / api survive.
-    assert_eq!(provider["apiKey"], "sk-keep-123456");
-    assert_eq!(provider["baseUrl"], "https://keep.test");
-    assert_eq!(provider["api"], "anthropic-messages");
-    let models = provider["models"].as_array().unwrap();
-    assert_eq!(models.len(), 3);
-    // Order follows the snapshot: glm-5.4 first, glm-new second.
-    assert_eq!(models[0]["id"], "glm-5.4");
-    // Existing id keeps its FULL original entry (compat / input /
-    // maxTokens / reasoning all survive verbatim).
-    assert_eq!(models[0]["name"], "GLM 5.4");
-    assert_eq!(models[0]["input"], serde_json::json!(["text", "image"]));
-    assert_eq!(models[0]["maxTokens"], 131_072);
-    assert_eq!(models[0]["compat"]["envFlags"], serde_json::json!(["keep-me"]));
-    assert_eq!(models[0]["reasoning"], true);
-    // New id gets the canonical entry.
-    assert_eq!(models[1]["id"], "glm-new");
-    assert_eq!(models[1]["name"], "GLM New");
-    assert_eq!(models[1]["reasoning"], true);
-    assert_eq!(models[1]["input"], serde_json::json!(["text"]));
-    assert_eq!(models[1]["contextWindow"], 200_000);
-    // A 0 context window never reaches models.json.
-    assert_eq!(models[2]["id"], "glm-zero");
-    assert!(models[2].get("contextWindow").is_none());
-    // glm-5.3 is gone from the snapshot.
-    assert!(provider["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|m| m["id"] != "glm-5.3"));
-    // AT2 red line: auth.json is byte- and mtime-identical.
+    let models_before = file_stamp(&agent_dir.join("models.json"));
+    let ctx = RuntimeApplyContext { is_third_party_api: true, provider_id: Some("zai-coding-cn".into()), ..Default::default() };
+    let settings = ProfileRuntimeSettings { enabled_models: Some(vec![RuntimeModelOption { id: "glm-new".into(), ..Default::default() }]), ..Default::default() };
+    let touched = PiProvider.apply_runtime_settings_only(&home, &settings, &ctx).unwrap();
+    assert!(touched.is_empty());
     assert_untouched(&auth_before, &agent_dir.join("auth.json"));
-
-    // Idempotent re-apply: identical snapshot writes nothing.
-    let models_before = file_stamp(&agent_dir.join("models.json"));
-    let touched = PiProvider
-        .apply_runtime_settings_only(&home, &settings, &ctx)
-        .unwrap();
-    assert!(touched.is_empty());
-    assert_untouched(&models_before, &agent_dir.join("models.json"));
-
-    // Strict gate: no models.json → nothing is created.
-    let fresh = tempdir().unwrap();
-    let fresh_agent = fresh.path().join("home").join(".pi").join("agent");
-    fs::create_dir_all(&fresh_agent).unwrap();
-    let touched = PiProvider
-        .apply_runtime_settings_only(&fresh.path().join("home"), &settings, &ctx)
-        .unwrap();
-    assert!(touched.is_empty());
-    assert!(!fresh_agent.join("models.json").exists());
-
-    // Strict gate: providers[provider_id] missing → no create, no write.
-    fs::write(
-        fresh_agent.join("models.json"),
-        r#"{"providers":{"other-provider":{"apiKey":"sk-other"}}}"#,
-    )
-    .unwrap();
-    let models_before = file_stamp(&fresh_agent.join("models.json"));
-    let touched = PiProvider
-        .apply_runtime_settings_only(&fresh.path().join("home"), &settings, &ctx)
-        .unwrap();
-    assert!(touched.is_empty());
-    assert_untouched(&models_before, &fresh_agent.join("models.json"));
-
-    // Strict gate: official OAuth profile (not third-party) → untouched.
-    let ctx_official = RuntimeApplyContext {
-        is_third_party_api: false,
-        provider_id: Some("zai-coding-cn".into()),
-        model_windows: HashMap::new(),
-        ..Default::default()
-    };
-    let models_before = file_stamp(&agent_dir.join("models.json"));
-    let touched = PiProvider
-        .apply_runtime_settings_only(&home, &settings, &ctx_official)
-        .unwrap();
-    assert!(touched.is_empty());
     assert_untouched(&models_before, &agent_dir.join("models.json"));
 }
 
@@ -1290,44 +1172,20 @@ fn pi_global_runtime_settings_enabled_models_write_clear_none_preserve() {
     }
 }
 
+
 #[test]
 fn pi_runtime_settings_isolated_dir_syncs_enabled_models_json() {
+    // D-155: isolated dir models.json is never rewritten by enabled_models.
     let tmp = tempdir().unwrap();
     let inst_dir = tmp.path().join("inst-enabled");
     let agent_dir = inst_dir.join("agent");
     fs::create_dir_all(&agent_dir).unwrap();
-    fs::write(
-        agent_dir.join("models.json"),
-        r#"{"providers":{"zai-coding-cn":{"apiKey":"sk-iso-keep","models":[{"id":"glm-old","name":"Old"}]}}}"#,
-    )
-    .unwrap();
-    let settings = ProfileRuntimeSettings {
-        enabled_models: Some(vec![RuntimeModelOption {
-            id: "glm-5.4".into(),
-            ..Default::default()
-        }]),
-        ..Default::default()
-    };
-    let ctx = RuntimeApplyContext {
-        is_third_party_api: true,
-        provider_id: Some("zai-coding-cn".into()),
-        model_windows: HashMap::new(),
-        ..Default::default()
-    };
-    PiProvider
-        .apply_runtime_settings_to_isolated_dir(&inst_dir, &settings, &ctx)
-        .unwrap();
-    let val: Value = serde_json::from_str(
-        &fs::read_to_string(agent_dir.join("models.json")).unwrap(),
-    )
-    .unwrap();
-    let provider = &val["providers"]["zai-coding-cn"];
-    assert_eq!(provider["apiKey"], "sk-iso-keep");
-    let models = provider["models"].as_array().unwrap();
-    assert_eq!(models.len(), 1);
-    assert_eq!(models[0]["id"], "glm-5.4");
-    assert_eq!(models[0]["name"], "glm-5.4");
-    assert_eq!(models[0]["reasoning"], true);
+    let orig = r#"{"providers":{"zai-coding-cn":{"apiKey":"sk-iso-keep","models":[{"id":"glm-old","name":"Old"}]}}}"#;
+    fs::write(agent_dir.join("models.json"), orig).unwrap();
+    let settings = ProfileRuntimeSettings { enabled_models: Some(vec![RuntimeModelOption { id: "glm-5.4".into(), ..Default::default() }]), ..Default::default() };
+    let ctx = RuntimeApplyContext { is_third_party_api: true, provider_id: Some("zai-coding-cn".into()), ..Default::default() };
+    PiProvider.apply_runtime_settings_to_isolated_dir(&inst_dir, &settings, &ctx).unwrap();
+    assert_eq!(fs::read_to_string(agent_dir.join("models.json")).unwrap(), orig);
     assert!(!agent_dir.join("auth.json").exists());
 }
 
@@ -3124,4 +2982,143 @@ fn pi_sync_enabled_models_json_mode_0600_and_corrupt_rejected() {
     let corrupt_before = fs::read(&models_path).unwrap();
     assert!(sync_enabled_models_json(&models_path, &settings, &ctx).is_err());
     assert_eq!(fs::read(&models_path).unwrap(), corrupt_before);
+}
+
+#[test]
+fn t890_counterexample_1_save_preserves_enabled_models_auth_and_models_byte_for_byte() {
+    let dir = tempdir().unwrap();
+    let pi_dir = dir.path().join(".pi").join("agent");
+    fs::create_dir_all(&pi_dir).unwrap();
+    let settings_path = pi_dir.join("settings.json");
+    let auth_path = pi_dir.join("auth.json");
+    let models_path = pi_dir.join("models.json");
+
+    let initial_enabled = r#"["command-code/deepseek/deepseek-v4.1-flash:high","opencode-go/deepseek-v4.1-flash"]"#;
+    fs::write(
+        &settings_path,
+        format!(r#"{{"defaultModel":"old","enabledModels":{initial_enabled},"unrelated":{{"k":1}}}}"#),
+    )
+    .unwrap();
+    let auth_bytes = br#"{"command-code":{"type":"api_key","key":"fixture-secret-do-not-touch"}}"#;
+    let models_bytes = br#"{"providers":{"command-code":{"apiKey":"fixture-model-secret","models":[{"id":"deepseek/deepseek-v4.1-flash"}]}}}"#;
+    fs::write(&auth_path, auth_bytes).unwrap();
+    fs::write(&models_path, models_bytes).unwrap();
+
+    let settings = ProfileRuntimeSettings { default_model: Some("opencode-go/deepseek-v4.1-flash".into()), default_thinking_level: Some("high".into()), subagent_model: Some("opencode-go/deepseek-v4.1-flash".into()), enabled_models: Some(Vec::new()), ..Default::default() };
+    let ctx = RuntimeApplyContext {
+        is_third_party_api: false,
+        provider_id: None,
+        pi_subagents_installed: Some(true),
+        ..Default::default()
+    };
+    apply_pi_runtime_settings_to_settings_path(&settings_path, &settings, &ctx).unwrap();
+    let touched = PiProvider.apply_runtime_settings_only(dir.path(), &settings, &ctx).unwrap();
+    assert!(!touched.contains(&models_path));
+
+    let updated: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(updated["enabledModels"], serde_json::from_str::<Value>(initial_enabled).unwrap());
+    assert_eq!(updated["unrelated"]["k"], 1);
+    assert_eq!(fs::read(&auth_path).unwrap(), auth_bytes);
+    assert_eq!(fs::read(&models_path).unwrap(), models_bytes);
+}
+
+#[test]
+fn t890_counterexample_2_and_3_scoped_models_five_cases_and_multi_slash() {
+    use crate::api::profiles::{resolve_pi_scoped_models, strip_pi_thinking_suffix};
+
+    let dir = tempdir().unwrap();
+    let pi_dir = dir.path().join(".pi").join("agent");
+    fs::create_dir_all(&pi_dir).unwrap();
+    fs::write(
+        pi_dir.join("models.json"),
+        r#"{"providers":{"command-code":{"models":[{"id":"deepseek/deepseek-v4.1-flash","name":"CC DeepSeek"},{"id":"other","name":"CC Other"}]},"opencode-go":{"models":[{"id":"deepseek-v4.1-flash","name":"OC DeepSeek"}]}}}"#,
+    )
+    .unwrap();
+
+    // Case 1: enabledModels absent -> empty list (no fallback)
+    fs::write(pi_dir.join("settings.json"), r#"{"defaultModel":"keep-me"}"#).unwrap();
+    assert!(resolve_pi_scoped_models(dir.path()).is_empty());
+
+    // Case 2: enabledModels empty [] -> empty list (no fallback)
+    fs::write(pi_dir.join("settings.json"), r#"{"enabledModels":[]}"#).unwrap();
+    assert!(resolve_pi_scoped_models(dir.path()).is_empty());
+
+    // Case 3/4/5 + counterexample #3: glob wildcard + thinking suffix + delisted + multi-slash coexistence
+    assert_eq!(
+        strip_pi_thinking_suffix("command-code/deepseek/deepseek-v4.1-flash:high"),
+        ("command-code/deepseek/deepseek-v4.1-flash", Some("high"))
+    );
+    fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"enabledModels":["command-code/*","opencode-go/deepseek-v4.1-flash:low","ghost/delisted-model"]}"#,
+    )
+    .unwrap();
+    let resolved = resolve_pi_scoped_models(dir.path());
+    let ids: Vec<&str> = resolved.iter().map(|m| m.id.as_str()).collect();
+    assert!(ids.contains(&"command-code/deepseek/deepseek-v4.1-flash"));
+    assert!(ids.contains(&"command-code/other"));
+    assert!(ids.contains(&"opencode-go/deepseek-v4.1-flash"));
+    assert!(ids.contains(&"ghost/delisted-model"));
+    assert_eq!(ids.len(), 4);
+}
+
+#[test]
+fn t890_counterexample_6_pi_providers_never_leaks_secrets() {
+    use crate::api::profiles::collect_pi_providers;
+
+    let dir = tempdir().unwrap();
+    let pi_dir = dir.path().join(".pi").join("agent");
+    fs::create_dir_all(&pi_dir).unwrap();
+    let secret_auth = "fixture-auth-TOPSECRET-987654";
+    let secret_refresh = "rt-refresh-TOPSECRET-123456";
+    let secret_models = "fixture-models-TOPSECRET-555555";
+    fs::write(
+        pi_dir.join("auth.json"),
+        format!(
+            r#"{{"command-code":{{"type":"api_key","key":"{secret_auth}","refresh":"{secret_refresh}","access":"at-secret"}}}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pi_dir.join("models.json"),
+        format!(
+            r#"{{"providers":{{"command-code":{{"name":"Command Code","apiKey":"{secret_models}","baseUrl":"https://user:urlpass-TOPSECRET@api.example.com/provider/v1?qparam1=query-TOPSECRET#frag-TOPSECRET","models":[{{"id":"deepseek/deepseek-v4.1-flash"}}]}},"custom-only":{{"apiKey":"fixture-custom-SECRET","models":[{{"id":"m1"}}]}}}}}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"defaultModel":"command-code/deepseek/deepseek-v4.1-flash","enabledModels":["command-code/deepseek/deepseek-v4.1-flash:high"]}"#,
+    )
+    .unwrap();
+
+    let resp = collect_pi_providers(&pi_dir);
+    let json = serde_json::to_string(&resp).unwrap();
+    for forbidden in [secret_auth, secret_refresh, secret_models, "at-secret", "fixture-custom-SECRET", "TOPSECRET", "apiKey"] {
+        assert!(!json.contains(forbidden), "leaked secret token `{forbidden}` in {json}");
+    }
+    assert_eq!(resp.providers.len(), 2);
+    assert_eq!(resp.providers[0].provider_id, "command-code");
+    assert_eq!(resp.providers[0].base_url.as_deref(), Some("https://api.example.com/provider/v1"));
+    assert_eq!(resp.providers[0].auth_type, "api_key");
+    assert_eq!(resp.providers[1].provider_id, "custom-only");
+}
+
+
+#[test]
+fn c1962_omp_enabled_models_write_and_clear_unchanged_from_baseline() {
+    let dir = tempdir().unwrap();
+    let omp_dir = dir.path().join(".omp").join("agent");
+    fs::create_dir_all(&omp_dir).unwrap();
+    let settings_path = omp_dir.join("settings.json");
+    fs::write(&settings_path, r#"{"defaultProjectTrust":"keep"}"#).unwrap();
+    let ctx = RuntimeApplyContext { is_third_party_api: false, provider_id: None, ..Default::default() };
+    let write_s = ProfileRuntimeSettings { enabled_models: Some(vec![RuntimeModelOption { id: "zai-coding-cn/glm-5.4".into(), ..Default::default() }]), ..Default::default() };
+    crate::providers::omp::OmpProvider.apply_runtime_settings_only(dir.path(), &write_s, &ctx).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&settings_path).unwrap()).unwrap()["enabledModels"], serde_json::json!(["zai-coding-cn/glm-5.4"]));
+    let clear_s = ProfileRuntimeSettings { enabled_models: Some(Vec::new()), ..Default::default() };
+    crate::providers::omp::OmpProvider.apply_runtime_settings_only(dir.path(), &clear_s, &ctx).unwrap();
+    let after: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert!(after.get("enabledModels").is_none());
+    assert_eq!(after["defaultProjectTrust"], "keep");
 }

@@ -149,7 +149,7 @@
                 group: None,
                 remaining_percent: 80,
                 reset_at: Some(now.clone()),
-                detail: None,
+                detail: None, balance_text: None,
             }],
             is_forbidden: false,
             error: None,
@@ -213,7 +213,7 @@
                 group: None,
                 remaining_percent: 100,
                 reset_at: Some(now.clone()),
-                detail: None,
+                detail: None, balance_text: None,
             }],
             is_forbidden: false,
             error: None,
@@ -751,13 +751,13 @@
             backup_dir: "/data/backups/claude/new".into(),
             files: vec!["settings.json".into()],
             created_at: now.clone(),
-            restore_base_dir: Some("/data/accounts/claude/account-api".into()),
+            restore_base_dir: Some("/data/claude-accounts/account-api".into()),
         };
         db.insert_backup(&with_root).unwrap();
         let fetched = db.get_backup("new-backup").unwrap().expect("new row");
         assert_eq!(
             fetched.restore_base_dir.as_deref(),
-            Some("/data/accounts/claude/account-api")
+            Some("/data/claude-accounts/account-api")
         );
         assert_eq!(fetched.files, vec!["settings.json".to_string()]);
 
@@ -766,13 +766,13 @@
         assert!(listed.iter().any(|b| b.id == "legacy-backup" && b.restore_base_dir.is_none()));
         assert!(listed
             .iter()
-            .any(|b| b.id == "new-backup" && b.restore_base_dir.as_deref() == Some("/data/accounts/claude/account-api")));
+            .any(|b| b.id == "new-backup" && b.restore_base_dir.as_deref() == Some("/data/claude-accounts/account-api")));
 
         // Reopening an already-migrated database stays idempotent.
         let reopened = Db::open(&db_path).unwrap();
         assert_eq!(
             reopened.get_backup("new-backup").unwrap().unwrap().restore_base_dir.as_deref(),
-            Some("/data/accounts/claude/account-api")
+            Some("/data/claude-accounts/account-api")
         );
     }
 

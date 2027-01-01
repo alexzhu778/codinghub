@@ -50,6 +50,7 @@ export const SIDEBAR_JA: Record<string, string> = {
   "Delete the checkout of {name}?": "{name} のチェックアウトを削除しますか？",
   "The folder at {path} is deleted and the workspace closes. The branch stays.": "{path} のフォルダーが削除され、ワークスペースが閉じます。ブランチは残ります。",
   "Delete anyway": "それでも削除",
+  "Close anyway": "それでも閉じる",
   "{n} panes and {m} worktree workspaces close with it; the agents in them stop, and the checkouts stay.": "ペイン {n} 個とワークツリーのワークスペース {m} 個も一緒に閉じ、中のエージェントは停止します。チェックアウトは残ります。",
   "{n} pane and {m} worktree workspaces close with it; the agents in them stop, and the checkouts stay.": "ペイン {n} 個とワークツリーのワークスペース {m} 個も一緒に閉じ、中のエージェントは停止します。チェックアウトは残ります。",
   "{n} panes and {m} worktree workspace close with it; the agents in them stop, and the checkout stays.": "ペイン {n} 個とワークツリーのワークスペース {m} 個も一緒に閉じ、中のエージェントは停止します。チェックアウトは残ります。",

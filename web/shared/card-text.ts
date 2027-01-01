@@ -93,8 +93,8 @@ const CARD_TEXT = [
   "Start {harness} on {pc}?",
   "Always allow this agent on {pc}",
   "Asked by: {caller}\nPC: {pc} ({reach})\nAgent: {harness}\nFolder: {folder}\nTask: {task}\n\nAllowing opens one session there; what the agent sends it later needs no card.",
-  "its own Ovis runs it",
-  "no Ovis there: the terminal only",
+  "its own CodingHub runs it",
+  "no CodingHub there: the terminal only",
   "the PC's home folder",
   "(none)",
 ] as const;

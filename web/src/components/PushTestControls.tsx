@@ -37,7 +37,7 @@ export function PushTestControls({ onEnable }: { onEnable: () => Promise<PushAct
   }, () => wanted.current);
 
   const hint = !supported || result === "unsupported" ? t("Push alerts need HTTPS or localhost, and on iPhone the home-screen app.")
-    : denied ? inNativeApp() ? t("Allow notifications for Ovis in the phone's Settings, then try again.") : t("Allow notifications in your browser settings, then try again.")
+    : denied ? inNativeApp() ? t("Allow notifications for CodingHub in the phone's Settings, then try again.") : t("Allow notifications in your browser settings, then try again.")
     : result === "sent" ? t("Test notification sent. Check this device for the alert.")
     : repairFailureText(t, result) ?? (result === "missing" || health.problem === "missing" ? t("This device's push subscription is missing. Turn alerts on again.")
     : result === "gone" || health.problem === "gone" ? t("The push service retired this device's subscription. Turn alerts on again to make a new one.")

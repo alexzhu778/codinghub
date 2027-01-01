@@ -5,12 +5,10 @@ import type { HostedSignIn } from "../lib/account/hostedSignIn.ts";
 import { availableFrom, settlingUntil, useSettlingDeadline } from "../lib/account/methodSettling.ts";
 import type { AccountIdentity, AccountIdentityChange, AccountIdentityList } from "../lib/account/service.ts";
 import type { AccountProvider, AccountSession } from "../lib/account/store.ts";
-import { ExternalLink } from "../lib/externalLink.ts";
 import { useLocale, useT, type Translate } from "../lib/i18n.ts";
 import { PROVIDER_NAMES, ProviderMark } from "./AccountPcs.tsx";
 import "./AccountMethods.css";
 
-const IN_USE_HELP = "https://github.com/ovis-sh/ovis/blob/main/docs/guide.md#a-sign-in-method-that-belongs-to-another-account";
 const RECENT_CHANGES = 3;
 
 function changeText(t: Translate, kind: AccountIdentityChange["kind"], provider: string, how: AccountIdentityChange["how"]): string {
@@ -29,8 +27,7 @@ function changeLine(t: Translate, locale: string, { kind, provider, at, device_n
 
 /** The link to the steps for a provider account that another Ovis account holds, after the line that says so. */
 export function InUseSteps() {
-  const t = useT();
-  return <ExternalLink kind="link" className="settings-link" href={IN_USE_HELP}>{t("See how")}</ExternalLink>;
+  return null;
 }
 
 /**
@@ -134,15 +131,15 @@ export function methodRefusalText(t: Translate, { action, provider, code, until 
   if (code === "method_settling" && until !== undefined) return availableFrom(t, locale, until);
   switch (code) {
     case "identity_in_use":
-    case "in_use": return t("This {provider} account is linked to another Ovis account. Take {provider} off that account first, then you can add it here.", { provider: name });
+    case "in_use": return t("This {provider} account is linked to another CodingHub account. Take {provider} off that account first, then you can add it here.", { provider: name });
     case "two_step_required": return t("Turn on two-step sign-in before adding another method.");
-    case "two_step_unknown": return t("Ovis could not confirm two-step sign-in. Check it with your sign-in provider.");
+    case "two_step_unknown": return t("CodingHub could not confirm two-step sign-in. Check it with your sign-in provider.");
     case "reauth_required": return t("Sign in again before adding another method.");
     case "identity_exists": return t("Your account already signs in with {provider}.", { provider: name });
     case "last_identity": return t("Add another way to sign in before removing this one.");
     case "denied": return t("{provider} refused the sign-in.", { provider: name });
     // a sign-in made with a code takes back only its own way in
-    case "web_sign_in_required": return t("Use Not me in the Ovis app or at app.ovis.sh.");
+    case "web_sign_in_required": return t("Use Not me in the CodingHub app.");
     default: return action === "add" ? t("The sign-in did not finish. Try again.") : t("The sign-in method could not be removed. Try again.");
   }
 }

@@ -1,0 +1,16 @@
+[package]
+name = "ovis-dialogs-registry-records"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+sha2.workspace = true
+ovis-dialogs-core.workspace = true
+ovis-pane-state.workspace = true
+js-blank.workspace = true

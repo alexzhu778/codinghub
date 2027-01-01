@@ -1,0 +1,38 @@
+[package]
+name = "ovis-prompt-answer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+
+js-blank.workspace = true
+ovis-approvals-hub.workspace = true
+ovis-approvals-codex.workspace = true
+ovis-prompt-detect.workspace = true
+
+ovis-acp-tasks.workspace = true
+ovis-claude-history-artifacts.workspace = true
+ovis-conv-aux.workspace = true
+ovis-conversation-and-ledgers.workspace = true
+ovis-dialogs-core.workspace = true
+ovis-dialogs-omp.workspace = true
+ovis-dialogs-omp-form.workspace = true
+ovis-dialogs-pi.workspace = true
+ovis-dialogs-registry-records.workspace = true
+ovis-herdr-client.workspace = true
+ovis-opencode-core.workspace = true
+ovis-opencode-runtime.workspace = true
+ovis-outcome.workspace = true
+ovis-pane-state.workspace = true
+ovis-pi-codex-readers.workspace = true
+ovis-pi-omp-stores.workspace = true
+
+[dev-dependencies]
+ovis-acp-protocol = { workspace = true }

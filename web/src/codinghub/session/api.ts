@@ -118,7 +118,12 @@ export async function fetchLaunchProfiles(
     fetchImpl,
   );
   if (!res.ok || !Array.isArray(res.data)) return [];
-  return res.data as LaunchProfileSummary[];
+  return (res.data as LaunchProfileSummary[]).filter((p) => {
+    const ak = String(p?.authKind ?? "").trim().toLowerCase();
+    const id = String(p?.id ?? "").trim().toLowerCase();
+    const name = String(p?.name ?? "").trim().toLowerCase();
+    return ak !== "live_snapshot" && id !== "opencode-live" && name !== "opencode-live";
+  });
 }
 
 export interface AgentApiEnvironment {
@@ -291,13 +296,82 @@ function extractModelsFromRuntimePayload(raw: unknown): {
   };
 }
 
-/** 三层复用链获取本次启动的模型与思考强度候选（C536 批准）。 */
+/**
+ * Stage 166 M4-1 + C536 三层兜底链：
+ * 优先按所选环境目录读 GET /_panel/api/v1/agents/{agent}/env-summary（env_models 单一真源；
+ * 命中空副本严格返回空模型列表，绝不回落引擎级模型）；env-summary 不可用时平滑回落旧三层链。
+ */
 export async function fetchLaunchModelCandidates(
   agent: string,
   profileId: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<LaunchModelCandidates> {
   const normalizedAgent = agent.trim().toLowerCase();
+  const trimmedProfileId = profileId.trim();
+
+  // Stage 166 D-105: 优先读 env-summary 按所选环境精准取模型与思考档位
+  const envRes = await fetchJsonSafe(
+    `/_panel/api/v1/agents/${encodeURIComponent(normalizedAgent)}/env-summary`,
+    undefined,
+    fetchImpl,
+  );
+  if (
+    envRes.ok &&
+    envRes.data &&
+    typeof envRes.data === "object" &&
+    Array.isArray((envRes.data as Record<string, unknown>).envs)
+  ) {
+    const envs = (envRes.data as { envs: unknown[] }).envs.filter(
+      (item): item is Record<string, unknown> => Boolean(item) && typeof item === "object",
+    );
+    const matchedEnv =
+      trimmedProfileId === "" || trimmedProfileId === "native"
+        ? (envs.find(
+            (e) =>
+              e.isNative === true ||
+              e.is_native === true ||
+              (typeof e.profileId === "string" && e.profileId.startsWith("builtin-host-")),
+          ) ?? (envs.length === 1 ? envs[0] : undefined))
+        : envs.find((e) => e.profileId === trimmedProfileId || e.profile_id === trimmedProfileId);
+
+    if (matchedEnv) {
+      const rawModels = Array.isArray(matchedEnv.models) ? matchedEnv.models : [];
+      const envModels: string[] = [];
+      const envEfforts: string[] = [];
+      for (const item of rawModels) {
+        if (typeof item === "string" && item.trim()) {
+          envModels.push(item.trim());
+        } else if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          const id = rec.id ?? rec.name;
+          if (typeof id === "string" && id.trim()) envModels.push(id.trim());
+          if (Array.isArray(rec.efforts)) {
+            for (const lv of rec.efforts) {
+              if (typeof lv === "string" && lv.trim()) envEfforts.push(lv.trim());
+            }
+          }
+        }
+      }
+      const dedupedModels = dedupeModelIds(envModels);
+      let dedupedEfforts = dedupeStringList(envEfforts);
+      if (
+        dedupedEfforts.length === 0 &&
+        dedupedModels.length > 0 &&
+        ["claude", "codex", "antigravity", "pi", "omp"].includes(normalizedAgent)
+      ) {
+        dedupedEfforts = ["low", "medium", "high"];
+      }
+      const supportsModel =
+        normalizedAgent !== "zcode" && (dedupedModels.length > 0 || normalizedAgent !== "opencode");
+      return {
+        models: dedupedModels,
+        efforts: dedupedEfforts,
+        supportsEffort: dedupedEfforts.length > 0,
+        supportsModel,
+      };
+    }
+  }
+
   let models: string[] = [];
   let efforts: string[] = [];
   let supportsEffort: boolean | undefined;

@@ -17,6 +17,13 @@
       "fullAccessFlags": [
         "--dangerously-skip-permissions"
       ],
+      "activityProbe": {
+        "tier": "certified"
+      },
+      "launchPrompt": {
+        "mode": "positional",
+        "flag": ""
+      },
       "sessionStore": {
         "type": "claudeJson",
         "sessionsDir": "~/.claude/sessions",
@@ -192,8 +199,8 @@
         "note": "实测 --disallowedTools=Agent,Task（与 --disallowedTools Agent Task 等价）可从 init.tools 移除 Task，launch 与 --resume 均生效"
       },
       "rotate": {
-        "supportsInPlaceNew": true,
-        "newSessionCommand": "/new",
+        "supportsInPlaceNew": false,
+        "newSessionCommand": "",
         "postNewCommandTemplate": "",
         "newIdSource": "transcript_latest",
         "allowedEfforts": [
@@ -222,6 +229,13 @@
       "fullAccessFlags": [
         "--dangerously-bypass-approvals-and-sandbox"
       ],
+      "activityProbe": {
+        "tier": "certified"
+      },
+      "launchPrompt": {
+        "mode": "positional",
+        "flag": ""
+      },
       "postResumeKeys": {
         "waitMs": 4000,
         "keys": [
@@ -315,8 +329,10 @@
             "^\\s*←",
             "^\\s*⚠",
             "^\\s*[Gg][Pp][Tt]-",
+            "^\\s{2}.+\\s(?:none|minimal|low|medium|high|xhigh|max|ultra|off)\\s+·\\s",
             "^\\s*\\? for shortcuts",
-            "^\\s*for agents"
+            "^\\s*for agents",
+            "^\\s{2}[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}\\s+·\\s+(?:~\\/|\\/|\\.\\/)\\S+"
           ],
           "stripLeft": "^\\s{2}",
           "stripRight": "\\s+$",
@@ -426,8 +442,8 @@
         "note": "实测 codex 与 codex app-server 均支持 --disable multi_agent_v2 --disable multi_agent（config/read 证实两项均置为 false）；经 codex-pane-launch.sh 转发给私有 app-server 与 --remote 客户端"
       },
       "rotate": {
-        "supportsInPlaceNew": true,
-        "newSessionCommand": "/new",
+        "supportsInPlaceNew": false,
+        "newSessionCommand": "",
         "postNewCommandTemplate": "",
         "newIdSource": "rollout_or_status",
         "allowedEfforts": [
@@ -461,6 +477,13 @@
       "fullAccessFlags": [
         "--dangerously-skip-permissions"
       ],
+      "activityProbe": {
+        "tier": "certified"
+      },
+      "launchPrompt": {
+        "mode": "flag",
+        "flag": "-i"
+      },
       "sessionStore": {
         "type": "agyDb",
         "conversationsDir": "~/.gemini/antigravity-cli/conversations",
@@ -649,7 +672,7 @@
         "note": "实测 --dangerously-skip-permissions（always-proceed）下 --settings permissions.deny 无效（invoke_subagent 仍在工具集且 read_file deny 控制组仍可执行），--settings disallowedTools 报 unknown setting，CLI 无禁用工具开关；按 D10 置空并由 skill 软控"
       },
       "rotate": {
-        "supportsInPlaceNew": true,
+        "supportsInPlaceNew": false,
         "newSessionCommand": "/new",
         "postNewCommandTemplate": "",
         "newIdSource": "conversations_latest",
@@ -674,6 +697,7 @@
           "gemini-4-carbon": "Gemini 4 Carbon",
           "gemini-4-hydrogen": "Gemini 4 Hydrogen",
           "gemini-4-flash": "Gemini 4 Flash",
+          "gemini-helium": "Gemini Helium",
           "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
           "gemini-pro-orchestrator": "Orchestrator (Carbon)",
           "gemini-pro-orchestrator-argon": "Orchestrator (Argon)",
@@ -706,6 +730,13 @@
         "--mode",
         "yolo"
       ],
+      "activityProbe": {
+        "tier": "degraded"
+      },
+      "launchPrompt": {
+        "mode": "no",
+        "flag": ""
+      },
       "sessionStore": {
         "type": "sqlite",
         "dbPath": "~/.zcode/cli/db/db.sqlite",
@@ -782,9 +813,14 @@
       "effortFlag": "--thinking",
       "argvIdRegex": "--session(?:-id)?(?:=|\\s+)([A-Za-z0-9._-]+)",
       "binary": "pi",
-      "fullAccessFlags": [
-        "--approve"
-      ],
+      "fullAccessFlags": [],
+      "activityProbe": {
+        "tier": "degraded"
+      },
+      "launchPrompt": {
+        "mode": "no",
+        "flag": ""
+      },
       "sessionStore": {
         "type": "piSessions",
         "sessionsDir": "~/.pi/agent/sessions"
@@ -1059,9 +1095,9 @@
         }
       },
       "rotate": {
-        "supportsInPlaceNew": true,
-        "newSessionCommand": "/new",
-        "postNewCommandTemplate": "/thinking {effort}",
+        "supportsInPlaceNew": false,
+        "newSessionCommand": "",
+        "postNewCommandTemplate": "",
         "newIdSource": "session_jsonl_latest",
         "allowedEfforts": [
           "off",
@@ -1077,7 +1113,7 @@
     },
     "kimi": {
       "kind": "herdrNative",
-      "seat": true,
+      "seat": false,
       "hcAgent": "kimi-code",
       "hcAgentAliases": [
         "kimi"
@@ -1092,6 +1128,13 @@
       "fullAccessFlags": [
         "--auto"
       ],
+      "activityProbe": {
+        "tier": "degraded"
+      },
+      "launchPrompt": {
+        "mode": "no",
+        "flag": ""
+      },
       "sessionStore": {
         "type": "kimiWire",
         "homeDir": "~/.kimi-code",
@@ -1235,8 +1278,8 @@
         "canBeSubcli": false
       },
       "rotate": {
-        "supportsInPlaceNew": true,
-        "newSessionCommand": "/new",
+        "supportsInPlaceNew": false,
+        "newSessionCommand": "",
         "postNewCommandTemplate": "",
         "newIdSource": "screen_regex",
         "newIdScreenRegex": "Started a new session \\(([^)\\s]+)\\)",
@@ -1262,6 +1305,13 @@
       "fullAccessFlags": [
         "--auto"
       ],
+      "activityProbe": {
+        "tier": "degraded"
+      },
+      "launchPrompt": {
+        "mode": "no",
+        "flag": ""
+      },
       "sessionStore": {
         "type": "sqlite",
         "dbPath": "~/.local/share/opencode/opencode.db",
@@ -1331,7 +1381,9 @@
           "end": "blank",
           "endPattern": "^\\s*$",
           "continuation": "^\\s*┃\\s*\\S",
-          "footerPatterns": [],
+          "footerPatterns": [
+            "^\\s*(?:tab\\b|ctrl\\+|esc\\b|enter\\b|Build\\b|Plan\\b|─{3,}|━{3,}|▀{3,}|▄{3,})"
+          ],
           "stripLeft": "^\\s*┃\\s?",
           "stripRight": "\\s+$",
           "maxRows": 200
@@ -1341,7 +1393,10 @@
         },
         "placeholder": {
           "patterns": [
-            "^ask anything.*$"
+            "^ask anything.*$",
+            "^type a message.*$",
+            "^message opencode.*$",
+            "^what would you like.*$"
           ],
           "dropIfUnclearable": true
         },
@@ -1504,6 +1559,13 @@
       "fullAccessFlags": [
         "--auto-approve"
       ],
+      "activityProbe": {
+        "tier": "degraded"
+      },
+      "launchPrompt": {
+        "mode": "no",
+        "flag": ""
+      },
       "sessionStore": {
         "type": "piSessions",
         "sessionsDir": "~/.omp/agent/sessions"

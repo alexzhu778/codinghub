@@ -54,7 +54,7 @@ describe("the front page's account part", () => {
 
   it("says on Connect a PC that this browser cleared what Ovis saved here, and not over My PCs", () => {
     const signedOut = { ...props({ kind: "empty", account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none };
-    expect(render({ ...signedOut, wiped: true })).toContain('<p class="relay-shell-wiped" role="status">This browser no longer has your Ovis sign-in or pairings');
+    expect(render({ ...signedOut, wiped: true })).toContain('<p class="relay-shell-wiped" role="status">This browser no longer has your CodingHub sign-in or pairings');
     expect(render(signedOut)).not.toContain("relay-shell-wiped");
     expect(render({ ...props({ kind: "list", devices: [saved(EXPECTED, "Desk")], account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none, wiped: true })).not.toContain("relay-shell-wiped");
   });
@@ -67,7 +67,7 @@ describe("the front page's account part", () => {
     expect(html.match(/<h1/g)).toHaveLength(1);
     // the front page itself: nothing to go back to
     expect(html).not.toContain('aria-label="Back"');
-    expect(tabsOf(html)).toEqual([["relay", "Ovis relay", "true"], ["tailscale", "Tailscale", "false"], ["ssh", "SSH", "false"]]);
+    expect(tabsOf(html)).toEqual([["relay", "CodingHub relay", "true"], ["tailscale", "Tailscale", "false"], ["ssh", "SSH", "false"]]);
     const relay = panelOf(html, "relay");
     const buttons = [...relay.matchAll(/<button type="button" class="([^"]+)"[^>]*>(?:<svg[\s\S]*?<\/svg>)?(Continue with [^<]+)</g)].map(([, kind, label]) => [kind, label]);
     expect(buttons).toEqual([["btn account-provider", "Continue with GitHub"], ["btn account-provider", "Continue with Apple"]]);
@@ -121,7 +121,7 @@ describe("the front page's account part", () => {
     expect(titleOf(html)).toBe("Your PCs");
     expect(shownOf(html).match(/<h1/g)).toHaveLength(1);
     expect(shownOf(html)).not.toContain("data-tab=");
-    expect(html).toContain("Sign in with the same account on the PC where Ovis runs");
+    expect(html).toContain("Sign in with the same account on the PC where CodingHub runs");
     expect(rowsOf(html)).toEqual([]);
     expect(html).toContain('data-action="add-pc"');
     expect(shownOf(html)).not.toContain("Continue with");
@@ -573,7 +573,7 @@ describe("the hosted front page", () => {
       expect(panel()).toBe("relay");
       // what to do on the PC comes first, the code under it
       const relayText = textOf(element('[data-tab-panel="relay"]'));
-      expect(relayText.indexOf("Turn on Ovis on the PC and sign in with the same account.")).toBe(0);
+      expect(relayText.indexOf("Turn on CodingHub on the PC and sign in with the same account.")).toBe(0);
       expect(relayText).toContain("Pair with a code");
       await typeCode("ABCDE-12345");
       expect(calls).toEqual(["start", "submit ABCDE-12345"]);
@@ -591,7 +591,7 @@ describe("the hosted front page", () => {
     it("opens an account with no PC yet on My PCs' empty state, whose Add PC opens the tabs and comes back to it", async () => {
       await mount({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "google", error: null, pcs: [] } }), scoped: false, onSignIn: none });
       expect(all("[data-approval-wait]")).toHaveLength(0);
-      expect(textOf(element('[data-view="my-pcs"]'))).toContain("Sign in with the same account on the PC where Ovis runs");
+      expect(textOf(element('[data-view="my-pcs"]'))).toContain("Sign in with the same account on the PC where CodingHub runs");
       await openAdd();
       await act(async () => { back()[0]!.click(); });
       expect(view()).toBe("my-pcs");
@@ -706,7 +706,7 @@ describe("the hosted front page", () => {
         PluginHeaders: [{ name: "HerdrShell", methods: ["getState", "open", "tailscale", "cancelOpen"].map((name) => ({ name })) }],
         nativePromise: async (plugin: string, method: string, options: Record<string, unknown> = {}) => {
           called.push(`${plugin}.${method}${typeof options.url === "string" ? ` ${options.url}` : ""}`);
-          if (method === "getState") return { saved: ["https://desk.tail1e211e.ts.net", "http://192.168.0.5:7317"], names: { "https://desk.tail1e211e.ts.net": "Desk" } };
+          if (method === "getState") return { saved: ["https://desk.tail1e211e.ts.net", "http://192.0.2.5:7317"], names: { "https://desk.tail1e211e.ts.net": "Desk" } };
           if (method === "tailscale") return await tailscale.promise;
           if (method === "open") return await new Promise(() => {});
           return {};
@@ -722,10 +722,10 @@ describe("the hosted front page", () => {
         expect(status()).toEqual(["Opening desk.tail1e211e.ts.net…Cancel"]);
         expect(opens()).toEqual([]);
         await act(async () => { row("address").click(); });
-        expect(opens()).toEqual(["HerdrShell.open http://192.168.0.5:7317/"]);
-        expect(status()).toEqual(["Opening 192.168.0.5:7317…Cancel"]);
+        expect(opens()).toEqual(["HerdrShell.open http://192.0.2.5:7317/"]);
+        expect(status()).toEqual(["Opening 192.0.2.5:7317…Cancel"]);
         await act(async () => { tailscale.resolve({ on: true }); await tailscale.promise; });
-        expect(opens()).toEqual(["HerdrShell.open http://192.168.0.5:7317/"]);
+        expect(opens()).toEqual(["HerdrShell.open http://192.0.2.5:7317/"]);
         // while one opens, another tap opens nothing
         await act(async () => { row("tailscale").click(); });
         expect(opens()).toHaveLength(1);
@@ -771,7 +771,7 @@ describe("the hosted front page", () => {
           }
           expect(all("[data-tailscale-off]")).toHaveLength(0);
           if (mode === "no-open") {
-            expect(all('[role="alert"]').filter(shown).map(textOf)).toContain("This app cannot open a PC by its address. Update the Ovis app.");
+            expect(all('[role="alert"]').filter(shown).map(textOf)).toContain("This app cannot open a PC by its address. Update the CodingHub app.");
             expect(called.some((call) => call.startsWith("HerdrShell.open "))).toBe(false);
           } else expect(called).toContain("HerdrShell.open https://desk.tail1e211e.ts.net/");
           await browser.render(null);
@@ -791,7 +791,7 @@ describe("the hosted front page", () => {
         PluginHeaders: [{ name: "HerdrShell", methods: ["getState", "open", "cancelOpen"].map((name) => ({ name })) }],
         nativePromise: async (plugin: string, method: string, options: Record<string, unknown> = {}) => {
           called.push(`${plugin}.${method}${typeof options.url === "string" ? ` ${options.url}` : ""}`);
-          if (method === "getState") return { saved: ["http://192.168.0.5:7317"], names: {} };
+          if (method === "getState") return { saved: ["http://192.0.2.5:7317"], names: {} };
           if (method === "open") return await new Promise(() => {});
           return {};
         },
@@ -802,9 +802,9 @@ describe("the hosted front page", () => {
         await act(async () => { tab("tailscale").click(); });
         const form = element<HTMLFormElement>("form", element('[data-tab-panel="tailscale"]'));
         await submit(form, "other.tail1e211e.ts.net");
-        expect(called.filter((call) => call.startsWith("HerdrShell.open "))).toEqual(["HerdrShell.open http://192.168.0.5:7317/"]);
+        expect(called.filter((call) => call.startsWith("HerdrShell.open "))).toEqual(["HerdrShell.open http://192.0.2.5:7317/"]);
         const status = () => all("[data-opening]").map(textOf);
-        expect(status()).toEqual(["Opening 192.168.0.5:7317…Cancel", "Opening 192.168.0.5:7317…Cancel"]);
+        expect(status()).toEqual(["Opening 192.0.2.5:7317…Cancel", "Opening 192.0.2.5:7317…Cancel"]);
         // either Cancel stops the one open
         await act(async () => { element<HTMLButtonElement>("button", element("[data-opening]", element('[data-tab-panel="tailscale"]'))).click(); });
         expect(called.filter((call) => call === "HerdrShell.cancelOpen")).toHaveLength(1);
@@ -857,7 +857,7 @@ describe("the hosted front page", () => {
         const alerts = () => all('[role="alert"]').map(textOf);
         expect(alerts().join(" ")).toContain("Another app on this phone took the address the SSH PC opens on (127.0.0.1:41234)");
         await act(async () => { element<HTMLButtonElement>('button[class="relay-add-saved-pc"]').click(); });
-        expect(alerts()).toContain("desk.tail1e211e.ts.net was not found. Check the name, or open the address Ovis shows under Settings → PCs & devices on the PC. This is a Tailscale address, and Tailscale may be off on this phone: turn it on in the Tailscale app.");
+        expect(alerts()).toContain("desk.tail1e211e.ts.net was not found. Check the name, or open the address CodingHub shows under Settings → PCs & devices on the PC. This is a Tailscale address, and Tailscale may be off on this phone: turn it on in the Tailscale app.");
         expect(alerts()).not.toContain("unknown-host");
       } finally {
         if (capacitor) Object.defineProperty(globalThis, "Capacitor", capacitor);
@@ -1277,7 +1277,7 @@ describe("the hosted front page", () => {
         PluginHeaders: [{ name: "HerdrShell", methods: ["getState", "open", "cancelOpen"].map((name) => ({ name })) }],
         nativePromise: async (plugin: string, method: string) => {
           called.push(`${plugin}.${method}`);
-          if (method === "getState") return { saved: ["http://192.168.0.5:7317"], names: {} };
+          if (method === "getState") return { saved: ["http://192.0.2.5:7317"], names: {} };
           if (method === "open") return await new Promise(() => {});
           return {};
         },
@@ -1297,7 +1297,7 @@ describe("the hosted front page", () => {
         expect(view()).toBe("add-pc");
         expect(panel()).toBe("ssh");
         // nothing was mounted again: the open goes on, never cancelled by the move
-        expect(all("[data-opening]").filter(shown).map(textOf)).toEqual(["Opening 192.168.0.5:7317…Cancel"]);
+        expect(all("[data-opening]").filter(shown).map(textOf)).toEqual(["Opening 192.0.2.5:7317…Cancel"]);
         expect(called).not.toContain("HerdrShell.cancelOpen");
       } finally {
         if (capacitor) Object.defineProperty(globalThis, "Capacitor", capacitor);
@@ -1445,18 +1445,18 @@ describe("the hosted front page", () => {
       jest.useFakeTimers();
       try {
         await withApp(async () => {
-          const called = app([{ name: "HerdrShell", methods: ["getState", "open"] }], (method) => method === "getState" ? { saved: ["http://192.168.0.5:7317", "http://192.168.0.6:7317"], names: {} } : method === "open" ? new Promise(() => {}) : {});
+          const called = app([{ name: "HerdrShell", methods: ["getState", "open"] }], (method) => method === "getState" ? { saved: ["http://192.0.2.5:7317", "http://192.168.0.6:7317"], names: {} } : method === "open" ? new Promise(() => {}) : {});
           await mount({ ...props({ kind: "empty", account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none });
           const rows = () => all('li[data-pc-way="address"]').map((node) => element<HTMLButtonElement>('button[class="relay-add-saved-pc"]', node));
           await act(async () => { rows()[0]!.click(); });
-          expect(statusShown()).toEqual(["Opening 192.168.0.5:7317…"]);
+          expect(statusShown()).toEqual(["Opening 192.0.2.5:7317…"]);
           await act(async () => { rows()[1]!.click(); });
           expect(called.filter((call) => call.startsWith("HerdrShell.open"))).toHaveLength(1);
           await act(async () => { jest.advanceTimersByTime(30_000); });
           expect(statusShown()).toEqual([]);
-          expect(all('[role="alert"]').filter(shown).map(textOf).join(" ")).toContain("192.168.0.5:7317 did not answer within 20 seconds.");
+          expect(all('[role="alert"]').filter(shown).map(textOf).join(" ")).toContain("192.0.2.5:7317 did not answer within 20 seconds.");
           await act(async () => { rows()[1]!.click(); });
-          expect(called.filter((call) => call.startsWith("HerdrShell.open"))).toEqual(["HerdrShell.open http://192.168.0.5:7317/", "HerdrShell.open http://192.168.0.6:7317/"]);
+          expect(called.filter((call) => call.startsWith("HerdrShell.open"))).toEqual(["HerdrShell.open http://192.0.2.5:7317/", "HerdrShell.open http://192.168.0.6:7317/"]);
         });
       } finally { jest.useRealTimers(); }
     });
@@ -1600,7 +1600,7 @@ describe("the hosted front page", () => {
         PluginHeaders: [{ name: "HerdrShell", methods: ["getState", "open", "forget"].map((name) => ({ name })) }],
         nativePromise: async (plugin: string, method: string, options: Record<string, unknown> = {}) => {
           called.push(`${plugin}.${method}${typeof options.url === "string" ? ` ${options.url}` : ""}`);
-          if (method === "getState") return { saved: ["https://desk.tail1e211e.ts.net", "http://192.168.0.5:7317", "http://127.0.0.1:41234"], names: { "https://desk.tail1e211e.ts.net": "Desk", "http://127.0.0.1:41234": "lab-linux" } };
+          if (method === "getState") return { saved: ["https://desk.tail1e211e.ts.net", "http://192.0.2.5:7317", "http://127.0.0.1:41234"], names: { "https://desk.tail1e211e.ts.net": "Desk", "http://127.0.0.1:41234": "lab-linux" } };
           return {};
         },
       } });
@@ -1608,10 +1608,10 @@ describe("the hosted front page", () => {
         await mount({ ...props({ kind: "list", devices: [device(ids.mac, "MacBook", AP)], account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none, onForgetSaved: none });
         expect(view()).toBe("my-pcs");
         // the relay's PC first, then the app's: Tailscale, then the others in the order the app saved them
-        expect(rowTexts()).toEqual([["relay", "MacBookRelay"], ["tailscale", "DeskTailscaledesk.tail1e211e.ts.net"], ["address", "192.168.0.5:7317Address"], ["ssh", "lab-linuxSSH127.0.0.1:41234"]]);
+        expect(rowTexts()).toEqual([["relay", "MacBookRelay"], ["tailscale", "DeskTailscaledesk.tail1e211e.ts.net"], ["address", "192.0.2.5:7317Address"], ["ssh", "lab-linuxSSH127.0.0.1:41234"]]);
         expect(element<HTMLAnchorElement>('a[class="relay-add-saved-pc"]').getAttribute("href")).toBe(`/s/${ids.mac}/`);
         const rows = () => all("li[data-pc-way]").filter((node) => node.getAttribute("data-pc-way") !== "relay");
-        for (const [index, opens] of ["https://desk.tail1e211e.ts.net/", "http://192.168.0.5:7317/", "http://127.0.0.1:41234/"].entries()) {
+        for (const [index, opens] of ["https://desk.tail1e211e.ts.net/", "http://192.0.2.5:7317/", "http://127.0.0.1:41234/"].entries()) {
           await act(async () => { element("button.relay-add-saved-pc", rows()[index]!).click(); });
           expect(called.filter((call) => call.startsWith("HerdrShell.open")).at(-1)).toBe(`HerdrShell.open ${opens}`);
         }
@@ -1644,7 +1644,7 @@ describe("the hosted front page", () => {
         PluginHeaders: [{ name: "HerdrShell", methods: ["getState", "tailscale", "openTailscale", "open"].map((name) => ({ name })) }, { name: "CapacitorBarcodeScanner" }],
         nativePromise: async (plugin: string, method: string, options: Record<string, unknown> = {}) => {
           called.push(`${plugin}.${method}${typeof options.url === "string" ? ` ${options.url}` : ""}`);
-          if (method === "getState") return { saved: ["https://desk.tail1e211e.ts.net", "http://192.168.0.5:7317", "http://100.101.1.2:7317"], names: { "https://desk.tail1e211e.ts.net": "Desk" } };
+          if (method === "getState") return { saved: ["https://desk.tail1e211e.ts.net", "http://192.0.2.5:7317", "http://100.101.1.2:7317"], names: { "https://desk.tail1e211e.ts.net": "Desk" } };
           if (method === "tailscale") return { on: tailscaleOn };
           if (method === "scanBarcode") return { ScanResult: `https://app.ovis.sh/s/${ids.mini}/#offer=abc` };
           return {};
@@ -1653,7 +1653,7 @@ describe("the hosted front page", () => {
       try {
         const page = { ...props({ kind: "empty", account: { kind: "signed-in", provider: "google", error: null, pcs: [] } }), scoped: false, onSignIn: none } satisfies RelayShellProps;
         await mount(page);
-        expect(rowTexts().map(([way, text]) => [way, text.replace(/Forget$/, "")])).toEqual([["tailscale", "DeskTailscaledesk.tail1e211e.ts.net"], ["tailscale", "100.101.1.2:7317Tailscale"], ["address", "192.168.0.5:7317Address"]]);
+        expect(rowTexts().map(([way, text]) => [way, text.replace(/Forget$/, "")])).toEqual([["tailscale", "DeskTailscaledesk.tail1e211e.ts.net"], ["tailscale", "100.101.1.2:7317Tailscale"], ["address", "192.0.2.5:7317Address"]]);
         await openAdd();
         // the code line too, beside the QR way: the PC offers both
         expect(all<HTMLButtonElement>('button[data-action="add-code"]')).toHaveLength(1);
@@ -1738,7 +1738,7 @@ describe("the hosted front page", () => {
           scanned = qr;
           Object.defineProperty(window.navigator, "onLine", { configurable: true, writable: true, value: !offline });
           await act(async () => { element<HTMLButtonElement>('button[data-action="scan-qr"]').click(); });
-          expect([qr, all('[role="alert"]').map(textOf)]).toEqual([qr, ["That QR code signs a PC in to an Ovis account, and adds no PC here. To finish that sign-in, scan it with the phone's camera app."]]);
+          expect([qr, all('[role="alert"]').map(textOf)]).toEqual([qr, ["That QR code signs a PC in to an CodingHub account, and adds no PC here. To finish that sign-in, scan it with the phone's camera app."]]);
         }
         expect(called).toEqual(["CapacitorBarcodeScanner.scanBarcode", "CapacitorBarcodeScanner.scanBarcode"]);
         expect(assigned).toEqual([]);
@@ -1843,7 +1843,7 @@ describe("the hosted front page", () => {
     it("carries no Forget on a row; the menu's Forget PCs, signed out too, puts Forget in place of each forgettable row's chevron, opens no row, and Done ends it", async () => {
       await withApp(async () => {
         const called = app([{ name: "HerdrShell", methods: ["getState", "open", "forget"] }], (method) =>
-          method === "getState" ? { saved: ["https://desk.tail1e211e.ts.net", "http://192.168.0.5:7317", "http://127.0.0.1:41234"], names: { "https://desk.tail1e211e.ts.net": "Desk", "http://127.0.0.1:41234": "lab-linux" } } : {});
+          method === "getState" ? { saved: ["https://desk.tail1e211e.ts.net", "http://192.0.2.5:7317", "http://127.0.0.1:41234"], names: { "https://desk.tail1e211e.ts.net": "Desk", "http://127.0.0.1:41234": "lab-linux" } } : {});
         const forgot: string[] = [];
         await mount({ ...props({ kind: "list", devices: [device(ids.mac, "MacBook", AP)], account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none, onForgetSaved: (serverId) => { forgot.push(serverId); } });
         // nothing to forget by mistake on a row, whose name has the row to itself
@@ -1851,7 +1851,7 @@ describe("the hosted front page", () => {
         expect(openers()).toHaveLength(4);
         await forgetPcs();
         // the SSH PC goes from the app's own screen, with its keys: no Forget here, as before
-        expect(forgets().map((node) => node.getAttribute("aria-label"))).toEqual(["Forget MacBook", "Forget Desk", "Forget 192.168.0.5:7317"]);
+        expect(forgets().map((node) => node.getAttribute("aria-label"))).toEqual(["Forget MacBook", "Forget Desk", "Forget 192.0.2.5:7317"]);
         expect(openers()).toHaveLength(0);
         expect(all('[class="relay-shell-pc-glyph"]').filter(shown)).toHaveLength(0);
         // what Forget does stays as it was, row by row
@@ -1869,10 +1869,10 @@ describe("the hosted front page", () => {
     it("asks once more, in the row, before it forgets the PC in use, and offers no Forget PCs with nothing to forget", async () => {
       await withApp(async () => {
         const called = app([{ name: "HerdrShell", methods: ["getState", "open", "forget", "backToCurrent"] }], (method) =>
-          method === "getState" ? { saved: ["https://desk.tail1e211e.ts.net", "http://192.168.0.5:7317"], names: { "https://desk.tail1e211e.ts.net": "Desk" }, choosing: true, current: "http://192.168.0.5:7317" } : {});
+          method === "getState" ? { saved: ["https://desk.tail1e211e.ts.net", "http://192.0.2.5:7317"], names: { "https://desk.tail1e211e.ts.net": "Desk" }, choosing: true, current: "http://192.0.2.5:7317" } : {});
         await mount({ ...props({ kind: "empty", account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none });
         await forgetPcs();
-        const inUse = () => forgets().find((node) => node.getAttribute("aria-label") === "Forget 192.168.0.5:7317")!;
+        const inUse = () => forgets().find((node) => node.getAttribute("aria-label") === "Forget 192.0.2.5:7317")!;
         const ask = () => all("[data-forget-ask]").filter(shown);
         await act(async () => { inUse().click(); });
         expect(called.filter((call) => call.startsWith("HerdrShell.forget"))).toEqual([]);
@@ -1882,7 +1882,7 @@ describe("the hosted front page", () => {
         expect(called.filter((call) => call.startsWith("HerdrShell.forget"))).toEqual([]);
         await act(async () => { inUse().click(); });
         await act(async () => { one("Forget", all("button", ask()[0]!).filter((node) => textOf(node) === "Forget")).click(); });
-        expect(called.filter((call) => call.startsWith("HerdrShell.forget"))).toEqual(["HerdrShell.forget http://192.168.0.5:7317"]);
+        expect(called.filter((call) => call.startsWith("HerdrShell.forget"))).toEqual(["HerdrShell.forget http://192.0.2.5:7317"]);
         await browser.render(null);
         // only an SSH PC saved: nothing this screen forgets, so no menu signed out
         app([{ name: "HerdrShell", methods: ["getState", "open", "forget"] }], (method) => method === "getState" ? { saved: ["http://127.0.0.1:41234"], names: {} } : {});
@@ -1992,12 +1992,12 @@ describe("the hosted front page", () => {
 
     it("forgets one of two address ways of one ID at a time, each from its own line, the other staying", async () => {
       await withApp(async () => {
-        const lan = "http://192.168.0.5:7317";
+        const lan = "http://192.0.2.5:7317";
         const called = app([{ name: "HerdrShell", methods: ["getState", "open", "forget"] }], (method) =>
           method === "getState" ? { saved: [tail, lan], names: {}, ids: { [tail]: ids.mac, [lan]: ids.mac } } : {});
         await mount({ ...props({ kind: "empty", account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none });
         await forgetPcs();
-        expect(lines()).toEqual([["tailscale", "Tailscalemacbookpro.tail1e211e.ts.net:17317", "Forget"], ["address", "Address192.168.0.5:7317", "Forget"]]);
+        expect(lines()).toEqual([["tailscale", "Tailscalemacbookpro.tail1e211e.ts.net:17317", "Forget"], ["address", "Address192.0.2.5:7317", "Forget"]]);
         await act(async () => { forgets()[1]!.click(); });
         // no question for one way of a PC not in use, and only that way goes
         expect(all("[data-forget-ask]").filter(shown)).toHaveLength(0);
@@ -2024,7 +2024,7 @@ describe("the hosted front page", () => {
 
     it("offers a row's other saved way by name when its open fails: a row of saved ways, and a relay PC's own page", async () => {
       await withApp(async () => {
-        const lan = "http://192.168.0.5:7317";
+        const lan = "http://192.0.2.5:7317";
         const called = app([{ name: "HerdrShell", methods: ["getState", "open"] }], (method, options) =>
           method === "getState" ? { saved: [tail, lan], names: {}, ids: { [tail]: ids.mac, [lan]: ids.mac } }
             : method === "open" && options.url === `${tail}/` ? Promise.reject(Object.assign(new Error("unknown-host"), { code: "unknown-host" })) : method === "open" ? new Promise(() => {}) : {});
@@ -2034,7 +2034,7 @@ describe("the hosted front page", () => {
         await act(async () => { await Promise.resolve(); });
         const offer = () => all<HTMLButtonElement>('button[data-action="open-other-way"]').filter(shown);
         // it names the host it opens, whole: the person sees what answers, not only that it is "the PC at its address"
-        expect(offer().map((node) => [node.getAttribute("aria-label"), textOf(node)])).toEqual([["Open 192.168.0.5:7317 (Address)", "AddressOpen 192.168.0.5:7317"]]);
+        expect(offer().map((node) => [node.getAttribute("aria-label"), textOf(node)])).toEqual([["Open 192.0.2.5:7317 (Address)", "AddressOpen 192.0.2.5:7317"]]);
         await act(async () => { offer()[0]!.click(); });
         expect(called.filter((call) => call.startsWith("HerdrShell.open "))).toEqual([`HerdrShell.open ${tail}/`, `HerdrShell.open ${lan}/`]);
         await browser.render(null);
@@ -2058,7 +2058,7 @@ describe("the hosted front page", () => {
     // device pass r14 (b): on Android with Tailscale off, the relay failure card's other-way button did nothing at all
     it("ends the other way's open of a Tailscale address in the Tailscale-off card while the phone's Tailscale is off: a relay PC's own page, and My PCs", async () => {
       await withApp(async () => {
-        const lan = "http://192.168.0.5:7317";
+        const lan = "http://192.0.2.5:7317";
         const offer = () => all<HTMLButtonElement>('button[data-action="open-other-way"]').filter(shown);
         const card = () => all("[data-tailscale-off]").filter(shown);
         const settle = async () => { for (let turn = 0; turn < 4; turn += 1) await act(async () => { await Promise.resolve(); }); };
@@ -2100,7 +2100,7 @@ describe("the hosted front page", () => {
       it(`lists a row's other saved ways behind its More ways, closed at first, each line its tag and whole host opening that way; the row still opens by the relay (${screenWide ? "wide" : "phone"})`, async () => {
         if (screenWide) wide();
         await withApp(async () => {
-          const lan = "http://192.168.0.5:7317";
+          const lan = "http://192.0.2.5:7317";
           const called = app([{ name: "HerdrShell", methods: ["getState", "open", "forget", "tailscale"] }], (method) =>
             method === "getState" ? { saved: [tail, lan, desk], names: {}, ids: { [tail]: ids.mac, [lan]: ids.mac } } : method === "tailscale" ? { on: true } : method === "open" ? new Promise(() => {}) : {});
           await mount({ ...props({ kind: "list", devices: [device(ids.mac, "hasang-uui-MacBookPro", AP), device(ids.desk, "Desk PC", AP)], account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none, onForgetSaved: none });
@@ -2121,7 +2121,7 @@ describe("the hosted front page", () => {
           // each other way, one to a line: its tag and the host it opens, whole, in its accessible name too
           expect(wayLines()).toEqual([
             ["Open macbookpro.tail1e211e.ts.net:17317 (Tailscale)", "TailscaleOpen macbookpro.tail1e211e.ts.net:17317"],
-            ["Open 192.168.0.5:7317 (Address)", "AddressOpen 192.168.0.5:7317"],
+            ["Open 192.0.2.5:7317 (Address)", "AddressOpen 192.0.2.5:7317"],
           ]);
           // opening the list opens nothing; the relay row keeps its name, its way tags and where it leads
           expect(called.filter((call) => call.startsWith("HerdrShell.open "))).toEqual([]);
@@ -2138,7 +2138,7 @@ describe("the hosted front page", () => {
 
     it("lists, on a row of saved ways alone, the ways other than the one its tap opens", async () => {
       await withApp(async () => {
-        const lan = "http://192.168.0.5:7317";
+        const lan = "http://192.0.2.5:7317";
         // the address way loaded last: the row's tap opens it, so More ways lists the Tailscale one alone
         const called = app([{ name: "HerdrShell", methods: ["getState", "open", "forget", "tailscale"] }], (method) =>
           method === "getState" ? { saved: [lan, tail], names: {}, ids: { [tail]: ids.mac, [lan]: ids.mac } } : method === "tailscale" ? { on: true } : method === "open" ? new Promise(() => {}) : {});
@@ -2153,14 +2153,14 @@ describe("the hosted front page", () => {
 
     it("shows, on a row of saved ways alone, the way the app keeps open, whose row goes back to it, and lists the others under More ways", async () => {
       await withApp(async () => {
-        const lan = "http://192.168.0.5:7317";
+        const lan = "http://192.0.2.5:7317";
         // the address loaded last, but the app keeps the Tailscale way open while the person chooses another
         const called = app([{ name: "HerdrShell", methods: ["getState", "open", "forget", "tailscale", "backToCurrent"] }], (method) =>
           method === "getState" ? { saved: [lan, tail], names: {}, ids: { [tail]: ids.mac, [lan]: ids.mac }, choosing: true, current: tail } : method === "tailscale" ? { on: true } : method === "open" ? new Promise(() => {}) : {});
         await mount({ ...props({ kind: "empty", account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none });
         expect(rowTexts()).toEqual([["tailscale", "macbookproTailscale · Addressmacbookpro.tail1e211e.ts.net:17317In use now"]]);
         await act(async () => { moreWays()[0]!.click(); });
-        expect(wayLines()).toEqual([["Open 192.168.0.5:7317 (Address)", "AddressOpen 192.168.0.5:7317"]]);
+        expect(wayLines()).toEqual([["Open 192.0.2.5:7317 (Address)", "AddressOpen 192.0.2.5:7317"]]);
         await act(async () => { openers()[0]!.click(); });
         expect(called).toContain("HerdrShell.backToCurrent");
         expect(called.filter((call) => call.startsWith("HerdrShell.open "))).toEqual([]);
@@ -2214,8 +2214,8 @@ describe("the hosted front page", () => {
       await mount({ ...props({ kind: "empty", account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none });
       const relay = textOf(element('[data-tab-panel="relay"]'));
       const at = (words: string) => relay.indexOf(words);
-      expect(at("Reach your PCs from anywhere with your Ovis account")).toBeGreaterThanOrEqual(0);
-      expect(at("Reach your PCs from anywhere with your Ovis account")).toBeLessThan(at("Continue with GitHub"));
+      expect(at("Reach your PCs from anywhere with your CodingHub account")).toBeGreaterThanOrEqual(0);
+      expect(at("Reach your PCs from anywhere with your CodingHub account")).toBeLessThan(at("Continue with GitHub"));
       expect(at("Tailscale and SSH need no sign-in.")).toBeGreaterThan(at("Pair with a code"));
       await browser.render(null);
       // signed in, neither: there is no sign-in to explain
@@ -2364,7 +2364,7 @@ describe("#16 sweep, folded into My PCs: a signed-in front page with nothing on 
     expect(rows(html)).toEqual(["Mac Relay Off"]);
     expect(html).toContain("data-none-online");
     expect(html.indexOf("Check again")).toBeLessThan(html.indexOf("relay-add-saved-pc"));
-    expect(html).not.toContain("Sign in with the same account on the PC where Ovis runs");
+    expect(html).not.toContain("Sign in with the same account on the PC where CodingHub runs");
     expect(asked).toBe(0);
   });
 
@@ -2382,7 +2382,7 @@ describe("#16 sweep, folded into My PCs: a signed-in front page with nothing on 
     expect(plain(html)).toBeNull();
     expect(html).toContain('data-view="my-pcs"');
     expect(rows(html)).toEqual([]);
-    expect(html).toContain("Sign in with the same account on the PC where Ovis runs");
+    expect(html).toContain("Sign in with the same account on the PC where CodingHub runs");
     expect(html).toContain('data-action="add-pc"');
     expect(shownOf(html)).not.toContain("data-tab=");
     expect(html).not.toContain("Other ways to connect");

@@ -34,7 +34,7 @@ const ROTATE_DEFAULTS = {
   switchDeadlockMin: 5,
 };
 
-const BACKUP_NOTE = "将修改该 agent 所有账户的配置文件（含宿主默认目录），修改前自动备份";
+const BACKUP_NOTE = "修改该 agent 原生及全部官方鉴权副本的配置文件（API 副本不受影响），修改前自动备份";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -201,7 +201,7 @@ describe("stage135 S5 seams (CH-20..CH-24, AT5) + S5c (CH-26..CH-28)", () => {
     const bodyText = panel().textContent ?? "";
     // 语言随宿主 navigator（en-US 环境为英文词典）：双语兼容断言文案存在性，不绑死单一语言。
     expect(bodyText.includes("omp 不支持默认运行设置") || bodyText.includes("omp does not support default runtime settings")).toBe(true);
-    expect(bodyText.includes(BACKUP_NOTE) || bodyText.includes("will modify the config files")).toBe(true);
+    expect(bodyText.includes(BACKUP_NOTE) || bodyText.includes("Modifies this agent's native and all official-auth replica config files (API replicas untouched), with an automatic backup first")).toBe(true);
     expect(panel().querySelector("[data-model-backup-note]")).not.toBeNull();
   });
 
@@ -443,7 +443,7 @@ describe("stage135 S5 seams (CH-20..CH-24, AT5) + S5c (CH-26..CH-28)", () => {
     expect(page.container.textContent ?? "").not.toContain("New worktree");
   });
 
-  it("Sidebar still blocks close/delete for a workspace holding a locked pinned agent (#2432 / C575-1)", async () => {
+  it("Sidebar still lets a workspace holding a locked pinned agent close and delete (#2432 / C575-1, erratum 5)", async () => {
     setSidebarPins(["local:locked-ws:p"]);
     Object.defineProperties(page.window, {
       innerWidth: { configurable: true, value: 1280 },
@@ -467,7 +467,7 @@ describe("stage135 S5 seams (CH-20..CH-24, AT5) + S5c (CH-26..CH-28)", () => {
       pane_count: 1,
       focused: false,
       agent_status: "idle",
-      worktree: null,
+      worktree: { is_linked_worktree: true, repo_key: "r", repo_name: "r", checkout_path: "/tmp/locked-ws", repo_root: "/tmp/locked-ws" },
     };
     const snap: SessionSnapshot = {
       protocol: 22,
@@ -479,7 +479,7 @@ describe("stage135 S5 seams (CH-20..CH-24, AT5) + S5c (CH-26..CH-28)", () => {
       panes: [{ pane_id: "locked-ws:p", workspace_id: "locked-ws", tab_id: "locked-ws:t", terminal_id: "locked-ws:term", revision: 1, focused: false, agent_status: "idle" }],
     };
     const sidebarActions = new Proxy({}, { get: () => () => {} }) as unknown as AppActions;
-    // Enable agentLocks via localStorage so the pinned agent locks its workspace against close/delete
+    // Enable agentLocks via localStorage so the pinned agent is locked; it can still close and delete its workspace
     page.window.localStorage.setItem("ovis:settings", JSON.stringify({ agentLocks: true, lockedAgents: ["local:locked-ws:p"] }));
     await page.render(
       <SettingsProvider>
@@ -495,8 +495,8 @@ describe("stage135 S5 seams (CH-20..CH-24, AT5) + S5c (CH-26..CH-28)", () => {
     await flush();
     await act(async () => { page.one('[aria-label="More for locked-ws"]').click(); });
     const menuItems = [...page.window.document.querySelectorAll(".row-menu button[data-item]")].map((item) => item.getAttribute("data-item"));
-    expect(menuItems).not.toContain("close");
-    expect(menuItems).not.toContain("delete");
+    expect(menuItems).toContain("close");
+    expect(menuItems).toContain("delete-worktree");
     setSidebarPins([]);
     window.localStorage.removeItem("ovis:settings");
   });

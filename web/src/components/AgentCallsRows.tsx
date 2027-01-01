@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { Crown, Network, ShieldCheck, Users, X } from "lucide-react";
+import { Crown, Network, Users } from "lucide-react";
 
 import type { AgentCatalogRow } from "../../shared/agent-catalog.ts";
 import { CALLABLE_HARNESSES, UNASKED_HARNESSES, harnessToolSetting, type HarnessToolSetting } from "../../shared/harness-tool.ts";
-import { alwaysPairs, fetchAgentCatalog, revokeAlwaysPair, savePreferences, type AlwaysPair } from "../lib/api.ts";
+import { fetchAgentCatalog, savePreferences } from "../lib/api.ts";
 import { useT } from "../lib/i18n.ts";
 import { useMachineId } from "../lib/machineContext.tsx";
 import { userErrorMessage, type UserError } from "../lib/userError.ts";
@@ -46,12 +46,6 @@ export function AgentCallsRows({ agents, watching }: { agents: readonly AgentCat
   const { settings } = useSettings();
   const [saved, setSaved] = useState<HarnessToolSetting | null>(null);
   const [failed, setFailed] = useState(false);
-  const [pairs, setPairs] = useState<readonly AlwaysPair[]>([]);
-  useEffect(() => { void alwaysPairs().then(setPairs); }, []);
-  const takeBack = (pair: AlwaysPair): void => {
-    setFailed(false);
-    revokeAlwaysPair(pair.id).then(() => alwaysPairs().then(setPairs), () => setFailed(true));
-  };
   const held = settings.agentHarnessTool;
   useEffect(() => { if (saved !== null && JSON.stringify(saved) === JSON.stringify(held)) setSaved(null); }, [saved, held]);
   const setting = saved ?? held;
@@ -86,17 +80,6 @@ export function AgentCallsRows({ agents, watching }: { agents: readonly AgentCat
       </SettingsRow>}
       {on && <SettingsRow icon={Crown} label={leadLabel} description={t("Agents you start here may open agents that edit files and run commands as you, for up to a day, each in its own workspace.")}>
         <Toggle label={leadLabel} checked={setting.lead === true} disabled={watching} onChange={lead} />
-      </SettingsRow>}
-      {pairs.length > 0 && <SettingsRow icon={ShieldCheck} label={t("Always allowed on other PCs")} description={t("They start there with no card. Remove one to be asked each time.")} wide>
-        <ol className="quick-replies-list">
-          {pairs.map((pair) => {
-            const name = t("{agent} on {pc}", { agent: pair.caller, pc: pair.machine.name });
-            return <li key={pair.id}>
-              <span className="always-pair">{name}</span>
-              <button type="button" className="icon-button" disabled={watching} aria-label={t("Remove {name}", { name })} title={t("Remove {name}", { name })} onClick={() => takeBack(pair)}><X aria-hidden="true" /></button>
-            </li>;
-          })}
-        </ol>
       </SettingsRow>}
     </SettingsGroup>
   );

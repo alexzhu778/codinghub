@@ -1,0 +1,48 @@
+ │   echo "s209-part1-line-25-$i"
+ │   echo "s209-part1-line-26-$i"
+ │   echo "s209-part1-line-27-$i"
+ │   echo "s209-part1-line-28-$i"
+ │   echo "s209-part1-line-29-$i"
+ │   echo "s209-part1-line-30-$i"
+ │   echo "s209-part1-line-31-$i"
+ │   echo "s209-part1-line-32-$i"
+ │   echo "s209-part1-line-33-$i"
+ │   echo "s209-part1-line-34-$i"
+ │   echo "s209-part1-line-35-$i"
+ │   echo "s209-part1-line-36-$i"
+ │   echo "s209-part1-line-37-$i"
+ │   echo "s209-part1-line-38-$i"
+ │   echo "s209-part1-line-39-$i"
+ │   echo "s209-part1-line-40-$i"
+ │   cat >/dev/null <<'done'
+ │ ────────────────────────────────────────
+ │ done
+ │ done
+ │ for k in a b c; do
+ │   echo "s209-part2-line-01-$k"
+ │   echo "s209-part2-line-02-$k"
+ │   echo "s209-part2-line-03-$k"
+ │   echo "s209-part2-line-04-$k"
+ │   echo "s209-part2-line-05-$k"
+ │   echo "s209-part2-line-06-$k"
+ │   echo "s209-part2-line-07-$k"
+ │   echo "s209-part2-line-08-$k"
+ │   echo "s209-part2-line-09-$k"
+ │   echo "s209-part2-line-10-$k"
+ │   echo "s209-part2-line-11-$k"
+ │   echo "s209-part2-line-12-$k"
+ │   echo "s209-part2-line-13-$k"
+ │   echo "s209-part2-line-14-$k"
+ │   echo "s209-part2-line-15-$k"
+ │   echo "s209-part2-line-16-$k"
+ │ done
+ │ echo "S209_LONG_CMD_DONE"
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ A variable in this command can't be checked before it runs
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ ↑ 32 more lines
+ tab to amend · esc to cancel

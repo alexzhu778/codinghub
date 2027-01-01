@@ -59,6 +59,9 @@ pub(crate) fn discover_zcode_sessions(user_home: &Path, limit: usize) -> Vec<Dis
             lifecycle: None,
             profile_name: None,
             profile_id: None,
+            resumable: true,
+            unresumable_reason: None,
+            resume_uses_native_account: false,
         });
     }
     out

@@ -189,13 +189,15 @@ pub fn builtin_manifest(agent: AgentKind) -> Option<AccountManifest> {
                 "app-server-daemon",
                 "app-server-control",
                 "ipc",
-                "thread-writer-locks",
                 "log",
                 "tmp",
             ]
             .iter()
             .map(|s| s.to_string())
             .collect();
+            // I-406（C942）：会话索引/派生库与宿主共享软链（-wal/-shm 经实测落在
+            // 真实文件旁）；写锁 thread-writer-locks 同样共享保互斥。logs_2.sqlite
+            // 不在列：日志按副本独立。session_index.jsonl 显式列入（此前靠未知条目软链）。
             m.shared = [
                 "sessions",
                 "history.jsonl",
@@ -204,6 +206,14 @@ pub fn builtin_manifest(agent: AgentKind) -> Option<AccountManifest> {
                 "rules",
                 "AGENTS.md",
                 "shell_snapshots",
+                "state_5.sqlite",
+                "thread_history_1.sqlite",
+                "turn_metadata_1.sqlite",
+                "queue_1.sqlite",
+                "goals_1.sqlite",
+                "memories_1.sqlite",
+                "thread-writer-locks",
+                "session_index.jsonl",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -571,6 +581,15 @@ pub fn ensure_account_dir_skeleton(
                     account_entry.display()
                 )
             })?;
+            // D-110/I-405：codex 种子 config.toml 首次生成即把 [hooks.state] 宿主路径
+            // 键改写为副本自身路径（trusted_hash 原样），首启零弹框；此后种子不覆写。
+            if agent == AgentKind::Codex && name == "config.toml" {
+                let _ = crate::providers::codex::CodexProvider::rewrite_hooks_state_in_config_file(
+                    &account_entry,
+                    &host_dir,
+                    &target_root,
+                );
+            }
         }
     }
 
@@ -680,6 +699,15 @@ pub fn ensure_account_dir_full_copy_skeleton(
                     account_entry.display()
                 )
             })?;
+            // D-110/I-405：codex 种子 config.toml 首次生成即把 [hooks.state] 宿主路径
+            // 键改写为副本自身路径（trusted_hash 原样），首启零弹框；此后种子不覆写。
+            if agent == AgentKind::Codex && name == "config.toml" {
+                let _ = crate::providers::codex::CodexProvider::rewrite_hooks_state_in_config_file(
+                    &account_entry,
+                    &host_dir,
+                    &target_root,
+                );
+            }
         }
     }
 
@@ -957,14 +985,52 @@ pub fn build_account_login_command(
 
 /// D-021：仅四家支持第三方 API Key 的零拷贝平台（Claude/Codex/Kimi/Grok）的
 /// `AuthKind::ApiKey` 卡激活时统一落盘到单一共享 API 副本目录
-/// `<data_dir>/accounts/<agent>/api-shared/`（宿主默认目录字节与 mtime 零覆
+/// `<data_dir>/<agent>-accounts/account-api/`（D-104 定名，宿主默认目录字节与 mtime 零覆
 /// 写）；`Antigravity` 保持纯 OAuth 禁 API 注入，非零拷贝平台一律 `false`。
 pub fn uses_shared_api_replica(agent: AgentKind, auth_kind: AuthKind) -> bool {
-    auth_kind == AuthKind::ApiKey
-        && matches!(
-            agent,
-            AgentKind::Claude | AgentKind::Codex | AgentKind::Kimi | AgentKind::Grok
-        )
+    auth_kind == AuthKind::ApiKey && matches!(agent, AgentKind::Claude | AgentKind::Codex)
+}
+
+/// Stage 165 (A2): 全部受管引擎的配置目录环境变量清单；原生环境启动时显式
+/// `unset_env` 清空，防止父进程或 shim 劫持回落到 `account-api/`。
+pub const ENGINE_CONFIG_DIR_ENV_VARS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "KIMI_CODE_HOME",
+    "GROK_HOME",
+];
+
+/// Stage 165 (A2): 单一真源启动环境变量与 `unset_env` 构造器。
+/// - 副本 / 专用 `account-api/` 环境：注入对应目录变量 + `<AGENT>_SHIM_BYPASS=1`；
+/// - 原生环境（`is_host_default == true`）：注入 `<AGENT>_SHIM_BYPASS=1`，并显式
+///   `unset_env` 清空所有引擎配置目录变量。
+pub fn build_profile_env_spec(
+    agent: AgentKind,
+    target_dir: Option<&Path>,
+    is_host_default: bool,
+) -> (std::collections::HashMap<String, String>, Vec<String>) {
+    let mut env = std::collections::HashMap::new();
+    let mut unset_env = Vec::new();
+    if is_host_default {
+        unset_env.extend(ENGINE_CONFIG_DIR_ENV_VARS.iter().map(|s| (*s).to_string()));
+        if let Some(manifest) = builtin_manifest(agent) {
+            env.insert(manifest.bypass_env_var, "1".to_string());
+        }
+        if agent == AgentKind::Claude {
+            env.insert("CLAUDE_CODE_DISABLE_AGENT_VIEW".to_string(), "1".to_string());
+        }
+        return (env, unset_env);
+    }
+    if let Some(manifest) = builtin_manifest(agent) {
+        if let Some(dir) = target_dir {
+            env.insert(manifest.env_var, dir.display().to_string());
+        }
+        env.insert(manifest.bypass_env_var, "1".to_string());
+    }
+    if agent == AgentKind::Claude {
+        env.insert("CLAUDE_CODE_DISABLE_AGENT_VIEW".to_string(), "1".to_string());
+    }
+    (env, unset_env)
 }
 
 /// D-021：宿主第三方 API 残留清理结果。`cleaned_files` 与

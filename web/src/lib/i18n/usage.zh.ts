@@ -7,9 +7,9 @@
  */
 export const USAGE_ZH: Record<string, string> = {
   "Remove {name}?": "移除 {name}？",
-  "Remove this account from Ovis? Its CLI sign-in and credentials stay on this PC, and Restore under Removed from Ovis brings it back.": "要从 Ovis 移除此账号吗？CLI 登录状态和凭据会保留在这台电脑上，可在“已从 Ovis 移除”中点击“恢复”找回。",
-  "Remove this account from Ovis? {tool} keeps its record of it, and Restore under Removed from Ovis brings it back.": "要从 Ovis 移除此账号吗？{tool} 的记录会保留，可在“已从 Ovis 移除”中点击“恢复”找回。",
-  "Removed from Ovis": "已从 Ovis 移除",
+  "Remove this account from CodingHub? Its CLI sign-in and credentials stay on this PC, and Restore under Removed from CodingHub brings it back.": "要从 CodingHub 移除此账号吗？CLI 登录状态和凭据会保留在这台电脑上，可在“已从 CodingHub 移除”中点击“恢复”找回。",
+  "Remove this account from CodingHub? {tool} keeps its record of it, and Restore under Removed from CodingHub brings it back.": "要从 CodingHub 移除此账号吗？{tool} 的记录会保留，可在“已从 CodingHub 移除”中点击“恢复”找回。",
+  "Removed from CodingHub": "已从 CodingHub 移除",
   "Restore": "恢复",
   "Restore {name}": "恢复 {name}",
   "Could not load sign-in options": "无法加载登录方式",
@@ -63,7 +63,7 @@ export const USAGE_ZH: Record<string, string> = {
   "{name} could not be reached.": "无法连接 {name}。",
   "{name} is busy or down. Try again later.": "{name} 繁忙或已停止服务。请稍后重试。",
   "{name} took too long to answer.": "{name} 响应超时。",
-  "{name} sent an answer Ovis cannot read.": "{name} 返回了 Ovis 无法读取的响应。",
+  "{name} sent an answer CodingHub cannot read.": "{name} 返回了 CodingHub 无法读取的响应。",
   "This PC could not connect to {name}.": "此电脑无法连接到 {name}。",
   "Hub could not read this account.": "中心无法读取此账户。",
   "The server cannot open the keychain holding this sign-in.": "服务器无法打开保存此登录信息的钥匙串。",

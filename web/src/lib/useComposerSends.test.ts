@@ -179,7 +179,12 @@ it("display-only intent never turns into a queue discard after an uncertain row 
 
 const waiting = "Waiting for 2 background agents to finish";
 const idleBox = ["─".repeat(40), "❯", "─".repeat(40)];
-const closedClaude = readFileSync(new URL("../../server/fixtures/claude-rewind-2.1.304-closed-40.txt", import.meta.url), "utf8");
+const closedClaude = (() => {
+  for (const path of ["../../server/fixtures/claude-rewind-2.1.304-closed-40.txt", "../../../crates/ovis-dialogs-core/tests/fixtures/claude-rewind-2.1.304-closed-40.txt"]) {
+    try { return readFileSync(new URL(path, import.meta.url), "utf8"); } catch {}
+  }
+  return "";
+})();
 
 it("refuses composer choices and confirmation while the answered card waits for its next read", async () => {
   const prompt: InteractivePrompt = {
@@ -220,30 +225,50 @@ for (const autoSendQueued of [false, true]) {
     ["plain idle", [waiting, ...idleBox], true],
     ["idle without waiting evidence", [...idleBox], false],
     ["permission dialog", [waiting, "Do you want to proceed?", "❯ 1. Yes", "  2. No", "esc to cancel"], false],
-  ] as const)(`Claude %s chooses safe delivery with autoSendQueued=${autoSendQueued}`, async (_name, rows, immediate) => {
+  ] as const)(`Claude %s keeps claudeMainAtRest classification and sends immediately while working with autoSendQueued=${autoSendQueued} (D-137)`, async (_name, rows, expectedAtRest) => {
     const term = await testTerminal({ cols: 40, rows: 60, scrollback: 0 });
     try {
       await new Promise<void>((resolve) => term.write(rows.join("\r\n"), resolve));
+      const screen = readScreen(term.buffer.active, term.cols, term.rows);
+      const atRest = claudeMainAtRest(inputRowState("claude", screen), readScreenLines(term.buffer.active, term.rows) ?? []);
+      expect(atRest).toBe(expectedAtRest);
       const shown: string[] = [], deliveries: SubmitDelivery[] = [];
       const actions = sends("claude-at-rest", { ok: true }, shown, {
         agentStatus: "working",
         settings: { autoSendQueued },
-        inputAtRest: () => {
-          const screen = readScreen(term.buffer.active, term.cols, term.rows);
-          return claudeMainAtRest(inputRowState("claude", screen), readScreenLines(term.buffer.active, term.rows) ?? []);
-        },
+        inputAtRest: () => atRest,
         submitComposerMessage: (_text, delivery) => {
           deliveries.push(delivery);
           return Promise.resolve({ ok: true });
         },
       });
       expect(await actions.composerSend("follow up")).toBe(true);
-      expect(deliveries).toEqual([immediate ? "immediate" : autoSendQueued ? "queue" : "hold"]);
+      expect(deliveries).toEqual(["immediate"]);
     } finally {
       term.dispose();
     }
   });
 }
+
+it.each([
+  [true, { autoSendQueued: true }, "immediate"],
+  [false, { autoSendQueued: true }, "immediate"],
+  [false, { autoSendQueued: false }, "immediate"],
+] as const)("an Agy pane sends immediately while herdr says working (inputAtRest=%s, autoSendQueued=%s) (D-137)", async (atRest, settings, expected) => {
+  const deliveries: SubmitDelivery[] = [];
+  const actions = sends("agy-at-rest", { ok: true }, [], {
+    agent: "agy",
+    agentStatus: "working",
+    settings,
+    inputAtRest: () => atRest,
+    submitComposerMessage: (_text, delivery) => {
+      deliveries.push(delivery);
+      return Promise.resolve({ ok: true });
+    },
+  });
+  expect(await actions.composerSend("follow up")).toBe(true);
+  expect(deliveries).toEqual([expected]);
+});
 
 it.each([
   ["unconfirmed", { ok: true, unconfirmed: true } as const],
@@ -329,13 +354,13 @@ it("records a confirmed send for its original pane after navigation without foll
   } finally { forgetWaitingSends(key); }
 });
 
-it("a queued follow-up the bridge typed at once waits in the chat and follows it, as a send at once", async () => {
+it("a working follow-up sent immediately waits in the chat and follows it (D-137)", async () => {
   const pane = "queued-typed-at-once", key = waitingKey("local", pane), shown: string[] = [];
   let follows = 0;
   const actions = sends(pane, { ok: true, typedNow: true }, shown, {
     agentStatus: "working", inputAtRest: () => false, settings: { autoSendQueued: true },
     setChatLocalSend: () => { follows++; },
-    submitComposerMessage: (_text, delivery) => { expect(delivery).toBe("queue"); return Promise.resolve({ ok: true, typedNow: true }); },
+    submitComposerMessage: (_text, delivery) => { expect(delivery).toBe("immediate"); return Promise.resolve({ ok: true, typedNow: true }); },
   });
   try {
     expect(await actions.composerSend("then list the tests")).toBe(true);
@@ -345,7 +370,7 @@ it("a queued follow-up the bridge typed at once waits in the chat and follows it
   } finally { forgetWaitingSends(key); }
 });
 
-it("a queued follow-up answered ok with no row and no typed-now mark is no waiting message", async () => {
+it("a held follow-up answered ok with no row and no typed-now mark is no waiting message (D-137)", async () => {
   const pane = "queued-replayed", key = waitingKey("local", pane), shown: string[] = [];
   let follows = 0;
   const actions = sends(pane, { ok: true }, shown, {
@@ -353,7 +378,7 @@ it("a queued follow-up answered ok with no row and no typed-now mark is no waiti
     setChatLocalSend: () => { follows++; },
   });
   try {
-    expect(await actions.composerSend("discarded follow-up")).toBe(true);
+    expect(await actions.composerSend("discarded follow-up", undefined, false, false, false, true)).toBe(true);
     expect(currentWaitingSends(key)).toEqual([]);
     expect(follows).toBe(0);
     expect(shown).toEqual([]);
@@ -375,7 +400,7 @@ it("timestamps a send before the receipt so a turn written during the request se
   } finally { clock.mockRestore(); forgetWaitingSends(key); }
 });
 
-it("Send it sends the named draft over itself, only at once and never as an answer", async () => {
+it("Send it sends the named draft over itself immediately (idle or working), never when blocked or as an answer (D-137)", async () => {
   const calls: Array<[string, SubmitDelivery, string | undefined]> = [], shown: string[] = [];
   const t = (text: string) => text;
   const submitComposerMessage = (text: string, delivery: SubmitDelivery, clearDraft?: string) => {
@@ -388,27 +413,34 @@ it("Send it sends the named draft over itself, only at once and never as an answ
   };
   expect(await sends("send-it", { ok: true }, shown, { t, agentStatus: "idle", submitComposerMessage }).composerSend("fix the tests", "fix the tests")).toBe(true);
   expect(calls).toEqual([["fix the tests", "immediate", "fix the tests"]]);
-  const working = await sends("send-it", { ok: true }, shown, { t, agentStatus: "working", inputAtRest: () => false, submitComposerMessage })
+  expect(await sends("send-it", { ok: true }, shown, { t, agentStatus: "working", inputAtRest: () => false, submitComposerMessage })
+    .composerSend("fix the tests", "fix the tests")).toBe(true);
+  expect(calls).toHaveLength(2);
+  const blockedStatus = await sends("send-it", { ok: true }, shown, { t, agentStatus: "blocked", submitComposerMessage })
     .composerSend("fix the tests", "fix the tests");
-  expect(typeof working).toBe("string");
-  expect(calls).toHaveLength(1);
+  expect(typeof blockedStatus).toBe("string");
+  expect(calls).toHaveLength(2);
   const blocked = await sends("send-it", { ok: true }, shown, { t, answering: prompt, submitComposerMessage })
     .composerSend("1", "1");
   expect(typeof blocked).toBe("string");
-  expect(calls).toHaveLength(1);
+  expect(calls).toHaveLength(2);
   expect(await sends("send-it", { ok: true }, shown, { t, agentStatus: "working", inputAtRest: () => false, submitComposerMessage })
     .composerSend("my new message", "fix the tests")).toBe(true);
-  expect(calls).toEqual([["fix the tests", "immediate", "fix the tests"], ["my new message", "hold", undefined]]);
+  expect(calls).toEqual([
+    ["fix the tests", "immediate", "fix the tests"],
+    ["fix the tests", "immediate", "fix the tests"],
+    ["my new message", "immediate", "fix the tests"],
+  ]);
 });
 
 // Alt+Enter: held in the queued list for its row's Send now, whatever automatic sending says and also at rest;
 // the socket refuses it on a PC that cannot hold one, never queuing it to go on its own
 it.each([
-  ["working, automatic sending on", { agentStatus: "working", inputAtRest: (): boolean => false, settings: { autoSendQueued: true } }, "queue"],
-  ["working, automatic sending off", { agentStatus: "working", inputAtRest: (): boolean => false, settings: { autoSendQueued: false } }, "hold"],
+  ["working, automatic sending on", { agentStatus: "working", inputAtRest: (): boolean => false, settings: { autoSendQueued: true } }, "immediate"],
+  ["working, automatic sending off", { agentStatus: "working", inputAtRest: (): boolean => false, settings: { autoSendQueued: false } }, "immediate"],
   ["idle", { agentStatus: "idle", settings: { autoSendQueued: true } }, "immediate"],
   ["working with Claude's box at rest", { agentStatus: "working", inputAtRest: (): boolean => true, settings: { autoSendQueued: true } }, "immediate"],
-] as const)("a hold while %s goes as held, never queued or sent at once", async (_name, extra, plain) => {
+] as const)("a hold while %s goes as held while plain send goes immediately (D-137)", async (_name, extra, plain) => {
   const calls: unknown[][] = [];
   const submitComposerMessage = ((...args: unknown[]) => { calls.push(args); return Promise.resolve({ ok: true } as const); }) as ComposerSendsDeps["submitComposerMessage"];
   const deps: Partial<ComposerSendsDeps> = { ...extra, submitComposerMessage };
@@ -536,24 +568,24 @@ it("puts an edited agent-only message back in the box agent-only", async () => {
 });
 
 it.each([
-  ["before this connection's features are known", false, false, "hold"],
-  ["on a herdr-core server, which shows a card's wait as blocked", true, true, "hold"],
-  ["on herdr, where blocked is the agent's own reading", true, false, "immediate"],
-] as const)("sends a normal Send to a Codex shown blocked %s as %s, automatic sending off", async (_when, listed, modes, expected) => {
+  ["before this connection's features are known", false, false],
+  ["on a herdr-core server, which shows a card's wait as blocked", true, true],
+  ["on herdr, where blocked is the agent's own reading", true, false],
+] as const)("refuses a normal Send to a Codex shown blocked %s with 0 bytes sent (D-137)", async (_when, listed, modes) => {
   const deliveries: SubmitDelivery[] = [];
   const actions = sends("blocked-pane", { ok: true }, [], {
     agent: "codex", agentStatus: "blocked",
     socketRef: { current: { connected: true, featuresListed: (): boolean => listed, typesArrows: (): boolean => modes } as unknown as HerdrSocket },
     submitComposerMessage: (_text, delivery) => { deliveries.push(delivery); return Promise.resolve({ ok: true }); },
   });
-  await actions.composerSend("next step");
-  expect(deliveries).toEqual([expected]);
+  expect(await actions.composerSend("next step")).toBe("Not sent: the agent is waiting for an answer in the terminal. Answer it first.");
+  expect(deliveries).toEqual([]);
 });
 
 it.each([
-  ["automatic sending off", false, "hold"],
-  ["automatic sending on", true, "queue"],
-] as const)("does not let Claude's resting-box exception override card-derived blocked (%s)", async (_label, autoSendQueued, expected) => {
+  ["automatic sending off", false],
+  ["automatic sending on", true],
+] as const)("does not let Claude's resting-box exception override card-derived blocked (%s) (D-137)", async (_label, autoSendQueued) => {
   const deliveries: SubmitDelivery[] = [];
   const actions = sends("claude-blocked-rest", { ok: true }, [], {
     agent: "claude",
@@ -563,6 +595,6 @@ it.each([
     socketRef: { current: { connected: true, featuresListed: (): boolean => true, typesArrows: (): boolean => true } as unknown as HerdrSocket },
     submitComposerMessage: (_text, delivery) => { deliveries.push(delivery); return Promise.resolve({ ok: true }); },
   });
-  expect(await actions.composerSend("next step")).toBe(true);
-  expect(deliveries).toEqual([expected]);
+  expect(await actions.composerSend("next step")).toBe("Not sent: the agent is waiting for an answer in the terminal. Answer it first.");
+  expect(deliveries).toEqual([]);
 });

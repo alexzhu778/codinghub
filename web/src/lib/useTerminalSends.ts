@@ -20,6 +20,7 @@ import type { Settings } from "./settings.ts";
 export interface TerminalSendsDeps {
   activeRef: RefObject<boolean>;
   agent: string | null;
+  barKeyRef?: RefObject<{ key: string; chord: string | null } | null>;
   chatView: boolean;
   cancelTouchRef: RefObject<() => void>;
   coarse: boolean;
@@ -72,7 +73,7 @@ export interface TerminalSendsDeps {
 
 export function useTerminalSends(deps: TerminalSendsDeps) {
   const { onImmediateSubmit } = deps;
-  const { activeRef, agent, cancelTouchRef, chatView, coarse, composingRef, directTyping, draft, draftHeldForRef, followCursorRef, heldRef, hostRef, inputLine, inputRowNow, keyboardHeld, keyboardOwnerRef, keyboardToggleFocusRef, knownOutcomes, lineComposingRef, lineFocus, machineId, modifiersRef, consumeModifiers, onChatSuggestion, paneId, paneRef, pendingEpochRef, pendingSubmissionsRef, reassertIfStaleRef, redrawGreeting, releaseRef, secretRef, sessionRef, setChatRefresh, setChatSent, setChatUnsent, setDraft, showSentCommand, socketRef, stillOpenNote, stillOpenRef, setStillOpen, agentStatusRef, nudgeRedrawRef, readVisibleAnsi, submitRetention, tRef, termRef, updateSettings } = deps;
+  const { activeRef, agent, barKeyRef, cancelTouchRef, chatView, coarse, composingRef, directTyping, draft, draftHeldForRef, followCursorRef, heldRef, hostRef, inputLine, inputRowNow, keyboardHeld, keyboardOwnerRef, keyboardToggleFocusRef, knownOutcomes, lineComposingRef, lineFocus, machineId, modifiersRef, consumeModifiers, onChatSuggestion, paneId, paneRef, pendingEpochRef, pendingSubmissionsRef, reassertIfStaleRef, redrawGreeting, releaseRef, secretRef, sessionRef, setChatRefresh, setChatSent, setChatUnsent, setDraft, showSentCommand, socketRef, stillOpenNote, stillOpenRef, setStillOpen, agentStatusRef, nudgeRedrawRef, readVisibleAnsi, submitRetention, tRef, termRef, updateSettings } = deps;
   const verifyingSendRef = useRef(false);
   const sendDraft = useCallback(() => {
     const socket = socketRef.current;
@@ -262,6 +263,16 @@ export function useTerminalSends(deps: TerminalSendsDeps) {
     if (!socket || pane === null || !socket.connected) return false;
     // Enter beside a held draft would run the pty's line without the held start
     if (draftHeldForRef.current === pane) return tRef.current("Not sent: send or discard the held input first.");
+    const term = termRef.current;
+    if (term && barKeyRef && (socket.canInput(pane) || socket.probingInput(pane) !== null)) {
+      reassertIfStaleRef.current();
+      cancelTouchRef.current();
+      const modified = hasModifiers(modifiersRef.current);
+      barKeyRef.current = { key: "Enter", chord: modified ? terminalChord("Enter", modifiersRef.current) : null };
+      if (modified) consumeModifiers();
+      term.input("\r");
+      return true;
+    }
     reassertIfStaleRef.current();
     cancelTouchRef.current();
     const modified = hasModifiers(modifiersRef.current);
@@ -269,7 +280,6 @@ export function useTerminalSends(deps: TerminalSendsDeps) {
       ? socket.sendKeys(pane, [terminalChord("Enter", modifiersRef.current)!]) : socket.sendInput(pane, "\r");
     if (modified) consumeModifiers();
     // the input row's Enter ends the line typed straight in, as a typed Enter does (sentHistory.ts)
-    const term = termRef.current;
     if (sent && !modified && term) noteTyped(machineId, paneStorageId(machineId, pane), "\r", false, (line) => echoed(beforeCursor(term.buffer.active), line));
     if (sent) term?.noteTyping();
     term?.scrollToBottom();

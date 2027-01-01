@@ -142,7 +142,7 @@ describe("the folds Settings → Chat starts a turn with", () => {
     expect(expanded(render(parts, { live: true, waiting: true }, "assistant", { foldWork: true }))).toEqual([false]);
     expect(expanded(render([...parts, commentary("Still looking.")], { live: false }, "assistant", { foldWork: true }))).toEqual([false]);
     expect(expanded(render(parts, { live: true }))).toEqual([true]);
-    expect(expanded(render([...parts, commentary("Still looking.")], { live: false }))).toEqual([true]);
+    expect(expanded(render([...parts, commentary("Still looking.")], { live: false }))).toEqual([false]);
   });
 
   it("starts the agent's reasoning open with Expand thinking on, and folded otherwise (#2346)", () => {
@@ -253,7 +253,6 @@ describe("a run of todo updates, opened", () => {
 });
 
 describe("an agent turn's folded work, drawn again", () => {
-  const commentary = (value: string): ConversationPart => ({ kind: "text", text: value, phase: "commentary" });
   const answer = (value: string): ConversationPart => ({ kind: "text", text: value, phase: "final_answer" });
   let memory: ChatRowMemory;
   let page: Page;
@@ -338,7 +337,7 @@ describe("an agent turn's folded work, drawn again", () => {
   });
 
   it("keeps a block folded when the words before its tools join it (#2063)", async () => {
-    for (const [before, after] of [[text("Checking."), commentary("Checking.")], [commentary(""), commentary("Checking.")]] as const) {
+    for (const [before, after] of [[text("Checking."), tool("pwd")], [text(""), { kind: "thinking" as const, text: "Weighing it." }]] as const) {
       memory = { toggles: new Map(), outputs: new Map(), runs: new Map(), dormant: new Map() };
       await draw([before, tool("ls")]);
       await toggle(0);
@@ -357,9 +356,9 @@ describe("an agent turn's folded work, drawn again", () => {
     expect(opened()).toEqual(["true"]);
     await toggle(0);
     expect(opened()).toEqual(["false"]);
-    await draw([reasoning, commentary("Checking."), tool("ls")]);
+    await draw([reasoning, text(""), tool("ls")]);
     expect(opened()).toEqual(["false"]);
-    await remount([reasoning, commentary("Checking."), tool("ls")]);
+    await remount([reasoning, text(""), tool("ls")]);
     expect(opened()).toEqual(["false"]);
     await draw([reasoning, answer("Checking."), tool("ls")]);
     expect(opened()).toEqual(["false"]);
@@ -369,7 +368,7 @@ describe("an agent turn's folded work, drawn again", () => {
 
   it("keeps a block's fold while its run is hidden reasoning alone, until it draws again", async () => {
     const reasoning: ConversationPart = { kind: "thinking", text: "Weighing it." };
-    await draw([commentary("Checking."), reasoning]);
+    await draw([tool("ls"), reasoning]);
     await toggle(0);
     expect(opened()).toEqual(["false"]);
     await draw([answer("Checking."), reasoning]);
@@ -383,17 +382,17 @@ describe("an agent turn's folded work, drawn again", () => {
   });
 
   it("keeps a merged block's fold when a part leaves it", async () => {
-    await draw([tool("ls"), text("One shelf."), commentary("Checking it.")]);
+    await draw([tool("ls"), text("One shelf."), tool("cat")]);
     expect(opened()).toEqual(["false", "true"]);
     await toggle(1);
     await toggle(1);
-    await draw([tool("ls"), commentary("One shelf."), commentary("Checking it.")]);
+    await draw([tool("ls"), text(""), tool("cat")]);
     expect(opened()).toEqual(["true"]);
     await toggle(0);
     expect(opened()).toEqual(["false"]);
-    await draw([tool("ls"), commentary("One shelf."), answer("Checking it.")]);
+    await draw([tool("ls"), text(""), answer("Checking it.")]);
     expect(opened()).toEqual(["false"]);
-    await remount([tool("ls"), commentary("One shelf."), answer("Checking it.")]);
+    await remount([tool("ls"), text(""), answer("Checking it.")]);
     expect(opened()).toEqual(["false"]);
   });
 
@@ -689,5 +688,80 @@ describe("turn changed-files summary and patch stats", () => {
     expect(streaming).toContain('data-streaming="true"');
     // a chat opened mid-reply: the blocks already there stay still
     expect(render([text("Working on it.")], { live: true })).not.toContain('data-streaming="true"');
+  });
+});
+
+describe("turn end timestamp and meta row layout", () => {
+  const renderTurn = (turn: ConversationTurn, live: boolean): string => {
+    const languages = Object.getOwnPropertyDescriptor(navigator, "languages");
+    Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
+    try {
+      return renderToStaticMarkup(createElement(SettingsProvider, {
+        children: createElement(Turn, {
+          paneId: "w1:p1", turn, rowKey: "turn:ts", live, waiting: false, showThinking: false,
+        }),
+      }));
+    } finally {
+      if (languages) Object.defineProperty(navigator, "languages", languages);
+      else Reflect.deleteProperty(navigator, "languages");
+    }
+  };
+
+  it("uses end_ts for TurnTime while keeping WorkBlockView duration from ts to end_ts", () => {
+    const turn: ConversationTurn = {
+      role: "assistant",
+      ts: "2026-01-01T12:00:00Z",
+      end_ts: "2026-01-01T12:02:00Z",
+      parts: [tool("ls"), text("All done.")],
+    };
+    const html = renderTurn(turn, false);
+    expect(html).toContain('dateTime="2026-01-01T12:02:00Z"');
+    expect(titles(html)).toEqual(["Worked for 2m"]);
+  });
+
+  it("falls back to ts when end_ts is omitted", () => {
+    const turn: ConversationTurn = {
+      role: "assistant",
+      ts: "2026-01-01T12:00:00Z",
+      parts: [text("Fallback check.")],
+    };
+    const html = renderTurn(turn, false);
+    expect(html).toContain('dateTime="2026-01-01T12:00:00Z"');
+  });
+
+  it("places timestamp first in .chat-agent-meta when settled, and keeps copy buttons without time while live", () => {
+    const turn: ConversationTurn = {
+      role: "assistant",
+      ts: "2026-01-01T12:00:00Z",
+      end_ts: "2026-01-01T12:01:30Z",
+      parts: [text("Answer body.")],
+    };
+    const settled = renderTurn(turn, false);
+    const metaStart = settled.indexOf('class="chat-turn-meta chat-agent-meta"');
+    expect(metaStart).toBeGreaterThan(-1);
+    const metaHtml = settled.slice(metaStart);
+    expect(metaHtml.indexOf("<time ")).toBeGreaterThan(-1);
+    expect(metaHtml.indexOf("<time ")).toBeLessThan(metaHtml.indexOf("chat-meta-btn"));
+
+    const liveHtml = renderTurn(turn, true);
+    const liveMetaStart = liveHtml.indexOf('class="chat-turn-meta chat-agent-meta"');
+    expect(liveMetaStart).toBeGreaterThan(-1);
+    const liveMetaHtml = liveHtml.slice(liveMetaStart);
+    expect(liveMetaHtml).toContain("chat-meta-btn");
+    expect(liveMetaHtml).not.toContain("<time ");
+  });
+
+  it("renders timestamp on a settled tool-only assistant turn without answer text", () => {
+    const turn: ConversationTurn = {
+      role: "assistant",
+      ts: "2026-01-01T12:00:00Z",
+      end_ts: "2026-01-01T12:00:45Z",
+      parts: [tool("ls")],
+    };
+    const html = renderTurn(turn, false);
+    expect(html).toContain('class="chat-turn-meta chat-agent-meta"');
+    expect(html).toContain('dateTime="2026-01-01T12:00:45Z"');
+    expect(html).not.toContain("chat-meta-btn");
+    expect(renderTurn(turn, true)).not.toContain('class="chat-turn-meta chat-agent-meta"');
   });
 });

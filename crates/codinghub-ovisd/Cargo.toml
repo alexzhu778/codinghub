@@ -1,0 +1,79 @@
+[package]
+name = "codinghub-ovisd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodingHub pure-Rust browser backend decoupling Ovis (Unix Domain Socket, managed by :7320)"
+
+[lib]
+name = "codinghub_ovisd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "codinghub-ovisd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-core = "0.3"
+indexmap.workspace = true
+js-blank.workspace = true
+libc.workspace = true
+mime_guess.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+ovis-acp-tasks.workspace = true
+ovis-agent-rules.workspace = true
+ovis-approvals-codex.workspace = true
+ovis-approvals-ext.workspace = true
+ovis-approvals-hub.workspace = true
+ovis-claude-history-artifacts.workspace = true
+ovis-claude-store.workspace = true
+ovis-claude-subagents.workspace = true
+ovis-codex-rollout-parser.workspace = true
+ovis-codex-session-store.workspace = true
+ovis-config-readers.workspace = true
+ovis-conv-aux.workspace = true
+ovis-conv-dispatcher.workspace = true
+ovis-conv-normalize.workspace = true
+ovis-conv-pagination.workspace = true
+ovis-copilot-reader.workspace = true
+ovis-core-connections.workspace = true
+ovis-core-terminals.workspace = true
+ovis-devin-muse-pack.workspace = true
+ovis-file-reader.workspace = true
+ovis-file-view-edit.workspace = true
+ovis-git-pr-watch.workspace = true
+ovis-grok-omp-acp-readers.workspace = true
+ovis-herdr-adapter-core.workspace = true
+ovis-herdr-adapter-events.workspace = true
+ovis-herdr-client.workspace = true
+ovis-herdr-core-proto.workspace = true
+ovis-herdr-env.workspace = true
+ovis-herdr-layout.workspace = true
+ovis-kimi-grok-stores.workspace = true
+ovis-launch-process-utils.workspace = true
+ovis-opencode-runtime.workspace = true
+ovis-pane-io-helpers.workspace = true
+ovis-pane-state.workspace = true
+ovis-pi-codex-readers.workspace = true
+ovis-pi-omp-stores.workspace = true
+ovis-session-core.workspace = true
+ovis-skills-scanner.workspace = true
+ovis-store-primitives.workspace = true
+ovis-terminal-flow.workspace = true
+ovis-workspace-readers.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -31,10 +31,10 @@ function installStage(phase: PcInstallJob["phase"], t: ReturnType<typeof useT>):
   switch (phase) {
     case "connecting": return { stage: 1, label: t("Connecting to that PC…") };
     case "checking": return { stage: 2, label: t("Checking that PC…") };
-    case "stopping": return { stage: 3, label: t("Stopping that PC's Ovis…") };
+    case "stopping": return { stage: 3, label: t("Stopping that PC's CodingHub…") };
     case "installing": return { stage: 3, label: t("Running the official installer…") };
-    case "starting": return { stage: 4, label: t("Starting Ovis there…") };
-    case "connecting_pc": return { stage: 5, label: t("Connecting to that PC's Ovis…") };
+    case "starting": return { stage: 4, label: t("Starting CodingHub there…") };
+    case "connecting_pc": return { stage: 5, label: t("Connecting to that PC's CodingHub…") };
     default: return null;
   }
 }
@@ -278,7 +278,7 @@ export function MachineDialog({ machine, preset, updateRemote = false, onClose, 
     finally { setPending(false); }
   };
   return <dialog ref={dialog} className="modal machine-dialog" aria-labelledby="machine-dialog-title" onCancel={(e) => { e.preventDefault(); onClose(); }}>
-    <header className="modal-header"><h2 id="machine-dialog-title" className="modal-title"><Monitor size={18} /> {t(updateRemote && ownUpdate ? "Update this PC's Ovis" : updateRemote ? "Update remote bridge" : machine?.action_required === "connect" ? "Connect" : machine?.action_required === "setup" ? "Set up web access" : machine ? "Reconnect PC" : "Add PC")}</h2><button className="icon-button" aria-label={t("Close PC setup")} onClick={onClose}><X /></button></header>
+    <header className="modal-header"><h2 id="machine-dialog-title" className="modal-title"><Monitor size={18} /> {t(updateRemote && ownUpdate ? "Update this PC's CodingHub" : updateRemote ? "Update remote bridge" : machine?.action_required === "connect" ? "Connect" : machine?.action_required === "setup" ? "Set up web access" : machine ? "Reconnect PC" : "Add PC")}</h2><button className="icon-button" aria-label={t("Close PC setup")} onClick={onClose}><X /></button></header>
     <div className="modal-body">
       {(!job || finished && job.phase !== "connected") && <form id="machine-connect-form" onSubmit={(e) => { e.preventDefault(); void begin(); }}>
         {machine?.herdr_profile_id ? <p className="field-hint">{machine.name} — {destination} / {session}</p> : <>
@@ -289,7 +289,7 @@ export function MachineDialog({ machine, preset, updateRemote = false, onClose, 
           <label className="field"><span className="field-label">{t("SSH port")}</span><input className="input" type="number" min="1" max="65535" placeholder={t("From SSH config (default 22)")} value={port} onChange={(e) => editIdentity("port", e.target.value)} /></label>
           <label className="field"><span className="field-label">{t("Private key path on this web server")}</span><input className="input" value={key} placeholder={t("From SSH config")} onChange={(e) => setKey(e.target.value)} /></label>
           <label className="field"><span className="field-label">{t("herdr session name")}</span><input className="input" value={session} placeholder={t("Default session")} onChange={(e) => editIdentity("session", e.target.value)} /></label>
-          <label className="machine-check"><input type="checkbox" checked={herdrInstead} onChange={(e) => { setHerdrInstead(e.target.checked); if (e.target.checked) { setOwnOvis(""); setHerdrSocket(""); } }} />{t("Use the default herdr session instead of Ovis")}</label>
+          <label className="machine-check"><input type="checkbox" checked={herdrInstead} onChange={(e) => { setHerdrInstead(e.target.checked); if (e.target.checked) { setOwnOvis(""); setHerdrSocket(""); } }} />{t("Use the default herdr session instead of CodingHub")}</label>
           {besideOvis && <HerdrSessionChoices sessions={job?.found_herdr_sessions ?? []} busy={pending} onChoose={(choice) => void begin(choice)} />}
           <p className="field-hint">{t("Uses the web server account’s SSH config and ssh-agent. Agent CLI tools and logins use the environment on the target PC.")}</p>
         </div></details>
@@ -299,7 +299,7 @@ export function MachineDialog({ machine, preset, updateRemote = false, onClose, 
       {job?.action_required === "choose_herdr" && (job.found_herdr_sessions || job.found_ovis) && <FoundHerdrChoices sessions={job.found_herdr_sessions ?? []} ownOvis={job.found_ovis} error={job.error} busy={pending} onChoose={(choice) => void begin(choice)} foldedAbove={!machine?.herdr_profile_id} />}
       {waitingForLogin && <p className="field-hint">{t("Starting without Windows sign-in can break Codex sandbox commands, and desktop-control tools may be unavailable. This choice applies to one start.")}</p>}
       {waitingForLogin && <p className="field-hint">{t("Signing out of Windows ends herdr and its panes; lock the PC instead.")}</p>}
-      {needsBridgeUpdate && <p className="field-hint">{t(ownUpdate ? "It updates itself through its own updater, then this PC reconnects; herdr sessions keep running." : "This PC runs a bridge from a different version of Ovis. Update it to reconnect; herdr sessions keep running.")}</p>}
+      {needsBridgeUpdate && <p className="field-hint">{t(ownUpdate ? "It updates itself through its own updater, then this PC reconnects; herdr sessions keep running." : "This PC runs a bridge from a different version of CodingHub. Update it to reconnect; herdr sessions keep running.")}</p>}
       {job?.phase === "failed" && own && !own.updatable && <OwnOvisAddress own={own} />}
       {running && keepOpen && <p className="field-hint">{t("Keep this dialog open until the PC connects.")}</p>}
       {running && !waitingForLogin && !keepOpen && <p className="field-hint">{t("You can close this; the install keeps going and the sidebar shows it.")}</p>}
@@ -316,7 +316,7 @@ export function MachineDialog({ machine, preset, updateRemote = false, onClose, 
       </form></>}</div>}
       {added !== null && <p className="field-hint" role="status">{again?.step === "signing-in" ? t("Finish signing in in your browser.") : again?.step === "offered" ? t("Sign in again now to add it right away.") : addedWords(added, t)}</p>}
       {added === "adding" && again === null && <ProgressBar label={t("Adding it to your account…")} percent={null} />}
-      {install !== null && <div className="machine-progress" role="status"><strong>{install.phase === "failed" ? t("Ovis was not installed on that PC") : t("Installing Ovis on that PC…")}</strong>{install.error !== null ? <p>{install.error}</p> : installAt !== null ? <StageProgress label={installAt.label} stage={installAt.stage} total={INSTALL_STAGES}><p className="bridge-progress-detail">{install.step}</p></StageProgress> : <p>{install.step}</p>}</div>}
+      {install !== null && <div className="machine-progress" role="status"><strong>{install.phase === "failed" ? t("CodingHub was not installed on that PC") : t("Installing CodingHub on that PC…")}</strong>{install.error !== null ? <p>{install.error}</p> : installAt !== null ? <StageProgress label={installAt.label} stage={installAt.stage} total={INSTALL_STAGES}><p className="bridge-progress-detail">{install.step}</p></StageProgress> : <p>{install.step}</p>}</div>}
       {error && <p className="machine-error" role="alert">{error}</p>}
     </div>
     <footer className="modal-footer">
@@ -325,13 +325,13 @@ export function MachineDialog({ machine, preset, updateRemote = false, onClose, 
       {running && !keepOpen && <button className="btn btn-primary" onClick={onClose}>{t("Continue in background")}</button>}
       {job?.challenge?.kind === "host_key" && <><button className="btn" disabled={pending} onClick={() => void act({ action: "answer", challenge_id: job.challenge!.id, answer: "no" })}>{t("Reject")}</button><button className="btn btn-primary" disabled={pending} onClick={() => void act({ action: "answer", challenge_id: job.challenge!.id, answer: "yes" })}>{t("Trust fingerprint")}</button></>}
       {job?.phase === "approval" && <button className="btn btn-primary" disabled={pending} onClick={() => void act({ action: "approve" })}>{t("Install and connect")}</button>}
-      {job?.phase === "failed" && job.action_required === "install_ovis" && accountAdd !== null && !installing && install?.phase !== "connected" && <button className="btn btn-primary" disabled={pending} onClick={() => void installOvis()}>{t("Install Ovis there")}</button>}
+      {job?.phase === "failed" && job.action_required === "install_ovis" && accountAdd !== null && !installing && install?.phase !== "connected" && <button className="btn btn-primary" disabled={pending} onClick={() => void installOvis()}>{t("Install CodingHub there")}</button>}
       {again?.step === "offered" && <button className="btn btn-primary" onClick={() => signInAndAdd(again.from)}>{t("Sign in again")}</button>}
       {again?.step === "signing-in" && <>
         {again.link !== null && <ExternalLink kind="sign-in" className="btn btn-primary" href={again.link}>{t("Open the sign-in page")}</ExternalLink>}
         <button className="btn" onClick={cancelAgain}>{t("Cancel")}</button>
       </>}
-      {job?.phase === "connected" ? <button className={again === null ? "btn btn-primary" : "btn"} disabled={pending || addAfterUpdate.current === job.id} onClick={() => onConnected(job.machine_id)}>{t("Open PC")}</button> : (!job || finished) && <button className={choosing && job?.found_ovis?.length ? "btn" : "btn btn-primary"} form="machine-connect-form" type="submit" disabled={pending}>{t(pending ? "Connecting…" : needsBridgeUpdate && ownUpdate ? (previewVersion(own?.latest_version) ? "Update this PC's Ovis to the preview and connect" : "Update this PC's Ovis and connect") : needsBridgeUpdate ? "Update bridge and connect" : job ? "Retry connection" : "Connect")}</button>}
+      {job?.phase === "connected" ? <button className={again === null ? "btn btn-primary" : "btn"} disabled={pending || addAfterUpdate.current === job.id} onClick={() => onConnected(job.machine_id)}>{t("Open PC")}</button> : (!job || finished) && <button className={choosing && job?.found_ovis?.length ? "btn" : "btn btn-primary"} form="machine-connect-form" type="submit" disabled={pending}>{t(pending ? "Connecting…" : needsBridgeUpdate && ownUpdate ? (previewVersion(own?.latest_version) ? "Update this PC's CodingHub to the preview and connect" : "Update this PC's CodingHub and connect") : needsBridgeUpdate ? "Update bridge and connect" : job ? "Retry connection" : "Connect")}</button>}
     </footer>
   </dialog>;
 }
@@ -342,16 +342,16 @@ function addedWords(outcome: SshAddOutcome | "adding" | "other-pc", t: ReturnTyp
     case "adding": return t("Adding it to your account…");
     case "added": return t("Added to your account.");
     case "already": return t("It is already in your account.");
-    case "added-unchecked": return `${t("Added to your account.")} ${t("Update Ovis on that PC to check its relay.")}`;
-    case "already-unchecked": return `${t("It is already in your account.")} ${t("Update Ovis on that PC to check its relay.")}`;
+    case "added-unchecked": return `${t("Added to your account.")} ${t("Update CodingHub on that PC to check its relay.")}`;
+    case "already-unchecked": return `${t("It is already in your account.")} ${t("Update CodingHub on that PC to check its relay.")}`;
     case "added-unanswered": return `${t("Added to your account.")} ${t("Connect again to check its relay.")}`;
     case "already-unanswered": return `${t("It is already in your account.")} ${t("Connect again to check its relay.")}`;
-    case "not-online": return t("It is in your account, but its relay is not online yet, so your devices cannot open it. Run ovis status on that PC to see why.");
+    case "not-online": return t("It is in your account, but its relay is not online yet, so your devices cannot open it.");
     case "relay-off": return `${t("It is already in your account.")} ${t("Its relay is turned off on that PC.")}`;
     case "maybe": return t("It may have been added. Connect again to check.");
     case "other-pc": return t("That address now reaches another PC. Nothing was added.");
     case "other-account": return t("That PC is in another account.");
-    case "number": return t("Add it with the number on the server's Ovis page.");
+    case "number": return t("Add it with the number on the server's CodingHub page.");
     case "sign-in-again": return t("Sign in again on this PC, then add it again.");
     case "account-changed": return t("This PC's account changed while that PC was being added. Look for that PC in the account you added it to.");
     case "refused": case "disconnected": return t("It was not added to your account. Try again.");

@@ -106,26 +106,28 @@ export function resolveSpecialSeatState(opts: {
   alerts: readonly WatchdogAlertItem[];
 }): SpecialSeatState {
   const { workspace, member, pane, activeRotates, alerts } = opts;
-  if (!member) return "none";
   const wsDir = normalizeDirPath(workspace.dir);
-  const terms = new Set<string>(
-    [member.terminal, member.hcTerm, pane?.pane_id, pane?.terminal_id].filter((v): v is string => Boolean(v)),
-  );
-
-  for (const rot of activeRotates) {
-    const rotDir = normalizeDirPath(rot.dir);
-    const rotProj = (rot.project || "").trim();
-    const sameProject = rotDir
-      ? rotDir === wsDir
-      : rotProj
-        ? (rotProj === basenameOf(wsDir) || normalizeDirPath(rotProj) === wsDir)
-        : true;
-    const termHit = (rot.hcTerm && terms.has(rot.hcTerm)) || (rot.address && terms.has(rot.address));
-    const roleHit = sameProject && rot.role === member.name;
-    if (termHit || roleHit) {
-      return rot.lifecycle === "rotating_blocked" ? "rotating_blocked" : "rotating";
-    }
+  // T855 (I-564): even when roster.md nativeId drifted and member is null,
+  // still match activeRotates by paneId / terminalId / label / codinghub.role.
+  const matchedRotate = findActiveRotateForPane({
+    activeRotates,
+    workspaceDir: workspace.dir,
+    member,
+    pane: pane
+      ? {
+          pane_id: pane.pane_id,
+          terminal_id: pane.terminal_id,
+          label: pane.label,
+          address: (pane as { address?: unknown }).address,
+          labels: (pane as { labels?: unknown }).labels,
+          state_labels: (pane as { state_labels?: unknown }).state_labels,
+        }
+      : null,
+  });
+  if (matchedRotate) {
+    return matchedRotate.lifecycle === "rotating_blocked" ? "rotating_blocked" : "rotating";
   }
+  if (!member) return "none";
 
   for (const alert of alerts) {
     const alertDir = normalizeDirPath(alert.dir || alert.project);
@@ -178,31 +180,312 @@ export function computeGroupDotState(
   return hasWorking ? "working" : "idle";
 }
 
+export type SessionDotColor = "red" | "green" | "gray" | "yellow";
+
+export interface CoreSeatStateLike {
+  state?: unknown;
+  unknownReason?: string | null;
+  errorDetail?: string | null;
+  /** D-133 黄标：与 codinghub-core SeatStateRecord 扁平字段对齐（needsDecision/decisionQuestion）。 */
+  needsDecision?: boolean;
+  decisionQuestion?: string | null;
+}
+
+/**
+ * I-457 四色状态点全函数（永不抛错、永不 console.error）。
+ * - error -> red
+ * - working | blocked -> green
+ * - idle | done | offline -> gray
+ * - 其余（unknown / null / undefined / 未识别字符串）-> yellow
+ */
+export function resolveManagedSessionDot(
+  coreEntry: CoreSeatStateLike | null | undefined,
+): { color: SessionDotColor; hoverReason: string | null } {
+  const st = typeof coreEntry?.state === "string" ? coreEntry.state.trim().toLowerCase() : "";
+  if (st === "error") {
+    const detail = typeof coreEntry?.errorDetail === "string" ? coreEntry.errorDetail.trim() : "";
+    return { color: "red", hoverReason: detail || "error" };
+  }
+  if (st === "working" || st === "blocked") {
+    return { color: "green", hoverReason: null };
+  }
+  if (st === "idle" || st === "done" || st === "offline") {
+    return { color: "gray", hoverReason: null };
+  }
+  const unknownReason = typeof coreEntry?.unknownReason === "string" ? coreEntry.unknownReason.trim() : "";
+  return {
+    color: "yellow",
+    hoverReason: unknownReason || (st ? `unrecognized_state:${st}` : "core_no_response"),
+  };
+}
+
+/** 按候选终端标识在 coreSeatStates.byTerminal 中查找对应条目。 */
+export function lookupCoreSeatStateEntry<T extends CoreSeatStateLike>(
+  byTerminal: Record<string, T> | null | undefined,
+  candidates: readonly unknown[],
+): T | null {
+  if (!byTerminal || typeof byTerminal !== "object") return null;
+  for (const raw of candidates) {
+    if (typeof raw !== "string") continue;
+    const key = raw.trim();
+    if (!key || key === "—") continue;
+    if (Object.prototype.hasOwnProperty.call(byTerminal, key)) {
+      return byTerminal[key] ?? null;
+    }
+  }
+  return null;
+}
+
+/**
+ * I-457 组头四色状态聚合：strict priority red > yellow > green > gray（全灰或空为 gray，其余兜底 yellow）。
+ * specialState 映射：revive_failed -> red, rotating_blocked/reviving -> yellow, rotating -> green。
+ */
+export function computeManagedGroupDotColor(
+  items: readonly { color?: SessionDotColor | null; specialState?: SpecialSeatState }[],
+): SessionDotColor {
+  if (items.length === 0) return "gray";
+  let hasYellow = false;
+  let hasGreen = false;
+  let hasOther = false;
+  for (const item of items) {
+    const sp = item.specialState || "none";
+    const c = item.color;
+    if (sp === "revive_failed" || c === "red") {
+      return "red";
+    }
+    if (sp === "rotating_blocked" || sp === "reviving" || c === "yellow") {
+      hasYellow = true;
+    } else if (sp === "rotating" || c === "green") {
+      hasGreen = true;
+    } else if (c === "gray" || c === null || c === undefined) {
+      // gray or unset
+    } else {
+      hasOther = true;
+    }
+  }
+  if (hasYellow || hasOther) return "yellow";
+  if (hasGreen) return "green";
+  return "gray";
+}
+
+/** 从 herdr 标签/胶囊读取 codinghub.lifecycle（兼容对象/数组、state_labels/labels 与直接 lifecycle 字段）。 */
+export function extractRotateLifecycleLabel(source: unknown): string {
+  if (!source || typeof source !== "object") return "";
+  const rec = source as Record<string, unknown>;
+  const direct = typeof rec.lifecycle === "string" ? rec.lifecycle.trim().toLowerCase() : "";
+  if (direct) return direct;
+  for (const container of [rec.state_labels, rec.labels]) {
+    if (Array.isArray(container)) {
+      for (const item of container) {
+        if (typeof item !== "string") continue;
+        const match = /^\s*(?:codinghub\.)?lifecycle\s*=\s*(.*?)\s*$/.exec(item);
+        const value = match?.[1]?.trim().toLowerCase() ?? "";
+        if (value) return value;
+      }
+    } else if (container && typeof container === "object") {
+      const map = container as Record<string, unknown>;
+      const raw = map["codinghub.lifecycle"] ?? map.lifecycle;
+      const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      if (value) return value;
+    }
+  }
+  return "";
+}
+
+/** 读取残留的席位角色名（非匹配成员时用于向 cancelRotate 提供 name；兼容标签对象/数组）。 */
+export function extractRotateRoleLabel(source: unknown): string {
+  if (!source || typeof source !== "object") return "";
+  const rec = source as Record<string, unknown>;
+  for (const container of [rec.state_labels, rec.labels]) {
+    if (Array.isArray(container)) {
+      for (const item of container) {
+        if (typeof item !== "string") continue;
+        const match = /^\s*(?:codinghub\.)?(?:role|seat)\s*=\s*(.*?)\s*$/.exec(item);
+        const value = match?.[1]?.trim() ?? "";
+        if (value) return value;
+      }
+    } else if (container && typeof container === "object") {
+      const map = container as Record<string, unknown>;
+      for (const key of ["codinghub.role", "codinghub.seat", "role", "seat"]) {
+        const value = typeof map[key] === "string" ? (map[key] as string).trim() : "";
+        if (value) return value;
+      }
+    }
+  }
+  return "";
+}
+
+export type RotateBlockKind = "none" | "rotating" | "rotating_blocked";
+
+/**
+ * D-112 M19/M20：区分「rotating（重生进行中，整体锁定）」与
+ * 「rotating_blocked（重生阻塞，仅当前生效官方环境可原地拉活）」。
+ * 兼容残留 lifecycle 标签与活跃重生条目；活跃条目无 lifecycle 时保守按 rotating。
+ */
+export function resolveRotateBlockKind(opts: {
+  specialState: SpecialSeatState;
+  pane?: unknown;
+  member?: unknown;
+  activeRotateLifecycle?: string | null;
+  hasActiveRotate?: boolean;
+}): RotateBlockKind {
+  if (opts.specialState === "rotating") return "rotating";
+  if (opts.specialState === "rotating_blocked") return "rotating_blocked";
+  const labelLifecycle = extractRotateLifecycleLabel(opts.pane) || extractRotateLifecycleLabel(opts.member);
+  const entryLifecycle =
+    typeof opts.activeRotateLifecycle === "string" ? opts.activeRotateLifecycle.trim().toLowerCase() : "";
+  const lifecycle = labelLifecycle || entryLifecycle;
+  if (lifecycle === "rotating" || lifecycle === "rotating_blocked") return lifecycle;
+  if (opts.hasActiveRotate) return "rotating";
+  return "none";
+}
+
+/** 会话是否处于重生/重生阻塞（含残留 lifecycle 标签；D-109 前端消阻塞触发条件）。 */
+export function isRotateBlocked(opts: {
+  specialState: SpecialSeatState;
+  pane?: unknown;
+  member?: unknown;
+}): boolean {
+  return resolveRotateBlockKind({ ...opts, hasActiveRotate: false }) !== "none";
+}
+
+/** 从 herdr 标签（state_labels / labels，对象或数组形态）读取指定键的值。 */
+export function extractHerdrLabelValue(source: unknown, keys: readonly string[]): string {
+  if (!source || typeof source !== "object") return "";
+  const rec = source as Record<string, unknown>;
+  for (const container of [rec.state_labels, rec.labels]) {
+    if (Array.isArray(container)) {
+      for (const item of container) {
+        if (typeof item !== "string") continue;
+        const eq = item.indexOf("=");
+        if (eq < 0) continue;
+        const key = item.slice(0, eq).trim();
+        if (!keys.includes(key)) continue;
+        const value = item.slice(eq + 1).trim();
+        if (value) return value;
+      }
+    } else if (container && typeof container === "object") {
+      const map = container as Record<string, unknown>;
+      for (const key of keys) {
+        const raw = map[key];
+        if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
+      }
+    }
+  }
+  return "";
+}
+
+function isAccountApiDirPath(dir: unknown): boolean {
+  if (typeof dir !== "string") return false;
+  const trimmed = dir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!trimmed) return false;
+  const base = trimmed.split("/").filter(Boolean).pop() ?? "";
+  return base.toLowerCase() === "account-api";
+}
+
+/**
+ * D-112 M10/M16：按准确身份字段判定活会话是否跑在第三方 API / api_key 环境，
+ * 绝不按展示名是否含 "api" 猜测（官方副本名字里带 api 不得误判）。
+ * 字段来源：profile_id == "account-api"、实例/账户目录 basename == "account-api"、
+ * 或后端 `/api/v1/instances` 的 accountLabel `API·<name>`（仅 AuthKind::ApiKey 生成）。
+ * 拿不到准确字段时返回 false，由 `switch-options` 的 `allowed` 兜底决定。
+ */
+export function isApiAccountIdentity(opts: {
+  profileIds?: readonly unknown[];
+  dirs?: readonly unknown[];
+  accountLabel?: string | null;
+}): boolean {
+  for (const pid of opts.profileIds ?? []) {
+    if (typeof pid === "string" && pid.trim().toLowerCase() === "account-api") return true;
+  }
+  for (const dir of opts.dirs ?? []) {
+    if (isAccountApiDirPath(dir)) return true;
+  }
+  const label = typeof opts.accountLabel === "string" ? opts.accountLabel.trim() : "";
+  return label.startsWith("API·");
+}
+
+/** 找到与某窗格/席位匹配的活跃重生条目（含非成员窗格，供 cancel 目标与阻塞判定使用）。 */
+export function findActiveRotateForPane(opts: {
+  activeRotates?: readonly ActiveRotateEntry[] | null;
+  workspaceDir?: string | null;
+  member?: WorkspaceMember | null;
+  pane?: {
+    pane_id?: string | null;
+    terminal_id?: string | null;
+    label?: string | null;
+    address?: unknown;
+    labels?: unknown;
+    state_labels?: unknown;
+  } | null;
+}): ActiveRotateEntry | null {
+  const { activeRotates, workspaceDir, member, pane } = opts;
+  if (!Array.isArray(activeRotates) || activeRotates.length === 0) return null;
+  const terms = new Set<string>();
+  const addTerm = (value: unknown) => {
+    if (typeof value === "string" && value.trim() !== "") terms.add(value.trim());
+  };
+  addTerm(pane?.pane_id);
+  addTerm(pane?.terminal_id);
+  addTerm(pane?.label);
+  addTerm(pane?.address);
+  addTerm(member?.terminal);
+  addTerm(member?.hcTerm);
+  const paneRole = extractRotateRoleLabel(pane);
+  const wsDir = normalizeDirPath(workspaceDir || "");
+  for (const rot of activeRotates) {
+    if (!rot || typeof rot !== "object") continue;
+    const rotDir = normalizeDirPath(rot.dir || "");
+    const rotProj = (rot.project || "").trim();
+    const sameProject = rotDir
+      ? Boolean(wsDir && rotDir === wsDir)
+      : rotProj
+        ? Boolean(wsDir && (rotProj === basenameOf(wsDir) || normalizeDirPath(rotProj) === wsDir))
+        : false;
+    if (!sameProject) continue;
+    const rotTerms = [rot.hcTerm, rot.address]
+      .filter((value): value is string => typeof value === "string" && value.trim() !== "")
+      .map((value) => value.trim());
+    const termHit = rotTerms.some((term) => terms.has(term));
+    const roleHit = Boolean(
+      (member && rot.role === member.name)
+      || (paneRole && rot.role === paneRole),
+    );
+    if (termHit || roleHit) return rot;
+  }
+  return null;
+}
+
+const SHELL_SWITCH_ENGINES = new Set(["agy", "antigravity", "claude", "codex"]);
+
+/** 判断引擎是否支持原壳换号（D-112：仅 agy/claude/codex）。 */
+export function isShellSwitchEngine(engine: string | null | undefined): boolean {
+  return SHELL_SWITCH_ENGINES.has((engine ?? "").trim().toLowerCase());
+}
+
 /** 计算活会话菜单中各操作按钮的显隐与禁用状态（覆盖 AT7 各项判定）。 */
 export function computeSessionMenuState(opts: {
   member: WorkspaceMember | null;
   isProject: boolean;
   specialState: SpecialSeatState;
   activeProfileName?: string | null;
+  /** D-109：pane/member 残留 lifecycle 阻塞标签（specialState 为 none 时也视为重生态）。 */
+  rotateBlocked?: boolean;
 }): SessionMenuState {
-  const { member, isProject, specialState, activeProfileName } = opts;
+  const { member, isProject, specialState, rotateBlocked = false } = opts;
   const isActiveSeat = Boolean(isProject && member);
-  const isRotating = specialState === "rotating" || specialState === "rotating_blocked";
-
-  let restartAccountMismatch: { current: string; seat: string } | null = null;
-  const seatProfile = member?.seatAccount?.profileName?.trim() || "";
-  const activeProfile = activeProfileName?.trim() || "";
-  if (isActiveSeat && seatProfile && activeProfile && seatProfile !== activeProfile) {
-    restartAccountMismatch = { current: activeProfile, seat: seatProfile };
-  }
+  const isRotating = specialState === "rotating" || specialState === "rotating_blocked" || rotateBlocked === true;
 
   return {
-    canClose: !isActiveSeat,
-    closeDisabledReason: isActiveSeat ? "seat_active" : null,
+    // D-109：rotating / rotating_blocked 下解除 human 前端入口禁用（不再因新生锁/标签拦截）；
+    // 非重生态的在职席位仍保留 seat_active 提示（不改变既有撤席保护）。
+    canClose: !isActiveSeat || isRotating,
+    closeDisabledReason: !isActiveSeat || isRotating ? null : "seat_active",
     showRotateActions: isActiveSeat,
+    // 兼容既有字段：仅「原 agent 重生」沿用 rotating 禁用；强制重生/换 Agent 重生在 SessionRow 解禁。
     rotateActionsDisabled: isRotating,
-    showCancelRotate: isActiveSeat && isRotating,
-    restartAccountMismatch,
+    // T855 (I-564): allow cancelling rotation even when member is null due to nativeId drift.
+    showCancelRotate: isProject && isRotating,
   };
 }
 
@@ -394,4 +677,58 @@ export function lastPathSegment(rawPath: string): string {
   if (!trimmed || trimmed === "~" || trimmed === "/") return "";
   const idx = trimmed.lastIndexOf("/");
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+/** D-148：仅当会话目录与工作区根目录不同时才展示灰字副标题。 */
+export function shouldShowSessionSubdir(paneCwd: string | null | undefined, workspaceDir: string | null | undefined): boolean {
+  const cwd = normalizeDirPath(paneCwd);
+  return Boolean(cwd) && cwd !== normalizeDirPath(workspaceDir);
+}
+
+/** D-148/C1777：决策短标签文案一律不带数字（总条数仅放 tooltip）。 */
+export function formatDecisionBadgeLabel(shortLabel: string, _count: number): string {
+  return shortLabel.trim();
+}
+
+/** D-148：按行宽计算右侧标签组可展示的高优先级项数；无布局引擎回退全显。 */
+export function computeVisibleBadgeCount(opts: {
+  rowClientWidth: number;
+  reservedNonBadgeWidth: number;
+  badgeWidths: readonly number[];
+  gapPx?: number;
+  overflowPillWidthPx?: number;
+}): number {
+  const k = opts.badgeWidths.length;
+  if (k === 0) return 0;
+  if (!Number.isFinite(opts.rowClientWidth) || opts.rowClientWidth <= 0) return k;
+  const gap = opts.gapPx ?? 4;
+  const plusW = opts.overflowPillWidthPx ?? 24;
+  const budget = opts.rowClientWidth - opts.reservedNonBadgeWidth;
+  let totalAll = 0;
+  for (let i = 0; i < k; i++) totalAll += Math.max(0, opts.badgeWidths[i] ?? 0);
+  if (totalAll + gap * (k - 1) <= budget) return k;
+  for (let m = k - 1; m >= 0; m--) {
+    let sum = 0;
+    for (let i = 0; i < m; i++) sum += Math.max(0, opts.badgeWidths[i] ?? 0);
+    if ((m === 0 ? 0 : sum + gap * m) + plusW <= budget) return m;
+  }
+  return 0;
+}
+
+/** D-148/C1777：汇总工作区待处理数（复活失败/重生失败、权限、未消标决策；每席位决策计 1 件，超阈值不计入）。 */
+export function computeWorkspacePendingCount(opts: {
+  localItems: readonly { specialState: SpecialSeatState; needsPermission: boolean; needsDecision: boolean; decisionCount: number }[];
+  pluginSeats: readonly { needsAttention: boolean; needsDecision: boolean; decisionCount: number }[];
+}): number {
+  let total = 0;
+  for (const it of opts.localItems) {
+    if (it.specialState === "revive_failed" || it.specialState === "rotating_blocked") total += 1;
+    if (it.needsPermission) total += 1;
+    if (it.needsDecision) total += 1;
+  }
+  for (const s of opts.pluginSeats) {
+    if (s.needsAttention) total += 1;
+    if (s.needsDecision) total += 1;
+  }
+  return total;
 }

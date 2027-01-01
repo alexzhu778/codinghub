@@ -5,7 +5,6 @@ import { STORE_PAGES } from "../lib/appShell.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { useT } from "../lib/i18n.ts";
 import { ExternalLink } from "../lib/externalLink.ts";
-import { useSettings } from "../lib/settings.ts";
 import type { KeyMismatch } from "../lib/relay/shellState.ts";
 import { serverScopePath } from "../lib/shellMode.ts";
 import { describeUpdate } from "../lib/updateProgress.ts";
@@ -43,7 +42,7 @@ export function PcApprovalWait({ reason, name, digits = null, flow, onQr, onChec
     switch (reason) {
       case "allow": return t("Press [Approve] on {name}", { name: name ?? t("this PC") });
       case "type": return t("Type this number on {name}", { name: name ?? t("this PC") });
-      case "off": return name === null ? t("Turn on Ovis on the PC") : t("{name} is not answering. Check that Ovis is running on it.", { name });
+      case "off": return name === null ? t("Turn on CodingHub on the PC") : t("{name} is not answering. Check that CodingHub is running on it.", { name });
       case "declined": return t("Not approved. Ask again, then press [Approve] on {name}.", { name: name ?? t("this PC") });
       // the PC turned the request down before anybody was asked (in no account yet, paused after too many tries): nobody declined it
       case "refused": return t("{name} cannot take this device yet", { name: name ?? t("this PC") });
@@ -144,8 +143,8 @@ export function KeyIds({ mismatch, named }: { readonly mismatch: KeyMismatch; re
   );
 }
 
-export const INSTALLER_COMMAND = "curl -fsSL https://ovis.sh/install.sh | sh";
-export const PLUGIN_COMMANDS = "herdr plugin install ovis-sh/ovis\nherdr plugin action invoke devswha.ovis.stop\nherdr plugin action invoke devswha.ovis.start";
+export const INSTALLER_COMMAND = "";
+export const PLUGIN_COMMANDS = "";
 
 function CopyableCommand({ command }: { readonly command: string }) {
   const t = useT();
@@ -172,13 +171,8 @@ export interface RelayShellCardContentProps {
   readonly other?: ReactNode;
 }
 
-/** What continuing agrees to: Ovis's privacy policy (ovis.sh/privacy, in English and Korean), linked. */
 function AgreementLine() {
-  const t = useT();
-  const { resolvedLanguage } = useSettings();
-  const privacy = resolvedLanguage === "ko" ? "https://ovis.sh/ko/privacy/" : "https://ovis.sh/privacy/";
-  const [before = "", after = ""] = t("By continuing, you agree to the {privacy}.").split("{privacy}");
-  return <p className="relay-shell-agreement">{before}<ExternalLink kind="ovis" href={privacy}>{t("Privacy Policy")}</ExternalLink>{after}</p>;
+  return null;
 }
 
 /**
@@ -193,10 +187,10 @@ function PairConfirm({ state, pc, onPair }: { state: Extract<RelayShellProps["st
     <>
       <SheepMascot screen="header" size={56} badge />
       <h1 className="relay-shell-title">{said === "unlisted" ? t("Add {name} to your account?", { name: pc }) : t("Pair with {name}?", { name: pc })}</h1>
-      {said === "unlisted" && <p className="relay-shell-copy">{t("Pairing adds this PC to your Ovis account, so every device of your account can open it. Pair only with a PC you are setting up yourself.")}</p>}
+      {said === "unlisted" && <p className="relay-shell-copy">{t("Pairing adds this PC to your CodingHub account, so every device of your account can open it. Pair only with a PC you are setting up yourself.")}</p>}
       {said === "listed" && <p className="relay-shell-copy">{t("This device joins {name} with your account's key. The PC lists it under Settings → PCs & devices, where it can be removed.", { name: pc })}</p>}
       {said === "own" && <p className="relay-shell-copy">{t("This device gets a key of its own for {name}. The PC lists it under Settings → PCs & devices, where it can be removed.", { name: pc })}</p>}
-      <PcCard name={pc} detail={said === "unlisted" ? t("Your Ovis account") : null} />
+      <PcCard name={pc} detail={said === "unlisted" ? t("Your CodingHub account") : null} />
       {/* the PC's ID is there for whoever wants to compare it, not in the way; the frame's Back says Not now */}
       {said === "unlisted" && (
         <details className="relay-step-details">
@@ -339,7 +333,7 @@ export function RelayShellCardContent({ props, other = null }: RelayShellCardCon
       )}
       {state.kind === "failed" && failure !== null && pairSignIn !== undefined && onSignIn && (
         <div className="relay-shell-pair-signin">
-          <h1 className="relay-shell-hero"><span>{t("Your PCs, anywhere.")}</span>{" "}<span className="relay-shell-hero-quiet">{t("Sign in to your Ovis account")}</span></h1>
+          <h1 className="relay-shell-hero"><span>{t("Your PCs, anywhere.")}</span>{" "}<span className="relay-shell-hero-quiet">{t("Sign in to your CodingHub account")}</span></h1>
           <AccountSignIn nameOnly onSignIn={onSignIn} error={pairSignIn?.kind === "signed-out" ? pairSignIn.error : null} busy={pairSignIn?.kind === "signing-in"}
             busyProvider={pairSignIn?.kind === "signing-in" ? (pairSignIn.provider ?? null) : null} failedProvider={pairSignIn?.kind === "signed-out" ? (pairSignIn.provider ?? null) : null}
             {...(accountProviders ? { providers: accountProviders } : {})} />
@@ -364,11 +358,11 @@ export function RelayShellCardContent({ props, other = null }: RelayShellCardCon
       )}
       {state.kind === "outdated" && (
         <>
-          <h1 className="relay-shell-title">{t("Update Ovis on {name}", { name: pc })}</h1>
-          <p className="relay-shell-copy">{t("{name} runs Ovis {version}; this app needs {min} or newer.", { name: pc, version: state.serverVersion, min: state.minVersion })}</p>
+          <h1 className="relay-shell-title">{t("Update CodingHub on {name}", { name: pc })}</h1>
+          <p className="relay-shell-copy">{t("{name} runs CodingHub {version}; this app needs {min} or newer.", { name: pc, version: state.serverVersion, min: state.minVersion })}</p>
           {state.update.phase === "reading" && <div className="relay-shell-wait"><div className="boot-spinner" aria-hidden="true" /><p className="relay-shell-detail">{t("Checking {name}…", { name: pc })}</p></div>}
-          {state.update.phase === "offer" && <><p className="relay-shell-copy relay-shell-more">{t("Update it from here: the PC installs the latest release and restarts Ovis, then this app reconnects.")}</p><div className="relay-shell-actions"><button type="button" className="btn btn-primary" onClick={onUpdate}>{t("Update now")}</button>{back}</div></>}
-          {state.update.phase === "manual" && <><p className="relay-shell-copy relay-shell-more">{t("Its Ovis does not update itself. On the PC, run the installer:")}</p><CopyableCommand command={INSTALLER_COMMAND} /><p className="relay-shell-copy relay-shell-more">{t("Or, for the herdr plugin, reinstall it and restart Ovis:")}</p><CopyableCommand command={PLUGIN_COMMANDS} /><div className="relay-shell-actions">{retry}{back}</div></>}
+          {state.update.phase === "offer" && <><p className="relay-shell-copy relay-shell-more">{t("Update it from here: the PC installs the latest release and restarts CodingHub, then this app reconnects.")}</p><div className="relay-shell-actions"><button type="button" className="btn btn-primary" onClick={onUpdate}>{t("Update now")}</button>{back}</div></>}
+          {state.update.phase === "manual" && <><p className="relay-shell-copy relay-shell-more">{t("Its CodingHub does not update itself. On the PC, run the installer:")}</p>{INSTALLER_COMMAND && <CopyableCommand command={INSTALLER_COMMAND} />}<p className="relay-shell-copy relay-shell-more">{t("Or, for the herdr plugin, reinstall it and restart CodingHub:")}</p>{PLUGIN_COMMANDS && <CopyableCommand command={PLUGIN_COMMANDS} />}<div className="relay-shell-actions">{retry}{back}</div></>}
           {state.update.phase === "installing" && <div className="relay-shell-wait"><div className="boot-spinner" aria-hidden="true" /><p className="relay-shell-detail">{progress ? `${progress.step}: ${t(progress.label)}` : t("Asking the PC to update…")}</p></div>}
           {state.update.phase === "restarting" && <div className="relay-shell-wait"><div className="boot-spinner" aria-hidden="true" /><p className="relay-shell-detail">{t("Waiting for {name} to restart…", { name: pc })}</p></div>}
           {state.update.phase === "failed" && <><p className="relay-shell-copy relay-shell-more">{t("The update did not finish.")}</p>{state.update.detail !== null && <p className="relay-shell-detail"><code>{state.update.detail}</code></p>}<div className="relay-shell-actions"><button type="button" className="btn btn-primary" onClick={onUpdate}>{t("Update now")}</button>{back}</div></>}

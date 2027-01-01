@@ -4,9 +4,8 @@ import { act, createElement } from "react";
 import { openPage, reactProps, type Page } from "../../../lib/page.fixture.ts";
 import { CodingHubModelsPage } from "./CodingHubModelsPage.tsx";
 
-const BACKUP_NOTE = "将修改该 agent 所有账户的配置文件（含宿主默认目录），修改前自动备份";
-const OFFICIAL_BACKUP_NOTE =
-  "将修改该 agent 所有官方鉴权账户的配置文件（含宿主默认目录），修改前自动备份";
+const BACKUP_NOTE = "修改该 agent 原生及全部官方鉴权副本的配置文件（API 副本不受影响），修改前自动备份";
+const OFFICIAL_BACKUP_NOTE = BACKUP_NOTE;
 
 interface RecordedCall {
   url: string;
@@ -49,6 +48,7 @@ describe("CodingHubModelsPage", () => {
   let savedClaudeDefaultModel: string | null = null;
   let nativeConsistentCopyDiffers = false;
   let claudeGpt6Scenario = false;
+  let agyI591Scenario = false;
 
   /** claude 保存后的最新 GET 形态：panel 与 disk 均已更新为 model。 */
   const claudeUpdatedPayload = (model: string) => {
@@ -217,6 +217,38 @@ describe("CodingHubModelsPage", () => {
               disk: null,
             },
           ],
+        });
+      }
+      if (agent === "antigravity" && agyI591Scenario) {
+        return jsonResponse({
+          runtimeSettings: {
+            defaultModel: "Gemini 4 Neon (High)",
+            defaultThinkingLevel: "high",
+            subagentModel: "Gemini Legacy",
+            subagentThinkingLevel: null,
+            autoCompactEnabled: null,
+            autoCompactTriggerTokens: null,
+          },
+          capabilities: {
+            supportsDefaultModel: true,
+            supportsGlobalThinking: true,
+            thinkingLevels: ["low", "medium", "high", "xhigh"],
+            supportsSubagentModel: true,
+            supportsSubagentThinking: false,
+            subagentThinkingLevels: [],
+            supportsAutoCompactToggle: false,
+            supportsAutoCompactTrigger: true,
+          },
+          availableModels: [
+            { id: "Gemini 4 Neon (High)", label: "Gemini 4 Neon (High)" },
+            { id: "Gemini 4 Carbon (High)", label: "Gemini 4 Carbon (High)" },
+            { id: "Gemini Helium (Low)", label: "Gemini Helium (Low)" },
+            { id: "Gemini Helium (High)", label: "Gemini Helium (High)" },
+            { id: "Gemini Hydrogen (High)", label: "Gemini Hydrogen (High)" },
+            { id: "Orchestrator (Neon)", label: "Orchestrator (Neon)" },
+            { id: "Claude Opus 5.5 (High)", label: "Claude Opus 5.5 (High)" },
+          ],
+          accounts: [],
         });
       }
       if (agent === "codex") {
@@ -542,24 +574,20 @@ describe("CodingHubModelsPage", () => {
   it("shows the backup note beside every editable card save button", async () => {
     await renderPage();
     const text = page.container.textContent ?? "";
-    // 页首说明为成人话版本（不再含 ApiKey 卡等内部术语），卡片底部备份提示不变
+    // Stage 166 D-105 M4-1：页首与卡片底部明确限定仅管理原生环境（native）默认模型与配置
     expect(text).toContain(
-      "修改会写入该 agent 的全部登录账户，只改你动过的项，修改前自动备份。API 条目的模型在 Agent 页各条目里设置。",
+      "本页管理各 Agent 原生环境及全部官方鉴权副本的默认模型与运行设置，只改你动过的项，修改前自动备份并支持失败全量回滚；account-api 副本不受影响。",
     );
     expect(text).not.toContain("ApiKey 卡");
     expect(text).toContain(OFFICIAL_BACKUP_NOTE);
-    expect(text).toContain("将修改该 agent 所有");
-    expect(text).toContain("含宿主默认目录");
+    expect(text).toContain("修改该 agent 原生及全部官方鉴权副本的配置文件（API 副本不受影响）");
     expect(text).toContain("修改前自动备份");
-    expect(text).toContain("官方鉴权账户");
 
-    // 单一 API agent 卡：官方鉴权账户提示；pi/opencode 保留所有账户提示
     const officialOccurrences = text.split(OFFICIAL_BACKUP_NOTE).length - 1;
-    expect(officialOccurrences).toBeGreaterThanOrEqual(5);
+    expect(officialOccurrences).toBeGreaterThanOrEqual(7);
     for (const agent of ["claude", "codex", "antigravity", "kimi", "grok"]) {
       const card = page.container.querySelector(`[data-model-agent="${agent}"]`)!;
       expect(card.textContent ?? "").toContain(OFFICIAL_BACKUP_NOTE);
-      expect(card.textContent ?? "").toContain("官方鉴权账户");
       expect(page.container.querySelector(`[data-model-save="${agent}"]`)).not.toBeNull();
     }
     for (const agent of ["opencode", "pi"]) {
@@ -857,90 +885,31 @@ describe("CodingHubModelsPage", () => {
     ).toBe("跟随全局（当前：默认）");
   });
 
-  it("pi per-model thinking: search/add/change/follow-global/remove/max/unavailable", async () => {
+  it("pi per-model thinking: candidates from availableModels, change level, no add/remove/max", async () => {
     await renderPage();
     const piCard = page.container.querySelector('[data-model-agent="pi"]')!;
-    const entryOf = (id: string) =>
-      page.container.querySelector(`[data-pi-model-entry="${id}"]`)!;
-    // 已录入条目原样带出：等级、当前不可用标记、每模型 reasoningLevels
-    expect(entryOf("pi-preferred-model").textContent ?? "").toContain("pi-preferred-model");
+    const entryOf = (id: string) => page.container.querySelector(`[data-pi-model-entry="${id}"]`);
     expect(q<HTMLSelectElement>('[data-pi-model-thinking="pi-preferred-model"]').value).toBe("high");
     const preferredOptions = [...q<HTMLSelectElement>('[data-pi-model-thinking="pi-preferred-model"]').querySelectorAll("option")].map((o) => (o as HTMLOptionElement).value);
     expect(preferredOptions).toContain("low");
     expect(preferredOptions).toContain("high");
     expect(preferredOptions).not.toContain("medium");
-    // pi-other 的等级来自 capabilities 元数据（medium/max）
     const otherOptions = [...q<HTMLSelectElement>('[data-pi-model-thinking="pi-other-model"]').querySelectorAll("option")].map((o) => (o as HTMLOptionElement).value);
     expect(otherOptions).toContain("medium");
     expect(otherOptions).toContain("max");
-    expect(q<HTMLSelectElement>('[data-pi-model-thinking="pi-other-model"]').value).toBe("");
-    // 标题为「逐模型思考等级（count / max）」且跟随全局首项显示当前全局等级
-    expect(piCard.textContent ?? "").toContain("逐模型思考等级（3 / 4）");
-    expect(piCard.textContent ?? "").not.toContain("已启用模型（");
-    expect(
-      q<HTMLSelectElement>('[data-pi-model-thinking="pi-other-model"]').querySelector("option")!
-        .textContent,
-    ).toBe("跟随全局（当前：high）");
-    // 当前不可用模型保留并可改等级
-    expect(entryOf("gone-model").textContent ?? "").toContain("当前不可用");
-    expect(q<HTMLSelectElement>('[data-pi-model-thinking="gone-model"]').value).toBe("low");
-    expect(piCard.textContent ?? "").toContain("未单独设置的模型跟随全局默认思考等级");
-    expect(piCard.textContent ?? "").not.toContain("Ctrl" + "+P");
-    expect(piCard.textContent ?? "").not.toContain("轮" + "换");
-
-    // 添加（I-311 合并组件）：同一 combobox 既搜索又选择，已录入的不出现在候选中，
-    // 且没有任何原生 <select>「添加」下拉；手填列表外名称不被接受。
-    const addInput = q<HTMLInputElement>('[data-pi-model-search="pi"]');
-    expect(addInput.tagName).toBe("INPUT");
-    expect(addInput.getAttribute("role")).toBe("combobox");
-    expect(page.container.querySelector("select[data-pi-model-add-select='pi']")).toBeNull();
-    await clickEl(addInput);
-    const initialAddValues = comboboxOptionsFor(addInput).map((o) => o.value);
-    expect(initialAddValues).toContain("pi-third-model");
-    expect(initialAddValues).not.toContain("pi-preferred-model");
-    expect(initialAddValues).not.toContain("pi-other-model");
-
-    // 手填列表外名称：不出现自定义项、「添加」保持禁用
-    await typeField(addInput, "not-a-real-model");
-    expect(comboboxOptionsFor(addInput).map((o) => o.value)).toEqual([]);
-    expect(piCard.textContent ?? "").not.toContain("使用“not-a-real-model”");
-    expect(q<HTMLButtonElement>('[data-pi-model-add="pi"]').disabled).toBe(true);
-
-    // 搜索过滤后点选候选，再点「添加」
-    await typeField(addInput, "third");
-    const filteredValues = comboboxOptionsFor(addInput).map((o) => o.value);
-    expect(filteredValues).toEqual(["pi-third-model"]);
-    await clickEl(comboboxOptionsFor(addInput)[0]!.el);
-    expect(q<HTMLInputElement>('[data-pi-model-search="pi"]').value).toBe("pi-third-model");
-    expect(q<HTMLButtonElement>('[data-pi-model-add="pi"]').disabled).toBe(false);
-    await clickEl(q<HTMLButtonElement>('[data-pi-model-add="pi"]'));
-    expect(entryOf("pi-third-model")).not.toBeNull();
-    // 无该模型等级数据时按通用等级列出并注明
-    expect(entryOf("pi-third-model").textContent ?? "").toContain("供应商未提供，按通用等级列出");
-    const thirdOptions = [...q<HTMLSelectElement>('[data-pi-model-thinking="pi-third-model"]').querySelectorAll("option")].map((o) => (o as HTMLOptionElement).value);
-    expect(thirdOptions).toContain("medium");
-    // 达到上限（capabilities.maxEnabledModels = 4）禁用添加
-    expect(piCard.textContent ?? "").toContain("已达到启用模型上限");
-    expect(q<HTMLButtonElement>('[data-pi-model-add="pi"]').disabled).toBe(true);
-    expect(q<HTMLInputElement>('[data-pi-model-search="pi"]').disabled).toBe(true);
-
-    // 改等级、切跟随全局、移除
+    expect(piCard.textContent ?? "").toContain("逐模型思考等级（4）");
+    expect(entryOf("gone-model")).toBeNull();
+    expect(entryOf("zai-coding-cn/glm-5.4")).not.toBeNull();
+    expect(piCard.textContent ?? "").not.toContain("已达到启用模型上限");
+    expect(piCard.querySelector('[data-pi-model-search="pi"]')).toBeNull();
+    expect(piCard.querySelector('[data-pi-model-remove="pi-other-model"]')).toBeNull();
     await selectField(q<HTMLSelectElement>('[data-pi-model-thinking="pi-third-model"]'), "medium");
     await selectField(q<HTMLSelectElement>('[data-pi-model-thinking="pi-preferred-model"]'), "");
-    await clickEl(q<HTMLButtonElement>('[data-pi-model-remove="pi-other-model"]'));
-    expect(page.container.querySelector('[data-pi-model-entry="pi-other-model"]')).toBeNull();
-    expect(q<HTMLButtonElement>('[data-model-save="pi"]').disabled).toBe(false);
-
     await clickEl(q<HTMLButtonElement>('[data-model-save="pi"]'));
     const puts = putCallsFor("pi");
     expect(puts.length).toBe(1);
     const body = puts[0]!.body ?? {};
-    expect(Object.prototype.hasOwnProperty.call(body, "defaultModel")).toBe(false);
-    expect(body.enabledModels).toEqual([
-      { id: "pi-preferred-model", provider: "custom", label: "Preferred" },
-      { id: "gone-model", provider: "old-provider" },
-      { id: "pi-third-model" },
-    ]);
+    expect(Object.prototype.hasOwnProperty.call(body, "enabledModels")).toBe(false);
     expect(body.modelThinkingLevels).toEqual({ "gone-model": "low", "pi-third-model": "medium" });
   });
 
@@ -1116,5 +1085,31 @@ describe("CodingHubModelsPage", () => {
     await clickEl(clearButton);
     expect(field().value).toBe("");
     expect(save().disabled).toBe(false);
+  });
+
+  it("I-591 antigravity 展示 Subagent 模型（软控制）、合并基座选项、Orchestrator 置灰、已下架回显", async () => {
+    agyI591Scenario = true;
+    try {
+      await renderPage();
+
+      const card = page.container.querySelector('[data-model-agent="antigravity"]') as HTMLElement;
+      expect(card.textContent).toContain("Subagent 模型（软控制）");
+      expect(card.textContent).toContain("subcli");
+      expect(card.querySelector('[data-model-subagent-thinking="antigravity"]')).toBeNull();
+
+      const subSelect = card.querySelector<HTMLSelectElement>('[data-model-subagent-model="antigravity"]')!;
+      const optTexts = Array.from(subSelect.options).map((o) => o.textContent);
+      expect(optTexts).toEqual(["默认", "Gemini Helium", "Gemini Hydrogen", "Gemini Legacy（已下架）"]);
+      expect(subSelect.value).toBe("Gemini Legacy");
+      expect(subSelect.disabled).toBe(false);
+
+      // Switch defaultModel to Orchestrator (Neon) -> subagent select disabled with hint
+      const defaultInput = card.querySelector<HTMLInputElement>('[data-model-default-model="antigravity"]')!;
+      await typeField(defaultInput, "Orchestrator (Neon)");
+      expect(subSelect.disabled).toBe(true);
+      expect(card.textContent).toContain("由 Orchestrator 自己编排");
+    } finally {
+      agyI591Scenario = false;
+    }
   });
 });

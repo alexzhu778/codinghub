@@ -47,7 +47,7 @@ fn session_id_validation_and_resume_argv_work() {
     );
     assert_eq!(
         build_resume_argv(AgentKind::Pi, "pi-ses-1", true, &[]).unwrap(),
-        vec!["pi", "--approve", "--session", "pi-ses-1"]
+        vec!["pi", "--session", "pi-ses-1"]
     );
     assert_eq!(
         build_resume_argv(AgentKind::Pi, "pi-ses-1", false, &[]).unwrap(),
@@ -96,7 +96,7 @@ fn session_id_validation_and_resume_argv_work() {
     );
     assert_eq!(
         build_launch_argv(AgentKind::Pi, true, &[]),
-        vec!["pi", "--approve"]
+        vec!["pi"]
     );
     assert_eq!(
         build_launch_argv(AgentKind::Kimi, true, &[]),
@@ -2687,6 +2687,9 @@ fn merge_agent_sessions_keeps_conflicted_none_across_three_or_more_same_timestam
         lifecycle: None,
         profile_name: profile.map(str::to_string),
         profile_id: None,
+        resumable: true,
+        unresumable_reason: None,
+        resume_uses_native_account: false,
     };
     let ts = "2026-12-03T10:00:00Z";
     let ts_old = "2026-12-03T09:00:00Z";
@@ -4793,4 +4796,89 @@ fn antigravity_trash_restores_summaries_for_production_discovery_and_handles_mul
         purge_expired_trash(&trash_root, t0 + chrono::Duration::days(365)).unwrap(),
         0
     );
+}
+
+#[test]
+fn stage166_t5_opencode_v2_session_lookup_excludes_occupied_and_reads_readonly() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let proj = tmp.path().join("project-a");
+    let fake_proc = tmp.path().join("proc");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&fake_proc).unwrap();
+    let oc_data = home.join(".local/share/opencode");
+    fs::create_dir_all(&oc_data).unwrap();
+    let db_path = oc_data.join("opencode.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                directory TEXT,
+                time_updated INTEGER,
+                time_archived INTEGER
+            );",
+        )
+        .unwrap();
+        let proj_str = proj.display().to_string();
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, directory, time_updated, time_archived) VALUES (?1, NULL, ?2, 300, NULL)",
+            rusqlite::params!["oc-sess-newest", proj_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, directory, time_updated, time_archived) VALUES (?1, NULL, ?2, 200, NULL)",
+            rusqlite::params!["oc-sess-second", proj_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, directory, time_updated, time_archived) VALUES (?1, 'oc-sess-newest', ?2, 400, NULL)",
+            rusqlite::params!["oc-sess-child", proj_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, directory, time_updated, time_archived) VALUES (?1, NULL, ?2, 500, 1)",
+            rusqlite::params!["oc-sess-archived", proj_str],
+        )
+        .unwrap();
+    }
+    let bytes_before = fs::read(&db_path).unwrap();
+
+    let term = HerdrTerminal {
+        address: "t-oc-1".into(),
+        name: None,
+        labels: BTreeMap::new(),
+        argv: vec!["opencode".into()],
+        agent: None,
+        cwd: proj.display().to_string(),
+        state: "live".into(),
+        status: None,
+        turn: None,
+        created_ms: None,
+        pid: None,
+        foreground: None,
+    };
+    // Without occupied exclusion -> returns newest top-level unarchived session.
+    let mut occupied = std::collections::HashSet::new();
+    let found1 = lookup_session_id_for_terminal_in_proc_excluding(
+        &home,
+        AgentKind::Opencode,
+        &term,
+        &fake_proc,
+        &occupied,
+    );
+    assert_eq!(found1.as_deref(), Some("oc-sess-newest"));
+
+    // Excluding oc-sess-newest -> returns oc-sess-second (skips child & archived).
+    occupied.insert("oc-sess-newest".to_string());
+    let found2 = lookup_session_id_for_terminal_in_proc_excluding(
+        &home,
+        AgentKind::Opencode,
+        &term,
+        &fake_proc,
+        &occupied,
+    );
+    assert_eq!(found2.as_deref(), Some("oc-sess-second"));
+    assert_eq!(fs::read(&db_path).unwrap(), bytes_before, "opencode.db must remain byte-identical");
 }

@@ -50,6 +50,7 @@ export const SIDEBAR_KO: Record<string, string> = {
   "Delete the checkout of {name}?": "{name}의 체크아웃을 삭제할까요?",
   "The folder at {path} is deleted and the workspace closes. The branch stays.": "{path} 폴더가 삭제되고 워크스페이스가 닫힙니다. 브랜치는 남습니다.",
   "Delete anyway": "그래도 삭제",
+  "Close anyway": "그래도 닫기",
   "{n} panes and {m} worktree workspaces close with it; the agents in them stop, and the checkouts stay.": "패널 {n}개와 워크트리 워크스페이스 {m}개가 함께 닫히고, 안의 에이전트가 멈춥니다. 체크아웃은 남습니다.",
   "{n} pane and {m} worktree workspaces close with it; the agents in them stop, and the checkouts stay.": "패널 {n}개와 워크트리 워크스페이스 {m}개가 함께 닫히고, 안의 에이전트가 멈춥니다. 체크아웃은 남습니다.",
   "{n} panes and {m} worktree workspace close with it; the agents in them stop, and the checkout stays.": "패널 {n}개와 워크트리 워크스페이스 {m}개가 함께 닫히고, 안의 에이전트가 멈춥니다. 체크아웃은 남습니다.",

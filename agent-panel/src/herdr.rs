@@ -281,6 +281,18 @@ impl HerdrClient {
         rows: u16,
         history: usize,
     ) -> Result<HerdrAttachStream> {
+        self.attach_framed_inner(target, cols, rows, history, None)
+            .await
+    }
+
+    async fn attach_framed_inner(
+        &self,
+        target: &str,
+        cols: u16,
+        rows: u16,
+        history: usize,
+        resize_notifications: Option<bool>,
+    ) -> Result<HerdrAttachStream> {
         let socket_path = self.socket_path();
         let socket_str = socket_path.display().to_string();
 
@@ -338,17 +350,21 @@ impl HerdrClient {
                 }));
             }
 
+            let mut attach_params = json!({
+                "terminal": target,
+                "observe": false,
+                "history": history,
+                "cols": cols.max(1),
+                "rows": rows.max(1),
+            });
+            if let Some(rn) = resize_notifications {
+                attach_params["resize_notifications"] = json!(rn);
+            }
             let attach_req = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "terminal.attach",
-                "params": {
-                    "terminal": target,
-                    "observe": false,
-                    "history": history,
-                    "cols": cols,
-                    "rows": rows,
-                }
+                "params": attach_params,
             }))?;
             write_half
                 .write_all(&encode_frame(0, KIND_DATA, &attach_req))
@@ -456,9 +472,71 @@ impl HerdrClient {
         .await
     }
 
+    /// C796: Send text via a short-lived `terminal.attach` at the terminal's current `(cols, rows)`
+    /// (so nothing is resized, matching `codinghub-ovisd` / upstream Ovis `adapter.ts:type()`)
+    /// with bracketed paste, followed by a separate `terminal.keys(["Enter"])` after `submit_delay`.
+    pub async fn send_paste_and_enter(
+        &self,
+        target: &str,
+        text: &str,
+        submit_delay: Duration,
+    ) -> Result<()> {
+        let clean = normalize_paste_text(text);
+        let raw_term = self
+            .call("terminal.get", json!({ "terminal": target }))
+            .await?;
+        let cols = raw_term
+            .get("cols")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(80)
+            .max(1);
+        let rows = raw_term
+            .get("rows")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(24)
+            .max(1);
+        let mut attach = self
+            .attach_framed_inner(target, cols, rows, 0, Some(false))
+            .await?;
+        let paste_payload = format!("\x1b[200~{clean}\x1b[201~");
+        attach
+            .writer
+            .write_all(&encode_frame(
+                attach.channel,
+                KIND_DATA,
+                paste_payload.as_bytes(),
+            ))
+            .await?;
+        attach.writer.flush().await?;
+        let _ = attach
+            .writer
+            .write_all(&encode_frame(attach.channel, KIND_CLOSE, &[]))
+            .await;
+        let _ = attach.writer.flush().await;
+        let _ = attach.writer.shutdown().await;
+        drop(attach);
+
+        if !submit_delay.is_zero() {
+            tokio::time::sleep(submit_delay).await;
+        }
+        self.send_keys(target, vec!["Enter".to_string()]).await?;
+        Ok(())
+    }
+
     pub async fn interrupt(&self, target: &str) -> Result<Value> {
         self.call("terminal.interrupt", json!({ "terminal": target }))
             .await
+    }
+
+    /// D-107：keep 开关——开启后主程序死亡（含信号死）时 herdr 原地补 shell
+    /// （同 t 编号/标签/cwd）；关闭后恢复普通语义。参数 {terminal, keep}，返回 Terminal。
+    pub async fn keep_terminal(&self, target: &str, keep: bool) -> Result<HerdrTerminal> {
+        let res = self
+            .call("terminal.keep", json!({ "terminal": target, "keep": keep }))
+            .await?;
+        serde_json::from_value(res).context("failed to parse terminal.keep response")
     }
 
     pub async fn kill(&self, target: &str) -> Result<Value> {
@@ -667,6 +745,16 @@ fn check_rpc_error(reply: &Value) -> Result<()> {
         }));
     }
     Ok(())
+}
+
+fn normalize_paste_text(text: &str) -> String {
+    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = unified.trim_matches('\n');
+    if trimmed.ends_with('\\') {
+        format!("{trimmed} ")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn env_to_btree(map: HashMap<String, String>) -> BTreeMap<String, String> {
@@ -926,5 +1014,113 @@ mod tests {
         let t_none: HerdrTerminal = serde_json::from_value(json!({ "address": "t3" })).unwrap();
         assert_eq!(t_none.foreground_pid(), None);
         assert!(t_none.foreground_argv().is_empty());
+    }
+
+    #[tokio::test]
+    async fn c796_send_paste_and_enter_uses_non_resizing_attach_and_enter_key() {
+        let tmp = tempdir().unwrap();
+        let sock_path = tmp.path().join("herdr-paste.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: terminal.get to query current (cols, rows) without resizing
+            let (stream0, _) = listener.accept().await.unwrap();
+            let (r0, mut w0) = stream0.into_split();
+            let mut reader0 = BufReader::new(r0);
+            let mut get_line = String::new();
+            reader0.read_line(&mut get_line).await.unwrap();
+            let get_req: Value = serde_json::from_str(&get_line).unwrap();
+            assert_eq!(get_req["method"], "terminal.get");
+            assert_eq!(get_req["params"]["terminal"], "t-pi");
+            let get_resp = json!({
+                "jsonrpc": "2.0",
+                "id": get_req["id"],
+                "result": {
+                    "address": "t-pi",
+                    "cols": 180,
+                    "rows": 45
+                }
+            });
+            w0.write_all(format!("{get_resp}\n").as_bytes())
+                .await
+                .unwrap();
+            w0.flush().await.unwrap();
+
+            // Connection 2: framed terminal.attach preserving current (180, 45) + bracketed paste + close
+            let (stream1, _) = listener.accept().await.unwrap();
+            let (r1, mut w1) = stream1.into_split();
+            let mut reader1 = BufReader::new(r1);
+
+            let mut hello_line = String::new();
+            reader1.read_line(&mut hello_line).await.unwrap();
+            let hello_req: Value = serde_json::from_str(&hello_line).unwrap();
+            assert_eq!(hello_req["method"], "hello");
+            assert_eq!(hello_req["params"]["framed"], true);
+            let hello_resp = json!({
+                "jsonrpc": "2.0",
+                "id": hello_req["id"],
+                "result": { "framed": true }
+            });
+            w1.write_all(format!("{hello_resp}\n").as_bytes())
+                .await
+                .unwrap();
+            w1.flush().await.unwrap();
+
+            let (ch, kind, payload) = read_frame(&mut reader1).await.unwrap().unwrap();
+            assert_eq!((ch, kind), (0, KIND_DATA));
+            let attach_req: Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(attach_req["method"], "terminal.attach");
+            assert_eq!(attach_req["params"]["terminal"], "t-pi");
+            assert_eq!(attach_req["params"]["observe"], false);
+            assert_eq!(attach_req["params"]["history"], 0);
+            assert_eq!(attach_req["params"]["cols"], 180);
+            assert_eq!(attach_req["params"]["rows"], 45);
+            assert_eq!(attach_req["params"]["resize_notifications"], false);
+
+            let attach_resp = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": attach_req["id"],
+                "result": { "channel": 5 }
+            }))
+            .unwrap();
+            w1.write_all(&encode_frame(0, KIND_DATA, &attach_resp))
+                .await
+                .unwrap();
+            w1.flush().await.unwrap();
+
+            let (dc, dk, dp) = read_frame(&mut reader1).await.unwrap().unwrap();
+            assert_eq!((dc, dk), (5, KIND_DATA));
+            assert_eq!(dp, b"\x1b[200~line1\nline2\\ \x1b[201~");
+
+            let (cc, ck, cp) = read_frame(&mut reader1).await.unwrap().unwrap();
+            assert_eq!((cc, ck, cp), (5, KIND_CLOSE, Vec::new()));
+
+            // Connection 3: terminal.keys(["Enter"])
+            let (stream2, _) = listener.accept().await.unwrap();
+            let (r2, mut w2) = stream2.into_split();
+            let mut reader2 = BufReader::new(r2);
+            let mut keys_line = String::new();
+            reader2.read_line(&mut keys_line).await.unwrap();
+            let keys_req: Value = serde_json::from_str(&keys_line).unwrap();
+            assert_eq!(keys_req["method"], "terminal.keys");
+            assert_eq!(keys_req["params"]["terminal"], "t-pi");
+            assert_eq!(keys_req["params"]["keys"], json!(["Enter"]));
+            let keys_resp = json!({
+                "jsonrpc": "2.0",
+                "id": keys_req["id"],
+                "result": { "ok": true }
+            });
+            w2.write_all(format!("{keys_resp}\n").as_bytes())
+                .await
+                .unwrap();
+            w2.flush().await.unwrap();
+        });
+
+        let client = HerdrClient::with_socket(tmp.path().to_path_buf(), sock_path);
+        client
+            .send_paste_and_enter("t-pi", "\r\nline1\r\nline2\\\r\n", Duration::from_millis(10))
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 }

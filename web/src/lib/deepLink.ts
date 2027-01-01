@@ -50,7 +50,7 @@ export function slugOf(label: string | null | undefined): string {
   return (end > SLUG_MAX / 2 ? cut.slice(0, end) : words.slice(0, SLUG_MAX)).replace(/-+$/, "");
 }
 
-const MOVED_SETTINGS: Readonly<Record<string, string>> = { integrations: "agents", voice: "chat", remote: "environments", devices: "environments" };
+const MOVED_SETTINGS: Readonly<Record<string, string>> = { integrations: "agents", voice: "chat", browser: "chat", remote: "environments", devices: "environments" };
 const MOVED_SECTIONS: Readonly<Record<string, string>> = { voice: "voice", remote: "remote" };
 
 export function currentSettingsPage(page: string): string;

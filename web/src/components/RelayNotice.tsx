@@ -10,23 +10,23 @@ export function relayNoticeText(t: Translate, notice: RelayNoticeInfo, locale?: 
     case "sign-in-grace":
       return {
         text: notice.enforceAt !== null
-          ? t("Sign in to keep using the Ovis relay after {date}. Same Wi-Fi, Tailscale and your own relay keep working without an account.", { date: new Date(notice.enforceAt).toLocaleDateString(locale) })
-          : t("Sign-in will be required for the Ovis relay. Same Wi-Fi, Tailscale and your own relay keep working without an account."),
+          ? t("Sign in to keep using the CodingHub relay after {date}. Same Wi-Fi, Tailscale and your own relay keep working without an account.", { date: new Date(notice.enforceAt).toLocaleDateString(locale) })
+          : t("Sign-in will be required for the CodingHub relay. Same Wi-Fi, Tailscale and your own relay keep working without an account."),
         actionLabel: t("Sign in"),
       };
     case "sign-in-required":
       return {
-        text: t("The Ovis relay needs an Ovis account. Sign in, or connect over the same Wi-Fi or Tailscale."),
+        text: t("The CodingHub relay needs an CodingHub account. Sign in, or connect over the same Wi-Fi or Tailscale."),
         actionLabel: t("Sign in"),
       };
     case "not-listed":
       return {
-        text: t("Add this PC to your Ovis account to use the Ovis relay, or connect over the same Wi-Fi or Tailscale."),
+        text: t("Add this PC to your CodingHub account to use the CodingHub relay, or connect over the same Wi-Fi or Tailscale."),
         actionLabel: t("Account"),
       };
     case "pc-limit":
       return {
-        text: t("This account has reached its PC limit on the Ovis relay. Remove a PC you no longer use, or connect over the same Wi-Fi or Tailscale."),
+        text: t("This account has reached its PC limit on the CodingHub relay. Remove a PC you no longer use, or connect over the same Wi-Fi or Tailscale."),
         actionLabel: t("PCs & devices"),
       };
     case "data-limit":

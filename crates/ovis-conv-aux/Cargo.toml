@@ -1,0 +1,40 @@
+[package]
+name = "ovis-conv-aux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+js-blank.workspace = true
+ovis-agent-rules.workspace = true
+ovis-approvals-ext.workspace = true
+ovis-claude-transcript.workspace = true
+ovis-codex-rollout-parser.workspace = true
+ovis-conversation-and-ledgers.workspace = true
+ovis-copilot-reader.workspace = true
+ovis-devin-muse-pack.workspace = true
+ovis-dialogs-core.workspace = true
+ovis-dialogs-registry-records.workspace = true
+ovis-herdr-client.workspace = true
+ovis-herdr-core-proto.workspace = true
+ovis-launch-process-utils.workspace = true
+ovis-opencode-core.workspace = true
+ovis-opencode-runtime.workspace = true
+ovis-outcome.workspace = true
+ovis-pane-state.workspace = true
+ovis-pi-codex-readers.workspace = true
+ovis-pi-omp-stores.workspace = true
+ovis-skills-scanner.workspace = true
+ovis-store-primitives.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

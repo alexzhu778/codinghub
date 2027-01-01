@@ -25,6 +25,13 @@ argvIdRegex = '--resume\s+([A-Za-z0-9._-]+)'
 binary = "claude"
 fullAccessFlags = ["--dangerously-skip-permissions"]
 
+[engine.activityProbe]
+tier = "certified"
+
+[engine.launchPrompt]
+mode = "positional"
+flag = ""
+
 [engine.sessionStore]
 type = "claudeJson"
 sessionsDir = "~/.claude/sessions"
@@ -349,8 +356,8 @@ default_level = "high"
 
 # 阶段 092 S5：会话内重生活参数（/new 路径、原生 id 读取方式、合法档位集合）。
 [engine.rotate]
-supportsInPlaceNew = true
-newSessionCommand = "/new"
+supportsInPlaceNew = false
+newSessionCommand = ""
 postNewCommandTemplate = ""
 newIdSource = "transcript_latest"
 allowedEfforts = ["low", "medium", "high", "xhigh", "max"]

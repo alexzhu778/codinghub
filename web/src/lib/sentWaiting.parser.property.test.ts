@@ -81,3 +81,36 @@ test("a sent message without a transcript record remains recoverable after the a
     } finally { waiting.forgetWaitingSends(key); }
   }));
 });
+
+test("I-669 ②: sendAnyway settles on a new user turn ending with sent words; non-sendAnyway, mismatch, and no new turn keep strict behavior", () => {
+  const key = "property:send-anyway-suffix";
+  try {
+    waiting.settleWaitingSends(key, [turn("user", "earlier", base)], base, true);
+    waiting.rememberWaitingSend(key, "follow up", base + 500, waiting.waitingBaseline(key, 0, base), undefined, true);
+    waiting.settleWaitingSends(key, [turn("user", "earlier", base), turn("user", "stale prefix follow up", base + 1_000)], base + 1_000, true);
+    expect(left(key)).toEqual([]);
+
+    // ordinary send stays strict ===
+    waiting.rememberWaitingSend(key, "plain msg", base + 1_500, waiting.waitingBaseline(key, 0, base + 1_500));
+    waiting.settleWaitingSends(key, [turn("user", "earlier", base), turn("user", "stale prefix follow up", base + 1_000), turn("user", "prefix plain msg", base + 2_000)], base + 2_000, true);
+    expect(left(key)).toEqual(["plain msg"]);
+    waiting.forgetWaitingSends(key);
+
+    // sendAnyway with suffix mismatch stays waiting
+    waiting.settleWaitingSends(key, [turn("user", "prefix other", base)], base, true);
+    waiting.rememberWaitingSend(key, "other", base + 500, waiting.waitingBaseline(key, 0, base), undefined, true);
+    waiting.settleWaitingSends(key, [turn("user", "prefix other", base), turn("user", "other trailing", base + 1_000)], base + 1_000, true);
+    expect(left(key)).toEqual(["other"]);
+    waiting.forgetWaitingSends(key);
+
+    // sendAnyway with no new turn marks unanswered after 60s
+    const prior = turn("user", "prefix lone", base);
+    waiting.settleWaitingSends(key, [prior], base, true);
+    waiting.rememberWaitingSend(key, "lone", base + 500, waiting.waitingBaseline(key, 0, base), undefined, true);
+    waiting.restingSince(key, base + 1_000);
+    waiting.observeWaitingClock(key, stamp(base + 61_000), base + 61_000, base + 61_000, true);
+    waiting.settleWaitingSends(key, [prior], base + 61_000, true);
+    waiting.markUnanswered(key, base + 61_001);
+    expect(waiting.currentWaitingSends(key).map(({ text, unanswered }) => [text, unanswered])).toEqual([["lone", true]]);
+  } finally { waiting.forgetWaitingSends(key); }
+});

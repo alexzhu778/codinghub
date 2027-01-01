@@ -190,6 +190,41 @@
   font-size: 12px;
 }
 
+[data-ch-api-pool-page="1"] [data-apipool-models="1"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+[data-ch-api-pool-page="1"] .ch-apipool-models-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+[data-ch-api-pool-page="1"] .ch-apipool-models-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-models="1"] label {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-width: 0;
+  word-break: break-word;
+}
+
+[data-ch-api-pool-page="1"] [data-apipool-models="1"] label input[type="checkbox"] {
+  flex-shrink: 0;
+  margin: 0;
+}
+
 [data-ch-api-pool-page="1"] input[type="text"],
 [data-ch-api-pool-page="1"] input[type="password"],
 [data-ch-api-pool-page="1"] select {

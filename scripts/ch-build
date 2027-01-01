@@ -1,0 +1,396 @@
+#!/usr/bin/env bash
+# ch-build <cmd...> — guarded wrapper for heavy builds/tests (Stage 196 + Errata C1670).
+# Hot-reads ~/.config/codinghub/limits.json (buildSlots 1..=3, default 1); per-slot 5G / 400% / JOBS=3 / swap=0;
+# forces CARGO_TARGET_DIR=<cache_root>/<proj>/cargo/host-slot-<k> (env CH_BUILD_CACHE_ROOT -> ch-build.conf cache_root -> ~/.cache/codinghub/build);
+# same-slot artifacts overwritten across copies (copy outputs inside same ch-build); nested calls keep outer slot;
+# dual leader guard (exit 4); disk >= 6 GB + 6-condition cache-only cleanup (exit 75); memory wait + 5% OOM watchdog.
+set -u
+[[ $# -gt 0 ]] || { echo "usage: ch-build <cmd...>" >&2; exit 2; }
+
+_ch_rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+_ch_limits_file="${CODINGHUB_LIMITS_FILE:-$HOME/.config/codinghub/limits.json}"
+_ch_cgroup_file="${CH_BUILD_CGROUP_FILE:-/proc/self/cgroup}"
+_ch_meminfo_file="${CH_BUILD_MEMINFO_FILE:-/proc/meminfo}"
+_ch_slice="${CH_BUILD_SLICE:-app-chbuild.slice}"
+_ch_systemd_run="${CH_BUILD_SYSTEMD_RUN_BIN:-/usr/bin/systemd-run}"
+_ch_min_disk_gb="${CH_BUILD_MIN_DISK_GB:-6}"
+_ch_mem_wait_max_sec="${CH_BUILD_MEM_WAIT_MAX_SEC:-300}"
+_ch_mem_poll_sec="${CH_BUILD_MEM_POLL_SEC:-3}"
+_ch_oom_grace_sec="${CH_BUILD_OOM_GRACE_SEC:-4}"
+_ch_jobs="${CH_BUILD_JOBS:-3}"; [[ "$_ch_jobs" =~ ^[1-4]$ ]] || _ch_jobs=3
+# I-572: restore default SIGINT/SIGQUIT for children (async/background parents leave them ignored).
+_ch_sig_args=()
+/usr/bin/env --default-signal=INT --default-signal=QUIT true 2>/dev/null && _ch_sig_args=(--default-signal=INT --default-signal=QUIT)
+_ch_read_conf_cache_root() {
+  local _cf="$1" _v=""
+  [[ -r "$_cf" ]] || return 0
+  _v="$(awk -F= '/^[[:space:]]*cache_root[[:space:]]*=/{v=$2; sub(/#.*/,"",v); gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); print v; exit}' "$_cf" 2>/dev/null || true)"
+  _v="${_v/#\~\//$HOME/}"
+  printf '%s' "$_v"
+}
+_ch_dir_mounted() {
+  local _d="$1"
+  [[ -n "$_d" && -z "${CH_BUILD_FORCE_FALLBACK:-}" ]] && command -v findmnt >/dev/null 2>&1 \
+    && timeout 2s findmnt -M "$_d" >/dev/null 2>&1 \
+    && [[ "$(timeout 2s stat -c %d "$_d" 2>/dev/null)" != "$(timeout 2s stat -c %d "$(dirname -- "$_d")" 2>/dev/null)" ]] \
+    && [[ -w "$_d" ]]
+}
+_ch_conf_base_ready() {
+  local _b="$1"
+  [[ -n "$_b" && -z "${CH_BUILD_FORCE_FALLBACK:-}" ]] || return 1
+  if [[ "$_b" == /mnt/* || "$_b" == /media/* ]]; then _ch_dir_mounted "$_b" || return 1; fi
+  mkdir -p "${_b}/${_ch_proj_name}/cargo" 2>/dev/null && [[ -w "${_b}/${_ch_proj_name}/cargo" ]]
+}
+_ch_touch_slot_meta() {
+  local _sd="$1"
+  [[ -n "$_sd" && -d "$_sd" ]] || return 0
+  [[ -f "$_sd/CACHEDIR.TAG" ]] || printf 'Signature: 8a477f597d28d172789f06886806bc55\n' >"$_sd/CACHEDIR.TAG" 2>/dev/null || true
+  printf '%s\n' "$(date +%s)" >"$_sd/.ch-last-used.tmp.$$" 2>/dev/null && mv -f "$_sd/.ch-last-used.tmp.$$" "$_sd/.ch-last-used" 2>/dev/null || true
+}
+_ch_slot_lock_busy() {
+  local _sn="$1" _lf="$_ch_lock"
+  [[ "$_sn" =~ ^host-slot-([1-3])$ ]] || return 1
+  local _idx="${BASH_REMATCH[1]}"; (( _idx > 1 )) && _lf="${_ch_lock}${_idx}"
+  [[ -e "$_lf" ]] || return 1
+  ( exec 8<"$_lf" 2>/dev/null && flock -n 8 ) >/dev/null 2>&1 && return 1 || return 0
+}
+_ch_maybe_lru_evict_cache() {
+  local _base="$1" _tier="$2" _cur="$3" _now _max_kb _min_age=0 _used=0 _avail=0 _d _bn _ts _sz _cand=() _line _tr _hit=0
+  [[ -n "$_base" && -d "$_base" ]] || return 0
+  _now="$(date +%s)"
+  if [[ "$_tier" == "1" ]]; then
+    _max_kb="${CH_BUILD_TIER1_MAX_KB:-209715200}"; _min_age="${CH_BUILD_LRU_MIN_AGE_SEC:-604800}"
+    if [[ -n "${CH_BUILD_TIER1_USED_KB_FILE:-}" && -r "$CH_BUILD_TIER1_USED_KB_FILE" ]]; then
+      _used="$(awk 'NR==1{print int($1)}' "$CH_BUILD_TIER1_USED_KB_FILE")"
+    else _used="$(df -Pk "$_base" 2>/dev/null | awk 'NR==2{print int($3)}')"; fi
+    (( ${_used:-0} > _max_kb )) || return 0
+  else
+    _max_kb="${CH_BUILD_TIER2_MAX_KB:-41943040}"
+    _min_age="${CH_BUILD_TIER2_LRU_MIN_AGE_SEC:-86400}"
+    for _d in "$_base"/*/cargo/*; do
+      [[ -d "$_d" && ! -L "$_d" ]] || continue
+      _bn="$(basename -- "$_d")"; [[ "$_bn" == .* ]] && continue
+      _sz="$(du -sk -- "$_d" 2>/dev/null | awk '{print int($1)}')"
+      _used=$(( _used + ${_sz:-0} ))
+    done
+    _avail="$(df -Pk "$_base" 2>/dev/null | awk 'NR==2{print int($4)}')"
+    (( _used > _max_kb || ${_avail:-999999999} < _ch_min_disk_kb )) || return 0
+  fi
+  for _d in "$_base"/*/cargo/*; do
+    [[ -d "$_d" && ! -L "$_d" ]] || continue
+    _bn="$(basename -- "$_d")"; [[ "$_bn" == .* ]] && continue
+    [[ -f "$_d/CACHEDIR.TAG" || -f "$_d/.ch-last-used" ]] || continue
+    [[ "$_d" == "$_cur" ]] && continue
+    _ch_slot_lock_busy "$_bn" && continue
+    if [[ ! -f "$_d/.ch-last-used" ]]; then
+      _ch_touch_slot_meta "$_d"; continue
+    fi
+    _ts="$(awk 'NR==1{print int($1)}' "$_d/.ch-last-used" 2>/dev/null || echo 0)"
+    (( _now - _ts < _min_age )) && continue
+    _ch_dir_in_use "$_d" && continue
+    _cand+=("$_ts|$_d")
+  done
+  if (( ${#_cand[@]} == 0 )); then
+    echo "ch-build: cache over threshold (${_used} KB > ${_max_kb} KB) but no eligible idle dir >= ${_min_age}s to evict" >&2
+    return 0
+  fi
+  while IFS='|' read -r _ts _d; do
+    [[ -n "$_d" && -d "$_d" ]] || continue
+    _sz="$(du -sk -- "$_d" 2>/dev/null | awk '{print int($1)}')"
+    _tr="$(dirname -- "$_d")/.ch-trash-$$-$(date +%s%N 2>/dev/null || echo 0)"
+    echo "ch-build: LRU evicting $_d (last-used=$_ts, size=${_sz:-0}KB)" >&2
+    mv -- "$_d" "$_tr" 2>/dev/null && rm -rf -- "$_tr" 2>/dev/null && _hit=1 && _used=$(( _used - ${_sz:-0} ))
+    (( _used <= _max_kb )) && break
+  done < <(printf '%s\n' "${_cand[@]}" | sort -t'|' -k1,1n)
+  if (( _hit )) && [[ "$_tier" == "1" && -n "${CH_BUILD_TIER1_USED_KB_FILE:-}" && -w "$CH_BUILD_TIER1_USED_KB_FILE" ]]; then
+    printf '%s\n' "$(( _used > 0 ? _used : 0 ))" >"$CH_BUILD_TIER1_USED_KB_FILE" 2>/dev/null || true
+  fi
+}
+
+_ch_find_project_root() {
+  local _c="${CH_BUILD_PROJECT_ROOT:-${CODINGHUB_PROJECT_ROOT:-}}" _d="$PWD"
+  if [[ -n "$_c" && -d "$_c" ]]; then printf '%s\n' "$_c"; return 0; fi
+  while [[ "$_d" != "/" && -n "$_d" ]]; do
+    [[ -f "$_d/ledger/roster.md" ]] && { printf '%s\n' "$_d"; return 0; }
+    _d="$(dirname -- "$_d")"
+  done
+  return 1
+}
+_ch_is_solo_leader_roster() {
+  [[ -n "$1" && -f "$1/ledger/roster.md" ]] || return 1
+  awk '/^##[[:space:]]+成员/{m=1;next} /^##[[:space:]]+/{m=0} m&&/^\|/{
+    n=split($0,a,"|"); if(n>=4){p=a[3]; gsub(/^[[:space:]]+|[[:space:]]+$/,"",p)
+      if(p=="supervisor"){for(i=4;i<=n;i++){c=a[i]; gsub(/^[[:space:]]+|[[:space:]]+$/,"",c)
+        if(c=="⏸"||tolower(c)=="disabled"||tolower(c)=="off"||c=="停用"||c=="已移除"||tolower(c)=="retired") next} s++}}
+  } END{exit(s==0?0:1)}' "$1/ledger/roster.md"
+}
+_ch_proj_root="$(_ch_find_project_root 2>/dev/null || true)"
+
+# 1. Dual leader guard (cgroup ch-seat-leader- OR non-solo CODINGHUB_SEAT_ROLE=leader) -> exit 4
+if [[ -r "$_ch_cgroup_file" ]] && grep -q 'ch-seat-leader-' "$_ch_cgroup_file" 2>/dev/null; then
+  echo "ch-build: leader is not allowed to build (cgroup guard). Dispatch it." >&2; exit 4
+fi
+if [[ "${CODINGHUB_SEAT_ROLE:-}" == "leader" ]] && ! _ch_is_solo_leader_roster "$_ch_proj_root"; then
+  echo "ch-build: leader is not allowed to build in non-solo mode (CODINGHUB_SEAT_ROLE=leader). Dispatch it." >&2; exit 4
+fi
+
+# 2. Preserved fast-paths: nested app-chbuild.slice, container sandbox 0::/ without bus; fail-closed missing bus (97)
+if [[ -r "$_ch_cgroup_file" ]] && grep -q 'app-chbuild\.slice' "$_ch_cgroup_file" 2>/dev/null; then
+  exec /usr/bin/env "${_ch_sig_args[@]}" CARGO_BUILD_JOBS="$_ch_jobs" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 "$@"
+fi
+if [[ ! -e "$_ch_rt/bus" && -r "$_ch_cgroup_file" && "$(cat "$_ch_cgroup_file" 2>/dev/null)" == "0::/" ]]; then
+  exec /usr/bin/env "${_ch_sig_args[@]}" CARGO_BUILD_JOBS="$_ch_jobs" CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}" CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 "$@"
+fi
+[[ -S "$_ch_rt/bus" ]] || { echo "ch-build: no user systemd here, refusing to build without a memory cap" >&2; exit 97; }
+
+# 3. Hot-read buildSlots (1..=3, default 1) from ~/.config/codinghub/limits.json and acquire slot flock
+_ch_read_build_slots() {
+  local _v=""
+  [[ -r "$1" ]] || { echo 1; return 0; }
+  if command -v python3 >/dev/null 2>&1; then
+    _v="$(python3 -c 'import json,sys
+try:
+ d=json.load(open(sys.argv[1],encoding="utf-8"))
+ v=d.get("buildSlots") if isinstance(d,dict) else None
+ print(v if type(v) is int and 1<=v<=3 else 1)
+except Exception: print(1)' "$1" 2>/dev/null || echo 1)"
+  else
+    _v="$(awk 'match($0,/"buildSlots"[[:space:]]*:[[:space:]]*([1-3])([^0-9.]|$)/,m){print m[1];exit}' "$1" 2>/dev/null || echo 1)"
+  fi
+  [[ "$_v" =~ ^[1-3]$ ]] && echo "$_v" || echo 1
+}
+_ch_proj_name="$(basename -- "${_ch_proj_root:-$PWD}")"
+_ch_max_slots=3
+_ch_conf_file="${CH_BUILD_CONF:-$HOME/.config/codinghub/ch-build.conf}"
+_ch_default_base="${XDG_CACHE_HOME:-$HOME/.cache}/codinghub/build"
+_ch_conf_base="$(_ch_read_conf_cache_root "$_ch_conf_file")"
+_ch_shared_cache=0
+if [[ -n "${CH_BUILD_CACHE_ROOT:-}" ]] && mkdir -p "$CH_BUILD_CACHE_ROOT" 2>/dev/null && [[ -w "$CH_BUILD_CACHE_ROOT" ]]; then
+  _ch_cache_root="$CH_BUILD_CACHE_ROOT"; _ch_shared_cache=1
+elif [[ -n "$_ch_conf_base" ]]; then
+  if _ch_conf_base_ready "$_ch_conf_base"; then
+    _ch_cache_root="${_ch_conf_base}/${_ch_proj_name}/cargo"; _ch_shared_cache=1
+  else
+    _ch_cache_root="${_ch_default_base}/${_ch_proj_name}/cargo"; _ch_max_slots=2
+    mkdir -p "$_ch_cache_root" 2>/dev/null || true
+    echo "ch-build: configured cache_root ($_ch_conf_base) unavailable, falling back to $_ch_cache_root (max 2 slots)" >&2
+  fi
+else
+  _ch_cache_root="${_ch_default_base}/${_ch_proj_name}/cargo"; _ch_max_slots=2
+  mkdir -p "$_ch_cache_root" 2>/dev/null || true
+fi
+# I-614: lock dir derived only after cache root is known (shared cache -> same-disk .build-guard).
+if [[ -n "${CH_BUILD_LOCK_DIR:-}" ]]; then
+  _ch_lock_dir="$CH_BUILD_LOCK_DIR"
+else
+  _ch_shared_lock_dir="$(dirname -- "$_ch_cache_root")/.build-guard"
+  if (( _ch_shared_cache == 1 )) \
+    && mkdir -p "$_ch_shared_lock_dir" 2>/dev/null && [[ -w "$_ch_shared_lock_dir" ]]; then
+    _ch_lock_dir="$_ch_shared_lock_dir"
+  else
+    _ch_lock_dir="${XDG_DATA_HOME:-$HOME/.local/share}/codinghub/build-guard"
+  fi
+fi
+_ch_lock="$_ch_lock_dir/lock"
+[[ -d "$_ch_lock_dir" ]] || mkdir -p "$_ch_lock_dir" 2>/dev/null || { echo "ch-build: cannot access lock dir $_ch_lock_dir" >&2; exit 97; }
+_ch_q=0
+while :; do
+  _ch_slots="$(_ch_read_build_slots "$_ch_limits_file")"
+  (( _ch_slots > _ch_max_slots )) && _ch_slots=$_ch_max_slots
+  for (( _ch_k=1; _ch_k<=_ch_slots; _ch_k++ )); do
+    _ch_f="$_ch_lock"; (( _ch_k > 1 )) && _ch_f="${_ch_lock}${_ch_k}"
+    _ch_lock_rw=0
+    if { exec 9>>"$_ch_f"; } 2>/dev/null; then
+      _ch_lock_rw=1
+    elif [[ -e "$_ch_f" ]] && { exec 9<"$_ch_f"; } 2>/dev/null; then
+      _ch_lock_rw=0
+    else
+      echo "ch-build: cannot open slot lock $_ch_f" >&2; exit 97
+    fi
+    if flock -n 9; then
+      (( _ch_lock_rw == 1 )) && printf '%s %s %s\n' "$$" "$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')" "$(awk '{print $22}' "/proc/$$/stat" 2>/dev/null)" >"$_ch_f" 2>/dev/null || true
+      break 2
+    fi
+    exec 9>&-
+  done
+  (( _ch_q++ % 30 )) || echo "ch-build: all $_ch_slots build slots busy, queued" >&2
+  sleep "${CH_BUILD_SLOT_POLL_SEC:-2}"
+done
+
+# 4. Disk >= 6 GB gate + strict 6-condition cache-only auto-cleanup (Errata #5)
+_ch_disk_target="${_ch_proj_root:-$PWD}"
+_ch_read_disk_avail_kb() {
+  if [[ -n "${CH_BUILD_DISK_AVAIL_KB_FILE:-}" && -r "$CH_BUILD_DISK_AVAIL_KB_FILE" ]]; then
+    awk 'NR==1{print int($1)}' "$CH_BUILD_DISK_AVAIL_KB_FILE"
+  else df -Pk "$_ch_disk_target" | awk 'NR==2{print $4}'; fi
+}
+_ch_dir_in_use() {
+  local _p="$1" _proc _t _rc=0
+  [[ -r /proc/self/stat ]] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import errno,os,sys
+p,pref,me=sys.argv[1],sys.argv[1]+"/",str(os.getpid())
+ok=(errno.ENOENT,errno.ESRCH,errno.EACCES,errno.EPERM)
+def chk(path):
+ try:
+  t=os.readlink(path)
+  if t==p or t.startswith(pref): sys.exit(0)
+ except OSError as e:
+  if e.errno not in ok: sys.exit(0)
+for pid in [x for x in os.listdir("/proc") if x.isdigit() and x!=me]:
+ d="/proc/"+pid; chk(d+"/cwd")
+ try:
+  for fd in os.listdir(d+"/fd"): chk(d+"/fd/"+fd)
+ except OSError as e:
+  if e.errno not in ok: sys.exit(0)
+ try:
+  with open(d+"/maps",errors="ignore") as f:
+   if pref in f.read(): sys.exit(0)
+ except OSError as e:
+  if e.errno not in ok: sys.exit(0)
+sys.exit(42)' "$_p" 2>/dev/null || _rc=$?
+    [[ $_rc -eq 42 ]] && return 1 || return 0
+  fi
+  for _proc in /proc/[0-9]*; do
+    [[ -d "$_proc" && "$_proc" != "/proc/$$" ]] || continue
+    for _t in "$_proc/cwd" "$_proc"/fd/*; do
+      [[ -L "$_t" ]] || continue; _t="$(readlink "$_t" 2>/dev/null)" || continue
+      [[ "$_t" == "$_p" || "$_t" == "$_p"/* ]] && return 0
+    done
+    [[ -r "$_proc/maps" ]] && grep -Fq "$_p/" "$_proc/maps" 2>/dev/null && return 0
+  done
+  return 1
+}
+_ch_is_git_tracked() {
+  local _p="$1" _top _tr
+  [[ ! -e "$_p/.git" ]] || return 0
+  if _top="$(git -C "$(dirname -- "$_p")" rev-parse --show-toplevel 2>/dev/null)"; then
+    _tr="$(git -C "$_top" ls-files -- "$_p" 2>/dev/null)" || return 0
+    [[ -z "$_tr" ]] || return 0
+  fi
+  return 1
+}
+_ch_try_safe_cache_cleanup() {
+  local _root="$1" _tr="" _cr="" _roots=() _cand _real _del=0 _freed=0 _sz
+  [[ -n "$_root" && -d "$_root" ]] || return 0
+  [[ -d "$_root/tmp" && ! -L "$_root/tmp" ]] && _tr="$(realpath -e -- "$_root/tmp" 2>/dev/null || true)" && [[ -n "$_tr" ]] && _roots+=("$_tr")
+  [[ -d "$_root/work/subcli/cargo-target" && ! -L "$_root/work/subcli/cargo-target" ]] && _cr="$(realpath -e -- "$_root/work/subcli/cargo-target" 2>/dev/null || true)" && [[ -n "$_cr" ]] && _roots+=("$_cr")
+  (( ${#_roots[@]} > 0 )) || return 0
+  while IFS= read -r -d '' _cand; do
+    [[ "$(basename -- "$_cand")" == "target" && ! -L "$_cand" && -d "$_cand" ]] || continue
+    [[ -f "$_cand/CACHEDIR.TAG" && ! -L "$_cand/CACHEDIR.TAG" ]] || continue
+    _real="$(realpath -e -- "$_cand" 2>/dev/null || true)"; [[ -n "$_real" ]] || continue
+    { [[ -n "$_tr" && "$_real" == "$_tr"/* ]] || [[ -n "$_cr" && "$_real" == "$_cr"/* ]]; } || continue
+    _ch_is_git_tracked "$_real" && continue
+    _ch_dir_in_use "$_real" && continue
+    _sz="$(du -sk -- "$_real" 2>/dev/null | awk '{print $1}' || echo 0)"
+    echo "ch-build: auto-cleaning build cache: $_real" >&2
+    rm -rf -- "$_real" && _del=$((_del+1)) && _freed=$((_freed+${_sz:-0}))
+  done < <(find "${_roots[@]}" -mindepth 1 -maxdepth 4 -name target -print0 2>/dev/null)
+  if (( _del > 0 )) && [[ -n "${CH_BUILD_DISK_AVAIL_KB_FILE:-}" && -w "$CH_BUILD_DISK_AVAIL_KB_FILE" ]]; then
+    printf '%s\n' "$(( $(_ch_read_disk_avail_kb) + _freed ))" >"$CH_BUILD_DISK_AVAIL_KB_FILE" 2>/dev/null || true
+  fi
+}
+[[ "$_ch_min_disk_gb" =~ ^[0-9]+$ ]] || _ch_min_disk_gb=6
+_ch_min_disk_kb=$(( _ch_min_disk_gb * 1024 * 1024 ))
+if (( $(_ch_read_disk_avail_kb) < _ch_min_disk_kb )); then
+  _ch_try_safe_cache_cleanup "$_ch_proj_root"
+  _ch_avail_kb="$(_ch_read_disk_avail_kb)"
+  if (( ${_ch_avail_kb:-0} < _ch_min_disk_kb )); then
+    echo "ch-build: insufficient disk space (${_ch_avail_kb:-0} KB < ${_ch_min_disk_kb} KB / ${_ch_min_disk_gb} GB); refusing" >&2; exit 75
+  fi
+fi
+_ch_extra_env=()
+if [[ -n "$_ch_cache_root" && -d "$_ch_cache_root" ]]; then
+  _ch_ckb="$(df -Pk "$_ch_cache_root" 2>/dev/null | awk 'NR==2{print $4}')"
+  if [[ -z "${CH_BUILD_DISK_AVAIL_KB_FILE:-}" && -n "${_ch_ckb:-}" ]] && (( _ch_ckb < _ch_min_disk_kb )); then
+    echo "ch-build: insufficient cache disk space on $_ch_cache_root (${_ch_ckb} KB < ${_ch_min_disk_kb} KB); refusing" >&2; exit 75
+  fi
+  if [[ "${CH_BUILD_NO_SHARED_TARGET:-0}" != "1" ]]; then
+    _ch_slot_dir="$_ch_cache_root/host-slot-${_ch_k}"
+    mkdir -p "$_ch_slot_dir" 2>/dev/null && _ch_extra_env+=("CARGO_TARGET_DIR=$_ch_slot_dir")
+    _ch_touch_slot_meta "$_ch_slot_dir"
+    _ch_lru_base="${CH_BUILD_LRU_BASE_DIR:-}"
+    if [[ -n "$_ch_lru_base" ]]; then _ch_maybe_lru_evict_cache "$_ch_lru_base" "${CH_BUILD_LRU_TIER:-1}" "$_ch_slot_dir"
+    elif [[ -n "$_ch_conf_base" && "$_ch_cache_root" == "$_ch_conf_base/"* ]]; then _ch_maybe_lru_evict_cache "$_ch_conf_base" 1 "$_ch_slot_dir"
+    elif [[ "$_ch_cache_root" == "$_ch_default_base/"* ]]; then _ch_maybe_lru_evict_cache "$_ch_default_base" 2 "$_ch_slot_dir"; fi
+    _ch_wt="$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")"
+    _ch_prev_wt="$(cat "$_ch_slot_dir/.ch-build-last-wt" 2>/dev/null || true)"
+    if [[ "$_ch_prev_wt" != "$_ch_wt" ]]; then
+      find "$_ch_slot_dir/debug" "$_ch_slot_dir/release" -maxdepth 1 -type f ! -name '.*' -delete 2>/dev/null || true
+      for _ch_mf in "$_ch_wt/Cargo.toml" "$_ch_wt"/crates/*/Cargo.toml "$_ch_wt/agent-panel/Cargo.toml"; do
+        [[ -f "$_ch_mf" ]] || continue
+        _ch_pn="$(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p&&/^name[[:space:]]*=/{sub(/^name[[:space:]]*=[[:space:]]*/,"");gsub(/[" \t\r]/,"");print;exit}' "$_ch_mf")"
+        [[ -n "$_ch_pn" ]] && rm -rf "$_ch_slot_dir"/debug/.fingerprint/"${_ch_pn}"-* "$_ch_slot_dir"/release/.fingerprint/"${_ch_pn}"-* 2>/dev/null || true
+      done
+    fi
+    printf '%s\n' "$_ch_wt" >"$_ch_slot_dir/.ch-build-last-wt" 2>/dev/null || true
+  fi
+  if [[ "${CH_BUILD_USE_SCCACHE:-0}" == "1" ]] && command -v sccache >/dev/null 2>&1; then
+    mkdir -p "$_ch_cache_root/sccache" 2>/dev/null && _ch_extra_env+=("RUSTC_WRAPPER=sccache" "SCCACHE_DIR=$_ch_cache_root/sccache")
+  fi
+fi
+
+# 5. Memory wait >= max(6 GB, 15% MemTotal) + runtime < 5% MemTotal (4s) self-kill watchdog
+_ch_mem_total_kb="$(awk '/^MemTotal:/{print $2}' "$_ch_meminfo_file" 2>/dev/null || echo 0)"
+_ch_mem_15pct_kb=$(( ${_ch_mem_total_kb:-0} * 15 / 100 ))
+_ch_mem_floor_kb=$(( ${_ch_mem_total_kb:-0} * 5 / 100 ))
+_ch_need_kb="${CH_BUILD_NEED_KB_TEST:-$(( _ch_mem_15pct_kb > 6291456 ? _ch_mem_15pct_kb : 6291456 ))}"
+_ch_waited=0; _ch_n=0
+while :; do
+  _ch_mem_avail_kb="$(awk '/^MemAvailable:/{print $2}' "$_ch_meminfo_file" 2>/dev/null || echo 0)"
+  (( ${_ch_mem_avail_kb:-0} >= _ch_need_kb )) && break
+  if (( _ch_waited >= _ch_mem_wait_max_sec )); then
+    echo "ch-build: MemAvailable (${_ch_mem_avail_kb:-0} KB) < ${_ch_need_kb} KB for ${_ch_mem_wait_max_sec}s; refusing" >&2; exit 75
+  fi
+  (( _ch_n++ % 12 )) || echo "ch-build: waiting for free memory (${_ch_mem_avail_kb:-0} KB < ${_ch_need_kb} KB)" >&2
+  sleep "$_ch_mem_poll_sec"; _ch_waited=$(( _ch_waited + _ch_mem_poll_sec ))
+done
+
+# 6. Run inside a uniquely named capped systemd scope; stop the entire scope on OOM guard or signal
+_ch_opts=(); _ch_sets=()
+for _ch_v in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
+  if [[ -v $_ch_v ]]; then _ch_sets+=("${_ch_v}=${!_ch_v}"); else _ch_opts+=(-u "$_ch_v"); fi
+done
+_ch_unit="ch-build-$$-$(date +%s%N 2>/dev/null || echo "${RANDOM:-0}")"
+_ch_stop_scope() {
+  if [[ -S "$_ch_rt/bus" ]] && command -v systemctl >/dev/null 2>&1; then
+    local _env=(env XDG_RUNTIME_DIR="$_ch_rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$_ch_rt/bus")
+    "${_env[@]}" systemctl --user kill --kill-who=all -s SIGTERM "${_ch_unit}.scope" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      "${_env[@]}" systemctl --user is-active --quiet "${_ch_unit}.scope" 2>/dev/null || break
+      sleep 0.2
+    done
+    "${_env[@]}" systemctl --user kill --kill-who=all -s SIGKILL "${_ch_unit}.scope" 2>/dev/null || true
+    "${_env[@]}" systemctl --user stop "${_ch_unit}.scope" 2>/dev/null || true
+  fi
+  kill -TERM "$_ch_child" 2>/dev/null || true
+  pkill -TERM -P "$_ch_child" 2>/dev/null || true
+  sleep 0.2
+  kill -KILL "$_ch_child" 2>/dev/null || true
+  pkill -KILL -P "$_ch_child" 2>/dev/null || true
+}
+XDG_RUNTIME_DIR="$_ch_rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$_ch_rt/bus" \
+  "$_ch_systemd_run" --user --scope --unit="$_ch_unit" --quiet --collect --slice="$_ch_slice" \
+  -p MemoryMax=5G -p MemorySwapMax=0 -p TasksMax=512 -p CPUQuota=400% -- \
+  /usr/bin/env "${_ch_sig_args[@]}" "${_ch_opts[@]}" "${_ch_sets[@]}" "${_ch_extra_env[@]}" \
+  CARGO_BUILD_JOBS="$_ch_jobs" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 "$@" 9>&- <&0 &
+_ch_child=$!
+
+_ch_wd_pid=""
+if (( _ch_mem_floor_kb > 0 )); then
+  ( _ch_s=0; while kill -0 "$_ch_child" 2>/dev/null; do
+      _ch_a="$(awk '/^MemAvailable:/{print $2}' "$_ch_meminfo_file" 2>/dev/null || echo 0)"
+      if (( ${_ch_a:-0} < _ch_mem_floor_kb )); then
+        (( ++_ch_s >= _ch_oom_grace_sec )) && { echo "ch-build: emergency OOM guard (MemAvailable ${_ch_a} KB < 5% floor ${_ch_mem_floor_kb} KB); stopping ${_ch_unit}.scope" >&2
+          _ch_stop_scope; exit 0; }
+      else _ch_s=0; fi; sleep 1; done ) 9>&- &
+  _ch_wd_pid=$!
+fi
+trap '_ch_stop_scope; [[ -n "$_ch_wd_pid" ]] && kill -TERM "$_ch_wd_pid" 2>/dev/null || true' TERM INT HUP
+wait "$_ch_child"; _ch_rc=$?
+while kill -0 "$_ch_child" 2>/dev/null; do wait "$_ch_child"; _ch_rc=$?; done
+[[ -n "${_ch_slot_dir:-}" ]] && _ch_touch_slot_meta "$_ch_slot_dir"
+[[ -n "$_ch_wd_pid" ]] && { kill -TERM "$_ch_wd_pid" 2>/dev/null || true; wait "$_ch_wd_pid" 2>/dev/null || true; }
+(( _ch_rc == 137 )) && echo "ch-build: killed (most likely the 5 GB cap or 5% emergency memory guard); do not retry with more parallelism" >&2
+exit "$_ch_rc"

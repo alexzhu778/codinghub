@@ -26,10 +26,7 @@ export interface CustomProtocolUrls {
   openai?: string;
 }
 
-export interface ApiPoolModelDetail {
-  id: string;
-  reasoningLevels: string[] | null;
-}
+export interface ApiPoolModelDetail { id: string; reasoningLevels: string[] | null; supportedEndpoints?: string[]; }
 
 export interface ApiPoolEntry {
   id: string;
@@ -94,10 +91,9 @@ function modelDetailsOf(raw: unknown): ApiPoolModelDetail[] | undefined {
     const id = stringOf(item.id || item.name).trim();
     if (id === "") continue;
     const levelsRaw = item.reasoningLevels ?? item.reasoning_levels;
-    out.push({
-      id,
-      reasoningLevels: Array.isArray(levelsRaw) ? stringListOf(levelsRaw) : null,
-    });
+    const ep = item.supportedEndpoints ?? item.supported_endpoints;
+    const se = Array.isArray(ep) ? stringListOf(ep) : [];
+    out.push({ id, reasoningLevels: Array.isArray(levelsRaw) ? stringListOf(levelsRaw) : null, ...(se.length > 0 ? { supportedEndpoints: se } : {}) });
   }
   return out;
 }
@@ -605,6 +601,7 @@ const BUILTIN_VENDOR_EN_LABELS: Readonly<Record<string, string>> = {
   deepseek: "DeepSeek",
   opencode: "OpenCode Go",
   volcengine: "Volcengine",
+  commandcode: "Command Code",
   custom: "Custom Compatible Endpoint",
 };
 
@@ -630,9 +627,8 @@ const BUILTIN_VARIANT_EN_LABELS: Readonly<Record<string, Readonly<Record<string,
     "coding-plan": "Coding Plan",
     payg: "Ark Pay-as-you-go",
   },
-  custom: {
-    manual: "Manual Setup",
-  },
+  commandcode: { goat: "GOAT & above" },
+  custom: { manual: "Manual Setup" },
 };
 
 /**

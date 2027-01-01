@@ -22,6 +22,25 @@ function scopeCue(t: Translate, scope: ApprovalScope): string {
   }
 }
 
+const PROMPT_ERROR_TTL_MS = 8_000;
+const persistedPromptErrors = new Map<string, { message: string; expiresAt: number }>();
+const readPersistedPromptError = (paneId: string): UserError | null => {
+  const entry = persistedPromptErrors.get(paneId);
+  if (entry === undefined) return null;
+  if (entry.expiresAt <= Date.now()) { persistedPromptErrors.delete(paneId); return null; }
+  return { message: entry.message, detail: null };
+};
+const savePersistedPromptError = (paneId: string, message: string): void => {
+  const now = Date.now();
+  for (const [id, entry] of persistedPromptErrors) if (entry.expiresAt <= now) persistedPromptErrors.delete(id);
+  persistedPromptErrors.delete(paneId);
+  persistedPromptErrors.set(paneId, { message, expiresAt: now + PROMPT_ERROR_TTL_MS });
+  while (persistedPromptErrors.size > 32) persistedPromptErrors.delete(persistedPromptErrors.keys().next().value!);
+};
+export const clearPersistedPromptError = (paneId?: string): void => {
+  if (paneId === undefined) persistedPromptErrors.clear(); else persistedPromptErrors.delete(paneId);
+};
+
 export interface PromptCardProps {
   paneId: string;
   prompt: InteractivePrompt;
@@ -63,7 +82,7 @@ export function PromptCard({ paneId, prompt, onPromptChanged, onTextChange, init
   const describedBy = (...ids: (string | undefined)[]): string | undefined => ids.filter((id) => id !== undefined).join(" ") || undefined;
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
-  const [error, setError] = useState<(UserError & { retry?: Omit<PromptAnswer, "pane_id" | "prompt_id"> }) | null>(null);
+  const [error, setError] = useState<(UserError & { retry?: Omit<PromptAnswer, "pane_id" | "prompt_id"> }) | null>(() => readPersistedPromptError(paneId));
   const [foldedByUser, setFoldedByUser] = useState(false);
   const folded = foldedByUser && typedAnswer?.option_index === undefined;
   const cardRef = useRef<HTMLElement | null>(null);
@@ -104,6 +123,7 @@ export function PromptCard({ paneId, prompt, onPromptChanged, onTextChange, init
     keyed.current = null;
     down.current = null;
     const coarse = window.matchMedia?.("(pointer: coarse)").matches === true;
+    clearPersistedPromptError(paneId);
     setPending(true);
     setError(null);
     onTextChange?.("");
@@ -117,10 +137,14 @@ export function PromptCard({ paneId, prompt, onPromptChanged, onTextChange, init
       onTextChange?.(custom, !shown.current);
       if (!shown.current) return false;
       if (cause instanceof ApiError && cause.code === "reply_unconfirmed") {
-        setError({ message: t("OpenCode did not confirm the answer. Check the question before sending again."), detail: null });
+        const message = t("OpenCode did not confirm the answer. Check the question before sending again.");
+        savePersistedPromptError(paneId, message);
+        setError({ message, detail: null });
         onPromptChanged();
       } else if (cause instanceof ApiError && ((cause.status === 409 && cause.code === "prompt_changed") || (cause.status === 400 && cause.code === "invalid_answer"))) {
-        setError({ message: t("The question on screen changed; check it and answer again."), detail: null });
+        const message = t("The question on screen changed; check it and answer again.");
+        savePersistedPromptError(paneId, message);
+        setError({ message, detail: null });
         onPromptChanged();
       } else {
         setError({ ...userErrorMessage(cause), retry: choice });

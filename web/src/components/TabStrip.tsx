@@ -117,7 +117,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
   };
   const [editing, setEditing] = useState<{ tabId: string; value: string } | null>(null);
   const [sent, setSent] = useState<{ tabId: string; label: string } | null>(null);
-  const [confirm, setConfirm] = useState<{ tab: HerdrTab; title: string; body: string } | null>(null);
+  const [confirm, setConfirm] = useState<{ tab: HerdrTab; title: string; body: string; confirmActiveSeat?: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [room, setRoom] = useState<{ width: number; add: number; open: number; gap: number } | null>(null);
   const [moreAnchor, setMoreAnchor] = useState<HTMLElement | null>(null);
@@ -509,7 +509,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
     });
   };
 
-  const close = async (tab: HerdrTab): Promise<void> => {
+  const close = async (tab: HerdrTab, confirmActiveSeat = false): Promise<void> => {
     const index = tabs.findIndex((candidate) => candidate.tab_id === tab.tab_id);
     const beside = tabs[index + 1] ?? tabs[index - 1];
     const key = JSON.stringify([machineId, workspace.workspace_id, tab.tab_id]);
@@ -520,7 +520,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
     const focusAfterClose = beside ? { tabId: tab.tab_id, beside: beside.tab_id } : null;
     const picked = picks?.current;
     if (focusAfterClose) closed.current = focusAfterClose;
-    try { await closeTab(tab.tab_id); }
+    try { await closeTab(tab.tab_id, confirmActiveSeat); }
     catch (reason) {
       if (closed.current === focusAfterClose) closed.current = null;
       throw reason;
@@ -545,7 +545,18 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
     const atWork = (status: KnownStatus): boolean => status === "working" || status === "blocked" || status === "waiting";
     const busy = panesOf(tab).some((pane) => atWork(paneStatus(pane as HerdrPane)) || atWork(knownStatus(activity.status(machineId, pane as HerdrPane))));
     if (tabs.length > 1 && !busy) {
-      void close(tab).catch((reason: unknown) => setError(t("Close failed: {reason}", { reason: said(reason) })));
+      void close(tab).catch((reason: unknown) => {
+        if (reason instanceof ApiError && reason.status === 409 && reason.code === "seat_active_confirm_required") {
+          setConfirm({
+            tab,
+            title: t("Close tab {name}?", { name: nameOf(tab) }),
+            body: reason.detail,
+            confirmActiveSeat: true,
+          });
+          return;
+        }
+        setError(t("Close failed: {reason}", { reason: said(reason) }));
+      });
       return;
     }
     setConfirm({
@@ -848,7 +859,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
         items={picker.workspaces ? workspaceItems(pickedTab) : pickerItems(pickedTab, picker.touch, picker.typing === true)} align="start" onClose={() => setPicker(null)} />}
       {moreAnchor && leftOut.length > 0 && <RowMenu anchor={moreAnchor} restoreFocusTo={moreAnchor} title={t("More tabs")} items={leftOut.map(tabItem)} align="start" onClose={() => setMoreAnchor(null)} />}
       {sheet && onSheetClose && <RowMenu anchor={sheet} title={t("Tabs of {workspace}", { workspace: workspace.label })} items={sheetItems()} onClose={onSheetClose} />}
-      {confirm && <ConfirmDialog title={confirm.title} body={confirm.body} confirmLabel={t("Close tab")} onConfirm={async () => { await close(confirm.tab); setConfirm(null); }} onClose={() => setConfirm(null)} />}
+      {confirm && <ConfirmDialog title={confirm.title} body={confirm.body} confirmLabel={confirm.confirmActiveSeat ? t("Close anyway") : t("Close tab")} onConfirm={async () => { await close(confirm.tab, confirm.confirmActiveSeat === true); setConfirm(null); }} escalation={confirm.confirmActiveSeat ? undefined : { label: t("Close anyway"), code: "seat_active_confirm_required", run: async () => { await close(confirm.tab, true); setConfirm(null); } }} onClose={() => setConfirm(null)} />}
     </>
   );
 }

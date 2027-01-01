@@ -651,32 +651,57 @@ fn rotate_model_from_option(
 /// time — is overlaid beneath the card's own runtime overrides.
 fn kimi_rotate_models(
     caps: &crate::models::AgentRuntimeCapabilities,
-    user_home: &FsPath,
+    env_dir: Option<&FsPath>,
     resolved: Vec<RuntimeModelOption>,
     rt_settings: Option<&ProfileRuntimeSettings>,
 ) -> Vec<RotateModelCapability> {
-    let live_cfg = crate::providers::kimi::KimiProvider::resolve_live_dir(user_home)
-        .join(crate::providers::kimi::CONFIG_FILE_KEY);
-    let default_efforts: HashMap<String, String> = std::fs::read_to_string(live_cfg)
+    // Stage 166 (M2-1): 严禁向宿主 `KimiProvider::resolve_live_dir(user_home)` 回落读取；
+    // 仅从调用方显式解析出的本环境目录 `env_dir/config.toml` 叠加 `default_effort`。
+    let dir_defaults: std::collections::HashMap<String, String> = env_dir
+        .and_then(|dir| std::fs::read_to_string(dir.join(crate::providers::kimi::CONFIG_FILE_KEY)).ok())
         .map(|toml_str| {
             crate::api::profiles::kimi_models_from_config_toml(&toml_str)
                 .into_iter()
-                .filter_map(|cfg| cfg.default_effort.map(|effort| (cfg.option.id, effort)))
+                .filter_map(|c| {
+                    c.default_effort
+                        .map(|eff| (c.option.id.to_ascii_lowercase(), eff))
+                })
                 .collect()
         })
         .unwrap_or_default();
     resolved
         .into_iter()
         .map(|option| {
-            let mut capability = rotate_model_from_option(caps, &option, rt_settings);
-            if capability.default_effort.is_none() {
-                if let Some(effort) = default_efforts.get(&option.id) {
-                    capability.default_effort = Some(effort.clone());
+            let mut cap = rotate_model_from_option(caps, &option, rt_settings);
+            if cap.default_effort.is_none() {
+                if let Some(eff) = dir_defaults.get(&option.id.to_ascii_lowercase()) {
+                    cap.default_effort = Some(eff.clone());
                 }
             }
-            capability
+            cap
         })
         .collect()
+}
+
+fn resolve_kimi_own_env_dir(
+    crypto: &CryptoService,
+    row: &crate::db::ProfileRow,
+    user_home: &FsPath,
+) -> Option<std::path::PathBuf> {
+    if is_builtin_host_profile_id(&row.summary.id) {
+        return Some(crate::providers::kimi::KimiProvider::resolve_live_dir(user_home));
+    }
+    if let Ok(payload) = crate::api::profiles::decrypt_row_payload_with(crypto, row) {
+        if let Some(Ok((dir, _is_host))) =
+            crate::account_dirs::resolve_account_dir(AgentKind::Kimi, &payload, user_home)
+        {
+            return Some(dir);
+        }
+    }
+    if row.summary.auth_kind == AuthKind::LiveSnapshot {
+        return Some(crate::providers::kimi::KimiProvider::resolve_live_dir(user_home));
+    }
+    None
 }
 
 /// 邮箱 token 判定（与 `agy_usage::contains_email_token` 同一定义）：
@@ -811,6 +836,39 @@ pub fn build_rotate_capabilities_response_with_data_dir(
             && agent == AgentKind::Omp
             && omp_host_agent_dir_present(user_home)
         {
+            let capabilities = crate::api::profiles::runtime_capabilities_for_paths(
+                agent,
+                None,
+                None,
+                data_dir.unwrap_or_else(|| FsPath::new("")),
+                user_home,
+            );
+            let omp_rec = db.get_env_model("omp", "builtin-host-omp").ok().flatten();
+            let omp_models: Vec<RotateModelCapability> = omp_rec
+                .as_ref()
+                .map(|rec| {
+                    rec.models
+                        .iter()
+                        .map(|opt| rotate_model_from_option(&capabilities, opt, None))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let omp_configured = omp_rec.as_ref().map(|r| r.configured).unwrap_or(false);
+            let omp_profiles = if omp_models.is_empty() && !omp_configured {
+                Vec::new()
+            } else {
+                vec![crate::models::RotateProfileCapability {
+                    profile_id: "builtin-host-omp".to_string(),
+                    profile_name: "OMP 宿主机默认".to_string(),
+                    auth_kind: "host".to_string(),
+                    is_active_default: true,
+                    is_host_default: true,
+                    authed: omp_configured || !omp_models.is_empty(),
+                    default_model: omp_models.first().map(|m| m.id.clone()),
+                    default_effort: None,
+                    models: omp_models.clone(),
+                }]
+            };
             agents.push(RotateAgentCapability {
                 agent,
                 engine,
@@ -820,11 +878,73 @@ pub fn build_rotate_capabilities_response_with_data_dir(
                 profile_id: Some("builtin-host-omp".to_string()),
                 profile_name: Some("OMP 宿主机默认".to_string()),
                 auth_kind: "host".to_string(),
-                default_model: None,
+                default_model: omp_models.first().map(|m| m.id.clone()),
                 default_effort: None,
                 supports_effort_cli,
-                models: Vec::new(),
+                models: omp_models,
+                profiles: omp_profiles,
             });
+            continue;
+        }
+        // Stage 165 (C2): 彻底过滤单目录原生引擎已废弃的 AuthKind::LiveSnapshot（如 OpenCode-live）。
+        let is_retired_live = |ak: AuthKind| ak == AuthKind::LiveSnapshot && is_single_dir_native_agent(agent);
+        let all_agent_profiles: Vec<ProfileSummary> = db
+            .list_profiles(Some(agent))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !is_retired_live(p.auth_kind))
+            .collect();
+        let had_retired_live_snapshot = active_default
+            .as_ref()
+            .is_some_and(|s| is_retired_live(s.auth_kind));
+        let active_default = active_default.filter(|s| !is_retired_live(s.auth_kind));
+
+        // Stage 165 (C2 / C3): 单目录原生引擎统一输出 `builtin-host-<agent>`（auth_kind = "host"），
+        // 并按需做零网络 `mtime` 轻量校验更新零密钥元数据缓存。
+        if active_default.is_none() && is_single_dir_native_agent(agent) {
+            let env_rec = ensure_native_env_model_scanned_sync(db, crypto, agent, user_home, data_dir);
+            if env_rec.configured || !env_rec.models.is_empty() || had_retired_live_snapshot {
+                let capabilities = crate::api::profiles::runtime_capabilities_for_paths(
+                    agent,
+                    None,
+                    None,
+                    data_dir.unwrap_or_else(|| FsPath::new("")),
+                    user_home,
+                );
+                let host_models: Vec<RotateModelCapability> = env_rec
+                    .models
+                    .iter()
+                    .map(|opt| rotate_model_from_option(&capabilities, opt, None))
+                    .collect();
+                let builtin_id = format!("builtin-host-{}", agent.as_str());
+                let builtin_name = format!("{} 原生环境", label);
+                let profile_cap = crate::models::RotateProfileCapability {
+                    profile_id: builtin_id.clone(),
+                    profile_name: builtin_name.clone(),
+                    auth_kind: "host".to_string(),
+                    is_active_default: true,
+                    is_host_default: true,
+                    authed: env_rec.configured,
+                    default_model: host_models.first().map(|m| m.id.clone()),
+                    default_effort: None,
+                    models: host_models.clone(),
+                };
+                agents.push(RotateAgentCapability {
+                    agent,
+                    engine,
+                    label,
+                    binary: agent.default_binary().to_string(),
+                    installed: true,
+                    profile_id: Some(builtin_id),
+                    profile_name: Some(builtin_name),
+                    auth_kind: "host".to_string(),
+                    default_model: profile_cap.default_model.clone(),
+                    default_effort: None,
+                    supports_effort_cli,
+                    models: host_models,
+                    profiles: vec![profile_cap],
+                });
+            }
             continue;
         }
         let Some(summary) = active_default else {
@@ -847,10 +967,84 @@ pub fn build_rotate_capabilities_response_with_data_dir(
             data_dir.unwrap_or_else(|| FsPath::new("")),
             user_home,
         );
-        // I-051：模型来源单一同源 —— 走与 GET runtime-settings 相同的共享
-        // 解析链（ApiKey 卡绝不跌落官方精选；Kimi 卡保留宿主 config.toml
-        // 逐模型 default_effort）。单卡链失败（如解密失败）按卡降级为空
-        // 模型列表，绝不拖垮整个快照/端点（best-effort 语义不变）。
+        // I-051 + Stage 165 (B3): 为每个可用 profile 独立解析其所属环境目录的精确模型列表，
+        // Kimi/Grok 未配置空副本（authed == false）从可用目标中排除。
+        let mut profile_caps: Vec<crate::models::RotateProfileCapability> = Vec::new();
+        for psum in &all_agent_profiles {
+            let Ok(Some(prow)) = db.get_profile(&psum.id) else {
+                continue;
+            };
+            let (is_host_default, authed) =
+                inspect_profile_env_auth_status(agent, crypto, &prow, user_home);
+            if matches!(agent, AgentKind::Kimi | AgentKind::Grok) && !authed {
+                continue;
+            }
+            let p_caps = crate::api::profiles::runtime_capabilities_for_paths(
+                agent,
+                Some(psum.auth_kind),
+                pi_subagents_installed,
+                data_dir.unwrap_or_else(|| FsPath::new("")),
+                user_home,
+            );
+            let p_rt = psum.runtime_settings.clone();
+            let resolved = if agent != AgentKind::Antigravity {
+                db.get_env_model(agent.as_str(), &psum.id)
+                    .ok()
+                    .flatten()
+                    .filter(|rec| !rec.models.is_empty())
+                    .map(|rec| rec.models)
+                    .unwrap_or_else(|| {
+                        crate::api::profiles::resolve_profile_available_models_with_data_dir(
+                            db,
+                            crypto,
+                            user_home,
+                            data_dir,
+                            &prow,
+                        )
+                        .unwrap_or_default()
+                    })
+            } else {
+                crate::api::profiles::resolve_profile_available_models_with_data_dir(
+                    db,
+                    crypto,
+                    user_home,
+                    data_dir,
+                    &prow,
+                )
+                .unwrap_or_default()
+            };
+            let p_models: Vec<RotateModelCapability> = match agent {
+                AgentKind::Kimi => {
+                    kimi_rotate_models(&p_caps, resolve_kimi_own_env_dir(crypto, &prow, user_home).as_deref(), resolved, p_rt.as_ref())
+                }
+                _ => resolved
+                    .iter()
+                    .map(|option| rotate_model_from_option(&p_caps, option, p_rt.as_ref()))
+                    .collect(),
+            };
+            let p_default_model = p_rt
+                .as_ref()
+                .and_then(|s| s.default_model.as_deref())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .or_else(|| psum.model.as_deref().map(str::trim).filter(|m| !m.is_empty()))
+                .map(str::to_string);
+            let p_default_effort = p_rt
+                .as_ref()
+                .and_then(|s| s.default_thinking_level.clone());
+            profile_caps.push(crate::models::RotateProfileCapability {
+                profile_id: psum.id.clone(),
+                profile_name: sanitize_rotate_profile_name(&psum.name, &label),
+                auth_kind: psum.auth_kind.as_str().to_string(),
+                is_active_default: psum.id == summary.id,
+                is_host_default,
+                authed,
+                default_model: p_default_model,
+                default_effort: p_default_effort,
+                models: p_models,
+            });
+        }
+
         let models = match db.get_profile(&summary.id)? {
             Some(row) => {
                 let resolved = crate::api::profiles::resolve_profile_available_models_with_data_dir(
@@ -863,7 +1057,7 @@ pub fn build_rotate_capabilities_response_with_data_dir(
                 .unwrap_or_default();
                 match agent {
                     AgentKind::Kimi => {
-                        kimi_rotate_models(&capabilities, user_home, resolved, rt_settings.as_ref())
+                        kimi_rotate_models(&capabilities, resolve_kimi_own_env_dir(crypto, &row, user_home).as_deref(), resolved, rt_settings.as_ref())
                     }
                     _ => resolved
                         .iter()
@@ -924,6 +1118,7 @@ pub fn build_rotate_capabilities_response_with_data_dir(
             default_effort: effective_default_effort,
             supports_effort_cli,
             models,
+            profiles: profile_caps,
         });
     }
     Ok(RotateCapabilitiesResponse {
@@ -1116,8 +1311,41 @@ fn build_pi_rotate_capability(
         // I-164 scenario 2: saved-global enabled OAuth models (no API card)
         // pass the same live-provider filter as live API-card providers.
         live_providers.extend(oauth_providers.iter().cloned());
+        // Stage 156 (S1c): 对存在非空活跃 API 卡 cached_models 约束的 provider，
+        // 过滤已下线的陈旧模型并优先使用当前卡最新显示名（OAuth 及无 cached_models 约束的卡零回归）。
+        let mut live_card_models: std::collections::HashMap<String, Vec<RuntimeModelOption>> =
+            std::collections::HashMap::new();
+        for summary in summaries
+            .iter()
+            .filter(|p| p.pi_live_enabled == Some(true) && p.auth_kind == AuthKind::ApiKey)
+        {
+            let Some(pid) = summary.pi_provider_id.as_deref() else {
+                continue;
+            };
+            let Some(cached) = summary.cached_models.as_ref().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let entry = live_card_models.entry(pid.to_string()).or_default();
+            for opt in cached {
+                let id = opt.id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let qualified = if id.contains('/') {
+                    id.to_string()
+                } else {
+                    format!("{pid}/{id}")
+                };
+                if !entry.iter().any(|e| e.id.eq_ignore_ascii_case(&qualified)) {
+                    entry.push(RuntimeModelOption {
+                        id: qualified,
+                        ..opt.clone()
+                    });
+                }
+            }
+        }
         let mut models: Vec<RotateModelCapability> = Vec::new();
-        for option in global
+        for mut option in global
             .enabled_models
             .clone()
             .unwrap_or_default()
@@ -1133,6 +1361,20 @@ fn build_pi_rotate_capability(
             if !live_providers.contains(provider_id) {
                 continue;
             }
+            if let Some(card_opts) = live_card_models.get(provider_id) {
+                let matched_card_opt = card_opts
+                    .iter()
+                    .find(|c| c.id.eq_ignore_ascii_case(&option.id));
+                let Some(card_opt) = matched_card_opt else {
+                    continue;
+                };
+                if let Some(fresh_name) = card_opt.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    option.name = Some(fresh_name.to_string());
+                }
+                if option.reasoning_levels.is_none() && card_opt.reasoning_levels.is_some() {
+                    option.reasoning_levels = card_opt.reasoning_levels.clone();
+                }
+            }
             let capability =
                 pi_rotate_model_capability(&capabilities, &option, provider_id, Some(&global));
             if models.iter().any(|existing| existing.id == capability.id) {
@@ -1140,6 +1382,20 @@ fn build_pi_rotate_capability(
             }
             models.push(capability);
         }
+        let default_model = global.default_model.and_then(|dm| {
+            let Some((pid, _)) = dm.split_once('/') else {
+                return Some(dm);
+            };
+            if let Some(card_opts) = live_card_models.get(pid) {
+                if card_opts.iter().any(|c| c.id.eq_ignore_ascii_case(&dm)) {
+                    Some(dm)
+                } else {
+                    models.first().map(|m| m.id.clone())
+                }
+            } else {
+                Some(dm)
+            }
+        });
         return Ok(Some(RotateAgentCapability {
             agent: AgentKind::Pi,
             engine: engine.to_string(),
@@ -1149,10 +1405,11 @@ fn build_pi_rotate_capability(
             profile_id: profile_id.clone(),
             profile_name: profile_name.clone(),
             auth_kind: auth_kind.clone(),
-            default_model: global.default_model,
+            default_model,
             default_effort: global.default_thinking_level,
             supports_effort_cli,
             models,
+            profiles: Vec::new(),
         }));
     }
     let mut models: Vec<RotateModelCapability> = Vec::new();
@@ -1242,6 +1499,7 @@ fn build_pi_rotate_capability(
         default_effort,
         supports_effort_cli,
         models,
+        profiles: Vec::new(),
     }))
 }
 
@@ -1296,6 +1554,1380 @@ pub async fn rotate_capabilities(
     })
     .await
     .map_err(|e| ApiError::internal(format!("rotate capabilities task failed: {e}")))??;
+    Ok(Json(response))
+}
+
+
+// ==================== Stage 166 (D-105 / M2 / M3): 统一 env_models + env_providers、指纹对号与 env-summary ====================
+
+pub(crate) fn is_single_dir_native_agent(agent: AgentKind) -> bool {
+    matches!(
+        agent,
+        AgentKind::Opencode
+            | AgentKind::Gemini
+            | AgentKind::Copilot
+            | AgentKind::Zcode
+            | AgentKind::Devin
+            | AgentKind::Muse
+    )
+}
+
+pub(crate) fn single_dir_native_root(agent: AgentKind, user_home: &FsPath) -> std::path::PathBuf {
+    match agent {
+        AgentKind::Opencode => crate::providers::opencode::resolve_config_dir(user_home),
+        AgentKind::Gemini => user_home.join(".gemini"),
+        AgentKind::Copilot => user_home.join(".copilot"),
+        AgentKind::Zcode => user_home.join(".zcode"),
+        AgentKind::Devin => user_home.join(".devin"),
+        // Stage 166 (M2-1): 修正 Muse 原生目录为 ~/.config/muse（与 providers/muse.rs 对齐）。
+        AgentKind::Muse => user_home.join(".config").join("muse"),
+        AgentKind::Kimi => crate::providers::kimi::KimiProvider::resolve_live_dir(user_home),
+        AgentKind::Grok => user_home.join(".grok"),
+        AgentKind::Claude => user_home.join(".claude"),
+        AgentKind::Codex => user_home.join(".codex"),
+        AgentKind::Pi => crate::providers::pi::pi_family_dir(user_home, AgentKind::Pi),
+        AgentKind::Omp => crate::providers::pi::pi_family_dir(user_home, AgentKind::Omp),
+        AgentKind::Antigravity => user_home.to_path_buf(),
+    }
+}
+
+fn stat_mtime_part(label: &str, path: &FsPath) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!("{label}:{}:{nanos}", meta.len()))
+}
+
+/// 零网络、零密钥读取：仅对关键配置文件做 `stat/mtime` 摘要。
+pub(crate) fn compute_env_mtime_digest(agent: AgentKind, env_dir: &FsPath) -> String {
+    compute_env_mtime_digest_with_home(agent, env_dir, None)
+}
+
+pub(crate) fn compute_env_mtime_digest_with_home(
+    agent: AgentKind,
+    env_dir: &FsPath,
+    user_home: Option<&FsPath>,
+) -> String {
+    let candidates: &[&str] = match agent {
+        AgentKind::Opencode => &["opencode.json", "opencode.jsonc", "auth.json"],
+        AgentKind::Kimi => &["config.toml", "credentials/kimi-code.json", "credentials.json"],
+        AgentKind::Grok => &["config.toml", "auth.json"],
+        AgentKind::Gemini => &["settings.json", "oauth_creds.json", "google_accounts.json"],
+        AgentKind::Copilot => &["config.json", "hosts.json", "apps.json"],
+        AgentKind::Zcode => &["config.json", "auth.json"],
+        AgentKind::Devin => &["config.json", "auth.json"],
+        AgentKind::Muse => &["auth.json", "trust.json", "config.json"],
+        AgentKind::Claude => &["settings.json", ".credentials.json"],
+        AgentKind::Codex => &["config.toml", "auth.json", "models_cache.json"],
+        AgentKind::Pi => &["auth.json", "models.json", "settings.json"],
+        AgentKind::Omp => &["agent.db", "agent.db-wal", "auth.json", "models.yml", "models.yaml", "config.yml", "config.yaml"],
+        _ => &[],
+    };
+    let mut parts = Vec::new();
+    for rel in candidates {
+        if let Some(p) = stat_mtime_part(rel, &env_dir.join(rel)) {
+            parts.push(p);
+        }
+    }
+    if agent == AgentKind::Opencode {
+        if let Some(home) = user_home {
+            let db_path = crate::providers::opencode::resolve_opencode_db_path(home);
+            if let Some(p) = stat_mtime_part("opencode.db", &db_path) {
+                parts.push(p);
+            }
+            let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+            if let Some(p) = stat_mtime_part("opencode.db-wal", &wal_path) {
+                parts.push(p);
+            }
+        }
+    }
+    parts.join("|")
+}
+
+/// SHA-256(trimmed_api_key) 64 位小写十六进制摘要；空输入返回空串。
+pub(crate) fn sha256_api_key_fingerprint(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// 归一化端点来源为 `scheme://host[:port]/path`（小写 scheme/host、剥除默认端口与末尾 `/`）。
+pub(crate) fn normalize_endpoint_origin(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parsed = url::Url::parse(trimmed)
+        .or_else(|_| url::Url::parse(&format!("https://{trimmed}")));
+    let Ok(u) = parsed else {
+        return trimmed.trim_end_matches('/').to_ascii_lowercase();
+    };
+    let scheme = u.scheme().to_ascii_lowercase();
+    let Some(host) = u.host_str() else {
+        return trimmed.trim_end_matches('/').to_ascii_lowercase();
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let port_part = match (scheme.as_str(), u.port()) {
+        ("http", Some(80)) | ("https", Some(443)) | (_, None) => String::new(),
+        (_, Some(p)) => format!(":{p}"),
+    };
+    let path = u.path().trim_end_matches('/');
+    format!("{scheme}://{host_lower}{port_part}{path}")
+}
+
+fn origin_host_prefix(normalized_origin: &str) -> &str {
+    if let Some(after_scheme) = normalized_origin.find("://") {
+        let rest = &normalized_origin[after_scheme + 3..];
+        if let Some(slash) = rest.find('/') {
+            return &normalized_origin[..after_scheme + 3 + slash];
+        }
+    }
+    normalized_origin
+}
+
+pub(crate) fn extract_pool_id_from_notes(notes: Option<&str>) -> Option<String> {
+    let notes = notes?;
+    let prefix = "managed-by: api-pool:";
+    let pos = notes.find(prefix)?;
+    let rest = &notes[pos + prefix.len()..];
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+#[derive(Debug, Clone)]
+struct PoolFingerprintEntry {
+    pool_id: String,
+    pool_name: String,
+    vendor_id: String,
+    provider: String,
+    origins: Vec<String>,
+    created_at: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PoolFingerprintIndex {
+    by_fp: HashMap<String, Vec<PoolFingerprintEntry>>,
+    names_by_id: HashMap<String, String>,
+}
+
+impl PoolFingerprintIndex {
+    pub(crate) fn build(db: &Db, crypto: &CryptoService) -> Self {
+        let mut index = Self::default();
+        let Ok(rows) = db.list_api_pool_entries() else {
+            return index;
+        };
+        for row in rows {
+            index.names_by_id.insert(row.id.clone(), row.name.clone());
+            if row.encrypted_api_key.is_empty() {
+                continue;
+            }
+            let Ok(bytes) = crypto.decrypt(&row.encrypted_api_key) else {
+                continue;
+            };
+            let Ok(plain) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let fp = sha256_api_key_fingerprint(&plain);
+            drop(plain);
+            if fp.is_empty() {
+                continue;
+            }
+            let mut origins = Vec::new();
+            let norm_base = normalize_endpoint_origin(&row.base_url);
+            if !norm_base.is_empty() {
+                origins.push(norm_base);
+            }
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&row.custom_urls_json) {
+                for v in map.values() {
+                    if let Some(s) = v.as_str() {
+                        let norm = normalize_endpoint_origin(s);
+                        if !norm.is_empty() && !origins.contains(&norm) {
+                            origins.push(norm);
+                        }
+                    }
+                }
+            }
+            index.by_fp.entry(fp).or_default().push(PoolFingerprintEntry {
+                pool_id: row.id,
+                pool_name: row.name,
+                vendor_id: row.vendor_id,
+                provider: row.provider,
+                origins,
+                created_at: row.created_at,
+            });
+        }
+        for list in index.by_fp.values_mut() {
+            list.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.pool_id.cmp(&b.pool_id))
+            });
+        }
+        index
+    }
+
+    pub(crate) fn match_api_provider(
+        &self,
+        key_fingerprint: &str,
+        endpoint_origin: &str,
+        raw_provider: &str,
+    ) -> Option<(String, String)> {
+        if key_fingerprint.is_empty() {
+            return None;
+        }
+        let candidates = self.by_fp.get(key_fingerprint)?;
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            let c = &candidates[0];
+            return Some((c.pool_id.clone(), c.pool_name.clone()));
+        }
+        let norm_origin = normalize_endpoint_origin(endpoint_origin);
+        if !norm_origin.is_empty() {
+            if let Some(found) = candidates
+                .iter()
+                .find(|c| c.origins.iter().any(|o| o == &norm_origin))
+            {
+                return Some((found.pool_id.clone(), found.pool_name.clone()));
+            }
+            let target_host = origin_host_prefix(&norm_origin);
+            if let Some(found) = candidates
+                .iter()
+                .find(|c| c.origins.iter().any(|o| origin_host_prefix(o) == target_host))
+            {
+                return Some((found.pool_id.clone(), found.pool_name.clone()));
+            }
+        }
+        let raw_lower = raw_provider.trim().to_ascii_lowercase();
+        if !raw_lower.is_empty() {
+            if let Some(found) = candidates.iter().find(|c| {
+                let v = c.vendor_id.trim().to_ascii_lowercase();
+                let p = c.provider.trim().to_ascii_lowercase();
+                (!v.is_empty() && (raw_lower == v || raw_lower.contains(&v) || v.contains(&raw_lower)))
+                    || (!p.is_empty()
+                        && (raw_lower == p || raw_lower.contains(&p) || p.contains(&raw_lower)))
+            }) {
+                return Some((found.pool_id.clone(), found.pool_name.clone()));
+            }
+        }
+        let first = &candidates[0];
+        Some((first.pool_id.clone(), first.pool_name.clone()))
+    }
+
+    pub(crate) fn pool_name(&self, pool_id: &str) -> Option<&str> {
+        self.names_by_id.get(pool_id).map(String::as_str)
+    }
+}
+
+fn compute_source_kind(
+    configured: bool,
+    has_panel_api: bool,
+    providers: &[crate::models::EnvProviderRecord],
+) -> String {
+    let has_auth = providers.iter().any(|p| p.kind == "auth");
+    let has_api = providers.iter().any(|p| p.kind == "api");
+    if !configured && !has_auth && !has_api && !has_panel_api {
+        return "unconfigured".to_string();
+    }
+    if has_panel_api {
+        if has_auth {
+            return "mixed".to_string();
+        }
+        return "panel_api".to_string();
+    }
+    match (has_auth, has_api) {
+        (true, true) => "mixed".to_string(),
+        (false, true) => "readonly_api".to_string(),
+        (true, false) => "auth".to_string(),
+        (false, false) => {
+            if configured {
+                "auth".to_string()
+            } else {
+                "unconfigured".to_string()
+            }
+        }
+    }
+}
+
+fn scan_kimi_dir_providers(
+    agent_str: &str,
+    profile_id: &str,
+    env_dir: &FsPath,
+    pool_index: &PoolFingerprintIndex,
+    now: &str,
+) -> (bool, Vec<crate::models::EnvProviderRecord>) {
+    let mut providers = Vec::new();
+    let mut configured = crate::providers::kimi::KimiProvider::account_dir_is_configured(env_dir);
+
+    for cred_rel in ["credentials/kimi-code.json", "credentials.json"] {
+        let p = env_dir.join(cred_rel);
+        if p.is_file() {
+            configured = true;
+            if !providers.iter().any(|x: &crate::models::EnvProviderRecord| x.provider_slot == "oauth") {
+                providers.push(crate::models::EnvProviderRecord {
+                    agent: agent_str.to_string(),
+                    profile_id: profile_id.to_string(),
+                    provider_slot: "oauth".to_string(),
+                    kind: "auth".to_string(),
+                    provider_label: "Kimi".to_string(),
+                    endpoint_origin: String::new(),
+                    key_fingerprint: String::new(),
+                    matched_api_pool_id: None,
+                    updated_at: now.to_string(),
+                });
+            }
+        }
+    }
+
+    let cfg_path = env_dir.join(crate::providers::kimi::CONFIG_FILE_KEY);
+    if let Ok(toml_str) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(doc) = toml_str.parse::<toml_edit::DocumentMut>() {
+            if let Some(table) = doc.get("providers").and_then(|v| v.as_table()) {
+                for (name, item) in table.iter() {
+                    let Some(ptbl) = item.as_table() else {
+                        continue;
+                    };
+                    let api_key = ptbl
+                        .get("api_key")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let base_url = ptbl
+                        .get("base_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let ptype = ptbl
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(name);
+                    if let Some(key) = api_key {
+                        configured = true;
+                        let fp = sha256_api_key_fingerprint(key);
+                        let norm_origin = normalize_endpoint_origin(base_url);
+                        let matched = pool_index.match_api_provider(&fp, &norm_origin, name);
+                        providers.push(crate::models::EnvProviderRecord {
+                            agent: agent_str.to_string(),
+                            profile_id: profile_id.to_string(),
+                            provider_slot: format!("provider:{name}"),
+                            kind: "api".to_string(),
+                            provider_label: name.to_string(),
+                            endpoint_origin: norm_origin,
+                            key_fingerprint: fp,
+                            matched_api_pool_id: matched.map(|(id, _)| id),
+                            updated_at: now.to_string(),
+                        });
+                    } else if ptbl.get("oauth").is_some() {
+                        configured = true;
+                        if !providers.iter().any(|x| x.provider_slot == "oauth") {
+                            providers.push(crate::models::EnvProviderRecord {
+                                agent: agent_str.to_string(),
+                                profile_id: profile_id.to_string(),
+                                provider_slot: "oauth".to_string(),
+                                kind: "auth".to_string(),
+                                provider_label: ptype.to_string(),
+                                endpoint_origin: normalize_endpoint_origin(base_url),
+                                key_fingerprint: String::new(),
+                                matched_api_pool_id: None,
+                                updated_at: now.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (configured, providers)
+}
+
+fn scan_grok_dir_providers(
+    agent_str: &str,
+    profile_id: &str,
+    env_dir: &FsPath,
+    pool_index: &PoolFingerprintIndex,
+    now: &str,
+) -> (bool, Vec<crate::models::EnvProviderRecord>) {
+    let mut providers = Vec::new();
+    let mut configured = crate::providers::grok::GrokProvider::account_dir_is_configured(env_dir);
+
+    let cfg_path = env_dir.join("config.toml");
+    if let Ok(toml_str) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(doc) = toml_str.parse::<toml_edit::DocumentMut>() {
+            let api_key = doc
+                .get("api_key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let base_url = doc
+                .get("base_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if let Some(key) = api_key {
+                configured = true;
+                let fp = sha256_api_key_fingerprint(key);
+                let norm_origin = normalize_endpoint_origin(base_url);
+                let matched = pool_index.match_api_provider(&fp, &norm_origin, "grok");
+                providers.push(crate::models::EnvProviderRecord {
+                    agent: agent_str.to_string(),
+                    profile_id: profile_id.to_string(),
+                    provider_slot: "config_api".to_string(),
+                    kind: "api".to_string(),
+                    provider_label: "Grok".to_string(),
+                    endpoint_origin: norm_origin,
+                    key_fingerprint: fp,
+                    matched_api_pool_id: matched.map(|(id, _)| id),
+                    updated_at: now.to_string(),
+                });
+            }
+        }
+    }
+
+    if env_dir.join("auth.json").is_file() {
+        configured = true;
+        providers.push(crate::models::EnvProviderRecord {
+            agent: agent_str.to_string(),
+            profile_id: profile_id.to_string(),
+            provider_slot: "auth".to_string(),
+            kind: "auth".to_string(),
+            provider_label: "Grok".to_string(),
+            endpoint_origin: String::new(),
+            key_fingerprint: String::new(),
+            matched_api_pool_id: None,
+            updated_at: now.to_string(),
+        });
+    }
+
+    (configured, providers)
+}
+
+fn scan_generic_json_api_provider(
+    agent: AgentKind,
+    profile_id: &str,
+    env_dir: &FsPath,
+    pool_index: &PoolFingerprintIndex,
+    now: &str,
+) -> Option<crate::models::EnvProviderRecord> {
+    for rel in ["config.json", "settings.json", "auth.json"] {
+        let path = env_dir.join(rel);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let key = ["apiKey", "api_key", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+            .iter()
+            .find_map(|k| val.get(*k).and_then(Value::as_str))
+            .or_else(|| {
+                val.get("env")
+                    .and_then(Value::as_object)
+                    .and_then(|env| {
+                        ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+                            .iter()
+                            .find_map(|k| env.get(*k).and_then(Value::as_str))
+                    })
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(secret) = key else {
+            continue;
+        };
+        let base_url = ["baseUrl", "base_url", "baseURL"]
+            .iter()
+            .find_map(|k| val.get(*k).and_then(Value::as_str))
+            .or_else(|| {
+                val.get("env")
+                    .and_then(Value::as_object)
+                    .and_then(|env| {
+                        ["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"]
+                            .iter()
+                            .find_map(|k| env.get(*k).and_then(Value::as_str))
+                    })
+            })
+            .unwrap_or("");
+        let fp = sha256_api_key_fingerprint(secret);
+        let norm_origin = normalize_endpoint_origin(base_url);
+        let matched = pool_index.match_api_provider(&fp, &norm_origin, agent.as_str());
+        return Some(crate::models::EnvProviderRecord {
+            agent: agent.as_str().to_string(),
+            profile_id: profile_id.to_string(),
+            provider_slot: format!("file:{rel}"),
+            kind: "api".to_string(),
+            provider_label: agent.as_str().to_string(),
+            endpoint_origin: norm_origin,
+            key_fingerprint: fp,
+            matched_api_pool_id: matched.map(|(id, _)| id),
+            updated_at: now.to_string(),
+        });
+    }
+    None
+}
+
+fn scan_and_persist_env_sync(
+    db: &Db,
+    crypto: &CryptoService,
+    agent: AgentKind,
+    profile_id: &str,
+    env_dir: &FsPath,
+    user_home: &FsPath,
+    data_dir: Option<&FsPath>,
+    pool_index: &PoolFingerprintIndex,
+    cli_models_override: Option<Vec<RuntimeModelOption>>,
+) -> crate::models::EnvModelRecord {
+    let now = Utc::now().to_rfc3339();
+    let agent_str = agent.as_str();
+    let mtime_digest = compute_env_mtime_digest_with_home(agent, env_dir, Some(user_home));
+
+    if let Ok(Some(row)) = db.get_profile(profile_id) {
+        if crate::account_dirs::uses_shared_api_replica(agent, row.summary.auth_kind) {
+            let shared_dir = data_dir
+                .map(|d| d.join(format!("{}-accounts", agent_str)).join("account-api"))
+                .unwrap_or_else(|| env_dir.to_path_buf());
+            let models = crate::api::profiles::resolve_profile_available_models_with_data_dir(
+                db,
+                crypto,
+                user_home,
+                data_dir,
+                &row,
+            )
+            .unwrap_or_default();
+            let mut matched_pool_id = extract_pool_id_from_notes(row.summary.notes.as_deref())
+                .filter(|pid| pool_index.pool_name(pid).is_some());
+            let mut fp = String::new();
+            let mut norm_origin = normalize_endpoint_origin(
+                row.summary.base_url.as_deref().unwrap_or(""),
+            );
+            if let Ok(payload) = crate::api::profiles::decrypt_row_payload_with(crypto, &row) {
+                if norm_origin.is_empty() {
+                    norm_origin =
+                        normalize_endpoint_origin(payload.base_url.as_deref().unwrap_or(""));
+                }
+                if let Some(ref k) = payload.api_key {
+                    fp = sha256_api_key_fingerprint(k);
+                    if matched_pool_id.is_none() {
+                        matched_pool_id = pool_index
+                            .match_api_provider(&fp, &norm_origin, &row.summary.name)
+                            .map(|(id, _)| id);
+                    }
+                }
+            }
+            let providers = vec![crate::models::EnvProviderRecord {
+                agent: agent_str.to_string(),
+                profile_id: profile_id.to_string(),
+                provider_slot: matched_pool_id
+                    .clone()
+                    .unwrap_or_else(|| format!("card:{}", row.summary.id)),
+                kind: "api".to_string(),
+                provider_label: row.summary.name.clone(),
+                endpoint_origin: norm_origin,
+                key_fingerprint: fp,
+                matched_api_pool_id: matched_pool_id,
+                updated_at: now.clone(),
+            }];
+            let record = crate::models::EnvModelRecord {
+                agent: agent_str.to_string(),
+                profile_id: profile_id.to_string(),
+                env_dir: shared_dir.display().to_string(),
+                configured: true,
+                source_kind: "panel_api".to_string(),
+                models,
+                config_mtime: compute_env_mtime_digest_with_home(agent, &shared_dir, Some(user_home)),
+                scanned_at: now,
+            };
+            let _ = db.upsert_env_model(&record);
+            let _ = db.replace_env_providers(agent_str, profile_id, &providers);
+            return record;
+        }
+    }
+
+    let mut providers: Vec<crate::models::EnvProviderRecord> = Vec::new();
+    let mut has_panel_api = false;
+    let (configured, models): (bool, Vec<RuntimeModelOption>) = match agent {
+        AgentKind::Kimi => {
+            let (cfgd, provs) =
+                scan_kimi_dir_providers(agent_str, profile_id, env_dir, pool_index, &now);
+            providers = provs;
+            let models = std::fs::read_to_string(
+                env_dir.join(crate::providers::kimi::CONFIG_FILE_KEY),
+            )
+            .ok()
+            .map(|toml_str| {
+                crate::api::profiles::kimi_models_from_config_toml(&toml_str)
+                    .into_iter()
+                    .map(|c| c.option)
+                    .collect()
+            })
+            .unwrap_or_default();
+            (cfgd, models)
+        }
+        AgentKind::Grok => {
+            let (cfgd, provs) =
+                scan_grok_dir_providers(agent_str, profile_id, env_dir, pool_index, &now);
+            providers = provs;
+            let models = crate::api::profiles::grok_dir_config_models(env_dir);
+            (cfgd, models)
+        }
+        AgentKind::Opencode => {
+            let (db_cfgd, raw_provs) =
+                crate::providers::opencode::scan_opencode_readonly_providers(user_home);
+            for rp in raw_provs {
+                let norm_origin = normalize_endpoint_origin(&rp.endpoint_origin);
+                let matched = if rp.kind == "api" {
+                    pool_index
+                        .match_api_provider(&rp.key_fingerprint, &norm_origin, &rp.raw_provider)
+                        .map(|(id, _)| id)
+                } else {
+                    None
+                };
+                providers.push(crate::models::EnvProviderRecord {
+                    agent: agent_str.to_string(),
+                    profile_id: profile_id.to_string(),
+                    provider_slot: rp.slot,
+                    kind: rp.kind,
+                    provider_label: rp.raw_provider,
+                    endpoint_origin: norm_origin,
+                    key_fingerprint: rp.key_fingerprint,
+                    matched_api_pool_id: matched,
+                    updated_at: now.clone(),
+                });
+            }
+            let (detected, _) = provider_for(agent).detect_live_summary(user_home);
+            let mut models = cli_models_override.unwrap_or_else(|| {
+                data_dir
+                    .and_then(|d| crate::api::profiles::load_opencode_models_cache(d))
+                    .map(|c| c.models)
+                    .unwrap_or_default()
+            });
+            for (_prov, decl) in crate::api::profiles::opencode_host_model_declarations(user_home) {
+                if !models.iter().any(|m| m.id.eq_ignore_ascii_case(&decl.id)) {
+                    models.push(decl);
+                }
+            }
+            (db_cfgd || detected || !providers.is_empty(), models)
+        }
+        AgentKind::Omp => {
+            let snapshot_parent = data_dir
+                .map(|d| d.join("tmp"))
+                .unwrap_or_else(|| std::env::temp_dir().join("agent-panel-omp-snapshots"));
+            let omp_resp = crate::api::profiles::collect_omp_providers_with_snapshot_parent(
+                env_dir,
+                &snapshot_parent,
+            );
+            let fps = crate::api::profiles::collect_omp_provider_fingerprints(env_dir);
+            let mut fallback_models: Vec<RuntimeModelOption> = Vec::new();
+            for p in &omp_resp.providers {
+                if p.disabled {
+                    continue;
+                }
+                let is_oauth = p.auth_type.eq_ignore_ascii_case("oauth");
+                let fp = if is_oauth {
+                    String::new()
+                } else {
+                    fps.get(&p.provider_id).cloned().unwrap_or_default()
+                };
+                let norm_origin =
+                    normalize_endpoint_origin(p.base_url.as_deref().unwrap_or(""));
+                let matched = if !is_oauth {
+                    pool_index
+                        .match_api_provider(&fp, &norm_origin, &p.provider_id)
+                        .or_else(|| {
+                            pool_index.match_api_provider(&fp, &norm_origin, &p.display_name)
+                        })
+                        .map(|(id, _)| id)
+                } else {
+                    None
+                };
+                providers.push(crate::models::EnvProviderRecord {
+                    agent: agent_str.to_string(),
+                    profile_id: profile_id.to_string(),
+                    provider_slot: p.provider_id.clone(),
+                    kind: if is_oauth { "auth" } else { "api" }.to_string(),
+                    provider_label: p.display_name.clone(),
+                    endpoint_origin: norm_origin,
+                    key_fingerprint: fp,
+                    matched_api_pool_id: matched,
+                    updated_at: now.clone(),
+                });
+                for mid in &p.configured_models {
+                    let qualified = if mid.contains('/') {
+                        mid.clone()
+                    } else {
+                        format!("{}/{mid}", p.provider_id)
+                    };
+                    if !fallback_models
+                        .iter()
+                        .any(|m| m.id.eq_ignore_ascii_case(&qualified))
+                    {
+                        fallback_models.push(RuntimeModelOption {
+                            id: qualified,
+                            name: None,
+                            context_window: None,
+                            reasoning_levels: None,
+                        });
+                    }
+                }
+            }
+            let models = match cli_models_override {
+                Some(list) if !list.is_empty() => list,
+                _ => {
+                    let prev = db
+                        .get_env_model(agent_str, profile_id)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.models)
+                        .unwrap_or_default();
+                    if !prev.is_empty() {
+                        prev
+                    } else {
+                        fallback_models
+                    }
+                }
+            };
+            (!providers.is_empty() || !models.is_empty(), models)
+        }
+        AgentKind::Pi => {
+            let oauth_provs = crate::providers::pi::read_pi_auth_oauth_providers_in(env_dir);
+            for op in oauth_provs {
+                providers.push(crate::models::EnvProviderRecord {
+                    agent: agent_str.to_string(),
+                    profile_id: profile_id.to_string(),
+                    provider_slot: format!("oauth:{op}"),
+                    kind: "auth".to_string(),
+                    provider_label: op,
+                    endpoint_origin: String::new(),
+                    key_fingerprint: String::new(),
+                    matched_api_pool_id: None,
+                    updated_at: now.clone(),
+                });
+            }
+            let mut summaries = db.list_profiles(Some(AgentKind::Pi)).unwrap_or_default();
+            crate::api::profiles::annotate_pi_live_status_with(db, crypto, user_home, &mut summaries);
+            let mut models: Vec<RuntimeModelOption> = Vec::new();
+            for psum in summaries
+                .iter()
+                .filter(|p| p.auth_kind == AuthKind::ApiKey && p.pi_live_enabled == Some(true))
+            {
+                has_panel_api = true;
+                let pid = extract_pool_id_from_notes(psum.notes.as_deref())
+                    .filter(|id| pool_index.pool_name(id).is_some());
+                providers.push(crate::models::EnvProviderRecord {
+                    agent: agent_str.to_string(),
+                    profile_id: profile_id.to_string(),
+                    provider_slot: format!("pi_card:{}", psum.id),
+                    kind: "api".to_string(),
+                    provider_label: psum.name.clone(),
+                    endpoint_origin: normalize_endpoint_origin(
+                        psum.base_url.as_deref().unwrap_or(""),
+                    ),
+                    key_fingerprint: String::new(),
+                    matched_api_pool_id: pid,
+                    updated_at: now.clone(),
+                });
+                if let Some(ref cached) = psum.cached_models {
+                    for opt in cached {
+                        let qualified = match psum.pi_provider_id.as_deref() {
+                            Some(prov) if !prov.is_empty() && !opt.id.contains('/') => {
+                                format!("{prov}/{}", opt.id)
+                            }
+                            _ => opt.id.clone(),
+                        };
+                        if !models.iter().any(|m| m.id.eq_ignore_ascii_case(&qualified)) {
+                            models.push(RuntimeModelOption {
+                                id: qualified,
+                                ..opt.clone()
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(global) = data_dir.and_then(|d| {
+                crate::api::profiles::load_global_pi_family_runtime_settings(d, AgentKind::Pi)
+            }) {
+                if let Some(enabled) = global.enabled_models {
+                    if !enabled.is_empty() {
+                        models = enabled;
+                    }
+                }
+            }
+            (!providers.is_empty() || !models.is_empty(), models)
+        }
+        AgentKind::Claude | AgentKind::Codex => {
+            let is_native = is_builtin_host_profile_id(profile_id);
+            let mut cfgd = if is_native {
+                provider_for(agent).detect_live_summary(user_home).0
+            } else {
+                env_dir.is_dir() && !mtime_digest.is_empty()
+            };
+            if let Some(api_prov) =
+                scan_generic_json_api_provider(agent, profile_id, env_dir, pool_index, &now)
+            {
+                cfgd = true;
+                providers.push(api_prov);
+            } else if cfgd {
+                providers.push(crate::models::EnvProviderRecord {
+                    agent: agent_str.to_string(),
+                    profile_id: profile_id.to_string(),
+                    provider_slot: "official".to_string(),
+                    kind: "auth".to_string(),
+                    provider_label: agent_str.to_string(),
+                    endpoint_origin: String::new(),
+                    key_fingerprint: String::new(),
+                    matched_api_pool_id: None,
+                    updated_at: now.clone(),
+                });
+            }
+            let models = if let Ok(Some(row)) = db.get_profile(profile_id) {
+                crate::api::profiles::resolve_profile_available_models_with_data_dir(
+                    db, crypto, user_home, data_dir, &row,
+                )
+                .unwrap_or_default()
+            } else {
+                let mut host_models = data_dir
+                    .map(|d| crate::api::profiles::official_runtime_model_options_for_paths(agent, d, user_home))
+                    .unwrap_or_else(|| crate::api::profiles::official_runtime_model_options(agent));
+                // Merge native host-default profile cached models if present (never isolated replicas or ApiKey cards).
+                if let Ok(all_rows) = db.list_profiles(Some(agent)) {
+                    for psum in all_rows {
+                        if psum.auth_kind == AuthKind::ApiKey {
+                            continue;
+                        }
+                        if let Ok(Some(prow)) = db.get_profile(&psum.id) {
+                            let is_host_row = is_builtin_host_profile_id(&psum.id)
+                                || crate::api::profiles::decrypt_row_payload_with(crypto, &prow)
+                                    .ok()
+                                    .and_then(|p| crate::account_dirs::resolve_account_dir(agent, &p, user_home))
+                                    .and_then(|r| r.ok())
+                                    .map(|(_, is_host)| is_host)
+                                    .unwrap_or(psum.is_active_default);
+                            if is_host_row {
+                                if let Ok(ms) = crate::api::profiles::resolve_profile_available_models_with_data_dir(
+                                    db, crypto, user_home, data_dir, &prow,
+                                ) {
+                                    for m in ms {
+                                        if !host_models.iter().any(|x| x.id.eq_ignore_ascii_case(&m.id)) {
+                                            host_models.push(m);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for m in crate::api::profiles::host_config_models(user_home, agent) {
+                    if !host_models.iter().any(|x| x.id.eq_ignore_ascii_case(&m.id)) {
+                        host_models.push(m);
+                    }
+                }
+                host_models
+            };
+            (cfgd, models)
+        }
+        _ => {
+            let (detected, _) = provider_for(agent).detect_live_summary(user_home);
+            let mut cfgd = detected || !mtime_digest.is_empty();
+            if let Some(api_prov) =
+                scan_generic_json_api_provider(agent, profile_id, env_dir, pool_index, &now)
+            {
+                cfgd = true;
+                providers.push(api_prov);
+            } else if cfgd {
+                providers.push(crate::models::EnvProviderRecord {
+                    agent: agent_str.to_string(),
+                    profile_id: profile_id.to_string(),
+                    provider_slot: "official".to_string(),
+                    kind: "auth".to_string(),
+                    provider_label: agent_str.to_string(),
+                    endpoint_origin: String::new(),
+                    key_fingerprint: String::new(),
+                    matched_api_pool_id: None,
+                    updated_at: now.clone(),
+                });
+            }
+            let models = crate::api::profiles::host_config_models(user_home, agent);
+            (cfgd, models)
+        }
+    };
+
+    let source_kind = compute_source_kind(configured, has_panel_api, &providers);
+    let record = crate::models::EnvModelRecord {
+        agent: agent_str.to_string(),
+        profile_id: profile_id.to_string(),
+        env_dir: env_dir.display().to_string(),
+        configured,
+        source_kind,
+        models,
+        config_mtime: mtime_digest,
+        scanned_at: now,
+    };
+    let _ = db.upsert_env_model(&record);
+    let _ = db.replace_env_providers(agent_str, profile_id, &providers);
+    record
+}
+
+/// 同步按需扫描某 Agent 原生环境入 `env_models` + `env_providers`（用于 `GET default-runtime-settings` 与 `rotate-capabilities.json`）。
+pub(crate) fn ensure_native_env_model_scanned_sync(
+    db: &Db,
+    crypto: &CryptoService,
+    agent: AgentKind,
+    user_home: &FsPath,
+    data_dir: Option<&FsPath>,
+) -> crate::models::EnvModelRecord {
+    let profile_id = format!("builtin-host-{}", agent.as_str());
+    let env_dir = single_dir_native_root(agent, user_home);
+    let current_digest = compute_env_mtime_digest_with_home(agent, &env_dir, Some(user_home));
+    if let Ok(Some(existing)) = db.get_env_model(agent.as_str(), &profile_id) {
+        if existing.config_mtime == current_digest
+            && existing.env_dir == env_dir.display().to_string()
+        {
+            return existing;
+        }
+    }
+    let pool_index = PoolFingerprintIndex::build(db, crypto);
+    scan_and_persist_env_sync(
+        db,
+        crypto,
+        agent,
+        &profile_id,
+        &env_dir,
+        user_home,
+        data_dir,
+        &pool_index,
+        None,
+    )
+}
+
+fn build_env_summary_response(
+    db: &Db,
+    crypto: &CryptoService,
+    agent: AgentKind,
+    records: Vec<crate::models::EnvModelRecord>,
+) -> crate::models::AgentEnvSummaryResponse {
+    let pool_index = PoolFingerprintIndex::build(db, crypto);
+    let agent_str = agent.as_str();
+    let native_id = format!("builtin-host-{agent_str}");
+
+    let mut envs: Vec<crate::models::EnvSummaryEntry> = Vec::with_capacity(records.len());
+    for rec in records {
+        let is_native = rec.profile_id == native_id || is_builtin_host_profile_id(&rec.profile_id);
+        let prov_rows = db
+            .list_env_providers_for_profile(agent_str, &rec.profile_id)
+            .unwrap_or_default();
+        let providers: Vec<crate::models::EnvSummaryProviderItem> = prov_rows
+            .into_iter()
+            .map(|p| {
+                let matched_id = p
+                    .matched_api_pool_id
+                    .filter(|id| pool_index.pool_name(id).is_some());
+                let matched_name = matched_id
+                    .as_deref()
+                    .and_then(|id| pool_index.pool_name(id))
+                    .map(str::to_string);
+                let display_label = matched_name
+                    .clone()
+                    .unwrap_or_else(|| p.provider_label.clone());
+                crate::models::EnvSummaryProviderItem {
+                    kind: p.kind,
+                    display_label,
+                    raw_provider: p.provider_label,
+                    matched_api_pool_id: matched_id,
+                    matched_api_pool_name: matched_name,
+                }
+            })
+            .collect();
+        let models: Vec<crate::models::EnvSummaryModelItem> = rec
+            .models
+            .iter()
+            .map(|opt| crate::models::EnvSummaryModelItem {
+                id: opt.id.clone(),
+                label: opt
+                    .name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| opt.id.clone()),
+                efforts: opt.reasoning_levels.clone().unwrap_or_default(),
+            })
+            .collect();
+        envs.push(crate::models::EnvSummaryEntry {
+            profile_id: rec.profile_id,
+            env_dir: rec.env_dir,
+            is_native,
+            configured: rec.configured,
+            source_kind: rec.source_kind,
+            model_count: models.len(),
+            models,
+            providers,
+            scanned_at: rec.scanned_at,
+        });
+    }
+    envs.sort_by(|a, b| {
+        b.is_native
+            .cmp(&a.is_native)
+            .then_with(|| a.profile_id.cmp(&b.profile_id))
+    });
+    crate::models::AgentEnvSummaryResponse {
+        agent: agent_str.to_string(),
+        envs,
+    }
+}
+
+fn collect_env_targets_for_agent(
+    db: &Db,
+    crypto: &CryptoService,
+    agent: AgentKind,
+    user_home: &FsPath,
+    data_dir: &FsPath,
+    target_pid: Option<&str>,
+) -> anyhow::Result<Vec<(String, std::path::PathBuf)>> {
+    let native_id = format!("builtin-host-{}", agent.as_str());
+    let mut targets: Vec<(String, std::path::PathBuf)> = Vec::new();
+
+    if let Some(pid) = target_pid {
+        if pid == "native" || pid == native_id {
+            targets.push((native_id, single_dir_native_root(agent, user_home)));
+        } else if let Some(row) = db.get_profile(pid)? {
+            if row.summary.auth_kind != AuthKind::LiveSnapshot {
+                if crate::account_dirs::uses_shared_api_replica(agent, row.summary.auth_kind) {
+                    let shared_dir = data_dir
+                        .join(format!("{}-accounts", agent.as_str()))
+                        .join("account-api");
+                    targets.push((row.summary.id, shared_dir));
+                } else {
+                    let payload = crate::api::profiles::decrypt_row_payload_with(crypto, &row)
+                        .map_err(|e| anyhow::anyhow!(e.message))?;
+                    let dir =
+                        crate::account_dirs::resolve_account_dir(agent, &payload, user_home)
+                            .and_then(|r| r.ok())
+                            .map(|(d, _)| d)
+                            .unwrap_or_else(|| single_dir_native_root(agent, user_home));
+                    targets.push((row.summary.id, dir));
+                }
+            }
+        }
+        return Ok(targets);
+    }
+
+    targets.push((native_id.clone(), single_dir_native_root(agent, user_home)));
+    for psum in db.list_profiles(Some(agent))? {
+        if psum.auth_kind == AuthKind::LiveSnapshot {
+            continue;
+        }
+        if crate::account_dirs::uses_shared_api_replica(agent, psum.auth_kind) {
+            let shared_dir = data_dir
+                .join(format!("{}-accounts", agent.as_str()))
+                .join("account-api");
+            if !targets.iter().any(|(id, _)| id == &psum.id) {
+                targets.push((psum.id, shared_dir));
+            }
+            continue;
+        }
+        if let Some(row) = db.get_profile(&psum.id)? {
+            if let Ok(payload) = crate::api::profiles::decrypt_row_payload_with(crypto, &row) {
+                if let Some(Ok((dir, is_host))) =
+                    crate::account_dirs::resolve_account_dir(agent, &payload, user_home)
+                {
+                    if !is_host && !targets.iter().any(|(id, _)| id == &row.summary.id) {
+                        targets.push((row.summary.id, dir));
+                    }
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
+async fn probe_cli_models_for_refresh(
+    agent: AgentKind,
+    user_home: &FsPath,
+) -> Option<Vec<RuntimeModelOption>> {
+    match agent {
+        AgentKind::Opencode => {
+            match crate::api::profiles::opencode_cli_models(None, user_home).await {
+                Ok(models) => Some(models),
+                Err(err) => {
+                    tracing::warn!(error = %err, "opencode_cli_models failed during refresh-env");
+                    None
+                }
+            }
+        }
+        AgentKind::Omp => {
+            match crate::api::profiles::omp_cli_list_models_with_bin(
+                AgentKind::Omp.default_binary(),
+                user_home,
+            )
+            .await
+            {
+                Ok(rows) => {
+                    let opts: Vec<RuntimeModelOption> = rows.into_iter().map(|(_prov, opt)| opt).collect();
+                    Some(opts)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "omp_cli_list_models_with_bin failed during refresh-env");
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 刷新单个 `(agent, profile_id)` 的 `env_models` 与 `env_providers`（供挂载、API 池级联刷新调用）。
+pub(crate) async fn refresh_env_for_profile(
+    state: &AppState,
+    agent: AgentKind,
+    profile_id: &str,
+) -> anyhow::Result<()> {
+    let cli_override = if is_builtin_host_profile_id(profile_id) {
+        probe_cli_models_for_refresh(agent, &state.config.user_home).await
+    } else {
+        None
+    };
+    let db = state.db.clone();
+    let crypto = state.crypto.clone();
+    let user_home = state.config.user_home.clone();
+    let data_dir = state.config.data_dir.clone();
+    let pid = profile_id.to_string();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let targets =
+            collect_env_targets_for_agent(&db, &crypto, agent, &user_home, &data_dir, Some(&pid))?;
+        let pool_index = PoolFingerprintIndex::build(&db, &crypto);
+        for (target_pid, env_dir) in targets {
+            let override_for_target = if is_builtin_host_profile_id(&target_pid) {
+                cli_override.clone()
+            } else {
+                None
+            };
+            scan_and_persist_env_sync(
+                &db,
+                &crypto,
+                agent,
+                &target_pid,
+                &env_dir,
+                &user_home,
+                Some(&data_dir),
+                &pool_index,
+                override_for_target,
+            );
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("refresh_env_for_profile task failed: {e}"))??;
+    Ok(())
+}
+
+/// Stage 166 (M3-3): API 池更新/探测/删除后，按 `matched_api_pool_id` 级联重刷全部关联环境目录，
+/// 并重建 `rotate-capabilities.json`。
+pub(crate) async fn cascade_refresh_envs_for_pool_entry(state: &AppState, pool_id: &str) {
+    let linked = state
+        .db
+        .list_env_profiles_by_matched_pool_id(pool_id)
+        .unwrap_or_default();
+    let mut seen: std::collections::BTreeSet<(String, String)> = linked.into_iter().collect();
+
+    if let Ok(all_profiles) = state.db.list_profiles(None) {
+        for psum in all_profiles {
+            if extract_pool_id_from_notes(psum.notes.as_deref()).as_deref() == Some(pool_id) {
+                if psum.agent == AgentKind::Pi {
+                    seen.insert(("pi".to_string(), "builtin-host-pi".to_string()));
+                } else {
+                    seen.insert((psum.agent.as_str().to_string(), psum.id.clone()));
+                }
+            }
+        }
+    }
+
+    for (agent_str, profile_id) in seen {
+        if let Ok(agent) = agent_str.parse::<AgentKind>() {
+            if let Err(err) = refresh_env_for_profile(state, agent, &profile_id).await {
+                tracing::warn!(
+                    agent = %agent_str,
+                    profile_id = %profile_id,
+                    pool_id = %pool_id,
+                    error = %err,
+                    "cascade refresh env_models failed"
+                );
+            }
+        }
+    }
+    if let Err(err) = write_rotate_capabilities_snapshot(state) {
+        tracing::warn!(
+            pool_id = %pool_id,
+            error = %err,
+            "failed to rebuild rotate-capabilities snapshot after cascade refresh"
+        );
+    }
+}
+
+fn inspect_profile_env_auth_status(
+    agent: AgentKind,
+    crypto: &CryptoService,
+    row: &ProfileRow,
+    user_home: &FsPath,
+) -> (bool, bool) {
+    let Ok(payload) = crate::api::profiles::decrypt_row_payload_with(crypto, row) else {
+        return (false, true);
+    };
+    if let Some(Ok((dir, is_host_default))) =
+        crate::account_dirs::resolve_account_dir(agent, &payload, user_home)
+    {
+        let authed = match agent {
+            AgentKind::Kimi => crate::providers::kimi::KimiProvider::account_dir_is_configured(&dir),
+            AgentKind::Grok => crate::providers::grok::GrokProvider::account_dir_is_configured(&dir),
+            _ => is_host_default || dir.is_dir(),
+        };
+        return (is_host_default, authed);
+    }
+    (false, true)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshEnvRequest {
+    pub profile_id: Option<String>,
+}
+
+/// Stage 166 (D-103): `GET /api/v1/agents/{agent}/env-summary` —— 只读 `env_models`/`env_providers`
+/// （无记录时对原生目录做一次只读扫描入表），返回与 `POST /refresh-env` 完全一致的 camelCase 结构。
+pub async fn get_agent_env_summary(
+    State(state): State<AppState>,
+    Path(agent_raw): Path<String>,
+) -> Result<Json<crate::models::AgentEnvSummaryResponse>, ApiError> {
+    let agent: AgentKind = agent_raw
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("不支持的 agent: {agent_raw}")))?;
+
+    let db = state.db.clone();
+    let crypto = state.crypto.clone();
+    let user_home = state.config.user_home.clone();
+    let data_dir = state.config.data_dir.clone();
+
+    let response = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<crate::models::AgentEnvSummaryResponse> {
+            let mut records = db.list_env_models_for_agent(agent.as_str())?;
+            let native_id = format!("builtin-host-{}", agent.as_str());
+            if !records.iter().any(|r| r.profile_id == native_id) {
+                let native_rec = ensure_native_env_model_scanned_sync(
+                    &db,
+                    &crypto,
+                    agent,
+                    &user_home,
+                    Some(&data_dir),
+                );
+                records.push(native_rec);
+            }
+            Ok(build_env_summary_response(&db, &crypto, agent, records))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("env-summary task failed: {e}")))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    Ok(Json(response))
+}
+
+/// Stage 166 (D-103): `POST /api/v1/agents/{agent}/refresh-env` —— 只读扫描目标环境目录
+/// 凭据与模型，持久化零明文密钥的 `env_models` / `env_providers`，立即重建
+/// `rotate-capabilities.json`，并返回与 `GET /env-summary` 完全一致的 camelCase 结构。
+pub async fn refresh_agent_env(
+    State(state): State<AppState>,
+    Path(agent_raw): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<crate::models::AgentEnvSummaryResponse>, ApiError> {
+    let agent: AgentKind = agent_raw
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("不支持的 agent: {agent_raw}")))?;
+    let req: RefreshEnvRequest = if body.is_empty() {
+        RefreshEnvRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("无效的刷新请求体: {e}")))?
+    };
+
+    let target_pid = req
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let native_id = format!("builtin-host-{}", agent.as_str());
+    let should_probe_cli = target_pid
+        .as_deref()
+        .map(|p| p == "native" || p == native_id)
+        .unwrap_or(true);
+    let cli_override = if should_probe_cli {
+        probe_cli_models_for_refresh(agent, &state.config.user_home).await
+    } else {
+        None
+    };
+
+    let db = state.db.clone();
+    let crypto = state.crypto.clone();
+    let user_home = state.config.user_home.clone();
+    let data_dir = state.config.data_dir.clone();
+
+    let response = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<crate::models::AgentEnvSummaryResponse> {
+            let targets = collect_env_targets_for_agent(
+                &db,
+                &crypto,
+                agent,
+                &user_home,
+                &data_dir,
+                target_pid.as_deref(),
+            )?;
+            let pool_index = PoolFingerprintIndex::build(&db, &crypto);
+            for (pid, env_dir) in targets {
+                let override_for_target = if is_builtin_host_profile_id(&pid) {
+                    cli_override.clone()
+                } else {
+                    None
+                };
+                scan_and_persist_env_sync(
+                    &db,
+                    &crypto,
+                    agent,
+                    &pid,
+                    env_dir.as_path(),
+                    &user_home,
+                    Some(&data_dir),
+                    &pool_index,
+                    override_for_target,
+                );
+            }
+            let records = db.list_env_models_for_agent(agent.as_str())?;
+            Ok(build_env_summary_response(&db, &crypto, agent, records))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("refresh env task failed: {e}")))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let _ = write_rotate_capabilities_snapshot(&state);
+
     Ok(Json(response))
 }
 

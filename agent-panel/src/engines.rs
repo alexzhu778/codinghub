@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-const BUNDLED_ENGINES_JSON: &str = include_str!("../../scripts/engines.json");
+const BUNDLED_ENGINES_JSON: &str = codinghub_engines::BUNDLED_ENGINES_JSON;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -771,13 +771,26 @@ impl EngineTable {
                 || trimmed.starts_with("--effort=")
                 || trimmed.starts_with("--thinking=")
                 || trimmed.contains("model_reasoning_effort")
+                || (trimmed.starts_with('{') && trimmed.contains("effortLevel"))
         });
         if !has_effort_override {
             if let Some(eff) = effort
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !matches!(*s, "auto" | "default"))
             {
-                if let Some(flag) = spec.and_then(|s| s.effort_flag.as_deref()) {
+                if agent == AgentKind::Claude {
+                    // I-403（C943 实测）：settings.json 的 env.CLAUDE_CODE_EFFORT_LEVEL
+                    // 压过 --effort 旗标与进程 env；唯一实测生效通道是 --settings
+                    // 内嵌 env 块（设置优先级高于用户 settings.json）。
+                    out.push("--settings".to_string());
+                    out.push(
+                        serde_json::json!({
+                            "env": { "CLAUDE_CODE_EFFORT_LEVEL": eff },
+                            "effortLevel": eff
+                        })
+                        .to_string(),
+                    );
+                } else if let Some(flag) = spec.and_then(|s| s.effort_flag.as_deref()) {
                     push_flag_value_tokens(&mut out, flag, eff);
                 }
             }
@@ -823,6 +836,7 @@ impl EngineTable {
                 || trimmed.starts_with("--effort=")
                 || trimmed.starts_with("--thinking=")
                 || trimmed.contains("model_reasoning_effort")
+                || (trimmed.starts_with('{') && trimmed.contains("effortLevel"))
         });
 
         if agent == AgentKind::Antigravity {
@@ -890,7 +904,21 @@ impl EngineTable {
         }
 
         if let Some(eff) = clean_effort {
-            if let Some(flag) = spec.and_then(|s| s.effort_flag.as_deref()) {
+            if agent == AgentKind::Claude {
+                // I-403（C943 实测）：见 build_runtime_flag_args——走 --settings env 通道。
+                if has_effort_override {
+                    ignored.push("effort:overridden".to_string());
+                } else {
+                    out.push("--settings".to_string());
+                    out.push(
+                        serde_json::json!({
+                            "env": { "CLAUDE_CODE_EFFORT_LEVEL": eff },
+                            "effortLevel": eff
+                        })
+                        .to_string(),
+                    );
+                }
+            } else if let Some(flag) = spec.and_then(|s| s.effort_flag.as_deref()) {
                 if has_effort_override {
                     ignored.push("effort:overridden".to_string());
                 } else {
@@ -1209,7 +1237,7 @@ mod tests {
         // pi
         assert_eq!(
             table.build_launch_argv(AgentKind::Pi, true, &[]),
-            vec!["pi", "--approve"]
+            vec!["pi"]
         );
         assert_eq!(
             table.build_launch_argv(AgentKind::Pi, false, &[]),
@@ -1219,7 +1247,7 @@ mod tests {
             table
                 .build_resume_argv(AgentKind::Pi, "p1", true, &[])
                 .unwrap(),
-            vec!["pi", "--approve", "--session", "p1"]
+            vec!["pi", "--session", "p1"]
         );
         assert_eq!(
             table
@@ -1428,15 +1456,17 @@ mod tests {
     fn seat_specs_come_from_engines_json_seat_flags_not_a_hardcoded_list() {
         let table = load_default();
         let ids: Vec<&str> = table.seat_specs().iter().map(|s| s.id.as_str()).collect();
-        for expected in ["claude", "codex", "agy", "pi", "kimi", "opencode", "omp"] {
+        for expected in ["claude", "codex", "agy", "pi", "opencode", "omp"] {
             assert!(
                 ids.contains(&expected),
                 "seat engine {expected} missing from {ids:?}"
             );
         }
         assert!(!ids.contains(&"zcode"), "zcode is seat = false: {ids:?}");
+        assert!(!ids.contains(&"kimi"), "kimi is seat = false (D-141): {ids:?}");
         assert!(table.spec_for(AgentKind::Claude).unwrap().seat);
         assert!(!table.spec_for(AgentKind::Zcode).unwrap().seat);
+        assert!(!table.spec_for(AgentKind::Kimi).unwrap().seat);
         // `effort_flag` passthrough is preserved (#[derive(PartialEq)] on EngineSpec
         // means these must stay stable for launch/rotate consumers).
         assert_eq!(
@@ -1598,7 +1628,12 @@ mod tests {
                 Some("max"),
                 &[],
             ),
-            vec!["--model", "claude-opus-4-6", "--effort", "max"]
+            vec![
+                "--model",
+                "claude-opus-4-6",
+                "--settings",
+                r#"{"effortLevel":"max","env":{"CLAUDE_CODE_EFFORT_LEVEL":"max"}}"#
+            ]
         );
         assert_eq!(
             table.build_runtime_flag_args(
@@ -1627,7 +1662,7 @@ mod tests {
                 Some("high"),
                 &["--model".into(), "sonnet".into()],
             ),
-            vec!["--effort", "high"]
+            vec!["--settings", r#"{"effortLevel":"high","env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#]
         );
     }
 
@@ -1758,14 +1793,25 @@ mod tests {
     fn translate_launch_model_effort_covers_every_engine_and_ignored_fields() {
         let table = load_default();
 
-        // claude: --model & --effort
+        // claude: --model & --effort（I-403：--effort 旗标本身会被副本 settings.json 的
+        // env.CLAUDE_CODE_EFFORT_LEVEL 压过，真实生效靠进程环境覆盖，见 launch/restart env 注入；
+        // 此处保持旗标发射与既有契约一致并锁定其存在。）
         let (args, ignored) = table.translate_launch_model_effort(
             AgentKind::Claude,
             Some("haiku"),
             Some("low"),
             &[],
         );
-        assert_eq!(args, vec!["--model", "haiku", "--effort", "low"]);
+        assert_eq!(
+            args,
+            vec![
+                "--model",
+                "haiku",
+                "--settings",
+                r#"{"effortLevel":"low","env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}}"#
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "--effort"), "claude effort must ride --settings env channel, not --effort");
         assert!(ignored.is_empty());
 
         // codex: --model & -c model_reasoning_effort=

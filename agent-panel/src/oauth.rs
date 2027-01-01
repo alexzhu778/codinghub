@@ -378,6 +378,7 @@ pub struct OAuthManager {
     db: Db,
     crypto: CryptoService,
     http: reqwest::Client,
+    quota_http: reqwest::Client,
 }
 
 #[derive(Debug, Deserialize)]
@@ -419,17 +420,9 @@ struct GitHubUserProfile {
 
 impl OAuthManager {
     pub fn new(db: Db, crypto: CryptoService) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            db,
-            crypto,
-            http,
-        }
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build().expect("failed to build OAuth HTTP client");
+        let quota_http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build().expect("failed to build quota HTTP client");
+        Self { sessions: Arc::new(Mutex::new(HashMap::new())), db, crypto, http, quota_http }
     }
 
     pub async fn start_session(
@@ -693,9 +686,8 @@ impl OAuthManager {
         bail!("{agent} 浏览器 OAuth 回调会话已统一下线（D-017 零拷贝），请改用「新建 / 绑定账号」向导接入官方订阅");
     }
 
-    pub fn http_client(&self) -> &reqwest::Client {
-        &self.http
-    }
+    pub fn http_client(&self) -> &reqwest::Client { &self.http }
+    pub fn quota_http_client(&self) -> &reqwest::Client { &self.quota_http }
 
     pub async fn refresh_codex_token(&self, refresh_token: &str) -> Result<Value> {
         refresh_codex_token_with_client(&self.http, CODEX_TOKEN_ENDPOINT, refresh_token).await

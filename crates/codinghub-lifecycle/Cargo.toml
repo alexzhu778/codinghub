@@ -1,0 +1,23 @@
+[package]
+name = "codinghub-lifecycle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CodingHub lifecycle services: schedules, rotate settings, watchdog, revive/seat-env/seat-runtime (Stage 185 M2 blocks 1-3)"
+
+[dependencies]
+chrono.workspace = true
+codinghub-engines.workspace = true
+codinghub-mail.workspace = true
+codinghub-subcli.workspace = true
+codinghub-project.workspace = true
+codinghub-rpc-types.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -8,6 +8,7 @@ import { fetchApiPool, fetchProfiles, getUsageRefreshStatus, refreshProfileQuota
 import { CodingHubComposerUsage } from "./CodingHubComposerUsage.tsx";
 import { CodingHubUsageBar } from "./CodingHubUsageBar.tsx";
 import { CodingHubUsagePage } from "./CodingHubUsagePage.tsx";
+import { useCodingHubUsage } from "./useCodingHubUsage.ts";
 import { translate } from "../../lib/i18n.ts";
 import {
   buildUsageRows,
@@ -1228,7 +1229,7 @@ describe("CodingHub usage components (AT4)", () => {
     const after = page.container.querySelector(".composer-usage")!;
     expect(after).not.toBeNull();
     expect(after.textContent).not.toContain("18%");
-    expect(after.textContent).toContain("已重置");
+    expect(after.textContent).toContain("Reset");
     expect(after.getAttribute("data-usage-status")).toBe("reset");
   });
 
@@ -1392,5 +1393,104 @@ describe("CodingHub usage components (AT4)", () => {
     await renderUsed(bar({}, fetchImpl));
     expect(page.container.querySelector('[data-usage-pinned-row="auth:builtin-host-codex"] .ch-usage-copy-badge')).toBeNull();
     expect(page.container.querySelector('[data-usage-pinned-row="auth:copy-early"] .ch-usage-copy-badge')?.textContent?.trim()).toBe("1");
+  });
+
+  test("C750: shows explicit load-error + Retry button instead of blank rows when initial fetch fails, and recovers on retry", async () => {
+    let fail = true;
+    const okProfiles = [
+      { id: "claude-ok", agent: "claude", name: "Claude 恢复", authKind: "oauth", createdAt: "2026-12-01T00:00:00.000Z", quota: snap(88, 66) },
+    ];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/usage/refresh")) {
+        return new Response(JSON.stringify({ running: false, total: 0, done: 0 }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/vendor-presets")) {
+        return new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (fail) {
+        return new Response(JSON.stringify({ error: "panel socket unreachable" }), { status: 502, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/profiles")) {
+        return new Response(JSON.stringify(okProfiles), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+
+    await renderUsed(bar({}, fetchImpl));
+    const errEl = page.container.querySelector('[data-usage-load-error="1"]');
+    expect(errEl).not.toBeNull();
+    const retryBtn = page.container.querySelector<HTMLButtonElement>('[data-usage-action="retry-load"]');
+    expect(retryBtn).not.toBeNull();
+
+    fail = false;
+    retryBtn!.click();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(page.container.querySelector('[data-usage-load-error="1"]')).toBeNull();
+    expect(page.container.querySelector('[data-usage-pinned-row="auth:claude-ok"]')).not.toBeNull();
+  });
+
+  test("I-499: autoTick polls getUsageRefreshStatus until !running before reloading list", async () => {
+    const events: string[] = [];
+    let statusIdx = 0;
+    const statusSeq = [
+      { running: true, total: 2, done: 1 },
+      { running: false, total: 2, done: 2 },
+    ];
+    let profilesCalls = 0;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/usage/refresh") && method === "POST") {
+        events.push("POST:/usage/refresh");
+        return new Response(JSON.stringify({ running: true, total: 2, done: 0 }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/usage/refresh") && method === "GET") {
+        const st = statusSeq[Math.min(statusIdx, statusSeq.length - 1)]!;
+        statusIdx += 1;
+        events.push(`GET:/usage/refresh:${st.running ? "running" : "done"}`);
+        return new Response(JSON.stringify(st), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/vendor-presets")) {
+        return new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/profiles")) {
+        profilesCalls += 1;
+        events.push(`GET:/profiles:${profilesCalls}`);
+        const pct = profilesCalls >= 2 ? 91 : 42;
+        return new Response(
+          JSON.stringify([
+            { id: "agy-1", agent: "antigravity", name: "AGY 1", authKind: "oauth", createdAt: "2026-12-01T00:00:00.000Z", quota: snap(pct, pct) },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+
+    function PollProbe() {
+      const u = useCodingHubUsage({ fetchImpl, pollMs: 60_000, refreshStatusPollMs: 15 });
+      return <div data-pct={u.profiles[0]?.quota?.fiveHour?.remainingPercent ?? ""} />;
+    }
+    await renderUsed(<PollProbe />);
+    await new Promise((r) => setTimeout(r, 40));
+    events.length = 0;
+
+    // Trigger autoTick via visibilitychange.
+    document.dispatchEvent(new Event("visibilitychange"));
+    await new Promise((r) => setTimeout(r, 150));
+
+    const postIdx = events.indexOf("POST:/usage/refresh");
+    const doneIdx = events.indexOf("GET:/usage/refresh:done");
+    const reloadIdx = events.findIndex((e) => e.startsWith("GET:/profiles:"));
+    expect(postIdx).toBeGreaterThanOrEqual(0);
+    expect(doneIdx).toBeGreaterThan(postIdx);
+    expect(reloadIdx).toBeGreaterThan(doneIdx);
   });
 });

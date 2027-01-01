@@ -140,22 +140,77 @@ impl GrokProvider {
                 let has_registry = GrokProvider::find_auth_entry(&val).is_some();
                 has_api_key || has_registry
             });
-        match live {
-            Some(true) => ProfileCheckResult {
+        let has_config_api = Self::config_toml_has_user_api(dir);
+        if live == Some(true) || has_config_api {
+            ProfileCheckResult {
                 ok: true,
                 status: "valid".to_string(),
-                message: "Grok 账号目录 auth.json 活凭据完整".to_string(),
+                message: if live == Some(true) {
+                    "Grok 账号目录 auth.json 活凭据完整".to_string()
+                } else {
+                    "Grok 账号目录 config.toml API 配置可用".to_string()
+                },
                 details,
                 checked_at,
-            },
-            _ => ProfileCheckResult {
+            }
+        } else {
+            ProfileCheckResult {
                 ok: false,
                 status: "error".to_string(),
-                message: "Grok 账号目录待原生 CLI 登录：auth.json 缺失或无有效凭证，请通过「登录终端」用原版 grok CLI 完成登录".to_string(),
+                message: "Grok 账号目录未配置：缺少 auth.json 有效凭证且 config.toml 无有效 [model.*] 配置，请通过「登录终端」用原版 grok CLI 完成登录或配置 API".to_string(),
                 details,
                 checked_at,
-            },
+            }
         }
+    }
+
+    /// Stage 165 (B1): 只读检测 Grok 目录 `config.toml` 是否存在非空 `[model.*]`
+    /// 或用户配置的模型/API 表（零网络、零凭据落盘）。
+    pub(crate) fn config_toml_has_user_api(dir: &Path) -> bool {
+        let Ok(raw) = fs::read_to_string(dir.join(CONFIG_FILE_KEY)) else {
+            return false;
+        };
+        let Ok(doc) = raw.parse::<DocumentMut>() else {
+            return false;
+        };
+        let has_model_table = doc
+            .get("model")
+            .and_then(|v| v.as_table_like())
+            .is_some_and(|t| {
+                t.iter().any(|(_, item)| {
+                    item.as_table_like().is_some_and(|sub| !sub.is_empty())
+                        || item.as_str().is_some_and(|s| !s.trim().is_empty())
+                })
+            });
+        let has_models_table = doc
+            .get("models")
+            .and_then(|v| v.as_table_like())
+            .is_some_and(|t| !t.is_empty());
+        let has_providers_table = doc
+            .get("providers")
+            .and_then(|v| v.as_table_like())
+            .is_some_and(|t| !t.is_empty());
+        has_model_table || has_models_table || has_providers_table
+    }
+
+    /// Stage 165 (B1): 统一判断 Grok 目录是否已配置可用（auth.json 或 config.toml API）。
+    pub(crate) fn account_dir_is_configured(dir: &Path) -> bool {
+        let auth_path = dir.join("auth.json");
+        let live = fs::read(&auth_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|val| {
+                let has_api_key = ["api_key", "xai_api_key"]
+                    .iter()
+                    .any(|k| {
+                        val.get(*k)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
+                let has_registry = GrokProvider::find_auth_entry(&val).is_some();
+                has_api_key || has_registry
+            });
+        live || Self::config_toml_has_user_api(dir)
     }
 
     /// D-017 S3 返工：面板侧检查通道（携带面板 user_home）：宿主默认哨兵与
@@ -1369,7 +1424,7 @@ mod tests {
         let pending = GrokProvider.check_payload(&payload_with());
         assert!(!pending.ok);
         assert!(
-            pending.message.contains("待原生 CLI 登录"),
+            pending.message.contains("账号目录未配置"),
             "{}",
             pending.message
         );
@@ -1409,7 +1464,7 @@ mod tests {
         let pending = GrokProvider.check_payload_with_home(&sentinel_payload(), &home);
         assert!(!pending.ok);
         assert!(
-            pending.message.contains("待原生 CLI 登录"),
+            pending.message.contains("账号目录未配置"),
             "{}",
             pending.message
         );

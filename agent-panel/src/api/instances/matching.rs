@@ -185,6 +185,110 @@ impl ProfileAccountIndex {
     }
 }
 
+/// I-567: Parse agent kind from herdr `status.app` / `term.agent` / labels (incl. `"claude-code"`).
+pub(super) fn parse_terminal_agent_name(raw: &str) -> Option<AgentKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude-code" | "claude_code" => Some(AgentKind::Claude),
+        other => AgentKind::from_str(other).ok(),
+    }
+}
+
+/// I-567: Whether shell argv runs a script/command (e.g. `bash start-supervisor.sh`), not a bare prompt.
+fn is_shell_script_wrapper_argv(argv: &[String]) -> bool {
+    is_shell_binary(argv)
+        && argv.iter().skip(1).map(|s| s.trim()).any(|a| {
+            !a.is_empty() && (matches!(a, "-c" | "-lc") || !a.starts_with('-'))
+        })
+}
+
+/// I-567: Find a running child engine process (up to depth 3) under the terminal's foreground/root PID.
+pub(super) fn find_child_engine_in_proc(
+    proc_root: &FsPath,
+    term: &HerdrTerminal,
+) -> Option<(AgentKind, u32)> {
+    if !term.state.eq_ignore_ascii_case("live") {
+        return None;
+    }
+    let mut frontier: Vec<(u32, u8)> = [term.foreground_pid(), term.pid]
+        .into_iter()
+        .flatten()
+        .map(|p| (p, 0))
+        .collect();
+    if frontier.is_empty() {
+        return None;
+    }
+    let mut by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut cmds: HashMap<u32, Vec<String>> = HashMap::new();
+    for entry in std::fs::read_dir(proc_root).ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()).filter(|&p| p > 1) else {
+            continue;
+        };
+        let dir = entry.path();
+        let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else { continue };
+        let Some(ppid) = stat
+            .rsplit_once(')')
+            .and_then(|(_, r)| r.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        by_ppid.entry(ppid).or_default().push(pid);
+        if let Ok(raw) = std::fs::read(dir.join("cmdline")) {
+            let words: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|w| !w.is_empty())
+                .map(|w| String::from_utf8_lossy(w).into_owned())
+                .collect();
+            if !words.is_empty() {
+                cmds.insert(pid, words);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    while let Some((pid, depth)) = frontier.pop() {
+        if !seen.insert(pid) || depth >= 3 {
+            continue;
+        }
+        for &kid in by_ppid.get(&pid).into_iter().flatten() {
+            if let Some(ag) = cmds.get(&kid).and_then(|w| infer_agent_from_argv(w)) {
+                return Some((ag, kid));
+            }
+            frontier.push((kid, depth + 1));
+        }
+    }
+    None
+}
+
+fn infer_account_from_labels(
+    user_home: &FsPath,
+    term: &HerdrTerminal,
+    agent: AgentKind,
+    index: &ProfileAccountIndex,
+) -> (Option<String>, Option<String>, &'static str) {
+    let label_home = term
+        .labels
+        .get("agent_panel.account_home")
+        .or_else(|| (agent == AgentKind::Antigravity).then(|| term.labels.get("codinghub.agy_home")).flatten())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let Some(home) = label_home else { return (None, None, "unknown") };
+    if let Some(m) = index.match_dir(agent, &home).or_else(|| {
+        crate::account_dirs::builtin_manifest(agent)
+            .and_then(|mf| index.match_dir(agent, &home.join(&mf.host_dir_rel)))
+    }) {
+        return (Some(m.format_label()), Some(m.profile_id.clone()), "panel");
+    }
+    let norm_l = std::fs::canonicalize(&home).unwrap_or(home);
+    let norm_u = std::fs::canonicalize(user_home).unwrap_or_else(|_| user_home.to_path_buf());
+    if norm_l == norm_u {
+        if let Some(m) = index.host_default_by_agent.get(&agent) {
+            return (Some(m.format_label()), Some(m.profile_id.clone()), "panel");
+        }
+    }
+    (None, None, "unknown")
+}
+
 /// 阶段 134 S6a（T564 / I-277）：推断实例归属账户标签与来源（`panel` / `proc` / `unknown`）。
 pub(super) fn infer_instance_account(
     proc_root: &FsPath,
@@ -222,24 +326,28 @@ pub(super) fn infer_instance_account(
         };
     }
 
-    let Some(pid) = term.foreground_pid().or(term.pid) else {
-        return (None, None, "unknown");
+    // I-567: Prefer live child engine PID over a wrapper shell (`bash start-*.sh`) PID.
+    let pid_opt = find_child_engine_in_proc(proc_root, term)
+        .map(|(_, p)| p)
+        .or_else(|| term.foreground_pid().or(term.pid));
+    let Some(pid) = pid_opt else {
+        return infer_account_from_labels(user_home, term, agent, index);
     };
     let Ok(env_bytes) = std::fs::read(proc_root.join(pid.to_string()).join("environ")) else {
-        return (None, None, "unknown");
+        return infer_account_from_labels(user_home, term, agent, index);
     };
     if env_bytes.is_empty() {
-        return (None, None, "unknown");
+        return infer_account_from_labels(user_home, term, agent, index);
     }
 
     match agent {
         AgentKind::Antigravity => {
             let Some(home_val) = proc_environ_value_from_bytes(&env_bytes, "HOME") else {
-                return (None, None, "unknown");
+                return infer_account_from_labels(user_home, term, agent, index);
             };
             match index.match_dir(agent, FsPath::new(&home_val)) {
                 Some(meta) => (Some(meta.format_label()), Some(meta.profile_id.clone()), "proc"),
-                None => (None, None, "unknown"),
+                None => infer_account_from_labels(user_home, term, agent, index),
             }
         }
         AgentKind::Claude | AgentKind::Codex | AgentKind::Kimi | AgentKind::Grok => {
@@ -256,7 +364,7 @@ pub(super) fn infer_instance_account(
                 }
             }
             let Some(home_val) = proc_environ_value_from_bytes(&env_bytes, "HOME") else {
-                return (None, None, "unknown");
+                return infer_account_from_labels(user_home, term, agent, index);
             };
             let home_path = PathBuf::from(&home_val);
             if let Some(manifest) = crate::account_dirs::builtin_manifest(agent) {
@@ -273,82 +381,10 @@ pub(super) fn infer_instance_account(
                     return (Some(meta.format_label()), Some(meta.profile_id.clone()), "proc");
                 }
             }
-            (None, None, "unknown")
+            infer_account_from_labels(user_home, term, agent, index)
         }
         _ => (None, None, "unknown"),
     }
-}
-
-/// D-064 / C651 #1：判断一条 DB 实例记录是否属于当前 herdr 终端。
-/// - 记录的 `herdr_address` 非空时，只认 `herdr_address == term.address`，
-///   编号不同即不是本会话记录，绝不因同名错配；
-/// - 老记录 `herdr_address` 为空（None 或空串）时，不盲目按名字绑定无关宿主终端，
-///   仅当终端标签 `agent_panel.profile_id` 或 `agent_panel.instance_dir` 与记录吻合才认领。
-pub(super) fn instance_record_belongs_to_terminal(rec: &StoredInstanceRecord, term: &HerdrTerminal) -> bool {
-    if let Some(addr) = rec
-        .herdr_address
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return addr == term.address;
-    }
-    let label_pid = term
-        .labels
-        .get("agent_panel.profile_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    if !rec.profile_id.trim().is_empty() && label_pid == Some(rec.profile_id.trim()) {
-        return true;
-    }
-    let label_dir = term
-        .labels
-        .get("agent_panel.instance_dir")
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| !s.is_empty());
-    let rec_dir = rec.profile_dir.trim().trim_end_matches('/');
-    !rec_dir.is_empty() && label_dir == Some(rec_dir)
-}
-
-/// D-064 / C651 #1：统一按当前终端的 herdr 编号查找归属本会话的 DB 记录。
-pub(super) fn lookup_instance_for_terminal(
-    db: &crate::db::Db,
-    term: &HerdrTerminal,
-) -> anyhow::Result<Option<StoredInstanceRecord>> {
-    if let Some(rec) = db.get_instance(&term.address)? {
-        if instance_record_belongs_to_terminal(&rec, term) {
-            return Ok(Some(rec));
-        }
-    }
-    if let Some(name) = term.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(rec) = db.get_instance(name)? {
-            if instance_record_belongs_to_terminal(&rec, term) {
-                return Ok(Some(rec));
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// 批量索引（`list_instances` / `list_sessions` / 冲突检测）统一归属匹配。
-pub(super) fn match_indexed_instance_for_terminal<'a>(
-    term: &HerdrTerminal,
-    by_addr: &'a HashMap<String, StoredInstanceRecord>,
-    by_name: &'a HashMap<String, StoredInstanceRecord>,
-) -> Option<&'a StoredInstanceRecord> {
-    if let Some(rec) = by_addr.get(&term.address) {
-        if instance_record_belongs_to_terminal(rec, term) {
-            return Some(rec);
-        }
-    }
-    if let Some(name) = term.name.as_deref() {
-        if let Some(rec) = by_name.get(name) {
-            if instance_record_belongs_to_terminal(rec, term) {
-                return Some(rec);
-            }
-        }
-    }
-    None
 }
 
 /// C654 #3：四处新建/恢复路径共用的 DB 失败后终端清理与如实上报函数：
@@ -462,6 +498,7 @@ pub async fn list_instances(
 ) -> Result<Json<Vec<EnrichedInstanceView>>, ApiError> {
     let terminals = state.herdr.list_terminals(true).await?;
     let terminals = enrich_live_terminals(&state.herdr, terminals).await;
+    let _ = reconcile_rotated_instances(&state.db, &terminals);
     let stored = state.db.list_instances()?;
     let account_index = ProfileAccountIndex::from_state(&state);
     let only_managed = query.only_managed.unwrap_or(false);
@@ -501,31 +538,77 @@ pub async fn list_instances(
     Ok(Json(views))
 }
 
-pub(super) fn resolve_terminal_agent(
+/// I-567: Resolve active agent from terminal argv, live status protocol (`status.app`),
+/// child engine process under `proc_root`, or script-wrapper + account/agent labels
+/// BEFORE `is_idle_shell_terminal` short-circuits a wrapper shell like `bash start-supervisor.sh`.
+pub(super) fn resolve_terminal_agent_with_proc(
+    proc_root: &FsPath,
     term: &HerdrTerminal,
     db_rec: Option<&StoredInstanceRecord>,
 ) -> Option<AgentKind> {
+    let fg_argv = term.foreground_argv();
+    if let Some(ag) = infer_agent_from_argv(&fg_argv).or_else(|| infer_agent_from_argv(&term.argv)) {
+        return Some(ag);
+    }
+    if let Some(ag) = term.status_app().and_then(parse_terminal_agent_name) {
+        return Some(ag);
+    }
+    if let Some((ag, _)) = find_child_engine_in_proc(proc_root, term) {
+        return Some(ag);
+    }
+    let has_account_home_label = term
+        .labels
+        .get("agent_panel.account_home")
+        .is_some_and(|s| !s.trim().is_empty());
+    let wrapper_running =
+        is_shell_script_wrapper_argv(&fg_argv) || is_shell_script_wrapper_argv(&term.argv);
+    if wrapper_running && has_account_home_label {
+        if let Some(ag) = term
+            .agent
+            .as_deref()
+            .and_then(parse_terminal_agent_name)
+            .or_else(|| db_rec.map(|r| r.agent))
+            .or_else(|| {
+                term.labels
+                    .get("agent_panel.agent")
+                    .and_then(|s| parse_terminal_agent_name(s))
+            })
+        {
+            return Some(ag);
+        }
+    }
     if is_idle_shell_terminal(term) {
         return None;
     }
-    infer_agent_from_argv(&term.foreground_argv())
-        .or_else(|| infer_agent_from_argv(&term.argv))
-        .or_else(|| term.status_app().and_then(|s| AgentKind::from_str(s).ok()))
-        .or_else(|| {
-            term.agent
-                .as_deref()
-                .and_then(|s| AgentKind::from_str(s).ok())
-        })
+    term.agent
+        .as_deref()
+        .and_then(parse_terminal_agent_name)
         .or_else(|| db_rec.map(|r| r.agent))
         .or_else(|| {
             term.labels
                 .get("agent_panel.agent")
-                .and_then(|s| AgentKind::from_str(s).ok())
+                .and_then(|s| parse_terminal_agent_name(s))
         })
 }
 
+pub(super) fn resolve_terminal_agent(
+    term: &HerdrTerminal,
+    db_rec: Option<&StoredInstanceRecord>,
+) -> Option<AgentKind> {
+    resolve_terminal_agent_with_proc(FsPath::new("/proc"), term, db_rec)
+}
+
+fn terminal_effectively_idle_shell(term: &HerdrTerminal, agent: Option<AgentKind>) -> bool {
+    if !is_idle_shell_terminal(term) {
+        return false;
+    }
+    // If an active agent was detected (via status.app, child engine process, or
+    // script wrapper with account_home label), the terminal is NOT an idle shell.
+    agent.is_none()
+}
+
 pub(super) fn resolve_terminal_session_id(term: &HerdrTerminal, agent: AgentKind) -> Option<String> {
-    if is_idle_shell_terminal(term) {
+    if terminal_effectively_idle_shell(term, Some(agent)) {
         return None;
     }
     crate::sessions::extract_session_id_from_argv(agent, &term.foreground_argv())
@@ -534,7 +617,7 @@ pub(super) fn resolve_terminal_session_id(term: &HerdrTerminal, agent: AgentKind
             let label_agent_matches = term
                 .labels
                 .get("agent_panel.agent")
-                .and_then(|s| AgentKind::from_str(s).ok())
+                .and_then(|s| parse_terminal_agent_name(s))
                 .map(|a| a == agent)
                 .unwrap_or(true);
             if !label_agent_matches {
@@ -1075,7 +1158,7 @@ pub(super) fn is_terminal_binding_valid(
     db_rec: Option<&StoredInstanceRecord>,
     agent: Option<AgentKind>,
 ) -> bool {
-    !is_idle_shell_terminal(term)
+    !terminal_effectively_idle_shell(term, agent)
         && db_rec.map_or(true, |rec| {
             agent.map_or(true, |ag| ag == rec.agent)
                 && verify_profile_dir_matches_live_process(term, &rec.profile_dir)
@@ -1083,7 +1166,7 @@ pub(super) fn is_terminal_binding_valid(
         && term
             .labels
             .get("agent_panel.agent")
-            .and_then(|s| AgentKind::from_str(s).ok())
+            .and_then(|s| parse_terminal_agent_name(s))
             .map_or(true, |lbl_ag| agent.map_or(true, |ag| ag == lbl_ag))
 }
 
@@ -1512,4 +1595,152 @@ pub(super) async fn enrich_live_terminals(
         }
     }
     enriched
+}
+
+#[cfg(test)]
+mod s196_i567_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn i567_script_launched_seat_with_status_app_and_child_engine_resolves_account() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let user_home = tmp.path().join("home");
+        let agy_copy = tmp.path().join("accounts/account-copy1");
+        std::fs::create_dir_all(&user_home).unwrap();
+        std::fs::create_dir_all(&agy_copy).unwrap();
+
+        // Wrapper bash (pid 7001, HOME=user_home) spawning child agy (pid 7002, HOME=agy_copy)
+        std::fs::create_dir_all(proc_root.join("7001")).unwrap();
+        std::fs::write(proc_root.join("7001/stat"), "7001 (bash) S 1 7001 7001 0 0\n").unwrap();
+        std::fs::write(proc_root.join("7001/cmdline"), b"bash\0start-supervisor.sh\0").unwrap();
+        std::fs::write(
+            proc_root.join("7001/environ"),
+            format!("HOME={}\0", user_home.display()),
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(proc_root.join("7002")).unwrap();
+        std::fs::write(proc_root.join("7002/stat"), "7002 (agy) S 7001 7001 7001 0 0\n").unwrap();
+        std::fs::write(
+            proc_root.join("7002/cmdline"),
+            b"/usr/local/bin/agy\0--conversation\0ses-1\0",
+        )
+        .unwrap();
+        std::fs::write(
+            proc_root.join("7002/environ"),
+            format!("HOME={}\0", agy_copy.display()),
+        )
+        .unwrap();
+
+        let mut index = ProfileAccountIndex::default();
+        let meta_copy = ProfileAccountMeta {
+            profile_id: "p-agy-copy".to_string(),
+            name: "agy2".to_string(),
+            auth_kind: AuthKind::OAuth,
+            is_host_default: false,
+        };
+        index.by_id.insert("p-agy-copy".to_string(), meta_copy.clone());
+        index.by_agent_dir.push((
+            AgentKind::Antigravity,
+            std::fs::canonicalize(&agy_copy).unwrap(),
+            meta_copy,
+        ));
+
+        let term = HerdrTerminal {
+            address: "t10".into(),
+            name: Some("supervisor".into()),
+            labels: BTreeMap::from([
+                ("agent_panel.agent".into(), "agy".into()),
+                (
+                    "agent_panel.account_home".into(),
+                    agy_copy.display().to_string(),
+                ),
+            ]),
+            argv: vec!["bash".into()],
+            agent: None,
+            cwd: "/tmp".into(),
+            state: "live".into(),
+            status: Some(json!({ "app": "antigravity", "state": "working" })),
+            turn: Some(9),
+            created_ms: None,
+            pid: Some(7001),
+            foreground: Some(json!({ "pid": 7001, "argv": ["bash", "start-supervisor.sh"] })),
+        };
+
+        // Even though `is_idle_shell_terminal` considers `bash start-supervisor.sh` idle,
+        // `resolve_terminal_agent_with_proc` detects `antigravity` via status.app / child process.
+        assert!(is_idle_shell_terminal(&term));
+        let agent = resolve_terminal_agent_with_proc(&proc_root, &term, None);
+        assert_eq!(agent, Some(AgentKind::Antigravity));
+
+        let mut view = build_instance_view(&term, None, None);
+        assert_eq!(view.agent, Some(AgentKind::Antigravity));
+        // Infer account reads child agy's HOME (agy_copy) rather than wrapper bash's HOME.
+        let (label, pid, source) =
+            infer_instance_account(&proc_root, &user_home, &term, &view, &index);
+        assert_eq!(label.as_deref(), Some("副本·agy2"));
+        assert_eq!(pid.as_deref(), Some("p-agy-copy"));
+        assert_eq!(source, "proc");
+
+        // Label fallback when child proc is absent: still resolves via `agent_panel.account_home`.
+        std::fs::remove_dir_all(proc_root.join("7002")).unwrap();
+        view.agent = resolve_terminal_agent_with_proc(&proc_root, &term, None);
+        assert_eq!(view.agent, Some(AgentKind::Antigravity));
+        let (label2, pid2, source2) =
+            infer_instance_account(&proc_root, &user_home, &term, &view, &index);
+        assert_eq!(label2.as_deref(), Some("副本·agy2"));
+        assert_eq!(pid2.as_deref(), Some("p-agy-copy"));
+        assert_eq!(source2, "panel");
+    }
+
+    #[test]
+    fn i567_bare_idle_shell_without_status_app_remains_none() {
+        let tmp = tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+
+        let bare = HerdrTerminal {
+            address: "t11".into(),
+            name: None,
+            labels: BTreeMap::from([
+                ("agent_panel.agent".into(), "antigravity".into()),
+                ("agent_panel.account_home".into(), "/tmp/stale".into()),
+            ]),
+            argv: vec!["/bin/bash".into()],
+            agent: None,
+            cwd: "/tmp".into(),
+            state: "live".into(),
+            status: Some(json!({ "state": "idle" })),
+            turn: Some(1),
+            created_ms: None,
+            pid: Some(99999),
+            foreground: Some(json!({ "pid": 99999, "argv": ["/bin/bash"] })),
+        };
+        assert_eq!(resolve_terminal_agent_with_proc(&proc_root, &bare, None), None);
+    }
+
+    #[test]
+    fn i567_status_app_claude_code_maps_to_claude() {
+        let tmp = tempdir().unwrap();
+        let term = HerdrTerminal {
+            address: "t13".into(),
+            name: Some("leader".into()),
+            labels: BTreeMap::new(),
+            argv: vec!["/bin/bash".into()],
+            agent: None,
+            cwd: "/tmp".into(),
+            state: "live".into(),
+            status: Some(json!({ "app": "claude-code", "state": "working" })),
+            turn: Some(10),
+            created_ms: None,
+            pid: Some(88888),
+            foreground: Some(json!({ "pid": 88888, "argv": ["bash", "start-leader.sh"] })),
+        };
+        assert_eq!(
+            resolve_terminal_agent_with_proc(tmp.path(), &term, None),
+            Some(AgentKind::Claude)
+        );
+    }
 }

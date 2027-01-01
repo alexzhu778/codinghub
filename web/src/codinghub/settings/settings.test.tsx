@@ -4,6 +4,7 @@ import { act, createElement } from "react";
 import { openPage, reactProps, type Page } from "../../lib/page.fixture.ts";
 import { SettingsProvider } from "../../lib/settings.ts";
 import { CodingHubRotateSettings } from "./CodingHubRotateSettings.tsx";
+import { CodingHubPluginsPage } from "./plugins/CodingHubPluginsPage.tsx";
 import { fetchSessionPreviews } from "./sessionPreviewApi.ts";
 
 const DEFAULTS = {
@@ -36,6 +37,8 @@ describe("CodingHubRotateSettings & fetchSessionPreviews (AT4)", () => {
   let page: Page;
   let calls: RecordedCall[];
   let saveShouldFail: boolean;
+  let installedPlugins: Array<Record<string, unknown>>;
+  let prereqShouldFail: boolean;
 
   beforeEach(() => {
     page = openPage("https://codinghub.example/");
@@ -52,6 +55,8 @@ describe("CodingHubRotateSettings & fetchSessionPreviews (AT4)", () => {
     Object.assign(page.window, { setTimeout, clearTimeout });
     calls = [];
     saveShouldFail = false;
+    installedPlugins = [];
+    prereqShouldFail = false;
     descriptors.set("fetch", Object.getOwnPropertyDescriptor(globalThis, "fetch"));
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -78,6 +83,33 @@ describe("CodingHubRotateSettings & fetchSessionPreviews (AT4)", () => {
       }
       if (method === "POST" && url === "/_init/api/rotate/settings/reset") {
         return jsonResponse({ ok: true, settings: DEFAULTS, path: "/tmp/rotate-settings.json" });
+      }
+      if (method === "GET" && url === "/_portal/api/plugins") {
+        return jsonResponse({ ok: true, plugins: installedPlugins });
+      }
+      const toggleMatch = /^\/_portal\/api\/plugins\/([^/]+)\/toggle$/.exec(url);
+      if (method === "POST" && toggleMatch) {
+        const name = decodeURIComponent(toggleMatch[1]!);
+        if (prereqShouldFail) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "prerequisites_not_met",
+              error: "missing prerequisites",
+              prerequisites: {
+                ready: false,
+                missing: ["node", "ffmpeg"],
+                guide: "Install node and ffmpeg first.",
+              },
+            },
+            412,
+          );
+        }
+        const existing = installedPlugins.find((item) => item.name === name);
+        if (!existing) return jsonResponse({ ok: false, error: "not found" }, 404);
+        const updated = { ...existing, enabled: body?.enabled === true };
+        installedPlugins = installedPlugins.map((item) => (item.name === name ? updated : item));
+        return jsonResponse({ ok: true, plugin: updated });
       }
       return jsonResponse({ ok: false, error: `unexpected ${method} ${url}` }, 404);
     }) as unknown as typeof fetch;
@@ -225,5 +257,100 @@ describe("CodingHubRotateSettings & fetchSessionPreviews (AT4)", () => {
     const result = await fetchSessionPreviews([{ agent: "codex", sessionId: "s9" }], mockFetch);
     expect(result["codex::s9"]).toEqual({ lastLine: "tail line" });
     expect(result["s9"]).toEqual({ lastLine: "tail line" });
+  });
+
+  const renderPluginsPage = async (watching = false) => {
+    await page.render(
+      createElement(SettingsProvider, {
+        children: createElement(CodingHubPluginsPage, { watching }),
+      }),
+    );
+    await flush();
+  };
+
+  it("plugins page renders the empty state and no cards when no plugins are installed", async () => {
+    installedPlugins = [];
+    await renderPluginsPage();
+    expect(page.container.querySelector('[data-ch-plugins-page="1"]')).not.toBeNull();
+    expect(page.container.querySelector('[data-ch-plugins-empty="1"]')).not.toBeNull();
+    expect(page.container.querySelectorAll("[data-plugin-card]").length).toBe(0);
+  });
+
+  it("plugins page renders installed plugin displayName/description/switch and toggles via POST", async () => {
+    installedPlugins = [
+      {
+        name: "ext-a",
+        displayName: "Extension A",
+        description: "Adds team seats",
+        switchKey: "plugin_ext_a",
+        enabled: false,
+        prerequisites: { ready: true, missing: [], guide: "" },
+      },
+    ];
+    await renderPluginsPage();
+    const card = page.container.querySelector<HTMLElement>('[data-plugin-card="ext-a"]')!;
+    expect(card).not.toBeNull();
+    expect(card.textContent ?? "").toContain("Extension A");
+    expect(card.textContent ?? "").toContain("Adds team seats");
+    expect(page.container.querySelector('[data-plugin-card="not-installed"]')).toBeNull();
+
+    const toggle = page.container.querySelector<HTMLInputElement>('[data-plugin-switch="ext-a"]')!;
+    expect(toggle).not.toBeNull();
+    expect(toggle.getAttribute("role")).toBe("switch");
+    expect(toggle.checked).toBe(false);
+    expect(toggle.disabled).toBe(false);
+
+    await act(async () => { toggle.click(); });
+    await flush();
+
+    const toggleCall = calls.find((call) => call.method === "POST" && call.url === "/_portal/api/plugins/ext-a/toggle");
+    expect(toggleCall).toBeDefined();
+    expect(toggleCall!.body).toEqual({ enabled: true });
+    expect(toggle.checked).toBe(true);
+    expect(card.querySelector('[data-plugin-status="enabled"]')).not.toBeNull();
+  });
+
+  it("plugins page keeps the switch off and shows missing prerequisites + guide on 412", async () => {
+    installedPlugins = [
+      {
+        name: "ext-blocked",
+        displayName: "Blocked Extension",
+        description: "Needs tools",
+        switchKey: "plugin_ext_blocked",
+        enabled: false,
+        prerequisites: { ready: false, missing: ["node"], guide: "" },
+      },
+    ];
+    prereqShouldFail = true;
+    await renderPluginsPage();
+    const toggle = page.container.querySelector<HTMLInputElement>('[data-plugin-switch="ext-blocked"]')!;
+    expect(toggle.checked).toBe(false);
+
+    await act(async () => { toggle.click(); });
+    await flush();
+
+    expect(toggle.checked).toBe(false);
+    const prereqError = page.container.querySelector<HTMLElement>('[data-plugin-prereq-error="ext-blocked"]')!;
+    expect(prereqError).not.toBeNull();
+    expect(prereqError.textContent ?? "").toContain("node");
+    expect(prereqError.textContent ?? "").toContain("ffmpeg");
+    expect(prereqError.textContent ?? "").toContain("Install node and ffmpeg first.");
+  });
+
+  it("plugins page disables switches in watching mode", async () => {
+    installedPlugins = [
+      {
+        name: "ext-a",
+        displayName: "Extension A",
+        description: "Adds team seats",
+        switchKey: "plugin_ext_a",
+        enabled: true,
+        prerequisites: { ready: true, missing: [], guide: "" },
+      },
+    ];
+    await renderPluginsPage(true);
+    const toggle = page.container.querySelector<HTMLInputElement>('[data-plugin-switch="ext-a"]')!;
+    expect(toggle).not.toBeNull();
+    expect(toggle.disabled).toBe(true);
   });
 });

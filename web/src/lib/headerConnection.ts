@@ -51,7 +51,7 @@ export function headerConnection(facts: ConnectionFacts, track: ConnectionTrack)
 export function connectionWord(connection: Exclude<HeaderConnection, null>, t: Translate): string {
   if (connection === "connected") return t("Connected");
   if (connection === "reconnecting") return t("Reconnecting…");
-  return getTransport().unreached === "pc" ? t("Turn on Ovis on the PC") : t("Can't reach the PC");
+  return getTransport().unreached === "pc" ? t("Turn on CodingHub on the PC") : t("Can't reach the PC");
 }
 
 const noChange = (): (() => void) => () => {};

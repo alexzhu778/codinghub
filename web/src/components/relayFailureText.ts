@@ -38,7 +38,7 @@ export function relayFailureText(t: Translate, failure: RelayFailure, name: stri
   } else if (flow === "join") {
     if (failure === "pair-unavailable") return { title: t("{name} cannot take this device yet", { name }), copy: t("Show a new QR code on {name} and scan it.", { name }), detail: filtered, retry: true };
     // the PC is on: it could not reach the account service, to check the join (QA E5) or its own listing after the digits
-    if (failure === "account-unreachable") return { title: t("{name} could not reach your Ovis account", { name }), copy: t("{name} is on, but it could not reach your Ovis account, so it cannot take this device right now. Try again in a moment.", { name }), detail: filtered, retry: true };
+    if (failure === "account-unreachable") return { title: t("{name} could not reach your CodingHub account", { name }), copy: t("{name} is on, but it could not reach your CodingHub account, so it cannot take this device right now. Try again in a moment.", { name }), detail: filtered, retry: true };
     if (failure === "pair-declined") return { title: t("{name} did not approve this device", { name }), copy: t("Try again and press Approve on {name}.", { name }), detail: filtered, retry: true };
   }
   switch (failure) {
@@ -51,13 +51,13 @@ export function relayFailureText(t: Translate, failure: RelayFailure, name: stri
       return { title: t("{name} did not approve this device", { name }), copy, detail: filtered, retry: true };
     }
     case "pair-unavailable": return { title: t("{name} is not taking new devices right now", { name }), copy: t("Its link may have run out (it works for 10 minutes), or it may be paused after too many tries or busy with other devices. Copy a new link on the PC, or wait a few minutes."), detail: filtered, retry: false };
-    case "new-devices-refused": return { title: t("{name} cannot add new devices right now", { name }), copy: t("Its Ovis account is past its relay limit, so the relay lets no new device in. Devices already added still connect. Check the account in Settings on the PC, or try again later."), detail: filtered, retry: true };
+    case "new-devices-refused": return { title: t("{name} cannot add new devices right now", { name }), copy: t("Its CodingHub account is past its relay limit, so the relay lets no new device in. Devices already added still connect. Check the account in Settings on the PC, or try again later."), detail: filtered, retry: true };
     case "not-added-yet": return { title: t("{name} has not added this device yet", { name }), copy: t("It adds the devices of your account a few minutes after they join. Try again in a moment."), detail: filtered, retry: true };
-    case "pc-offline": return { title: pcWordText(pcRow({ failure }).word, t), copy: t("Could not connect to {name} through the relay. Check that {name} is on and running Ovis, then check again.", { name }), detail: filtered, retry: true };
-    case "pc-unresponsive": return { title: pcWordText(pcRow({ failure }).word, t), copy: t("{name} answered but did not finish connecting in time. It may be busy or restarting. Check again in a moment; if it keeps happening, restart Ovis on {name}.", { name }), detail: filtered, retry: true };
+    case "pc-offline": return { title: pcWordText(pcRow({ failure }).word, t), copy: t("Could not connect to {name} through the relay. Check that {name} is on and running CodingHub, then check again.", { name }), detail: filtered, retry: true };
+    case "pc-unresponsive": return { title: pcWordText(pcRow({ failure }).word, t), copy: t("{name} answered but did not finish connecting in time. It may be busy or restarting. Check again in a moment; if it keeps happening, restart CodingHub on {name}.", { name }), detail: filtered, retry: true };
     case "relay-unreachable": return { title: pcWordText(pcRow({ failure }).word, t), copy: t("This device could not reach the relay. Check this device's network."), detail: filtered, retry: true };
     case "relay-refused": return { title: pcWordText(pcRow({ failure }).word, t), copy: t("The relay turned this device away. Wait a minute, then try again."), detail: filtered, retry: true };
-    case "needs-update": return { title: pcWordText(pcRow({ failure }).word, t), copy: t("{name} and this app speak different versions of the relay protocol. Update Ovis on the PC, then try again.", { name }), detail: filtered, retry: true };
+    case "needs-update": return { title: pcWordText(pcRow({ failure }).word, t), copy: t("{name} and this app speak different versions of the relay protocol. Update CodingHub on the PC, then try again.", { name }), detail: filtered, retry: true };
     // the way back is the PC's approval either way: a join it approves for the account's key, a new QR code for a pairing
     case "revoked": return { title: t("This device was removed from {name}", { name }), copy: flow === "account-key" ? t("Ask again, then press [Approve] on {name}.", { name })
       : t("Its pairing was revoked on the PC, so this device's key for it is gone. To pair again, scan a new QR code on the PC."), detail: filtered, retry: false };
@@ -68,7 +68,7 @@ export function relayFailureText(t: Translate, failure: RelayFailure, name: stri
     case "sign-in-first": return { title: t("Sign in to add this device to {name}", { name }), copy: t("Sign in on this device, then scan the QR code again."), detail: filtered, retry: false };
     case "account-unlisted": return { title: t("Your account does not list {name}", { name }), copy: t("Nothing was paired: sign in to the same account on {name}, then try again.", { name }), detail: filtered, retry: true };
     case "account-busy": return { title: t("Too many adds just now"), copy: t("Nothing was paired: wait a few minutes, then try again."), detail: filtered, retry: true };
-    case "admission-unanswered": return { title: t("Your Ovis account did not answer"), copy: t("Nothing was paired: check this device's connection, then try again."), detail: filtered, retry: true };
+    case "admission-unanswered": return { title: t("Your CodingHub account did not answer"), copy: t("Nothing was paired: check this device's connection, then try again."), detail: filtered, retry: true };
     case "admission-failed": return { title: t("Your account could not check this device"), copy: t("Nothing was paired: sign out and back in on this device, then try again."), detail: filtered, retry: true };
     // paired, but the new key was not taken: no link was sent, so only a new scan pairs again
     case "new-key-unvouched": return { title: t("Your account did not take this device's new key"), copy: t("Show a new QR code on {name} and scan it.", { name }), detail: filtered, retry: false };

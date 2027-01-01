@@ -16,21 +16,16 @@ use crate::herdr::{HerdrClient, HerdrError};
 use crate::oauth::OAuthManager;
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Json, Router,
 };
-use rust_embed::RustEmbed;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use tower_http::trace::TraceLayer;
-
-#[derive(RustEmbed)]
-#[folder = "web/dist"]
-struct WebAssets;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -155,12 +150,14 @@ impl IntoResponse for ApiError {
     }
 }
 
-pub fn build_router(state: AppState) -> Router {
+/// Best-effort startup housekeeping (rotate-capabilities snapshot refresh and
+/// expired trash sweep). Safe to call once before mounting embedded routers.
+pub fn run_startup_housekeeping(state: &AppState) {
     // I-029: best-effort rotate-capabilities snapshot refresh at service
-    // startup (build_router is main.rs's only non-test call site). Any
-    // failure (e.g. an unwritable data dir) must never block routing — it
-    // only leaves the on-disk snapshot stale until the next profile write.
-    if let Err(err) = system::write_rotate_capabilities_snapshot(&state) {
+    // startup. Any failure (e.g. an unwritable data dir) must never block
+    // routing — it only leaves the on-disk snapshot stale until the next
+    // profile write.
+    if let Err(err) = system::write_rotate_capabilities_snapshot(state) {
         eprintln!("rotate-capabilities snapshot refresh failed at startup: {err}");
     }
     // 阶段 134 S2b：panel 启动时顺带清理过期回收站条目（不新增常驻定时器）。
@@ -172,7 +169,54 @@ pub fn build_router(state: AppState) -> Router {
     {
         eprintln!("trash expiration sweep failed at startup: {err}");
     }
-    let api_routes = Router::new()
+}
+
+pub fn build_router(state: AppState) -> Router {
+    run_startup_housekeeping(&state);
+    let api_routes = build_api_routes();
+
+    Router::new()
+        .nest("/api/v1", api_routes)
+        .fallback(api_not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ip_allowlist_middleware,
+        ))
+        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(origin_middleware))
+        .with_state(state)
+}
+
+/// Embedded router for `codinghub-webd` mounting under `/_panel`.
+///
+/// Intentionally omits the standalone `ip_allowlist_middleware`, bearer
+/// `auth_middleware`, and `origin_middleware` because `codinghub-webd` wraps
+/// outer portal authentication (denying `watch`), same-origin validation, and
+/// active-seat guards. Calls `.with_state(state)` to erase `AppState` /
+/// `CryptoService` from the returned `Router` type.
+pub fn build_embedded_router(state: AppState) -> Router {
+    Router::new()
+        .nest("/api/v1", build_api_routes())
+        .fallback(api_not_found)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// Internal Unix domain socket router for `0600`
+/// `$XDG_RUNTIME_DIR/codinghub-agent-panel.sock` (used by `codinghub-core`
+/// `rotate`/`revive`). Omits Cookie/auth/IP/origin middleware and returns JSON
+/// `404` for unknown paths instead of SPA HTML.
+pub fn build_internal_uds_router(state: AppState) -> Router {
+    Router::new()
+        .nest("/api/v1", build_api_routes())
+        .fallback(api_not_found)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+fn build_api_routes() -> Router<AppState> {
+    Router::new()
         .route("/health", get(system::health))
         .route("/system/engines", get(instances::system_engines))
         .route("/system/overview", get(system::overview))
@@ -271,6 +315,14 @@ pub fn build_router(state: AppState) -> Router {
                 .put(profiles::update_profile)
                 .delete(profiles::delete_profile),
         )
+        .route(
+            "/profiles/{id}/account-env",
+            get(profiles::get_profile_account_env),
+        )
+        .route(
+            "/profiles/{id}/agy-account",
+            get(profiles::get_profile_account_env),
+        )
         .route("/profiles/{id}/activate", post(profiles::activate_profile))
         .route(
             "/profiles/{id}/pi-attach",
@@ -317,6 +369,19 @@ pub fn build_router(state: AppState) -> Router {
             "/agents/opencode/refresh-models",
             post(profiles::refresh_opencode_models),
         )
+        // Stage 165 (C1 / C3): 泛化单目录与多副本 TUI 登录终端与手动刷新只读扫描端点。
+        .route(
+            "/agents/{agent}/login-terminal",
+            post(profiles::agent_login_terminal),
+        )
+        .route(
+            "/agents/{agent}/refresh-env",
+            post(system::refresh_agent_env),
+        )
+        .route(
+            "/agents/{agent}/env-summary",
+            get(system::get_agent_env_summary),
+        )
         // 阶段 137 S2（T576 / I-288）：API 专用环境挂载记录（仅 claude/codex，
         // 只写挂载表，与 activate / 默认指针互不相干）。
         .route(
@@ -328,10 +393,8 @@ pub fn build_router(state: AppState) -> Router {
             post(api_environment::mount_api_environment),
         )
         // 090 S1 (C188)：OMP 已录 API 只读汇总（分组展示用，绝不回传密钥/路径）。
-        .route(
-            "/agents/omp/providers",
-            get(profiles::list_omp_providers),
-        )
+        .route("/agents/omp/providers", get(profiles::list_omp_providers))
+        .route("/agents/pi/providers", get(profiles::list_pi_providers))
         .route("/profiles/{id}/check", post(profiles::check_profile))
         .route("/profiles/{id}/reveal-key", post(profiles::reveal_profile_key))
         .route("/profiles/{id}/quota", post(profiles::refresh_profile_quota))
@@ -397,6 +460,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/instances/{target}/interrupt", post(instances::interrupt))
         .route("/instances/{target}/kill", post(instances::kill))
         .route(
+            "/instances/{target}/switch-options",
+            get(instances::get_switch_options),
+        )
+        .route(
             "/instances/{target}/switch-profile",
             post(instances::switch_instance_profile),
         )
@@ -404,19 +471,7 @@ pub fn build_router(state: AppState) -> Router {
             "/instances/{target}/restart",
             post(instances::restart_instance),
         )
-        .route("/instances/{target}", delete(instances::delete_instance));
-
-    Router::new()
-        .nest("/api/v1", api_routes)
-        .fallback(serve_spa)
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            ip_allowlist_middleware,
-        ))
-        .layer(TraceLayer::new_for_http())
-        .layer(middleware::from_fn(origin_middleware))
-        .with_state(state)
+        .route("/instances/{target}", delete(instances::delete_instance))
 }
 
 async fn ip_allowlist_middleware(
@@ -634,44 +689,127 @@ async fn auth_middleware(
         .into_response()
 }
 
-async fn serve_spa(uri: axum::http::Uri) -> Response {
-    let path = uri.path().trim_start_matches('/');
-    if path.starts_with("api/") {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "API endpoint not found" })),
-        )
-            .into_response();
-    }
-
-    let asset = if path.is_empty() {
-        WebAssets::get("index.html")
-    } else {
-        WebAssets::get(path).or_else(|| WebAssets::get("index.html"))
-    };
-
-    match asset {
-        Some(content) => {
-            let mime = if path.is_empty() || WebAssets::get(path).is_none() {
-                "text/html; charset=utf-8".to_string()
-            } else {
-                mime_guess::from_path(path)
-                    .first_or_octet_stream()
-                    .to_string()
-            };
-            let mut resp = Response::new(axum::body::Body::from(content.data.into_owned()));
-            if let Ok(val) = HeaderValue::from_str(&mime) {
-                resp.headers_mut().insert(header::CONTENT_TYPE, val);
-            }
-            resp
-        }
-        None => (
-            StatusCode::NOT_FOUND,
-            "Frontend assets not found (web/dist/index.html missing)",
-        )
-            .into_response(),
-    }
+async fn api_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "API endpoint not found" })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn make_test_state(
+        token: Option<&str>,
+        allow_cidrs: Vec<String>,
+    ) -> (tempfile::TempDir, AppState) {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&home).unwrap();
+        let config = AppConfig::resolve(
+            Some(data),
+            Some(home.clone()),
+            "127.0.0.1".into(),
+            0,
+            token.map(str::to_string),
+            allow_cidrs,
+        )
+        .unwrap();
+        config.ensure_dirs().unwrap();
+        let crypto = CryptoService::load_or_create(&config.data_dir).unwrap();
+        let db = Db::open(&config.db_path()).unwrap();
+        let herdr = HerdrClient::with_socket(home, tmp.path().join("missing.sock"));
+        let oauth = OAuthManager::new(db.clone(), crypto.clone());
+        let state = AppState {
+            config,
+            db,
+            crypto,
+            herdr,
+            oauth,
+        };
+        (tmp, state)
+    }
+
+    async fn spawn_router(router: Router) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        addr
+    }
+
+    async fn send_get(addr: SocketAddr, path: &str, token: Option<&str>) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn standalone_enforces_ip_allowlist_and_auth_while_embedded_and_uds_omit_them() {
+        let (_tmp, state) = make_test_state(
+            Some("secret-token"),
+            vec!["192.168.10.0/24".to_string()],
+        );
+        let standalone_addr = spawn_router(build_router(state.clone())).await;
+        let embedded_addr = spawn_router(build_embedded_router(state.clone())).await;
+        let uds_addr = spawn_router(build_internal_uds_router(state)).await;
+
+        // Standalone rejects non-allowlisted IP (127.0.0.1) even on /health.
+        let (code, body) = send_get(standalone_addr, "/api/v1/health", None).await;
+        assert_eq!(code, 403, "standalone must enforce ip allowlist: {body}");
+
+        // Embedded omits ip_allowlist_middleware and auth_middleware.
+        let (code, body) = send_get(embedded_addr, "/api/v1/health", None).await;
+        assert_eq!(code, 200, "embedded must allow non-allowlisted peer: {body}");
+        let (code, body) = send_get(embedded_addr, "/api/v1/profiles", None).await;
+        assert_eq!(code, 200, "embedded must omit bearer auth middleware: {body}");
+
+        // Internal UDS router omits auth/ip middleware and returns JSON 404 on unknown paths.
+        let (code, body) = send_get(uds_addr, "/api/v1/profiles", None).await;
+        assert_eq!(code, 200, "uds router must omit auth/ip middleware: {body}");
+        let (code, body) = send_get(uds_addr, "/unknown-path", None).await;
+        assert_eq!(code, 404, "uds router must return 404 on non-API path: {body}");
+        assert!(body.contains("API endpoint not found"), "body={body}");
+
+        // Standalone with loopback allowlisted still enforces bearer auth_middleware.
+        let (_tmp2, auth_state) = make_test_state(
+            Some("secret-token"),
+            vec!["127.0.0.1/32".to_string()],
+        );
+        let auth_addr = spawn_router(build_router(auth_state)).await;
+        let (code, body) = send_get(auth_addr, "/api/v1/profiles", None).await;
+        assert_eq!(code, 401, "standalone must reject missing token: {body}");
+        let (code, body) = send_get(auth_addr, "/api/v1/profiles", Some("secret-token")).await;
+        assert_eq!(code, 200, "standalone must accept valid bearer token: {body}");
+    }
+}

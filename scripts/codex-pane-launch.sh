@@ -38,39 +38,36 @@ bin="${1:-codex}"
 if [ "$#" -gt 0 ]; then
   shift
 fi
-orig_args=("$@")
+orig_args=()
+_strip_eoo=0
+while [ "$#" -gt 0 ]; do
+  if [ "$_strip_eoo" -eq 1 ]; then
+    orig_args+=("$1"); shift; continue
+  fi
+  case "$1" in
+    --) _strip_eoo=1; orig_args+=("$1"); shift ;;
+    --remote) shift; [ "$#" -gt 0 ] && shift ;;
+    --remote=*) shift ;;
+    *) orig_args+=("$1"); shift ;;
+  esac
+done
+
+resolve_codinghub_bin() {
+  local found=""
+  if [ -n "${CODINGHUB_BIN:-}" ] && [ -x "$CODINGHUB_BIN" ]; then
+    printf '%s' "$CODINGHUB_BIN"
+  elif found="$(command -v codinghub 2>/dev/null)" && [ -n "$found" ] && [ -x "$found" ]; then
+    printf '%s' "$found"
+  elif [ -x "${HOME:-}/.local/bin/codinghub" ]; then
+    printf '%s' "$HOME/.local/bin/codinghub"
+  fi
+}
 
 load_fa_flags_from_engines_json() {
-  local json_path="$1"
+  local json_path="$1" ch_bin=""
   [ -f "$json_path" ] || return 0
-  if command -v node >/dev/null 2>&1; then
-    node -e '
-      const fs = require("node:fs");
-      try {
-        const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-        const arr = doc?.engines?.codex?.fullAccessFlags;
-        if (Array.isArray(arr)) {
-          for (const t of arr) {
-            if (typeof t === "string" && t.trim()) process.stdout.write(t.trim() + "\n");
-          }
-        }
-      } catch {}
-    ' "$json_path" 2>/dev/null || true
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import json, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as f:
-        doc = json.load(f)
-    arr = (doc.get("engines") or {}).get("codex", {}).get("fullAccessFlags")
-    if isinstance(arr, list):
-        for t in arr:
-            if isinstance(t, str) and t.strip():
-                sys.stdout.write(t.strip() + "\n")
-except Exception:
-    pass
-' "$json_path" 2>/dev/null || true
-  fi
+  ch_bin="$(resolve_codinghub_bin)"
+  [ -n "$ch_bin" ] && "$ch_bin" codex-fa-flags "$json_path" 2>/dev/null || true
 }
 
 fa_flags=()
@@ -658,73 +655,8 @@ fi
 # unless the thread is already loaded with the requested overrides before `--remote`
 # TUI connects (TUI itself refuses permission override flags under `--remote resume`).
 if [ "$has_resume" -eq 1 ] && [ -n "$resume_sid" ] && { [ -n "$pre_resume_sandbox" ] || [ -n "$pre_resume_approval" ]; }; then
-  if command -v node >/dev/null 2>&1; then
-    node -e '
-      const net = require("node:net");
-      const crypto = require("node:crypto");
-      const [sockPath, threadId, approvalPolicy, sandbox] = process.argv.slice(1);
-      const sock = net.createConnection(sockPath);
-      const key = crypto.randomBytes(16).toString("base64");
-      let buf = Buffer.alloc(0);
-      let upgraded = false;
-      let done = false;
-      const finish = () => { if (done) return; done = true; clearTimeout(timer); try { sock.destroy(); } catch {} process.exit(0); };
-      const timer = setTimeout(finish, 1500);
-      const sendFrame = (obj) => {
-        const p = Buffer.from(JSON.stringify(obj), "utf8");
-        const mask = crypto.randomBytes(4);
-        const hdr = p.length < 126
-          ? Buffer.from([0x81, 0x80 | p.length])
-          : Buffer.from([0x81, 0x80 | 126, (p.length >> 8) & 0xff, p.length & 0xff]);
-        const masked = Buffer.alloc(p.length);
-        for (let i = 0; i < p.length; i++) masked[i] = p[i] ^ mask[i & 3];
-        sock.write(Buffer.concat([hdr, mask, masked]));
-      };
-      const resumeParams = { threadId };
-      if (approvalPolicy) resumeParams.approvalPolicy = approvalPolicy;
-      if (sandbox) resumeParams.sandbox = sandbox;
-      sock.on("connect", () => {
-        sock.write(`GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
-      });
-      sock.on("data", (chunk) => {
-        buf = Buffer.concat([buf, chunk]);
-        if (!upgraded) {
-          const i = buf.indexOf("\r\n\r\n");
-          if (i < 0) return;
-          buf = buf.subarray(i + 4);
-          upgraded = true;
-          sendFrame({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "codex-pane-launch", version: "1.0" } } });
-        }
-        while (buf.length >= 2) {
-          const op = buf[0] & 0x0f;
-          let len = buf[1] & 0x7f;
-          let off = 2;
-          if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
-          else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
-          if (buf.length < off + len) return;
-          const payload = buf.subarray(off, off + len);
-          buf = buf.subarray(off + len);
-          if (op === 1) {
-            let msg = null;
-            try { msg = JSON.parse(payload.toString("utf8")); } catch {}
-            if (msg?.id === 1) {
-              sendFrame({ jsonrpc: "2.0", method: "initialized" });
-              sendFrame({ jsonrpc: "2.0", id: 2, method: "thread/resume", params: resumeParams });
-            } else if (msg?.id === 2) {
-              finish();
-              return;
-            }
-          } else if (op === 8) {
-            finish();
-            return;
-          }
-        }
-      });
-      sock.on("end", finish);
-      sock.on("close", finish);
-      sock.on("error", finish);
-    ' "$sock" "$resume_sid" "$pre_resume_approval" "$pre_resume_sandbox" </dev/null >/dev/null 2>&1 || true
-  fi
+  _ch_bin="$(resolve_codinghub_bin)"
+  [ -n "$_ch_bin" ] && "$_ch_bin" codex-pre-resume "$sock" "$resume_sid" "$pre_resume_approval" "$pre_resume_sandbox" </dev/null >/dev/null 2>&1 || true
 fi
 
 # 阶段 086 S2（D5 / I-167 路线 A）：前台进程直接 exec 成 codex（PID/进程组/PTY

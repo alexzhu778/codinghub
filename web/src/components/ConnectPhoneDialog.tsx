@@ -233,7 +233,7 @@ export function ConnectPhoneDialog({ asked = null, plan: givenPlan, tailscale: g
   const waiting = !readOnly && relayPending(relay);
   const opened = useRef(new Set<ConnectTab>());
   if (tab !== null && !waiting) opened.current.add(tab);
-  const label: Record<ConnectTab, string> = { relay: t("Ovis relay"), tailscale: "Tailscale", ssh: "SSH" };
+  const label: Record<ConnectTab, string> = { relay: t("CodingHub relay"), tailscale: "Tailscale", ssh: "SSH" };
   const { status: portal } = usePortal();
   const local = localWays({ plan, readOnly, canPair, portal });
   // the one step this PC's own Tailscale still needs, at the top of the Tailscale tab
@@ -393,7 +393,7 @@ export function TailscaleTab({ found: { rows, unread, failed, withheld, rowState
                     <span className="connect-found-name">{pc.name}</span>
                     <span className="connect-found-detail">{atDots(pc.address)}</span>
                     {state === "added" ? <span className="connect-found-added"><Check aria-hidden="true" />{t("Added")}</span>
-                      : state === "outdated" ? <span className="settings-hint">{t("Update Ovis on that PC to 0.5 first.")}</span>
+                      : state === "outdated" ? <span className="settings-hint">{t("Update CodingHub on that PC to 0.5 first.")}</span>
                       : <button type="button" className="btn" disabled={state === "waiting"} aria-label={`${t("Connect")} ${pc.name}`} onClick={() => onAddPc({ destination: pc.destination, name: pc.name })}>{t("Connect")}</button>}
                   </li>
                 );
@@ -431,7 +431,7 @@ export function ReachablePcList({ found: { rows, failed, withheld, rowState, sav
   };
   return (
     <section className="connect-reachable">
-      <p className="settings-description">{t("Other PCs this PC can reach. Add goes in over SSH, installs Ovis there if it is missing, and adds it to your account.")}</p>
+      <p className="settings-description">{t("Other PCs this PC can reach. Add goes in over SSH, installs CodingHub there if it is missing, and adds it to your account.")}</p>
       {rows === null ? <p className="settings-hint" role="status">{t("Looking for PCs…")}</p>
         : rows.length > 0 && (
           <ul className="connect-found-list connect-reach-list">
@@ -445,7 +445,7 @@ export function ReachablePcList({ found: { rows, failed, withheld, rowState, sav
                   <span className="connect-found-detail">{way[pc.way]} · {atDots(pc.address)}</span>
                   {state === "in-account" ? <span className="connect-found-added"><Check aria-hidden="true" />{t("In your account")}</span>
                     : state === "added" ? <span className="connect-found-added"><Check aria-hidden="true" />{t("Added")}</span>
-                    : state === "outdated" ? <span className="settings-hint">{t("Update Ovis on that PC to 0.5 first.")}</span>
+                    : state === "outdated" ? <span className="settings-hint">{t("Update CodingHub on that PC to 0.5 first.")}</span>
                     : <button type="button" className="btn" disabled={state === "waiting"} aria-label={`${t("Add")} ${pc.name}`} onClick={() => onAddPc({ destination: pc.destination, name: pc.name, ...(here === undefined ? {} : { machine_id: here.id }) })}>{t("Add")}</button>}
                 </li>
               );
@@ -469,15 +469,15 @@ function addressFailureText(t: ReturnType<typeof useT>, error: unknown): string 
   const code = error instanceof ApiError && typeof error.code === "string" && error.code.startsWith("address_pc_") ? error.code.slice("address_pc_".length) : null;
   const failure: AddressPcFailure | undefined = ADDRESS_PC_FAILURES.find((known) => known === code);
   switch (failure) {
-    case "address": return t("Enter only that PC's Ovis address, starting with https://");
-    case "target": return t("That address cannot be another PC's Ovis.");
+    case "address": return t("Enter only that PC's CodingHub address, starting with https://");
+    case "target": return t("That address cannot be another PC's CodingHub.");
     case "code": return t("Type the six-digit code that PC shows.");
     case "wrong_code": return t("That code is wrong, spent or expired. Show a new code on that PC and type it.");
     case "waiting": return t("That PC refuses codes for a while after wrong ones. Wait a minute, then try again.");
-    case "unreachable": return t("No PC answered at that address. Check it, and that Ovis runs there.");
-    case "not_ovis": return t("No Ovis that pairs devices answered at that address. Update Ovis there, or check the address.");
+    case "unreachable": return t("No PC answered at that address. Check it, and that CodingHub runs there.");
+    case "not_ovis": return t("No CodingHub that pairs devices answered at that address. Update CodingHub there, or check the address.");
     case "added": return t("That PC is already added.");
-    case "self": return t("That address is this PC's own Ovis.");
+    case "self": return t("That address is this PC's own CodingHub.");
     default: return t("That PC could not be added. Try again.");
   }
 }
@@ -539,7 +539,7 @@ export function SshTab({ found: { found, stateOf }, machines, onAddPc, onConnect
               : <button key={pc.destination} type="button" className="btn" disabled={state !== "open"} data-pick-state={state} title={pc.detail ?? undefined}
                   onClick={() => onAddPc({ destination: pc.destination, name: pc.name })}>{pc.name}</button>)}
           </div>
-          {outdated.length > 0 && <p className="settings-hint">{outdated.join(", ")}: {t("Update Ovis on that PC to 0.5 first.")}</p>}
+          {outdated.length > 0 && <p className="settings-hint">{outdated.join(", ")}: {t("Update CodingHub on that PC to 0.5 first.")}</p>}
         </section>
       )}
       {found === null && <p className="settings-hint" role="status">{t("Looking for PCs…")}</p>}
@@ -636,7 +636,7 @@ function PhoneScan({ children }: { children: ReactNode }) {
   const t = useT();
   return (
     <section className="connect-phone-scan" aria-label={t("Phone")} data-testid="connect-phone-scan">
-      <p className="settings-label connect-phone-scan-title"><Smartphone aria-hidden="true" />{t("Scan it with the Ovis app on your phone")}</p>
+      <p className="settings-label connect-phone-scan-title"><Smartphone aria-hidden="true" />{t("Scan it with the CodingHub app on your phone")}</p>
       {children}
     </section>
   );
@@ -657,7 +657,6 @@ function PairByCode({ shared, phone }: { shared: MutableRefObject<SharedCode>; p
 }
 
 /** where the guide says how to install Portal and run it with a token (docs/guide.md) */
-const PORTAL_HELP = "https://github.com/ovis-sh/ovis/blob/main/docs/guide.md#behind-a-reverse-proxy";
 
 /**
  * Portal at the foot of the SSH tab, always: one row. Where it can run, its controls (PortalPanel) behind Settings; where it
@@ -677,7 +676,7 @@ function PortalRow({ readOnly, status }: { readOnly: boolean; status: PortalStat
         <div className="connect-portal-row">
           <span className="settings-label">Portal</span>
           <span className="settings-hint connect-portal-state">{line}</span>
-          <ExternalLink kind="link" className="settings-link connect-portal-help" href={PORTAL_HELP}>{link}</ExternalLink>
+          <span className="settings-hint connect-portal-help">{link}</span>
         </div>
       </section>
     );
@@ -697,7 +696,7 @@ function PortalRow({ readOnly, status }: { readOnly: boolean; status: PortalStat
 /** With no way to add a PC on this page (a phone's page, the hosted shell, a device that only watches), what pairs a device without signing in. */
 function LocalWay({ pairUrl, readOnly, local, phone, platform, onAccess }: { pairUrl: string | null; readOnly: boolean; local: LocalWays; phone: boolean; platform: string | undefined; onAccess: (access: RemoteAccess) => void }) {
   const t = useT();
-  if (!local.any) return <p className="settings-description">{t("Open Ovis on the PC itself to add a connection.")}</p>;
+  if (!local.any) return <p className="settings-description">{t("Open CodingHub on the PC itself to add a connection.")}</p>;
   // the hosted shell's page is no address of this PC: its code is typed, as before
   const codeUrl = inRelayShell() ? null : pairUrl;
   return (
@@ -717,7 +716,7 @@ function LocalWay({ pairUrl, readOnly, local, phone, platform, onAccess }: { pai
       {local.code && (
         <section className="connect-section" aria-label={t("Pairing code")}>
           <p className="settings-label">{t("Pairing code")}</p>
-          {codeUrl === null && <p className="settings-description">{t("Type it on the other device where it opens this PC's Ovis: at its Portal address, through a proxy, or from another PC adding this one by its address.")}</p>}
+          {codeUrl === null && <p className="settings-description">{t("Type it on the other device where it opens this PC's CodingHub: at its Portal address, through a proxy, or from another PC adding this one by its address.")}</p>}
           {/* the hosted shell makes its code on a press: opening the sheet there asks the PC for nothing */}
           <CodeRoute pairUrl={codeUrl} startAtOnce={!inRelayShell()} phone={phone} compact />
         </section>
@@ -791,7 +790,7 @@ function TailscaleStep({ step, platform, onAccess }: { step: NonNullable<LocalWa
   };
   return (
     <>
-      <p className="settings-description">{t("Tailscale is on, but Ovis is not open at a Tailscale address yet.")}</p>
+      <p className="settings-description">{t("Tailscale is on, but CodingHub is not open at a Tailscale address yet.")}</p>
       <div className="phone-actions">
         <button type="button" className="btn" disabled={busy} aria-busy={busy} onClick={serve}>{busy ? t("Opening…") : t("Open with Tailscale")}</button>
       </div>
@@ -988,7 +987,7 @@ export function RelayTab({ relay, closesGate, signedIn, accountId = null, provid
   const relaySwitch = switchable && (
     <div className="connect-relay-switch" aria-busy={connecting || undefined} title={closesGate && !on ? t("Turning on the relay closes the device gate: a new browser then needs a pairing code or the access token.") : undefined}>
       <span className="settings-label">{t("Let this PC be reached from anywhere")}{connecting && <span className="connect-relay-state" role="status"> · {statusText(t, relay.status!)}</span>}</span>
-      <Toggle label={t("Ovis relay")} checked={on} onChange={(next) => { if (!relay.pending) void switchRelay(next); }} />
+      <Toggle label={t("CodingHub relay")} checked={on} onChange={(next) => { if (!relay.pending) void switchRelay(next); }} />
     </div>
   );
   const switchFailure = switchError !== null && <p className="settings-hint relay-error" role="alert">{switchError}</p>;
@@ -1530,7 +1529,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pr
         <>
           <PhoneScan>
             <div className="compact-pair">
-              <QrCode value={phoneLink} label={t("QR code that opens this PC in the Ovis app")} size={132} />
+              <QrCode value={phoneLink} label={t("QR code that opens this PC in the CodingHub app")} size={132} />
               <CodeRoute pairUrl={null} startAtOnce={false} {...(pairShared === undefined ? {} : { shared: pairShared })} phone={phone} compact />
             </div>
           </PhoneScan>
@@ -1544,7 +1543,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pr
           {address}
           {here === "mine" && enrolling && <p className="settings-description connect-account-qr-warning" role="status">{t("Not finished yet: the device that added this PC is still setting it up. If it stopped, open this PC on that device and choose Try again.")}</p>}
           {!online && <>{relayControls}{relayState}</>}
-          {phoneLink !== null && <PhoneScan><QrCode value={phoneLink} label={t("QR code that opens this PC in the Ovis app")} size={132} /></PhoneScan>}
+          {phoneLink !== null && <PhoneScan><QrCode value={phoneLink} label={t("QR code that opens this PC in the CodingHub app")} size={132} /></PhoneScan>}
         </>
       ) : labelled && <p className="settings-label" id={id}>{t("Add with a QR code")}</p>}
       {standing ? null : view.kind === "joined" ? (
@@ -1568,7 +1567,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pr
         <div className="connect-account-qr-notice" role="status" data-testid="connect-account-alone">
           {relayStrays.length > 0 && (
             <>
-              <p className="settings-description connect-account-qr-warning">{t("Paired with this PC but not signed in to an Ovis account, so this PC is in no account yet: {devices}.", { devices: names(relayStrays) })}</p>
+              <p className="settings-description connect-account-qr-warning">{t("Paired with this PC but not signed in to an CodingHub account, so this PC is in no account yet: {devices}.", { devices: names(relayStrays) })}</p>
               <p className="settings-description">{relayStrays.length === 1 ? t("If that is your device, keep it and sign in on it to add this PC to your account.") : t("If those are your devices, keep them and sign in on one to add this PC to your account.")}</p>
             </>
           )}
@@ -1631,7 +1630,7 @@ export function RelayRoute({ relay, readOnly, phone = false, pairHere = false, s
   return (
     <div className="connect-phone-relay">
       {!compact && <p className="relay-status" role="status">{statusText(t, status)}</p>}
-      {readOnly && <p className="settings-condition" data-testid="relay-owner-help">{t("Only the PC's owner can control the relay, using a direct connection. Open Ovis on the PC or at its direct address.")}</p>}
+      {readOnly && <p className="settings-condition" data-testid="relay-owner-help">{t("Only the PC's owner can control the relay, using a direct connection. Open CodingHub on the PC or at its direct address.")}</p>}
       {notStarted && <p className="settings-hint relay-error" role="alert">{t("The relay did not start: {message}", { message: status.error })}</p>}
       {notStarted && !readOnly && (
         <div className="phone-actions">
@@ -1641,7 +1640,7 @@ export function RelayRoute({ relay, readOnly, phone = false, pairHere = false, s
       {pairHere && !readOnly && status.blocked === null && status.phase === "off" && !notStarted && <p className="settings-description">{t("Turn it on with the switch above, then this phone can use it in one tap.")}</p>}
       {pairHere && status.phase === "online" && !readOnly && (
         <div className="connect-phone-self">
-          <p className="settings-description">{t("Pairs this phone through the relay, so Ovis keeps working away from home.")}</p>
+          <p className="settings-description">{t("Pairs this phone through the relay, so CodingHub keeps working away from home.")}</p>
           {sameName !== null && <p className="settings-hint">{t("A device with this phone's name ({name}) is already paired through the relay.", { name: sameName })}</p>}
           <div className="phone-actions"><button type="button" className="btn btn-primary" disabled={opening} onClick={pairThisPhone}>{t("Use the relay on this phone")}</button></div>
         </div>

@@ -1,0 +1,30 @@
+[package]
+name = "ovis-copilot-reader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+indexmap.workspace = true
+js-blank.workspace = true
+libc.workspace = true
+ovis-agent-rules.workspace = true
+ovis-claude-transcript.workspace = true
+ovis-conversation-and-ledgers.workspace = true
+ovis-dialogs-core.workspace = true
+ovis-dialogs-registry-records.workspace = true
+ovis-herdr-env.workspace = true
+ovis-launch-process-utils.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

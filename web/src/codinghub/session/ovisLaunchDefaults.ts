@@ -41,7 +41,7 @@ export const ENGINE_FULL_ACCESS_FLAGS: Readonly<Record<string, readonly string[]
   agy: ["--dangerously-skip-permissions"],
   antigravity: ["--dangerously-skip-permissions"],
   zcode: ["--mode", "yolo"],
-  pi: ["--approve"],
+  pi: [],
   kimi: ["--auto"],
   opencode: ["--auto"],
   omp: ["--auto-approve"],

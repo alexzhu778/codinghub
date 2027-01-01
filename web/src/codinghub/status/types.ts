@@ -55,10 +55,41 @@ export interface LockedTermInfo {
   phase: string;
 }
 
+export interface OverThresholdEntry {
+  scope?: "project" | "standalone";
+  hcTerm?: string;
+  address?: string | null;
+  project?: string | null;
+  dir?: string | null;
+  role?: string | null;
+  engine?: string | null;
+  ratio?: number | null;
+  sinceMs?: number | null;
+}
+
+export interface CoreSeatStateEntry {
+  state?: string;
+  unknownReason?: string | null;
+  errorDetail?: string | null;
+  /** D-133 黄标：与 codinghub-core SeatStateRecord 扁平字段对齐（needsDecision/decisionQuestion）。 */
+  needsDecision?: boolean;
+  decisionQuestion?: string | null;
+  [key: string]: unknown;
+}
+
+export interface CoreSeatStatesSnapshot {
+  ok: boolean;
+  baselineReady: boolean;
+  seq: number;
+  byTerminal: Record<string, CoreSeatStateEntry>;
+}
+
 export interface CodingHubStatusSnapshot {
   activeRotates: ActiveRotateEntry[];
   activePtyLocks: ActivePtyLockEntry[];
+  overThresholds: OverThresholdEntry[];
   activeMailState: Record<string, MailPaneState>;
   alerts: WatchdogAlertItem[];
   lockedTerms: Map<string, LockedTermInfo>;
+  coreSeatStates: CoreSeatStatesSnapshot | null;
 }

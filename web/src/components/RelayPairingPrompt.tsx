@@ -297,7 +297,7 @@ export function RelayPairingPrompt({ pairings, onDecided }: { pairings: readonly
               <div className="device-paired-actions">
                 <button type="button" className="btn btn-primary" onClick={() => {
                   setFailure(null);
-                  openConfirmPage().catch(() => setFailure({ id: pairing.id, text: t("Run ovis confirm on this PC to open it.") }));
+                  openConfirmPage().catch(() => setFailure({ id: pairing.id, text: t("Open CodingHub on this PC to confirm.") }));
                 }}>{t("Confirm on this PC")}</button>
                 <button type="button" className="btn" onClick={() => {
                   setFailure(null);

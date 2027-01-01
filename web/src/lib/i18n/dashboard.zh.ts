@@ -9,8 +9,6 @@ export const DASHBOARD_ZH: Record<string, string> = {
   "Check that this number matches where you approve, then approve.": "请在批准的地方确认数字与这里一致，然后批准。",
   "Approve it on {name}": "请在 {name} 上批准",
   "Approve it if the PC shows the same number.": "如果 PC 上显示相同的数字，请批准",
-  "In the PC's terminal: ovis pair --approve": "在 PC 的终端里：ovis pair --approve",
-  "Another way": "其他方式",
   "Nothing was added. Try again to compare a new number, and type the one {name} shows.": "未添加任何内容。请重试以核对新数字，并输入 {name} 显示的数字。",
   "{name} signed in": "{name} 已登录",
   "It asked to join your account": "它请求加入你的账户",

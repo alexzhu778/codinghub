@@ -7,9 +7,9 @@
  */
 export const USAGE_KO: Record<string, string> = {
   "Remove {name}?": "{name} 계정을 제거할까요?",
-  "Remove this account from Ovis? Its CLI sign-in and credentials stay on this PC, and Restore under Removed from Ovis brings it back.": "Ovis에서 이 계정을 제거할까요? CLI 로그인과 인증 정보는 이 PC에 그대로 남고, \"Ovis에서 제거됨\"의 복원으로 되돌릴 수 있습니다.",
-  "Remove this account from Ovis? {tool} keeps its record of it, and Restore under Removed from Ovis brings it back.": "Ovis에서 이 계정을 제거할까요? {tool}의 기록은 그대로 남고, \"Ovis에서 제거됨\"의 복원으로 되돌릴 수 있습니다.",
-  "Removed from Ovis": "Ovis에서 제거됨",
+  "Remove this account from CodingHub? Its CLI sign-in and credentials stay on this PC, and Restore under Removed from CodingHub brings it back.": "CodingHub에서 이 계정을 제거할까요? CLI 로그인과 인증 정보는 이 PC에 그대로 남고, \"CodingHub에서 제거됨\"의 복원으로 되돌릴 수 있습니다.",
+  "Remove this account from CodingHub? {tool} keeps its record of it, and Restore under Removed from CodingHub brings it back.": "CodingHub에서 이 계정을 제거할까요? {tool}의 기록은 그대로 남고, \"CodingHub에서 제거됨\"의 복원으로 되돌릴 수 있습니다.",
+  "Removed from CodingHub": "CodingHub에서 제거됨",
   "Restore": "복원",
   "Restore {name}": "{name} 복원",
   "Could not load sign-in options": "로그인 방법을 불러오지 못했습니다",
@@ -63,7 +63,7 @@ export const USAGE_KO: Record<string, string> = {
   "{name} could not be reached.": "{name}에 연결하지 못했습니다.",
   "{name} is busy or down. Try again later.": "{name} 서버가 바쁘거나 멈췄습니다. 잠시 뒤 다시 시도하세요.",
   "{name} took too long to answer.": "{name} 응답 시간이 초과되었습니다.",
-  "{name} sent an answer Ovis cannot read.": "{name}에서 Ovis가 읽을 수 없는 응답이 왔습니다.",
+  "{name} sent an answer CodingHub cannot read.": "{name}에서 CodingHub가 읽을 수 없는 응답이 왔습니다.",
   "This PC could not connect to {name}.": "이 PC에서 {name}에 연결하지 못했습니다.",
   "Hub could not read this account.": "허브에서 이 계정을 읽지 못했습니다.",
   "The server cannot open the keychain holding this sign-in.": "서버가 이 로그인 정보가 든 키체인을 열 수 없습니다.",

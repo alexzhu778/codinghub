@@ -92,25 +92,9 @@ INLINE_TEXT=""
 CMD_JSON="$DIR/cmd.json"
 CMD_PLAIN="$DIR/cmd"
 
-if [ -f "$CMD_JSON" ] && command -v node >/dev/null 2>&1; then
-  META_TMP="$DIR/.cmd-meta.$$.$RANDOM"
-  TEXT_TMP="$DIR/.cmd-text.$$.$RANDOM"
-  if node -e '
-const fs = require("fs");
-const [inFile, metaFile, textFile] = process.argv.slice(1);
-let j = {};
-try { j = JSON.parse(fs.readFileSync(inFile, "utf8")); } catch { process.exit(3); }
-if (!j || typeof j !== "object" || Array.isArray(j)) process.exit(3);
-fs.writeFileSync(metaFile, String(j.op || "") + "\n" + String(j.id || "") + "\n");
-fs.writeFileSync(textFile, typeof j.text === "string" ? j.text : "");
-' "$CMD_JSON" "$META_TMP" "$TEXT_TMP" 2>/dev/null; then
-    OP=$(sed -n '1p' "$META_TMP" 2>/dev/null || true)
-    CMD_ID=$(sed -n '2p' "$META_TMP" 2>/dev/null || true)
-    TEXT_FILE="$TEXT_TMP"
-  else
-    rm -f "$TEXT_TMP" 2>/dev/null || true
-  fi
-  rm -f "$META_TMP" 2>/dev/null || true
+# Stage 192 纯 bash 解析：投递端（editor.rs）已同时原子写出 cmd、replace.txt 与 id。
+if [ -f "$DIR/id" ]; then
+  CMD_ID=$(tr -d '\r\n' < "$DIR/id" 2>/dev/null || true)
 fi
 
 if [ -z "$OP" ] && [ -f "$CMD_PLAIN" ]; then

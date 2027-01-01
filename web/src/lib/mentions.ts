@@ -35,13 +35,6 @@ export function activeTrigger(text: string, caret: number, options: { skills?: b
       return { kind: "slash", prefix: "$", query, start: dollar, end: tokenEnd(text, caret, skillChar) };
     }
   }
-  const slash = text.lastIndexOf("/", Math.max(0, caret - 1));
-  if (slash >= lineStart && (slash === 0 || /\s/u.test(text[slash - 1] ?? ""))) {
-    const query = text.slice(slash + 1, caret);
-    if (queryPattern.test(query)) {
-      return { kind: "slash", query, start: slash, end: tokenEnd(text, caret, skillChar) };
-    }
-  }
 
   const at = text.lastIndexOf("@", Math.max(0, caret - 1));
   if (at < lineStart) return null;

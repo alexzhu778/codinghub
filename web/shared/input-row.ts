@@ -104,25 +104,22 @@ const CODEX_HINT = /\besc (back|cancel|close|exit|dismiss)\b|\bq close\b|\benter
  */
 export const codexInputRow: InputRowRecognizer = (screen, typed) => {
   const rows = filled(screen);
-  const candidates = rows.filter((index) => {
-    const text = screen.rows[index]!.text;
-    // `»` is the composer's mark at Ultra reasoning effort (Codex 0.164 on); a list's cursor stays `›`
-    return /^[›»](?: |$)/.test(text) && !/^[›»] \d+\./.test(text);
-  });
-  const at = candidates.at(-1);
+  // `»` is the composer's mark at Ultra reasoning effort (Codex 0.164 on); a list's cursor stays `›`
+  const at = rows.filter((i) => /^[›»](?: |$)/.test(screen.rows[i]!.text) && !/^[›»] \d+\./.test(screen.rows[i]!.text)).at(-1);
   if (at === undefined) return "gone";
   const row = screen.rows[at]!;
   if (row.cells[0]?.inverse) return "gone";
   const below = rows.filter((index) => index > at).map((index) => screen.rows[index]!.text);
   if (below.some((text) => CODEX_HINT.test(text) || /^[↑↓]$/.test(text.trim()))) return "gone";
+  const footer = !below.slice(0, 4).some((t) => /\(y\/n\)/i.test(t)) && below.slice(0, 4).some((t) => t.includes("? for") || /·\s*esc to interrupt\b/.test(t));
   if (!blankOr(cellsFrom(row, 2), (cell) => cell.dim)) {
     // only the composer, which Codex always draws over its model and folder line (a `›` row with nothing
-    // under it is a message of the history's, not a box), and without its `? for shortcuts` hint, which
-    // leaves while the composer holds text: a placeholder drawn undimmed (NO_COLOR) is no draft
-    if (below.length > 0 && !below.slice(0, 4).some((text) => text.includes("? for"))) typed?.push(...cellsFrom(row, 2));
+    // under it is a message of the history's, not a box), and without its `? for shortcuts` / `esc to interrupt`
+    // hint, which leaves while the composer holds text: a placeholder drawn undimmed (NO_COLOR) is no draft
+    if (below.length > 0 && !footer) typed?.push(...cellsFrom(row, 2));
     return "draft";
   }
-  return below.slice(0, 4).some((text) => text.includes("? for")) ? "ready" : "covered";
+  return footer ? "ready" : "covered";
 };
 
 /**
@@ -336,10 +333,43 @@ export const devinInputRow: InputRowRecognizer = (screen) => {
   return footer.length >= 1 && footer.length <= 2 ? "ready" : "covered";
 };
 
+/** agy's footer row: the idle shortcuts hint, never an overlay's cancel/interrupt footer. */
+const agyIdleFooter = (footer: string): boolean => {
+  if (!footer.includes("? for shortcuts")) return false;
+  const lower = footer.toLowerCase();
+  return !lower.includes("esc to cancel") && !lower.includes("esc to interrupt");
+};
+/** a background task tray row above the footer rule */
+const AGY_TRAY_ROW = /^\s*[●○◐◓◑◒⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\[\d{2}:\d{2}:\d{2}\]\s+/;
+const AGY_TRAY_MORE = /^\s*…\s*\+\d+\s+more\b/;
+const AGY_TRAY_CONT = /^\s{2,}\S/;
+
+/**
+ * An agy interactive/approval/cancel prompt row: a selector arrow or numbered option, a confirmation
+ * key or approval prompt, an `esc to cancel`/`esc to interrupt` hint, or a question line. None of these
+ * may be read as a background task tray's continuation row.
+ */
+export const isAgyTrayInteractiveLine = (line: string): boolean => {
+  const trimmed = line.trim();
+  if (trimmed === "") return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes("esc to cancel") || lower.includes("esc to interrupt")) return true;
+  if (/^\s*[❯›>]\s*/u.test(line)) return true;
+  if (/^\s*(?:[❯›>]\s*)?\d+\.\s+/u.test(line)) return true;
+  if (/\(y\)|\(n\)|\[y\/n\]|\[Y\/n\]|\[y\/N\]/i.test(line)) return true;
+  if (/\b(?:allow\s+once|reject|deny|approve)\b/i.test(line)
+    && (trimmed.endsWith("?") || /[❯›>]|\d+\.\s+/u.test(line) || /^(?:allow\s+once|reject|deny|approve)$/i.test(trimmed))) return true;
+  if (trimmed.endsWith("?")) return true;
+  return false;
+};
+
 /**
  * agy: the bottom-most pair of unindented full-width rules with one row between them, that row
- * exactly `>`, and under it one row with `? for shortcuts`. Most of its panels draw under the box
- * and leave it empty (covered); picker rows (`> Agent Mode`) start with `>` too.
+ * exactly `>`. Under it either one row with `? for shortcuts`, or a background task tray (task rows,
+ * an optional `… +N more` fold and indented continuation rows) above another full-width rule and the
+ * `? for shortcuts` footer. Either footer must not be an overlay's cancel/interrupt footer. Most of
+ * its panels draw under the box and leave it empty (covered); picker rows (`> Agent Mode`) start with
+ * `>` too.
  */
 export const agyInputRow: InputRowRecognizer = (screen) => {
   const rows = filled(screen);
@@ -352,7 +382,23 @@ export const agyInputRow: InputRowRecognizer = (screen) => {
     if (box.length === 0 || !text(box[0]!).startsWith(">") || !box.slice(1).every((index) => text(index).startsWith("  "))) continue;
     if (text(box[0]!).trim() !== ">" || box.length > 1) return "draft";
     const after = rows.filter((index) => index > lower);
-    return after.length === 1 && text(after[0]!).includes("? for shortcuts") ? "ready" : "covered";
+    let ready = false;
+    if (after.length === 1) {
+      ready = agyIdleFooter(text(after[0]!));
+    } else if (after.length >= 3) {
+      const footer = after.at(-1)!;
+      const bottomRule = after.at(-2)!;
+      const middle = after.slice(0, -2);
+      ready = agyIdleFooter(text(footer))
+        && /^─{10,}$/.test(text(bottomRule))
+        && !middle.some((index) => isAgyTrayInteractiveLine(text(index)))
+        && AGY_TRAY_ROW.test(text(middle[0]!))
+        && middle.slice(1).every((index) => {
+          const line = text(index);
+          return AGY_TRAY_ROW.test(line) || AGY_TRAY_MORE.test(line) || AGY_TRAY_CONT.test(line);
+        });
+    }
+    return ready ? "ready" : "covered";
   }
   return "gone";
 };

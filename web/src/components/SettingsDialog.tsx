@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { ArrowLeft, ChevronRight, Search, X, type LucideIcon } from "lucide-react";
 
 import "./SettingsDialog.css";
@@ -12,30 +12,20 @@ import { onSettingsHistory, recordSettings, settingsEntry, settingsLevels, type 
 import { foldSettingsText, SettingsQuery, settingsQueryWords } from "./SettingsControls.tsx";
 import type { UpdatesModel } from "../lib/updates.ts";
 import type { UserError } from "../lib/userError.ts";
-import { LOCAL_MACHINE, type HerdrCoreFacts, type HerdrRuntimeFacts, type Machine, type MachineSettings } from "../../shared/machines.ts";
-import { DESKTOP_APP_UPDATES } from "../../shared/update.ts";
-import { ownWindowHere } from "../lib/account/addThisPc.ts";
-import { fetchMemory, machineRequest } from "../lib/api.ts";
+import { LOCAL_MACHINE, type HerdrCoreFacts, type HerdrRuntimeFacts, type Machine } from "../../shared/machines.ts";
 import type { PushActionResult } from "../lib/pushHealth.ts";
 import type { HealthAuth } from "../../shared/protocol.ts";
 import type { SecurityFacts } from "../lib/useAccess.ts";
-import { CodingHubAgentsPage, CodingHubApiPoolPage, CodingHubGitHubPage, CodingHubModelsPage, CodingHubPermissionsPage, CodingHubRotateSettings, CodingHubUsagePage } from "../codinghub/settings/index.ts";
-import { MemorySettings } from "./MemorySettings.tsx";
+import { CodingHubAgentsPage, CodingHubApiPoolPage, CodingHubGitHubPage, CodingHubLimitsSettings, CodingHubMcpSettingsPage, CodingHubModelsPage, CodingHubPermissionsPage, CodingHubPluginsPage, CodingHubRotateSettings, CodingHubUsagePage } from "../codinghub/settings/index.ts";
 import { AppearancePage } from "./SettingsAppearancePage.tsx";
 import { ChatPage } from "./SettingsChatPage.tsx";
 import { TerminalPage } from "./SettingsTerminalPage.tsx";
 import { AlertsPage } from "./SettingsAlertsPage.tsx";
-import { ExperimentalPage } from "./SettingsExperimentalPage.tsx";
 import { ShortcutsPage } from "./SettingsShortcutsPage.tsx";
 import { DEVICES_SECTION, DevicesPage } from "./SettingsDevicesPage.tsx";
-import { AboutPage } from "./SettingsAboutPage.tsx";
+import { AboutPage, type HealthHerdrField } from "./SettingsAboutPage.tsx";
 import { ThisPcRuntime } from "./SettingsEnvironmentsPage.tsx";
-import { BrowserPage } from "./SettingsBrowserPage.tsx";
-import { AgentCallsPage } from "./AgentCallsRows.tsx";
-import { useMachineId } from "../lib/machineContext.tsx";
 import { SETTINGS_PAGES as PAGES, useSettingsPages, type PageGroup, type SettingsPage } from "../lib/settingsPages.ts";
-import type { MemoryView } from "../../shared/memory.ts";
-import { waitingNotes } from "../lib/memory.ts";
 import { useSheetSwipe } from "../lib/sheets.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { CrashProbe, RegionCrash } from "./AppCrash.tsx";
@@ -64,6 +54,7 @@ export interface SettingsDialogProps {
   herdrRuntime?: "herdr" | "herdr-core" | null;
   herdrCore?: HerdrCoreFacts | null;
   herdrRuntimeFacts?: HerdrRuntimeFacts | null;
+  herdrHealth?: HealthHerdrField | null;
   /** this PC's own core takes hc's restore_screen (shared/machines.ts HerdrIdentity) */
   herdrRestoreScreen?: boolean;
   picturesByDefault?: boolean;
@@ -118,7 +109,7 @@ function shownBy(entry: SettingsLevel | null): { page: SettingsPage | null; keyB
 const MOVED_GROUPS: Readonly<Record<string, string>> = { "agent-claude": "agent-models", "agent-codex": "agent-models", phone: "devices", remote: "devices", portal: "devices", "chat-more": "conversation" };
 
 /** the groups that left a page for one of their own: a link or a request for the old page lands on the new one */
-const MOVED_TO_PAGE: Readonly<Record<string, SettingsPage>> = { connect: "environments", "plan-limits": "usage", "other-accounts": "usage", "usage-connection": "usage", "agent-claude": "models", "agent-codex": "models", runtime: "runtime", account: "environments", pcs: "environments", remote: "environments", portal: "environments", "connect-others": "environments", "sidebar-pcs": "environments", "remote-more": "environments", links: "browser", "agent-browser-tools": "browser", "agent-calls": "agent-calls" };
+const MOVED_TO_PAGE: Readonly<Record<string, SettingsPage>> = { connect: "environments", "plan-limits": "usage", "other-accounts": "usage", "usage-connection": "usage", "agent-claude": "models", "agent-codex": "models", runtime: "runtime", account: "environments", pcs: "environments", remote: "environments", portal: "environments", "connect-others": "environments", "sidebar-pcs": "environments", "remote-more": "environments", links: "chat", "agent-browser-tools": "chat" };
 
 function pageOf(page: SettingsPage | null, section: string | null | undefined): SettingsPage | null {
   const moved = section ? MOVED_TO_PAGE[section] : undefined;
@@ -188,11 +179,12 @@ export function matchedGroups(result: Element | null, words: readonly string[]):
     .filter((name): name is string => name !== undefined))];
 }
 
-function OpenSettingsDialog({ section = null, linkPage = null, linkSection = null, onPage, onClose, onOpenPane, actions, updates, auth, herdrVersion, herdrRuntime = null, herdrCore = null, herdrRuntimeFacts = null, herdrRestoreScreen = false, picturesByDefault = false, bootId = null, onServerRestarted, security, onEnableNotifications, saveError, savePaused, saveRetrying, onRetrySave, overPreview = false, machines = [], opensAll, withdrawn, projectFolder = null }: SettingsDialogProps) {
+function OpenSettingsDialog({ section = null, linkPage = null, linkSection = null, onPage, onClose, onOpenPane, actions, auth, herdrVersion, herdrRuntime = null, herdrCore = null, herdrRuntimeFacts = null, herdrHealth = null, herdrRestoreScreen = false, picturesByDefault = false, security, saveError, savePaused, saveRetrying, onRetrySave, overPreview = false, machines = [], opensAll, withdrawn }: SettingsDialogProps) {
   const t = useT();
   const narrow = useNarrow();
   const [restored] = useState(() => shownBy(settingsEntry(window.history.state)));
-  const linked = PAGES.find((candidate) => candidate.id === currentSettingsPage(linkPage))?.id ?? null;
+  const mappedLinkPage = currentSettingsPage(linkPage);
+  const linked = PAGES.find((candidate) => candidate.id === mappedLinkPage)?.id ?? null;
   // the request is read, not taken, so a remount in development finds it again
   const [asked] = useState(requestedSettingsPage);
   useEffect(() => requestSettingsPage(null), []);
@@ -202,8 +194,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
       : restored !== null && restored.page !== null ? restored.page
       : pageOf(linked, linkSection) ?? (restored ? restored.page : null),
   );
-  const local = useMachineId() === "local";
-  const pages = useSettingsPages(herdrRuntime === "herdr-core" && local);
+  const pages = useSettingsPages();
   const page = chosen !== null && pages.some(({ id }) => id === chosen) ? chosen : narrow ? null : pages[0]!.id;
   const [keyBarOpen, setKeyBarOpen] = useState(section === "updates" ? false : restored?.keyBar ?? false);
   useEffect(() => { recordSettings(settingsLevels(narrow, page, keyBarOpen)); }, [narrow, page, keyBarOpen]);
@@ -224,7 +215,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
   const shown = useRef<{ page: SettingsPage | null; keyBar: boolean } | null>(null);
   const following = useRef<{ group: HTMLElement; page: SettingsPage | null } | null>(null);
   const awaited = useRef<{ named: string; page: SettingsPage | null } | null>(null);
-  const label = (id: SettingsPage): string => t(id === "appearance" ? "Appearance" : id === "chat" ? "Chat" : id === "terminal" ? "Terminal" : id === "alerts" ? "Alerts" : id === "agents" ? "Agents" : id === "agent-calls" ? "Agent calls" : id === "memory" ? "Memory|notes" : id === "shortcuts" ? "Shortcuts" : id === "runtime" ? "Runtime" : id === "environments" ? "PCs & devices" : id === "permissions" ? "Permissions" : id === "models" ? "Models" : id === "api-pool" ? "API Pool" : id === "github" ? "GitHub" : id === "usage" ? "Usage" : id === "browser" ? "Browser" : id === "experimental" ? "Experimental" : "About");
+  const label = (id: SettingsPage): string => t(id === "appearance" ? "Appearance" : id === "chat" ? "Chat" : id === "terminal" ? "Terminal" : id === "alerts" ? "Alerts" : id === "agents" ? "Agents" : id === "shortcuts" ? "Shortcuts" : id === "runtime" ? "Runtime" : id === "environments" ? "PCs & devices" : id === "permissions" ? "Permissions" : id === "models" ? "Models" : id === "api-pool" ? "API Pool" : id === "github" ? "GitHub" : id === "plugins" ? "Plugins" : id === "mcp" ? "mcp.title" : id === "usage" ? "Usage" : "About");
   const openPage = (id: SettingsPage): void => { setKeyBarOpen(false); setChosen(id); };
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
@@ -331,29 +322,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
     for (const move of moves) body?.addEventListener(move, stop, { passive: true });
     return unsubscribe;
   }, [page, keyBarOpen, narrow, section, searching]);
-  const [memory, setMemory] = useState<{ view: MemoryView | null; error: string | null }>({ view: null, error: null });
-  const memoryReads = useRef(0);
-  const loadMemory = useCallback(async () => {
-    // an answer to an older read that comes in after a newer one is dropped
-    const read = ++memoryReads.current;
-    try { const view = await fetchMemory(projectFolder); if (read === memoryReads.current) setMemory({ view, error: null }); }
-    catch (error) { if (read === memoryReads.current) setMemory((now) => ({ view: now.view, error: error instanceof Error ? error.message : String(error) })); }
-  }, [projectFolder]);
-  const memoryShown = pages.some(({ id }) => id === "memory");
-  useEffect(() => { if (memoryShown) void loadMemory(); }, [loadMemory, memoryShown]);
-  const memoryWaiting = waitingNotes(memory.view).length;
-  const [pcSettings, setPcSettings] = useState<MachineSettings | null>(null);
-  const [pcSettingsError, setPcSettingsError] = useState<string | null>(null);
-  useEffect(() => {
-    if (page !== "environments" && page !== "about" && !searching) return;
-    let live = true;
-    machineRequest<MachineSettings>("/settings").then((settings) => { if (live) setPcSettings(settings); }, () => { if (live) setPcSettings(null); });
-    return () => { live = false; };
-  }, [page, searching]);
-  const updatePcSettings = async (patch: Partial<MachineSettings>) => {
-    try { setPcSettings(await machineRequest<MachineSettings>("/settings", "PATCH", patch)); setPcSettingsError(null); }
-    catch (e) { setPcSettingsError(e instanceof Error ? e.message : String(e)); }
-  };
+  const noopPcSettings = () => {};
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent): void => {
@@ -386,34 +355,30 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
       case "appearance": return <AppearancePage />;
       case "chat": return <ChatPage />;
       case "terminal": return <TerminalPage keyBarButtonRef={keyBarButtonRef} onEditKeyBar={openKeyBar} picturesByDefault={picturesByDefault}
-        picturesArrive={picturesByDefault || herdrRuntime === "herdr-core" || machines.some((machine) => machine.runtime === "herdr-core")} herdrTui={herdrRuntime !== "herdr-core"} />;
-      case "alerts": return <AlertsPage onEnableNotifications={onEnableNotifications} machines={machines} />;
+        picturesArrive={picturesByDefault || herdrRuntime === "herdr-core" || machines.some((machine) => machine.runtime === "herdr-core")} />;
+      case "alerts": return <AlertsPage machines={machines} />;
       case "agents": return <>
         <CodingHubAgentsPage watching={auth?.role === "watch"} onOpenPane={(paneId) => onOpenPane(LOCAL_MACHINE, paneId)} onCloseSettings={onClose} />
         {/* CODINGHUB-SEAM: CH-18 */}
         <CodingHubRotateSettings watching={auth?.role === "watch"} />
+        <CodingHubLimitsSettings watching={auth?.role === "watch"} />
       </>;
-      case "memory": return <MemorySettings view={memory.view} loadError={memory.error} reload={loadMemory} watching={auth?.role === "watch"} />;
       case "shortcuts": return <ShortcutsPage />;
       // after every device went, its own pairing included, a browser asks the server where it stands: the roster answers, or the gate does
-      case "runtime": return <ThisPcRuntime version={herdrVersion} runtime={herdrRuntime} core={herdrCore} facts={herdrRuntimeFacts} bootId={bootId} onServerRestarted={onServerRestarted} onOpenPane={onOpenPane} restoreScreen={herdrRestoreScreen} />;
+      case "runtime": return <ThisPcRuntime version={herdrVersion} runtime={herdrRuntime} core={herdrCore} facts={herdrRuntimeFacts} herdrHealth={herdrHealth} restoreScreen={herdrRestoreScreen} />;
       case "environments": return <DevicesPage opensAll={opensAll} withdrawn={withdrawn} auth={auth} security={security} onSignOut={actions.lock} onRevokedAll={actions.refresh} openAddPc={actions.openAddPc} connectPc={actions.connectPc} onHome={onClose}
         onShowDevicesFromSearch={() => openFromSearch("environments", [DEVICES_SECTION])}
-        machines={machines} pcSettings={pcSettings} pcSettingsError={pcSettingsError} onPcSettings={(patch) => void updatePcSettings(patch)} />;
-      case "agent-calls": return <AgentCallsPage watching={auth?.role === "watch"} />;
-      // on another device the browsers listed are this PC's, so its name is said; a server that is part of the desktop
-      // app (its update status says so) has that app's built-in browser for its Ovis browser
-      case "browser": return <BrowserPage pcName={auth === null || ownWindowHere(auth) ? null : machines.find((machine) => machine.id === LOCAL_MACHINE)?.name ?? null}
-        appPc={updates.status?.blocked_reason === DESKTOP_APP_UPDATES} />;
+        machines={machines} pcSettings={null} pcSettingsError={null} onPcSettings={noopPcSettings} />;
       /* CODINGHUB-SEAM: CH-22 */
       case "permissions": return <CodingHubPermissionsPage watching={auth?.role === "watch"} />;
       case "models": return <CodingHubModelsPage watching={auth?.role === "watch"} />;
       case "api-pool": return <CodingHubApiPoolPage watching={auth?.role === "watch"} onOpenPane={(paneId) => onOpenPane(LOCAL_MACHINE, paneId)} onCloseSettings={onClose} />;
       /* CODINGHUB-SEAM: CH-34 */
       case "github": return <CodingHubGitHubPage watching={auth?.role === "watch"} />;
+      case "plugins": return <CodingHubPluginsPage watching={auth?.role === "watch"} />;
+      case "mcp": return <CodingHubMcpSettingsPage />;
       case "usage": return <CodingHubUsagePage watching={auth?.role === "watch"} />;
-      case "experimental": return <ExperimentalPage />;
-      case "about": return <AboutPage updates={updates} herdrVersion={herdrVersion} herdrRuntime={herdrRuntime} herdrRuntimeFacts={herdrRuntimeFacts} bridgesFollow={pcSettings?.auto_update_bridges === true} />;
+      case "about": return <AboutPage />;
       default: return null;
     }
   };
@@ -456,7 +421,6 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
                 <button key={id} type="button" role="tab" className="settings-tab" data-settings-page={id} aria-selected={!searching && page === id} aria-controls={!searching && page === id ? "settings-panel" : undefined} tabIndex={focusable === id ? 0 : -1} onClick={() => openFromSearch(id)} onKeyDown={(event) => onTabKey(event, index)}>
                   <Icon aria-hidden="true" />
                   <span>{label(id)}</span>
-                  {id === "memory" && memoryWaiting > 0 && <span className="settings-tab-count" aria-label={t("{count} waiting for you", { count: memoryWaiting })}>{memoryWaiting}</span>}
                   <ChevronRight className="settings-tab-chevron" aria-hidden="true" />
                 </button>
               ))}

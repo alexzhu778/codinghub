@@ -1,0 +1,24 @@
+[package]
+name = "ovis-claude-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+sha2.workspace = true
+base64.workspace = true
+js-blank.workspace = true
+ovis-claude-transcript.workspace = true
+ovis-claude-subagents.workspace = true
+ovis-claude-history-artifacts.workspace = true
+ovis-file-reader.workspace = true
+ovis-herdr-layout.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

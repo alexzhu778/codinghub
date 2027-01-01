@@ -32,7 +32,7 @@ function wordsEnd(range: Range, turn: Element): { range: Range; cut: string[] } 
   for (let node = walker.nextNode() as Text | null; node !== null && tail.comparePoint(node, 0) <= 0; node = walker.nextNode() as Text | null) {
     const taken = node.data.slice(0, node === tail.endContainer ? tail.endOffset : node.length);
     if (taken.trim() === "") continue;
-    const copyRow = meta?.contains(node) === true && (atEnd || node.parentElement?.closest("button, [role=button]") != null);
+    const copyRow = meta?.contains(node) === true && (atEnd || node.parentElement?.closest("button, [role=button], time.chat-time") != null);
     if (!copyRow) return null;
     if (selectable(node.parentElement) && drawn(node.parentElement)) cut.push(taken);
   }

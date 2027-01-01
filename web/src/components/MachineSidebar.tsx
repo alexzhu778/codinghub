@@ -763,7 +763,7 @@ function MachineActionNotice({ machine, onSetup }: { machine: Machine; onSetup(m
   if (machine.updating && machine.action_required !== "windows_login" && machine.action_required !== "windows_start_failed") {
     const updating = machine.updating;
     return <div className="machine-action is-updating" role="status">
-      <p className="machine-action-text"><strong>{t(updating.ovis ? "Updating this PC's Ovis" : "Updating the bridge")}</strong><span>{t("You can keep using the app; this PC reconnects when it is done.")}</span></p>
+      <p className="machine-action-text"><strong>{t(updating.ovis ? "Updating this PC's CodingHub" : "Updating the bridge")}</strong><span>{t("You can keep using the app; this PC reconnects when it is done.")}</span></p>
       <BridgeUpdateProgress update={updating} />
       <button type="button" className="btn" disabled={busy} onClick={() => void run(() => answerMachineSetup(updating.job_id, { action: "cancel" }))}>{t("Cancel update")}</button>
       {error && <p className="machine-error" role="alert">{error}</p>}
@@ -774,7 +774,7 @@ function MachineActionNotice({ machine, onSetup }: { machine: Machine; onSetup(m
     <button type="button" className="btn btn-primary" onClick={() => onSetup(machine, false)}>{t("Connect")}</button>
   </div>;
   if (machine.action_required === "windows_login" || machine.action_required === "windows_start_failed") return <div className="machine-action" role="status">
-    <p className="machine-action-text"><strong>{t(machine.action_required === "windows_start_failed" ? "Windows desktop startup failed" : "Waiting for Windows sign-in")}</strong>{machine.action_required === "windows_login" && <span>{t("Sign in to Windows on this PC; Ovis will reconnect automatically.")}</span>}</p>
+    <p className="machine-action-text"><strong>{t(machine.action_required === "windows_start_failed" ? "Windows desktop startup failed" : "Waiting for Windows sign-in")}</strong>{machine.action_required === "windows_login" && <span>{t("Sign in to Windows on this PC; CodingHub will reconnect automatically.")}</span>}</p>
     {machine.error && machine.error !== "Waiting for Windows sign-in on this PC." && <p className="machine-action-reason">{machineErrorText(machine.error, t)}</p>}
     <p className="field-hint">{t("Signing out of Windows ends herdr and its panes; lock the PC instead.")}</p>
     <button type="button" className="btn" onClick={() => onSetup(machine, false)}>{t("Review startup options")}</button>
@@ -792,19 +792,19 @@ function MachineActionNotice({ machine, onSetup }: { machine: Machine; onSetup(m
   const failure = ownUpdateFailure(machine);
   if (own?.updatable) return <div className="machine-action" role="alert">
     <p className="machine-action-text">
-      <strong>{t(failure ? "Updating this PC's Ovis failed" : "This PC's Ovis is older than this app")}</strong>
+      <strong>{t(failure ? "Updating this PC's CodingHub failed" : "This PC's CodingHub is older than this app")}</strong>
       <span>{t("It updates itself through its own updater, then this PC reconnects; herdr sessions keep running.")}</span>
       {failure && <span className="machine-action-reason">{machineErrorText(failure, t)}</span>}
     </p>
     <div className="machine-action-buttons">
-      <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void run(() => machineRequest(`/${encodeURIComponent(machine.id)}/update-bridge`, "POST", shownRevision(machine)).catch((e) => { if (!machine.herdr_profile_id) throw e; onSetup(machine, true); }))}>{own.latest_version ? t("Update this PC's Ovis to v{version}", { version: own.latest_version }) : t("Update this PC's Ovis")}</button>
+      <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void run(() => machineRequest(`/${encodeURIComponent(machine.id)}/update-bridge`, "POST", shownRevision(machine)).catch((e) => { if (!machine.herdr_profile_id) throw e; onSetup(machine, true); }))}>{own.latest_version ? t("Update this PC's CodingHub to v{version}", { version: own.latest_version }) : t("Update this PC's CodingHub")}</button>
       <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => onSetup(machine, true)}>{t("Sign in and update…")}</button>
     </div>
     {error && <p className="machine-error" role="alert">{error}</p>}
   </div>;
   if (own) return <div className="machine-action is-setup" role="status">
     <p className="machine-action-text">
-      <strong>{t("Update this PC's Ovis on that PC")}</strong>
+      <strong>{t("Update this PC's CodingHub on that PC")}</strong>
       <span>{t("It is older than this app and runs on its own, so it cannot be updated from here.")}</span>
       {own.reason && <span className="machine-action-reason">{machineErrorText(own.reason, t)}</span>}
     </p>
@@ -815,7 +815,7 @@ function MachineActionNotice({ machine, onSetup }: { machine: Machine; onSetup(m
   return <div className={`machine-action${update ? "" : " is-setup"}`} role={update ? "alert" : "status"}>
     <p className="machine-action-text">
       <strong>{t(update ? "Bridge update needed" : "Setup needed")}</strong>
-      <span>{t(update ? "This PC runs a bridge from a different version of Ovis. Update it to reconnect; herdr sessions keep running." : "Browser access uses a bridge on this PC. Review any installation or startup changes before connecting.")}</span>
+      <span>{t(update ? "This PC runs a bridge from a different version of CodingHub. Update it to reconnect; herdr sessions keep running." : "Browser access uses a bridge on this PC. Review any installation or startup changes before connecting.")}</span>
       {machine.error && !/different version|setup needs approval/.test(machine.error) && <span className="machine-action-reason">{machineErrorText(machine.error, t)}</span>}
     </p>
     {update ? <div className="machine-action-buttons">
@@ -837,7 +837,7 @@ export function OwnOvisAddress({ own }: { own: Pick<RemoteOvis, "address" | "url
   const [copied, setCopied] = useState(false);
   const field = useRef<HTMLElement>(null);
   // the host it named is shown with the link: an address that PC chose, which the link text alone would hide
-  if (own.url) return <p className="machine-own-address"><ExternalLink kind="ovis" href={own.url}>{t("Open that PC's Ovis")}</ExternalLink><code>{urlHost(own.url)}</code></p>;
+  if (own.url) return <p className="machine-own-address"><ExternalLink kind="ovis" href={own.url}>{t("Open that PC's CodingHub")}</ExternalLink><code>{urlHost(own.url)}</code></p>;
   return <div className="machine-own-address">
     <span>{t("Open it on that PC or through its own tailnet address:")}</span>
     <span className="machine-own-address-row">
@@ -872,7 +872,7 @@ export function MachineActionBanner({ machines, onSetup }: { machines: Machine[]
   if (running?.updating) {
     const view = describeProgress(running.updating.progress);
     return <div className="update-notice" role="status">
-      <span>{t(running.updating.ovis ? "Updating {name}'s own Ovis" : "Updating the bridge on {name}", { name: running.name })}{view ? ` · ${t(view.label)}${view.percent === null ? "" : ` ${view.percent}%`}` : "…"}</span>
+      <span>{t(running.updating.ovis ? "Updating {name}'s own CodingHub" : "Updating the bridge on {name}", { name: running.name })}{view ? ` · ${t(view.label)}${view.percent === null ? "" : ` ${view.percent}%`}` : "…"}</span>
     </div>;
   }
   const waiting = waitingMachines(machines, dismissed);
@@ -889,8 +889,8 @@ export function MachineActionBanner({ machines, onSetup }: { machines: Machine[]
   const own = ownOvisAction(first);
   const failure = ownUpdateFailure(first);
   return <div className="update-notice" role="status">
-    <span title={failure === null ? undefined : machineErrorText(failure, t)}>{own ? t(failure ? "Updating {name}'s own Ovis failed{others}." : own.updatable ? "{name}'s own Ovis needs an update to reconnect{others}." : "{name}'s own Ovis needs an update on that PC{others}.", { name: first.name, others }) : t(tailscale !== undefined ? "{name} waits for you to approve its SSH login in Tailscale{others}." : startupFailed ? "Windows desktop startup failed on {name}{others}." : login ? "{name} is waiting for Windows sign-in{others}." : conflict ? "{name} has a bridge connection conflict{others}." : update ? "{name} needs a bridge update to reconnect{others}." : choosing ? "Choose what {name} connects to{others}." : "{name} needs web access setup{others}.", { name: first.name, others })}</span>
-    {tailscale !== undefined ? tailscale !== null && <ExternalLink kind="link" className="btn" href={tailscale}>{t("Approve in Tailscale")}</ExternalLink> : <button type="button" className="btn" onClick={() => update ? void machineRequest(`/${encodeURIComponent(first.id)}/update-bridge`, "POST", shownRevision(first)).catch(() => onSetup(first, true)) : onSetup(first, false)}>{own ? t(own.updatable ? "Update this PC's Ovis" : "Reconnect") : t(login || startupFailed ? "Review startup options" : conflict ? "Reconnect" : update ? "Update bridge" : choosing ? "Choose" : "Set up web access")}</button>}
+    <span title={failure === null ? undefined : machineErrorText(failure, t)}>{own ? t(failure ? "Updating {name}'s own CodingHub failed{others}." : own.updatable ? "{name}'s own CodingHub needs an update to reconnect{others}." : "{name}'s own CodingHub needs an update on that PC{others}.", { name: first.name, others }) : t(tailscale !== undefined ? "{name} waits for you to approve its SSH login in Tailscale{others}." : startupFailed ? "Windows desktop startup failed on {name}{others}." : login ? "{name} is waiting for Windows sign-in{others}." : conflict ? "{name} has a bridge connection conflict{others}." : update ? "{name} needs a bridge update to reconnect{others}." : choosing ? "Choose what {name} connects to{others}." : "{name} needs web access setup{others}.", { name: first.name, others })}</span>
+    {tailscale !== undefined ? tailscale !== null && <ExternalLink kind="link" className="btn" href={tailscale}>{t("Approve in Tailscale")}</ExternalLink> : <button type="button" className="btn" onClick={() => update ? void machineRequest(`/${encodeURIComponent(first.id)}/update-bridge`, "POST", shownRevision(first)).catch(() => onSetup(first, true)) : onSetup(first, false)}>{own ? t(own.updatable ? "Update this PC's CodingHub" : "Reconnect") : t(login || startupFailed ? "Review startup options" : conflict ? "Reconnect" : update ? "Update bridge" : choosing ? "Choose" : "Set up web access")}</button>}
     <button type="button" className="icon-button update-notice-dismiss" aria-label={t("Dismiss")} title={t("Dismiss")} onClick={() => { const next = [...dismissed, ...waiting.map(noticeKey)]; setDismissed(next); writeDismissed(next); }}><X /></button>
   </div>;
 }

@@ -329,6 +329,9 @@ pub(crate) fn discover_kimi_sessions_at_root(
             lifecycle: None,
             profile_name,
             profile_id,
+            resumable: true,
+            unresumable_reason: None,
+            resume_uses_native_account: false,
         });
     }
 

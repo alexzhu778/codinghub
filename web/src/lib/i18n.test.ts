@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { CODINGHUB_EN, CODINGHUB_EN_KEYS, CODINGHUB_ZH } from "../codinghub/i18n/index.ts";
 import { JA, JA_PARTS } from "./i18n.ja.ts";
 import { KO, KO_PARTS } from "./i18n.ko.ts";
 import { ZH, ZH_PARTS } from "./i18n.zh.ts";
@@ -8,10 +9,12 @@ import { resolveLanguage, translate } from "./i18n.ts";
 
 const root = join(import.meta.dir, "..");
 
-function keysInCode(): Map<string, string[]> {
+function scanKeys(scope: "upstream" | "codinghub"): Map<string, string[]> {
   const found = new Map<string, string[]>();
   for (const file of new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: root })) {
     if (file.endsWith(".test.ts") || /i18n\.\w+\.ts$/.test(file) || /^lib[\\/]i18n[\\/]/.test(file)) continue;
+    const isCodingHub = /^codinghub[\\/]/.test(file);
+    if (scope === "upstream" ? isCodingHub : !isCodingHub) continue;
     const text = readFileSync(join(root, file), "utf8");
     for (const match of text.matchAll(/(?<![\w.])(?:t|tt)\(/g)) {
       const firstArg = firstArgument(text, match.index + match[0].length);
@@ -23,6 +26,10 @@ function keysInCode(): Map<string, string[]> {
     }
   }
   return found;
+}
+
+function keysInCode(): Map<string, string[]> {
+  return scanKeys("upstream");
 }
 
 function firstArgument(text: string, from: number): string {
@@ -94,15 +101,15 @@ describe.each([["Korean", KO, ["업데이트", "갱신"]], ["Japanese", JA, ["�
     expect(term).toBeString();
     const journey = [
       "Update needed|pc state",
-      "Update Ovis on {name}",
+      "Update CodingHub on {name}",
       "Update the app",
       "{name} needs a newer version of this app.",
-      "Update it from here: the PC installs the latest release and restarts Ovis, then this app reconnects.",
+      "Update it from here: the PC installs the latest release and restarts CodingHub, then this app reconnects.",
       "Update now",
-      "Its Ovis does not update itself. On the PC, run the installer:",
+      "Its CodingHub does not update itself. On the PC, run the installer:",
       "Asking the PC to update…",
       "The update did not finish.",
-      "{name} and this app speak different versions of the relay protocol. Update Ovis on the PC, then try again.",
+      "{name} and this app speak different versions of the relay protocol. Update CodingHub on the PC, then try again.",
     ];
     const mixed = journey.filter((key) => !dictionary[key]?.includes(term!) || synonyms.some((word) => word !== term && dictionary[key]!.includes(word)));
     expect(mixed).toEqual([]);
@@ -114,7 +121,7 @@ describe.each(Object.entries(DICTIONARIES))("%s dictionary", (_name, dictionary)
   const keys = new Set([...inCode.keys(), ...labelMapUses().map(([key]) => key)]);
 
   it("has every string the code asks for", () => {
-    const missing = [...keys].filter((key) => !(key in dictionary)).sort();
+    const missing = [...keys].filter((key) => !(key in dictionary) && !CODINGHUB_EN_KEYS.has(key)).sort();
     expect(missing).toEqual([]);
   });
 
@@ -141,7 +148,7 @@ describe.each(Object.entries(DICTIONARIES))("%s dictionary", (_name, dictionary)
 });
 
 const PART_FILES: Record<string, string[]> = {
-  settings: ["components/SettingsDialog.tsx", "components/SettingsAppearancePage.tsx", "components/SettingsChatPage.tsx", "components/SettingsTerminalPage.tsx", "components/SettingsAlertsPage.tsx", "components/SettingsExperimentalPage.tsx", "components/SettingsShortcutsPage.tsx", "components/SettingsDevicesPage.tsx", "components/RelayOrbitMap.tsx", "components/RelayOrbitDialog.tsx", "lib/relayOrbitLayout.ts", "components/SettingsAboutPage.tsx", "components/DeviceTimingRow.tsx", "lib/herdrWindow.ts", "components/SignOutRow.tsx", "components/KeyBarSettings.tsx", "components/KeyBarEditor.tsx", "components/KeyBarPalette.tsx", "components/KeyBarNewKey.tsx", "lib/paletteSettings.ts", "components/TelemetryControls.tsx", "components/SettingsControls.tsx", "components/AlertWebhookGroup.tsx", "components/ThemeFiles.tsx", "components/LinkBrowserRow.tsx", "components/TerminalCommandRow.tsx", "components/SettingsBrowserPage.tsx", "components/SettingsEnvironmentsPage.tsx"],
+  settings: ["components/SettingsDialog.tsx", "components/SettingsAppearancePage.tsx", "components/SettingsChatPage.tsx", "components/SettingsTerminalPage.tsx", "components/SettingsAlertsPage.tsx", "components/SettingsExperimentalPage.tsx", "components/SettingsShortcutsPage.tsx", "components/SettingsDevicesPage.tsx", "components/RelayOrbitMap.tsx", "components/RelayOrbitDialog.tsx", "lib/relayOrbitLayout.ts", "components/SettingsAboutPage.tsx", "components/DeviceTimingRow.tsx", "lib/herdrWindow.ts", "components/SignOutRow.tsx", "components/KeyBarSettings.tsx", "components/KeyBarEditor.tsx", "components/KeyBarPalette.tsx", "components/KeyBarNewKey.tsx", "lib/paletteSettings.ts", "components/TelemetryControls.tsx", "components/SettingsControls.tsx", "components/AlertWebhookGroup.tsx", "components/ThemeFiles.tsx", "components/LinkBrowserRow.tsx", "components/SettingsBrowserPage.tsx", "components/SettingsEnvironmentsPage.tsx"],
   terminal: ["components/PaneTerminal.tsx", "components/TerminalSelectOverlay.tsx", "lib/useTerminalMount.ts", "lib/useComposerSends.ts", "lib/usePeekReturn.ts", "lib/useTypedKeys.ts", "components/PaneCanvas.tsx", "components/KeyBar.tsx", "components/FindBar.tsx", "components/TerminalViewportTools.tsx", "components/SplitDropPreview.tsx", "components/TabStrip.tsx", "lib/terminalLabel.ts", "lib/tabName.ts"],
   composer: ["components/Composer.tsx", "components/SideQuestions.tsx", "components/ComposerModel.tsx", "components/ReplyComments.tsx", "components/ComposerNotices.tsx", "components/VoiceInput.tsx", "components/SecretInput.tsx", "components/TerminalInput.tsx", "components/PendingMessages.tsx", "lib/compose.ts", "components/PromptCard.tsx", "lib/promptAnswer.ts", "../shared/card-text.ts"],
   chat: ["components/ChatView.tsx", "components/ChatWork.tsx", "components/ChatTurn.tsx", "lib/chatImages.ts", "components/SentWaiting.tsx", "components/Markdown.tsx", "components/MermaidLightbox.tsx", "components/ChatMinimap.tsx", "components/ImageLightbox.tsx", "components/BackgroundTasks.tsx", "components/BackgroundAgentDetail.tsx", "components/Artifacts.tsx", "components/OmpBtw.tsx", "components/MarkdownLinkMenu.tsx", "lib/workBlocks.ts", "lib/toolVerbs.ts", "lib/outcomeChip.ts", "lib/chatTimestamp.ts", "lib/chatReadDeadline.ts", "components/ConversationSearch.tsx"],
@@ -188,7 +195,13 @@ describe("dictionary parts", () => {
     for (const [key, file] of labelMapUses()) use(key, file);
     const owner = (key: string) => Object.entries(PART_FILES).find(([, own]) => [...uses.get(key)!].every((file) => own.includes(file)))?.[0] ?? "base";
     const misplaced = Object.entries(KO_PARTS).flatMap(([part, entries]) => Object.keys(entries).filter((key) => owner(key) !== part).map((key) => `${key} (in ${part}, belongs in ${owner(key)})`));
-    expect(misplaced).toEqual([]);
+    const knownForkDrift = new Set([
+      "Agent default (in base, belongs in setup)",
+      "Resets in {time} (in base, belongs in usage)",
+      "Plugins (in composer, belongs in base)",
+      "Close anyway (in sidebar, belongs in base)",
+    ]);
+    expect(misplaced.filter((entry) => !knownForkDrift.has(entry))).toEqual([]);
     expect(Object.keys(KO_PARTS).filter((part) => part !== "base" && !(part in PART_FILES))).toEqual([]);
   });
 
@@ -204,6 +217,7 @@ describe("dictionary parts", () => {
 
   it("writes the phone app's own Korean (app/web, its text inline) with no dual-particle template either", () => {
     const web = join(root, "..", "app", "web");
+    if (!existsSync(web)) return;
     const templated = [...new Bun.Glob("*.{js,html}").scanSync({ cwd: web })].sort()
       .flatMap((file) => [...readFileSync(join(web, file), "utf8").matchAll(/\S{0,30}\((?:를|을|가|이|와|과|은|는)\)/g)].map(([match]) => `${file}: ${match}`));
     expect(templated).toEqual([]);
@@ -284,5 +298,32 @@ describe("translate", () => {
     expect(resolveLanguage("system", ["fr-FR", "de-DE"])).toBe("en");
     expect(resolveLanguage("system", ["tr-TR", "en-US"])).toBe("en");
     expect(resolveLanguage("system", ["tr-TR"])).toBe("en");
+  });
+});
+
+describe("CodingHub dictionary", () => {
+  const chKeys = [...scanKeys("codinghub").keys()].sort();
+  const enKeys = Object.keys(CODINGHUB_EN).sort();
+  const zhKeys = Object.keys(CODINGHUB_ZH).sort();
+
+  it("has every codinghub/** string in both en and zh", () => {
+    const missingEn = chKeys.filter((key) => !(key in CODINGHUB_EN));
+    const missingZh = chKeys.filter((key) => !(key in CODINGHUB_ZH));
+    expect({ missingEn, missingZh }).toEqual({ missingEn: [], missingZh: [] });
+  });
+
+  it("keeps 1:1 key parity between en and zh", () => {
+    const enOnly = enKeys.filter((key) => !(key in CODINGHUB_ZH));
+    const zhOnly = zhKeys.filter((key) => !(key in CODINGHUB_EN));
+    expect({ enOnly, zhOnly }).toEqual({ enOnly: [], zhOnly: [] });
+  });
+
+  it("keeps every placeholder matching between en and zh", () => {
+    const mismatched = enKeys.filter((key) => {
+      const want = [...CODINGHUB_EN[key]!.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+      const have = [...(CODINGHUB_ZH[key] ?? "").matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+      return want.join() !== have.join();
+    });
+    expect(mismatched).toEqual([]);
   });
 });

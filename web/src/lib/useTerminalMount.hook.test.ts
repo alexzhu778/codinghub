@@ -221,6 +221,8 @@ describe("useTerminalMount follow-cursor typing re-engagement (#3329)", () => {
     hostBox?: Partial<LayoutBox>;
     screenOffsetLeft?: number;
     screenOffsetTop?: number;
+    endedRef?: RefObject<boolean>;
+    setEnded?: TerminalMountDeps["setEnded"];
   } = {}) {
     narrowViewport = options.narrow ?? false;
     const cols = options.cols ?? 120;
@@ -278,7 +280,7 @@ describe("useTerminalMount follow-cursor typing re-engagement (#3329)", () => {
         deferAttachRef: ref(() => false),
         draftHeldForRef: ref(null),
         draftPaneRef: ref(null),
-        endedRef: ref(false),
+        endedRef: options.endedRef ?? ref(false),
         findOpenRef: ref(false),
         fitRef: ref<GhosttyFit | null>(null),
         fittedRef: ref(noop),
@@ -342,7 +344,7 @@ describe("useTerminalMount follow-cursor typing re-engagement (#3329)", () => {
         setConnectedBefore: noop,
         setConversationPushes: noop,
         setDraft: () => EMPTY_DRAFT,
-        setEnded: noop,
+        setEnded: options.setEnded ?? noop,
         setHeld: noop,
         setInputError: noop,
         setInputReady: noop,
@@ -664,4 +666,76 @@ describe("useTerminalMount follow-cursor typing re-engagement (#3329)", () => {
     expect(viewRows(term).viewportY).toBe(viewRows(term).baseY);
     expect(scroller.scrollTop).toBe(scroller.scrollHeight - scroller.clientHeight);
   });
+
+  it("W0-7 self-heals once after pty-exit + snapshot and never loops on a parked zombie pane", async () => {
+    const endedRef = ref(false);
+    const setEnded: TerminalMountDeps["setEnded"] = (value) => {
+      const next = typeof value === "function" ? (value as (prev: boolean) => boolean)(endedRef.current) : value;
+      endedRef.current = next;
+    };
+    const { ws } = await mountTerminal({ endedRef, setEnded, cols: 120, rows: 30 });
+    const attachCount = (): number => ws.sent.filter((frame) => frame.type === "attach").length;
+    const snapshotWith = (revision: number, agentStatus = "idle") => ({
+      type: "snapshot",
+      snapshot: {
+        panes: [{
+          pane_id: PANE,
+          terminal_id: "t1",
+          agent_session: { value: "sess-1" },
+          agent_status: agentStatus,
+          revision,
+          focused: true,
+          tab_id: "tab-1",
+          workspace_id: "ws-1",
+        }],
+      },
+    });
+
+    // A pty-exit parks the view in ended until a snapshot proves the pane is still listed.
+    await act(async () => {
+      ws.receive({ type: "pty-exit", pane_id: PANE, code: null });
+    });
+    expect(endedRef.current).toBe(true);
+    const attachesBeforeHeal = attachCount();
+
+    // First snapshot after the exit: one self-heal reattach clears ended and attaches again.
+    await act(async () => {
+      ws.receive(snapshotWith(10));
+    });
+    expect(endedRef.current).toBe(false);
+    expect(attachCount()).toBe(attachesBeforeHeal + 1);
+
+    // pty-exit again for the same still-parked pane: the unchanged signature must NOT reattach.
+    await act(async () => {
+      ws.receive({ type: "pty-exit", pane_id: PANE, code: null });
+    });
+    expect(endedRef.current).toBe(true);
+    const attachesAfterSecondExit = attachCount();
+    await act(async () => {
+      ws.receive(snapshotWith(10));
+    });
+    expect(endedRef.current).toBe(true);
+    expect(attachCount()).toBe(attachesAfterSecondExit);
+
+    // A real state evolution (revision / agent_status changed) allows one more bounded heal.
+    await act(async () => {
+      ws.receive(snapshotWith(11, "working"));
+    });
+    expect(endedRef.current).toBe(false);
+    expect(attachCount()).toBe(attachesAfterSecondExit + 1);
+
+    // And once the healed stream is live, a fresh pty-exit episode gets its own single heal.
+    await act(async () => {
+      ws.receive({ type: "input-ready", pane_id: PANE, ready: true });
+      ws.receive({ type: "pty-exit", pane_id: PANE, code: null });
+    });
+    expect(endedRef.current).toBe(true);
+    const attachesBeforeFreshEpisode = attachCount();
+    await act(async () => {
+      ws.receive(snapshotWith(11, "working"));
+    });
+    expect(endedRef.current).toBe(false);
+    expect(attachCount()).toBe(attachesBeforeFreshEpisode + 1);
+  });
 });
+

@@ -158,7 +158,7 @@ export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPend
   const [prompt, setPrompt] = useState("");
   const cwdEdited = useRef(false);
   const draftKey = newSessionDraftKey(machineId, tab);
-  const groupNames = settings.agentNamedGroups ? settings.agentGroupNames : [];
+  const groupNames: readonly string[] = [];
   const [group, setGroup] = useState("");
   const [groupPicked, setGroupPicked] = useState(false);
   const skillFolder = tab ? tab.cwd : cwd.trim() || null;
@@ -390,7 +390,7 @@ export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPend
         }
         if (!last) { setError({ message: t("It is installed. Waiting for this PC to offer it here…"), detail: null }); return false; }
         if (outcome.kind === "failed") setError(userErrorMessage(outcome.reason));
-        else setError({ message: t("It is installed, but this PC does not offer it here yet. Restart Ovis on the PC, or start it in a terminal tab."), detail: null });
+        else setError({ message: t("It is installed, but this PC does not offer it here yet. Restart CodingHub on the PC, or start it in a terminal tab."), detail: null });
         setRefreshing(false);
         return true;
       },
@@ -623,7 +623,7 @@ export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPend
                 {can.efforts.map((level) => <option key={level} value={level}>{level}</option>)}
               </select>
               {/* dsh-tui keeps the level in its own file for every later session (server/agent-launch.ts) */}
-              <span id="new-session-effort-hint" className="field-hint">{agentKind === "dsh-tui" ? t("Saved as dsh-tui's default for every later session, outside Ovis too. A default set in dsh-tui's /settings wins over it.") : t("Levels depend on the model.")}</span>
+              <span id="new-session-effort-hint" className="field-hint">{agentKind === "dsh-tui" ? t("Saved as dsh-tui's default for every later session, outside CodingHub too. A default set in dsh-tui's /settings wins over it.") : t("Levels depend on the model.")}</span>
             </div>}
           </div>}
           {can.ultracode && <div className="new-session-ultracode" title={t("Dynamic workflows at any effort level. Needs Claude Code 2.1.284 or later.")}>

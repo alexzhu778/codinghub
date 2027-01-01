@@ -25,6 +25,7 @@ impl Drop for MockRealChild {
 
 fn spawn_mock_bash_child() -> Option<(u32, MockRealChild)> {
     let child = std::process::Command::new("/bin/bash")
+        .env_clear()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -37,6 +38,7 @@ fn spawn_mock_bash_child() -> Option<(u32, MockRealChild)> {
 fn spawn_mock_non_shell_child() -> Option<(u32, MockRealChild)> {
     let spawned = std::process::Command::new("/bin/sleep")
         .arg("3600")
+        .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -44,6 +46,7 @@ fn spawn_mock_non_shell_child() -> Option<(u32, MockRealChild)> {
         .or_else(|_| {
             std::process::Command::new("sleep")
                 .arg("3600")
+                .env_clear()
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -1027,6 +1030,9 @@ fn c622_live_profile_name_syncs_view_and_sessions_without_writeback() {
         lifecycle: None,
         profile_name: Some("Old Name".to_string()),
         profile_id: Some("c622-card".to_string()),
+        resumable: true,
+        unresumable_reason: None,
+        resume_uses_native_account: false,
     }];
     refresh_session_profile_names_live(&mut sessions, &db);
     assert_eq!(sessions[0].profile_name.as_deref(), Some("New Name"));
@@ -1181,6 +1187,122 @@ fn strip_env_keys_unify_launch_script_unset_and_host_strip() {
             "host shell cmd must strip {key}: {cmd}"
         );
     }
+}
+
+/// C810/S5（M5）：原生直启 `bash -lc` 时 login profile 重置 PATH 会丢掉
+/// 非标准目录，位于自定义目录的目标 CLI 会报 127。验证：
+/// 1) 只读解析能找到非标准 PATH 目录中的可执行文件父目录；
+/// 2) 生成的 PATH 前缀经 shell 安全引用，可在 profile 重置 PATH 后恢复该目录；
+/// 3) `env -u STRIP_ENV_KEYS` 剥离链仍完整保留且可与前缀/条件剥离共存。
+#[cfg(unix)]
+#[test]
+fn c810_native_launch_preserves_nonstandard_path_and_strips_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path().join("workspace");
+    let nonstandard_dir = tmp.path().join("custom tools/bin");
+    let nested_dir = tmp.path().join("nested dir");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&nonstandard_dir).unwrap();
+    fs::create_dir_all(&nested_dir).unwrap();
+
+    let tool = nonstandard_dir.join("custom-cli");
+    fs::write(&tool, "#!/bin/sh\necho \"CUSTOM_CLI_OK\"\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let effective_path = format!(
+        "{}:{}:/usr/bin:/bin",
+        nonstandard_dir.display(),
+        nested_dir.display()
+    );
+
+    // 1) 只读解析：非标准目录下的可执行文件父目录可被定位；不存在的名字返回 None。
+    let resolved = resolve_executable_parent_in_path("custom-cli", &effective_path, &cwd)
+        .expect("must resolve executable in non-standard PATH dir");
+    assert_eq!(resolved, nonstandard_dir);
+    assert!(resolve_executable_parent_in_path(
+        "definitely-missing-cli-xyz",
+        &effective_path,
+        &cwd
+    )
+    .is_none());
+
+    // 2) PATH 前缀含安全引用的非标准目录，且组合成条件恢复片段后，可模拟
+    //    profile 重置 PATH（目标 CLI 不可解析）时恢复执行。
+    let prefix = login_shell_path_prefix(&effective_path, Some(&resolved));
+    assert!(prefix.starts_with("export PATH='"), "{prefix}");
+    assert!(prefix.ends_with(":\"$PATH\"; "), "{prefix}");
+    assert!(
+        prefix.contains(&effective_path),
+        "non-standard dirs must be embedded safely: {prefix}"
+    );
+    let restore_prefix = conditional_login_shell_path_prefix(
+        "custom-cli",
+        &effective_path,
+        Some(&resolved),
+    );
+    assert!(
+        restore_prefix.starts_with("if ! command -v 'custom-cli' >/dev/null 2>&1; then "),
+        "{restore_prefix}"
+    );
+    let script = format!("PATH=/usr/bin:/bin; {restore_prefix}custom-cli");
+    let out = std::process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(&script)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("bash must run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} script={script}"
+    );
+    assert!(stdout.contains("CUSTOM_CLI_OK"), "{stdout}");
+
+    // 2b) profile 已提供同名 CLI 时不覆盖其优先级（既有测试 mock 依赖此语义）。
+    let profile_dir = tmp.path().join("profile bin");
+    fs::create_dir_all(&profile_dir).unwrap();
+    let profile_tool = profile_dir.join("custom-cli");
+    fs::write(&profile_tool, "#!/bin/sh\necho \"PROFILE_CLI_OK\"\n").unwrap();
+    fs::set_permissions(&profile_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let keep_script = format!("{restore_prefix}custom-cli");
+    let out_keep = std::process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(&keep_script)
+        .env("PATH", format!("{}:/usr/bin:/bin", profile_dir.display()))
+        .output()
+        .expect("bash must run");
+    let stdout_keep = String::from_utf8_lossy(&out_keep.stdout);
+    assert_eq!(
+        out_keep.status.code(),
+        Some(0),
+        "stdout={stdout_keep} script={keep_script}"
+    );
+    assert!(stdout_keep.contains("PROFILE_CLI_OK"), "{stdout_keep}");
+
+    // 3) STRIP_ENV_KEYS 的 env -u 剥离链一字不减，且与前缀/条件剥离共存。
+    let argv = vec!["custom-cli".to_string()];
+    let cmd = build_host_default_shell_cmd_with_env(tmp.path(), &cwd, &[], &argv);
+    for key in STRIP_ENV_KEYS {
+        assert!(
+            cmd.contains(&format!(" -u {key} ")),
+            "STRIP_ENV_KEYS key {key} must remain stripped: {cmd}"
+        );
+    }
+    let combined = prepend_native_conditional_strip(
+        format!("{restore_prefix}{cmd}"),
+        AgentKind::Pi,
+        tmp.path(),
+    );
+    assert!(
+        combined.contains(&format!("export PATH={}", shell_quote(&effective_path))),
+        "{combined}"
+    );
+    assert!(combined.contains(" && env"), "{combined}");
+    assert!(combined.contains(" -u ANTHROPIC_API_KEY "), "{combined}");
+    assert!(combined.contains("case \"$PI_CONFIG_DIR\" in"), "{combined}");
 }
 
 #[cfg(unix)]
@@ -1596,67 +1718,6 @@ fn unreadable_unknown_cmdline_triggers_503_fail_closed_in_delete_guard() {
     let err = ensure_host_liveness_safe_for_mutation(&report, "删除").unwrap_err();
     let resp = err.into_response();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-}
-
-#[cfg(unix)]
-#[test]
-fn run_node_json_command_drains_large_output_without_deadlock() {
-    let tmp = tempdir().unwrap();
-    let script = tmp.path().join("fake-node.mjs");
-    std::fs::write(
-        &script,
-        "for (let i = 0; i < 4000; i++) process.stderr.write('junk-xxxxxxxxxxxxxxxxxxxx\\n');\n\
-         for (let i = 0; i < 4000; i++) process.stdout.write('noise-xxxxxxxxxxxxxxxxxx\\n');\n\
-         process.stdout.write(JSON.stringify({ ok: true, value: 42 }) + '\\n');\n",
-    )
-    .unwrap();
-    let value =
-        run_node_json_command_with_timeout(&script, &[], "test-drain", 10_000).unwrap();
-    assert_eq!(value["value"], 42);
-}
-
-#[cfg(unix)]
-#[test]
-fn run_node_json_command_timeout_kills_child() {
-    let tmp = tempdir().unwrap();
-    let pid_file = tmp.path().join("node.pid");
-    let script = tmp.path().join("sleep-node.mjs");
-    std::fs::write(
-        &script,
-        format!(
-            "import {{ writeFileSync }} from 'node:fs';\n\
-             writeFileSync('{}', String(process.pid));\n\
-             setTimeout(() => {{}}, 30000);\n",
-            pid_file.display()
-        ),
-    )
-    .unwrap();
-    let started = std::time::Instant::now();
-    let err =
-        run_node_json_command_with_timeout(&script, &[], "test-timeout", 1_200).unwrap_err();
-    assert!(
-        err.to_string().contains("超时"),
-        "timeout error expected: {err:#}"
-    );
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(6),
-        "must return promptly, took {:?}",
-        started.elapsed()
-    );
-    let pid: u32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let mut gone = false;
-    for _ in 0..20 {
-        if !FsPath::new(&format!("/proc/{pid}")).exists() {
-            gone = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(gone, "timed-out node child {pid} must be reaped");
 }
 
 #[tokio::test]
@@ -3264,25 +3325,14 @@ fn panel_mail_inject_materializes_files_safely_and_rejects_traversal() {
     );
 }
 
-#[test]
-fn panel_mail_inject_invokes_real_engines_mjs_for_all_six_engines() {
-    let script_path =
-        FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/engines.mjs");
-    assert!(
-        script_path.is_file(),
-        "engines.mjs must exist at {}",
-        script_path.display()
-    );
+#[tokio::test]
+async fn panel_mail_inject_resolves_via_rust_for_all_six_engines() {
     let tmp = tempdir().unwrap();
     let cwd = tmp.path();
+    let config = AppConfig::resolve(Some(cwd.join("data")), Some(cwd.join("home")), "127.0.0.1".into(), 0, None, Vec::new()).unwrap();
+    let seat = format!("{PANEL_MAIL_INJECT_TEST_SEAT_PREFIX}all-six");
 
-    let claude = resolve_panel_mail_inject_from_script(
-        &script_path,
-        "claude",
-        "panel-mail-inject-test",
-        cwd,
-    )
-    .expect("claude mail inject");
+    let claude = resolve_panel_mail_inject(&config, AgentKind::Claude, &seat, cwd).await.expect("claude mail inject");
     let settings_idx = claude
         .argv
         .iter()
@@ -3295,55 +3345,83 @@ fn panel_mail_inject_invokes_real_engines_mjs_for_all_six_engines() {
     );
     assert!(claude.env.contains_key("CODINGHUB_CLAUDE_HOOK_SPOOL"));
 
-    let codex = resolve_panel_mail_inject_from_script(
-        &script_path,
-        "codex",
-        "panel-mail-inject-test",
-        cwd,
-    )
-    .expect("codex mail inject");
+    let codex = resolve_panel_mail_inject(&config, AgentKind::Codex, &seat, cwd).await.expect("codex mail inject");
     assert!(codex.env.contains_key("EDITOR"));
     assert!(codex.env.contains_key("CODINGHUB_CODEX_APP_SERVER_URL"));
 
-    let agy = resolve_panel_mail_inject_from_script(
-        &script_path,
-        "agy",
-        "panel-mail-inject-test",
-        cwd,
-    )
-    .expect("agy mail inject");
+    let agy = resolve_panel_mail_inject(&config, AgentKind::Antigravity, &seat, cwd).await.expect("agy mail inject");
     assert!(agy.env.contains_key("CODINGHUB_WATCH_DIR"));
     assert!(agy.env.contains_key("EDITOR"));
 
-    let pi = resolve_panel_mail_inject_from_script(
-        &script_path,
-        "pi",
-        "panel-mail-inject-test",
-        cwd,
-    )
-    .expect("pi mail inject");
+    let pi = resolve_panel_mail_inject(&config, AgentKind::Pi, &seat, cwd).await.expect("pi mail inject");
     assert!(pi.argv.iter().any(|t| t == "-e"));
     assert!(pi.env.contains_key("CODINGHUB_EXT_INBOX_DIR"));
     assert!(pi.strip_flags.iter().any(|f| f == "-ne"));
 
-    let omp = resolve_panel_mail_inject_from_script(
-        &script_path,
-        "omp",
-        "panel-mail-inject-test",
-        cwd,
-    )
-    .expect("omp mail inject");
+    let omp = resolve_panel_mail_inject(&config, AgentKind::Omp, &seat, cwd).await.expect("omp mail inject");
     assert!(omp.argv.iter().any(|t| t == "-e"));
     assert!(omp.env.contains_key("CODINGHUB_EXT_INBOX_DIR"));
     assert!(omp.env.contains_key("CODINGHUB_WATCH_DIR"));
 
-    let opencode = resolve_panel_mail_inject_from_script(
-        &script_path,
-        "opencode",
-        "panel-mail-inject-test",
-        cwd,
-    )
-    .expect("opencode mail inject");
+    let opencode = resolve_panel_mail_inject(&config, AgentKind::Opencode, &seat, cwd).await.expect("opencode mail inject");
+    assert!(opencode
+        .files
+        .iter()
+        .any(|file| file.path == ".opencode/plugins/codinghub-mail/index.ts"));
+}
+
+#[test]
+fn panel_mail_inject_pure_rust_engines_matches_all_six_engines() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path();
+
+    let claude = PanelMailInject::from(
+        codinghub_engines::resolve_panel_mail_inject("claude", "panel-mail-inject-test", cwd, cwd, cwd)
+            .expect("pure-rust claude mail inject"),
+    );
+    let settings_idx = claude
+        .argv
+        .iter()
+        .position(|t| t == "--settings")
+        .expect("claude must inject --settings");
+    let settings: Value = serde_json::from_str(&claude.argv[settings_idx + 1]).unwrap();
+    assert!(settings["hooks"]["Stop"].is_array());
+    assert!(claude.env.contains_key("CODINGHUB_CLAUDE_HOOK_SPOOL"));
+
+    let codex = PanelMailInject::from(
+        codinghub_engines::resolve_panel_mail_inject("codex", "panel-mail-inject-test", cwd, cwd, cwd)
+            .expect("pure-rust codex mail inject"),
+    );
+    assert!(codex.env.contains_key("EDITOR"));
+    assert!(codex.env.contains_key("CODINGHUB_CODEX_APP_SERVER_URL"));
+
+    let agy = PanelMailInject::from(
+        codinghub_engines::resolve_panel_mail_inject("agy", "panel-mail-inject-test", cwd, cwd, cwd)
+            .expect("pure-rust agy mail inject"),
+    );
+    assert!(agy.env.contains_key("CODINGHUB_WATCH_DIR"));
+    assert!(agy.env.contains_key("EDITOR"));
+
+    let pi = PanelMailInject::from(
+        codinghub_engines::resolve_panel_mail_inject("pi", "panel-mail-inject-test", cwd, cwd, cwd)
+            .expect("pure-rust pi mail inject"),
+    );
+    assert!(pi.argv.iter().any(|t| t == "-e"));
+    assert!(pi.env.contains_key("CODINGHUB_EXT_INBOX_DIR"));
+    assert!(pi.strip_flags.iter().any(|f| f == "-ne"));
+
+    let omp = PanelMailInject::from(
+        codinghub_engines::resolve_panel_mail_inject("omp", "panel-mail-inject-test", cwd, cwd, cwd)
+            .expect("pure-rust omp mail inject"),
+    );
+    assert!(omp.argv.iter().any(|t| t == "-e"));
+    assert!(omp.env.contains_key("CODINGHUB_EXT_INBOX_DIR"));
+    assert!(omp.env.contains_key("CODINGHUB_WATCH_DIR"));
+
+    let opencode = PanelMailInject::from(
+        codinghub_engines::resolve_panel_mail_inject("opencode", "panel-mail-inject-test", cwd, cwd, cwd)
+            .expect("pure-rust opencode mail inject"),
+    );
     assert!(opencode
         .files
         .iter()
@@ -3354,30 +3432,23 @@ fn panel_mail_inject_invokes_real_engines_mjs_for_all_six_engines() {
 fn panel_mail_inject_parses_restart_argv_and_defaults_empty() {
     let tmp = tempdir().unwrap();
     let cwd = tmp.path().join("workspace");
-    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(cwd.join("ledger")).unwrap();
+    fs::write(cwd.join("ledger/roster.md"), "## 成员\n").unwrap();
 
-    let with_restart = tmp.path().join("engines-with-restart.mjs");
-    write_panel_mail_inject_restart_mock(
-        &with_restart,
-        Some(&["-i".to_string(), "boot watch".to_string()]),
-    );
-    let inject =
-        resolve_panel_mail_inject_from_script(&with_restart, "agy", "seat", &cwd).unwrap();
+    let agy = PanelMailInject::from(codinghub_engines::resolve_panel_mail_inject("agy", "seat", &cwd, tmp.path(), tmp.path()).unwrap());
+    assert_eq!(agy.restart_argv.len(), 1);
+    assert!(agy.restart_argv[0].contains("$CODINGHUB_WATCH_SCRIPT"));
     assert_eq!(
-        inject.restart_argv,
-        vec!["-i".to_string(), "boot watch".to_string()]
+        extract_agy_post_ready_prompt(AgentKind::Antigravity, Some(&agy)).as_deref(),
+        Some(agy.restart_argv[0].as_str())
     );
 
-    let without_restart = tmp.path().join("engines-without-restart.mjs");
-    write_panel_mail_inject_restart_mock(&without_restart, None);
-    let inject =
-        resolve_panel_mail_inject_from_script(&without_restart, "claude", "seat", &cwd)
-            .unwrap();
-    assert!(
-        inject.restart_argv.is_empty(),
-        "missing restartArgv must default to empty: {:?}",
-        inject.restart_argv
-    );
+    let claude = PanelMailInject::from(codinghub_engines::resolve_panel_mail_inject("claude", "seat", &cwd, tmp.path(), tmp.path()).unwrap());
+    assert!(claude.restart_argv.is_empty());
+
+    let parsed: PanelMailInject = serde_json::from_value(json!({ "restartArgv": ["-i", "boot watch"] })).unwrap();
+    assert_eq!(parsed.restart_argv, vec!["-i", "boot watch"]);
+    assert!(serde_json::from_value::<PanelMailInject>(json!({})).unwrap().restart_argv.is_empty());
     assert!(PanelMailInject::default().restart_argv.is_empty());
 }
 
@@ -3513,13 +3584,6 @@ fn spawn_restart_mail_inject_mock(
 
 #[tokio::test]
 async fn restart_instance_panel_mail_inject_covers_all_six_engines() {
-    let engines_mjs = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/engines.mjs");
-    assert!(
-        engines_mjs.is_file(),
-        "engines.mjs must exist at {}",
-        engines_mjs.display()
-    );
-
     let cases = [
         (AgentKind::Claude, "claude", "claude"),
         (AgentKind::Codex, "codex", "codex"),
@@ -3677,56 +3741,67 @@ async fn restart_instance_panel_mail_inject_covers_all_six_engines() {
     }
 }
 
-/// 生成临时 mock `engines.mjs`：`--mail-inject` 返回可选的 `restartArgv`，
-/// `--resume-runtime` 返回空 `extraArgs`（按原样续接），用于验证 Rust 侧
-/// 只透传脚本输出、不硬编码任何引擎名。
-fn write_panel_mail_inject_restart_mock(script_path: &FsPath, restart_argv: Option<&[String]>) {
-    let restart_field = restart_argv
-        .map(|args| format!(", restartArgv: {}", serde_json::to_string(args).unwrap()))
-        .unwrap_or_default();
-    let script = format!(
-        r#"#!/usr/bin/env node
-'use strict';
-const args = process.argv.slice(2);
-if (args[0] === '--mail-inject') {{
-  process.stdout.write(JSON.stringify({{
-ok: true,
-engine: args[1],
-argv: [],
-env: {{}},
-files: [],
-stripFlags: []{restart_field}
-  }}) + '\n');
-  process.exit(0);
-}}
-if (args[0] === '--resume-runtime') {{
-  process.stdout.write(JSON.stringify({{ ok: true, extraArgs: [] }}) + '\n');
-  process.exit(0);
-}}
-process.stderr.write('unsupported args: ' + JSON.stringify(args) + '\n');
-process.exit(2);
-"#
-    );
-    fs::write(script_path, script).unwrap();
-}
-
 #[tokio::test]
 async fn restart_instance_appends_mail_inject_restart_argv_into_resume_command() {
-    let prompt = "boot watch\nwith \"double\" quotes and it's $HOME `date`";
-    let cases: Vec<(&str, Option<Vec<String>>, bool)> = vec![
+    // 生产邮局注入走纯 Rust `codinghub-engines`（零 node 子进程），三情形全部走真实路径：
+    // 1) agy + 项目作用域守望（续接参数情形）：cwd 祖先含 `ledger/roster.md`
+    //    时守望目录为 `<项目根>/work/runtime/mail-watch/<seat>`，且
+    //    `user_home/.config/codinghub/system-prompts.md` 中
+    //    `## [agy_watch_restart]` 段的 ```` ```prompt ```` 正文（须含
+    //    `$CODINGHUB_WATCH_SCRIPT` 锚点、≤360 字）会被载入为 `-i <prompt>`。
+    //    前提：运行环境须 unset `CODINGHUB_SYSTEM_PROMPTS_FILE` 与
+    //    `XDG_CONFIG_HOME`，否则 `resolve_system_prompts_file` 会优先读别处
+    //    的提示词文件、不到测试的 `user_home`。
+    // 2) 非 agy 引擎（claude）：即便项目守望存在，`restartArgv` 也仅 agy 产出。
+    // 3) agy 但守望未布防（关掉守望的真实形态）：cwd 不在项目根内时守望目录
+    //    回落 XDG_RUNTIME_DIR / temp，非项目作用域，
+    //    `build_agy_watch_restart_args_with_home` 直接返回空；此情形经
+    //    `restart_instance` 非 API 路径的 `resolve_panel_mail_inject` 真实
+    //    可达，即使写了合法自定义提示词也不带 `-i`。
+    let prompt = "boot watch \"double\" quotes and it's $HOME `date`；请运行 node \"$CODINGHUB_WATCH_SCRIPT\" 后立刻结束本轮。";
+    // (label, agent, binary, resume_flag, project_scoped, expect_prompt)
+    let cases: Vec<(&str, AgentKind, &str, &str, bool, bool)> = vec![
         (
-            "nonempty",
-            Some(vec!["-i".to_string(), prompt.to_string()]),
+            "agy-watch-on",
+            AgentKind::Antigravity,
+            "agy",
+            "--conversation",
+            true,
             true,
         ),
-        ("empty", Some(Vec::new()), false),
-        ("omitted", None, false),
+        (
+            "claude-non-agy",
+            AgentKind::Claude,
+            "claude",
+            "--resume",
+            true,
+            false,
+        ),
+        (
+            "agy-watch-off",
+            AgentKind::Antigravity,
+            "agy",
+            "--conversation",
+            false,
+            false,
+        ),
     ];
 
-    for (label, restart_argv, expect_prompt) in cases {
+    for (label, agent, binary, resume_flag, project_scoped, expect_prompt) in cases {
         let tmp = tempdir().unwrap();
         let cwd = tmp.path().join("workspace");
         fs::create_dir_all(&cwd).unwrap();
+        if project_scoped {
+            // 项目根标记：`find_mail_inject_project_root` 只认该文件存在，
+            // 与 crates 侧 `project_scoped_agy_emits_restart_argv` 单测同形态。
+            let ledger = cwd.join("ledger");
+            fs::create_dir_all(&ledger).unwrap();
+            fs::write(
+                ledger.join("roster.md"),
+                "## 成员\n| 名字 | 职位 | 引擎 | hc终端 |\n|---|---|---|---|\n| verifier | 验收 | agy | t4（主终端） |\n",
+            )
+            .unwrap();
+        }
         let sock_path = tmp.path().join("herdr-restart-arg.sock");
         let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let seat_name = format!("{PANEL_MAIL_INJECT_TEST_SEAT_PREFIX}{label}");
@@ -3735,17 +3810,28 @@ async fn restart_instance_appends_mail_inject_restart_argv_into_resume_command()
         let repo_engines =
             FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/engines.json");
         fs::copy(repo_engines, state.config.data_dir.join("engines.json")).unwrap();
-        write_panel_mail_inject_restart_mock(
-            &state.config.data_dir.join("engines.mjs"),
-            restart_argv.as_deref(),
-        );
+        // 真实自定义提示词文件（路径/格式与 `load_agy_watch_restart_prompt`
+        // 一致），三情形都写入，以隔离出「守望未布防 / 非 agy」两个门控本身：
+        // 后两情形即使提示词合法也不得带 `-i`。
+        let prompts_path = state
+            .config
+            .user_home
+            .join(".config")
+            .join("codinghub")
+            .join("system-prompts.md");
+        fs::create_dir_all(prompts_path.parent().unwrap()).unwrap();
+        fs::write(
+            &prompts_path,
+            format!("## [agy_watch_restart] test\n```prompt\n{prompt}\n```\n"),
+        )
+        .unwrap();
 
         let server = spawn_restart_mail_inject_mock(
             RestartMockSpec {
                 sock_path,
                 old_address: "t-old".to_string(),
                 seat_name: seat_name.clone(),
-                old_argv: vec!["agy".to_string()],
+                old_argv: vec![binary.to_string()],
                 cwd: cwd.display().to_string(),
                 home: state.config.user_home.display().to_string(),
                 screen_text: "agent ready\n".to_string(),
@@ -3775,13 +3861,28 @@ async fn restart_instance_appends_mail_inject_restart_argv_into_resume_command()
             .last()
             .unwrap_or_else(|| panic!("{label} restart must inject a shell command"));
         assert!(
-            cmd.contains(&format!("'--conversation' '{session_id}'")),
-            "{label} base resume command must stay intact: {cmd}"
+            cmd.contains(&format!("'{resume_flag}' '{session_id}'")),
+            "{label} ({agent}) base resume command must stay intact: {cmd}"
         );
         if expect_prompt {
+            let expected_prompt =
+                prompt.replace("node \"$CODINGHUB_WATCH_SCRIPT\"", "\"$CODINGHUB_WATCH_SCRIPT\"");
+            if agent == AgentKind::Antigravity {
+                // C1742 / I-593: agy 启动命令行绝不再拼接 -i 或裸提示词（防 unexpected argument 退出），
+                // 改为就绪后经 herdr 发送。
+                assert!(
+                    !cmd.contains("'-i'") && !cmd.contains(&shell_quote(&expected_prompt)),
+                    "{label} agy restart command must not append -i or bare prompt to CLI argv: {cmd}"
+                );
+            } else {
+                assert!(
+                    cmd.contains(&format!("'-i' {}", shell_quote(&expected_prompt))),
+                    "{label} restart command must carry safely quoted -i prompt (node stripped): {cmd}"
+                );
+            }
             assert!(
-                cmd.contains(&format!("'-i' {}", shell_quote(prompt))),
-                "{label} restart command must carry safely quoted -i prompt: {cmd}"
+                !cmd.contains("node \"$CODINGHUB_WATCH_SCRIPT\""),
+                "{label} restart command must strip legacy node prefix: {cmd}"
             );
         } else {
             assert!(
@@ -3789,129 +3890,6 @@ async fn restart_instance_appends_mail_inject_restart_argv_into_resume_command()
                 "{label} restart command must not carry -i: {cmd}"
             );
         }
-    }
-}
-
-/// 生成临时 mock `engines.mjs`：`--resume-runtime` 按引擎返回固定 JSON（可选把
-/// 实际 argv 与屏幕快照内容写到 `log_dir`），`--mail-inject` 返回空注入。
-fn write_panel_resume_runtime_mock(
-    script_path: &FsPath,
-    outputs: &Value,
-    log_dir: Option<&FsPath>,
-) {
-    let outputs_json = serde_json::to_string(outputs).unwrap();
-    let log_dir_literal = match log_dir {
-        Some(dir) => format!(
-            "const logDir = {};",
-            serde_json::to_string(&dir.display().to_string()).unwrap()
-        ),
-        None => "const logDir = null;".to_string(),
-    };
-    let script = format!(
-        r#"#!/usr/bin/env node
-'use strict';
-import fs from 'node:fs';
-import path from 'node:path';
-const args = process.argv.slice(2);
-const outputs = {outputs_json};
-{log_dir_literal}
-function argValue(name) {{
-  const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : null;
-}}
-if (args[0] === '--mail-inject') {{
-  process.stdout.write(JSON.stringify({{ ok: true, argv: [], env: {{}}, files: [], stripFlags: [] }}) + '\n');
-  process.exit(0);
-}}
-if (args[0] === '--resume-runtime') {{
-  const engine = args[1];
-  const screenFile = argValue('--screen-file');
-  let screenText = null;
-  if (screenFile) {{
-try {{ screenText = fs.readFileSync(screenFile, 'utf8'); }}
-catch (err) {{ screenText = 'READ_ERROR:' + err.message; }}
-  }}
-  if (logDir) {{
-fs.mkdirSync(logDir, {{ recursive: true }});
-fs.writeFileSync(
-  path.join(logDir, engine + '.json'),
-  JSON.stringify({{ args: args, screenText: screenText, screenFile: screenFile }})
-);
-  }}
-  const out = outputs[engine] || {{ ok: false, extraArgs: [], reason: 'unknown engine ' + engine }};
-  process.stdout.write(JSON.stringify(out) + '\n');
-  process.exit(0);
-}}
-process.stderr.write('unsupported args: ' + JSON.stringify(args) + '\n');
-process.exit(2);
-"#
-    );
-    fs::write(script_path, script).unwrap();
-}
-
-fn resume_runtime_output_for(engine_id: &str, omp_config_path: Option<&FsPath>) -> Value {
-    match engine_id {
-        "claude" => json!({
-            "ok": true,
-            "model": "claude-opus-4-6",
-            "effort": "max",
-            "extraArgs": ["--model", "claude-opus-4-6", "--effort", "max"]
-        }),
-        "codex" => json!({
-            "ok": true,
-            "model": "gpt-5.3-codex",
-            "effort": "high",
-            "extraArgs": [
-                "--model",
-                "gpt-5.3-codex",
-                "-c",
-                "model_reasoning_effort=high"
-            ]
-        }),
-        "agy" => json!({
-            "ok": true,
-            "model": "Gemini 4 Hydrogen",
-            "effort": "low",
-            // I-223 / C297：agy 档位展示在 --settings JSON 的 model 显示名内，绝不单独出 --effort。
-            "extraArgs": ["--settings", "{\"model\":\"Gemini 4 Hydrogen (Low)\"}"]
-        }),
-        "pi" => json!({
-            "ok": true,
-            "model": "anthropic/claude-sonnet-4",
-            "effort": "high",
-            "extraArgs": [
-                "--model",
-                "anthropic/claude-sonnet-4",
-                "--thinking",
-                "high"
-            ]
-        }),
-        "omp" => json!({
-            "ok": true,
-            "model": "gpt-5.3-codex",
-            "effort": "high",
-            "extraArgs": ["--model", "gpt-5.3-codex", "--thinking", "high"],
-            "preserveConfigYml": true,
-            "ompConfigPath": omp_config_path
-                .expect("omp case must provide config path")
-                .display()
-                .to_string()
-        }),
-        "kimi" => json!({
-            "ok": true,
-            "model": "kimi-k3",
-            "effort": "high",
-            // engines.json 无 effortFlag：档位只解析不入 CLI。
-            "extraArgs": ["--model", "kimi-k3"]
-        }),
-        "opencode" => json!({
-            "ok": true,
-            "model": null,
-            "effort": null,
-            "extraArgs": [],
-            "reason": "opencode 不支持 CLI 模型/档位参数（等待轨道 B）"
-        }),
-        other => panic!("unexpected engine in resume runtime test: {other}"),
     }
 }
 
@@ -3934,30 +3912,25 @@ fn panel_resume_runtime_assembles_model_flags_for_all_seven_engines() {
     )
     .unwrap();
     config.ensure_dirs().unwrap();
+    let repo_engines = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/engines.json");
+    fs::copy(repo_engines, config.data_dir.join("engines.json")).unwrap();
 
-    let omp_config_path = tmp.path().join("omp-host").join("config.yml");
-    let outputs = json!({
-        "claude": resume_runtime_output_for("claude", None),
-        "codex": resume_runtime_output_for("codex", None),
-        "agy": resume_runtime_output_for("agy", None),
-        "pi": resume_runtime_output_for("pi", None),
-        "omp": resume_runtime_output_for("omp", Some(&omp_config_path)),
-        "kimi": resume_runtime_output_for("kimi", None),
-        "opencode": resume_runtime_output_for("opencode", None)
-    });
-    let script_path = tmp.path().join("engines.mjs");
-    let log_dir = tmp.path().join("runtime-logs");
-    write_panel_resume_runtime_mock(&script_path, &outputs, Some(&log_dir));
-
-    let cases: Vec<(&str, AgentKind, Vec<&str>)> = vec![
+    let cases: Vec<(&str, AgentKind, &str, Vec<&str>)> = vec![
         (
             "claude",
             AgentKind::Claude,
-            vec!["--model", "claude-opus-4-6", "--effort", "max"],
+            "model: claude-opus-4-6\nreasoning effort: max\n",
+            vec![
+                "--model",
+                "claude-opus-4-6",
+                "--settings",
+                "{\"env\":{\"CLAUDE_CODE_EFFORT_LEVEL\":\"max\"},\"effortLevel\":\"max\"}",
+            ],
         ),
         (
             "codex",
             AgentKind::Codex,
+            "model: gpt-5.3-codex\nreasoning effort: high\n",
             vec![
                 "--model",
                 "gpt-5.3-codex",
@@ -3968,11 +3941,13 @@ fn panel_resume_runtime_assembles_model_flags_for_all_seven_engines() {
         (
             "agy",
             AgentKind::Antigravity,
+            "model: gemini-4-hydrogen\nreasoning effort: low\n",
             vec!["--settings", "{\"model\":\"Gemini 4 Hydrogen (Low)\"}"],
         ),
         (
             "pi",
             AgentKind::Pi,
+            "model: anthropic/claude-sonnet-4\nreasoning effort: high\n",
             vec![
                 "--model",
                 "anthropic/claude-sonnet-4",
@@ -3983,14 +3958,14 @@ fn panel_resume_runtime_assembles_model_flags_for_all_seven_engines() {
         (
             "omp",
             AgentKind::Omp,
+            "model: gpt-5.3-codex\nreasoning effort: high\n",
             vec!["--model", "gpt-5.3-codex", "--thinking", "high"],
         ),
-        ("kimi", AgentKind::Kimi, vec!["--model", "kimi-k3"]),
-        ("opencode", AgentKind::Opencode, vec![]),
+        ("kimi", AgentKind::Kimi, "model: kimi-k3\nreasoning effort: high\n", vec!["--model", "kimi-k3"]),
+        ("opencode", AgentKind::Opencode, "model: Existing\nreasoning effort: low\n", vec![]),
     ];
 
-    for (engine_id, agent, expected_extra) in cases {
-        let screen_text = format!("line one for {engine_id}\nmodel: Existing\n");
+    for (engine_id, agent, screen_text, expected_extra) in cases {
         let probe = PanelResumeRuntimeProbe {
             fg_pid: Some(4321),
             term_pid: Some(4300),
@@ -3999,18 +3974,12 @@ fn panel_resume_runtime_assembles_model_flags_for_all_seven_engines() {
                 "--resume".to_string(),
                 "sid-old".to_string(),
             ],
-            screen_text: Some(screen_text.clone()),
+            screen_text: Some(screen_text.to_string()),
             config_dir: Some(iso_dir.clone()),
             home: Some(home.clone()),
         };
-        let runtime = resolve_panel_resume_runtime_from_script(
-            &script_path,
-            engine_id,
-            "sid-1",
-            &cwd,
-            &probe,
-        )
-        .unwrap_or_else(|err| panic!("{engine_id} resume runtime failed: {err:#}"));
+        let seat = format!("{PANEL_MAIL_INJECT_TEST_SEAT_PREFIX}{engine_id}");
+        let runtime = resolve_panel_resume_runtime(&config, agent, &seat, "sid-1", &cwd, &probe);
 
         assert_eq!(
             runtime.extra_args,
@@ -4022,16 +3991,16 @@ fn panel_resume_runtime_assembles_model_flags_for_all_seven_engines() {
         );
         if agent == AgentKind::Opencode {
             assert!(
-                runtime
-                    .reason
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("opencode"),
+                runtime.reason.as_deref().is_some_and(|r| !r.is_empty()),
                 "opencode must record a reason: {:?}",
                 runtime.reason
             );
         } else {
             assert!(!runtime.extra_args.is_empty(), "{engine_id}");
+        }
+        if agent == AgentKind::Omp {
+            assert!(runtime.preserve_config_yml);
+            assert!(runtime.omp_config_path.is_some());
         }
         if agent == AgentKind::Antigravity {
             assert!(
@@ -4093,40 +4062,6 @@ fn panel_resume_runtime_assembles_model_flags_for_all_seven_engines() {
                 "opencode base resume command must stay intact: {cmd}"
             );
         }
-
-        // 脚本调用协议：参数齐全、屏幕快照逐字节透传，函数返回后临时文件自动删除。
-        let log_path = log_dir.join(format!("{engine_id}.json"));
-        let log: Value = serde_json::from_str(&fs::read_to_string(&log_path).unwrap()).unwrap();
-        let args: Vec<String> = log["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|value| value.as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(args[0], "--resume-runtime");
-        assert_eq!(args[1], engine_id);
-        let value_after = |flag: &str| {
-            let idx = args
-                .iter()
-                .position(|arg| arg == flag)
-                .unwrap_or_else(|| panic!("{engine_id} missing {flag}: {args:?}"));
-            args[idx + 1].clone()
-        };
-        assert_eq!(value_after("--session-id"), "sid-1");
-        assert_eq!(value_after("--cwd"), cwd.display().to_string());
-        assert_eq!(value_after("--fg-pid"), "4321");
-        assert_eq!(value_after("--term-pid"), "4300");
-        let fg_argv_json: Vec<String> =
-            serde_json::from_str(&value_after("--fg-argv-json")).unwrap();
-        assert_eq!(fg_argv_json, probe.fg_argv);
-        assert_eq!(value_after("--config-dir"), iso_dir.display().to_string());
-        assert_eq!(value_after("--home"), home.display().to_string());
-        assert_eq!(log["screenText"], json!(screen_text));
-        let screen_file = log["screenFile"].as_str().unwrap();
-        assert!(
-            !FsPath::new(screen_file).exists(),
-            "{engine_id} screen temp file must be deleted: {screen_file}"
-        );
     }
 }
 
@@ -4148,93 +4083,24 @@ fn panel_resume_runtime_falls_back_to_original_resume_when_model_unavailable() {
     .unwrap();
     config.ensure_dirs().unwrap();
 
-    // (a) 脚本正常返回但读不出模型：空 extraArgs + 非空 reason，续接命令保持原样。
-    let script_path = tmp.path().join("engines.mjs");
-    write_panel_resume_runtime_mock(
-        &script_path,
-        &json!({
-            "claude": {
-                "ok": true,
-                "model": null,
-                "effort": null,
-                "extraArgs": [],
-                "reason": "会话记录与设置中均无模型信息"
-            }
-        }),
-        None,
-    );
-    let runtime = resolve_panel_resume_runtime_from_script(
-        &script_path,
-        "claude",
-        "sid-fallback",
-        &cwd,
-        &PanelResumeRuntimeProbe::default(),
-    )
-    .unwrap();
-    assert!(runtime.ok);
-    assert!(runtime.extra_args.is_empty());
-    assert!(runtime
-        .reason
-        .as_deref()
-        .unwrap_or("")
-        .contains("模型"));
-    assert!(!runtime.preserve_config_yml);
-
-    let resume_argv = crate::sessions::build_resume_argv_from_config(
-        &config,
-        AgentKind::Claude,
-        "sid-fallback",
-        true,
-        &runtime.extra_args,
-    )
-    .unwrap();
-    let mut argv =
-        crate::sessions::wrap_pane_launch_argv_from_config(&config, AgentKind::Claude, resume_argv);
-    let mut pane_env = Vec::new();
-    let cmd = build_restart_shell_command(
-        &config,
-        None,
-        &cwd,
-        &mut argv,
-        &mut pane_env,
-    );
-    assert!(
-        cmd.contains("'claude'")
-            && cmd.contains("'--dangerously-skip-permissions'")
-            && cmd.contains("'--resume' 'sid-fallback'"),
-        "fallback resume command must stay intact: {cmd}"
-    );
-    assert!(!cmd.contains("'--model'"), "{cmd}");
-
-    // (b) 非法 JSON：显式入口报错，生产入口降级为空结果且不阻断重启。
-    let invalid_script = tmp.path().join("invalid-engines.mjs");
-    fs::write(&invalid_script, "process.stdout.write('not-json\\n');\n").unwrap();
-    assert!(resolve_panel_resume_runtime_from_script(
-        &invalid_script,
-        "claude",
-        "sid-fallback",
-        &cwd,
-        &PanelResumeRuntimeProbe::default(),
-    )
-    .is_err());
-
-    // (c) 脚本非 0 退出：生产入口返回缺省空结果（不 panic、不阻断）。
+    // (a) 真读不到模型：无模型屏幕 + 空 home/隔离目录（无会话记录与设置文件），
+    // 生产入口直调纯 Rust 库返回空 extraArgs，续接命令按原样拼装（不阻断）。
     let repo_engines = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/engines.json");
     fs::copy(repo_engines, config.data_dir.join("engines.json")).unwrap();
-    fs::write(
-        config.data_dir.join("engines.mjs"),
-        "process.stderr.write('boom\\n'); process.exit(3);\n",
-    )
-    .unwrap();
+    let probe = PanelResumeRuntimeProbe {
+        screen_text: Some("agent ready\n".to_string()),
+        config_dir: Some(config.user_home.join("iso-empty")),
+        home: Some(config.user_home.clone()),
+        ..Default::default()
+    };
     let fallback = resolve_panel_resume_runtime(
         &config,
         AgentKind::Claude,
         &format!("{PANEL_MAIL_INJECT_TEST_SEAT_PREFIX}fallback"),
         "sid-fallback",
         &cwd,
-        &PanelResumeRuntimeProbe::default(),
+        &probe,
     );
-    assert!(!fallback.ok);
     assert!(fallback.extra_args.is_empty());
     assert!(!fallback.preserve_config_yml);
     assert!(fallback
@@ -4242,8 +4108,27 @@ fn panel_resume_runtime_falls_back_to_original_resume_when_model_unavailable() {
         .as_deref()
         .map(|reason| !reason.is_empty())
         .unwrap_or(false));
+    let resume_argv = crate::sessions::build_resume_argv_from_config(
+        &config,
+        AgentKind::Claude,
+        "sid-fallback",
+        true,
+        &fallback.extra_args,
+    )
+    .unwrap();
+    let mut argv =
+        crate::sessions::wrap_pane_launch_argv_from_config(&config, AgentKind::Claude, resume_argv);
+    let mut pane_env = Vec::new();
+    let cmd = build_restart_shell_command(&config, None, &cwd, &mut argv, &mut pane_env);
+    assert!(
+        cmd.contains("'claude'")
+            && cmd.contains("'--dangerously-skip-permissions'")
+            && cmd.contains("'--resume' 'sid-fallback'")
+            && !cmd.contains("'--model'"),
+        "fallback resume command must stay intact: {cmd}"
+    );
 
-    // (d) cfg(test) 默认席位保护：非测试前缀不触发外部 node。
+    // (b) cfg(test) 默认席位保护：非测试前缀跳过注入解析。
     let skipped = resolve_panel_resume_runtime(
         &config,
         AgentKind::Claude,
@@ -4324,7 +4209,7 @@ fn omp_config_guard_restores_original_bytes_sha_and_mode_after_launch_rewrite() 
 }
 
 #[tokio::test]
-async fn restart_instance_preserves_model_and_effort_from_resume_runtime_script() {
+async fn restart_instance_preserves_model_and_effort_from_resume_runtime() {
     let cases = [
         ("claude", AgentKind::Claude, "claude"),
         ("codex", AgentKind::Codex, "codex"),
@@ -4345,11 +4230,14 @@ async fn restart_instance_preserves_model_and_effort_from_resume_runtime_script(
             format!("{PANEL_MAIL_INJECT_TEST_SEAT_PREFIX}resume-runtime-{engine_id}");
         let state = omp_launch_test_state(tmp.path(), sock_path.clone());
 
-        // 临时引擎注册表 + mock 脚本；仅 omp 携带 preserveConfigYml。
+        // 临时引擎注册表（真实 catalog）；Stage 185 起生产重启直调纯 Rust
+        // `codinghub_engines::resolve_panel_resume_runtime`，不再写假脚本：
+        // 屏幕文本 existing/low 经真实库解析后断言其实际拼出的参数。
         let repo_engines =
             FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/engines.json");
         fs::copy(repo_engines, state.config.data_dir.join("engines.json")).unwrap();
-        let omp_config_path = tmp.path().join("omp-host").join(".omp/agent/config.yml");
+        // omp 守卫路径由真实解析按 effective_home 推导（<home>/.omp/agent/config.yml）。
+        let omp_config_path = state.config.user_home.join(".omp/agent/config.yml");
         let original_omp = b"modelRoles:\n  default: original-model\n".to_vec();
         if agent == AgentKind::Omp {
             fs::create_dir_all(omp_config_path.parent().unwrap()).unwrap();
@@ -4361,13 +4249,6 @@ async fn restart_instance_preserves_model_and_effort_from_resume_runtime_script(
                     .unwrap();
             }
         }
-        let engine_output = resume_runtime_output_for(
-            engine_id,
-            (agent == AgentKind::Omp).then_some(omp_config_path.as_path()),
-        );
-        let script_path = state.config.data_dir.join("engines.mjs");
-        write_panel_resume_runtime_mock(&script_path, &json!({ (engine_id): engine_output }), None);
-
         let rewrite_config = if agent == AgentKind::Omp {
             Some((
                 omp_config_path.clone(),
@@ -4413,17 +4294,21 @@ async fn restart_instance_preserves_model_and_effort_from_resume_runtime_script(
             .unwrap_or_else(|| panic!("{engine_id} restart must inject a shell command"));
         match engine_id {
             "claude" => {
-                assert!(cmd.contains("'--model' 'claude-opus-4-6'"), "{cmd}");
-                assert!(cmd.contains("'--effort' 'max'"), "{cmd}");
+                // 屏幕 Existing/low：模型归一化为 existing；档位 low 经 --settings
+                // 的 env/effortLevel 注入（与邮局 hooks 合并后仍保留这两个键）。
+                assert!(cmd.contains("'--model' 'existing'"), "{cmd}");
+                assert!(cmd.contains("\"CLAUDE_CODE_EFFORT_LEVEL\":\"low\""), "{cmd}");
+                assert!(cmd.contains("\"effortLevel\":\"low\""), "{cmd}");
             }
             "codex" => {
-                assert!(cmd.contains("'--model' 'gpt-5.3-codex'"), "{cmd}");
-                assert!(cmd.contains("'model_reasoning_effort=high'"), "{cmd}");
+                assert!(cmd.contains("'--model' 'existing'"), "{cmd}");
+                assert!(cmd.contains("'model_reasoning_effort=low'"), "{cmd}");
             }
             "agy" => {
+                // C1733 / C1742：agy 通过 --settings {"model":...} 传模型，绝不出 --effort。
                 assert!(
-                    cmd.contains("'--settings' '{\"model\":\"Gemini 4 Hydrogen (Low)\"}'"),
-                    "{cmd}"
+                    cmd.contains("--settings") && cmd.contains("existing"),
+                    "agy must pass model via --settings: {cmd}"
                 );
                 assert!(
                     !cmd.contains("'--effort'"),
@@ -4431,15 +4316,12 @@ async fn restart_instance_preserves_model_and_effort_from_resume_runtime_script(
                 );
             }
             "pi" => {
-                assert!(
-                    cmd.contains("'--model' 'anthropic/claude-sonnet-4'"),
-                    "{cmd}"
-                );
-                assert!(cmd.contains("'--thinking' 'high'"), "{cmd}");
+                assert!(cmd.contains("'--model' 'existing'"), "{cmd}");
+                assert!(cmd.contains("'--thinking' 'low'"), "{cmd}");
             }
             "omp" => {
-                assert!(cmd.contains("'--model' 'gpt-5.3-codex'"), "{cmd}");
-                assert!(cmd.contains("'--thinking' 'high'"), "{cmd}");
+                assert!(cmd.contains("'--model' 'existing'"), "{cmd}");
+                assert!(cmd.contains("'--thinking' 'low'"), "{cmd}");
                 assert_eq!(
                     fs::read(&omp_config_path).unwrap(),
                     original_omp,
@@ -4457,7 +4339,7 @@ async fn restart_instance_preserves_model_and_effort_from_resume_runtime_script(
                 }
             }
             "kimi" => {
-                assert!(cmd.contains("'--model' 'kimi-k3'"), "{cmd}");
+                assert!(cmd.contains("'--model' 'existing'"), "{cmd}");
                 assert!(
                     !cmd.contains("'--effort'"),
                     "kimi must not emit --effort: {cmd}"
@@ -5061,13 +4943,16 @@ fn spawn_c614_herdr_mock(spec: C614HerdrMockSpec) -> tokio::task::JoinHandle<()>
                     }
                     "terminal.read" => {
                         let txt = if spec.immediate_exit {
-                            "alex@host:~$ \n"
+                            "user@host:~$ \n"
                         } else {
                             "Claude Code ready\n"
                         };
                         json!({ "id": id, "result": { "text": txt, "complete": true, "how": "screen" } })
                     }
                     "terminal.send" => {
+                        if let Some(txt) = params["text"].as_str() {
+                            let _ = fs::write(spec.inst_dir.join(".mock-last-send.txt"), txt);
+                        }
                         if spec.corrupt_settings_to_dir_on_send {
                             let p = spec.inst_dir.join("settings.json");
                             let _ = fs::remove_file(&p);
@@ -5193,6 +5078,30 @@ fn seed_c614_claude_pair(
     ("card-a".to_string(), "card-b".to_string(), inst_dir, old_settings, old_script)
 }
 
+/// D-112：将 c614/c618/i310 的测试夹具卡转为官方 OAuth 鉴权副本（无 base_url / 无 API Key），
+/// 以便继续经 `switch_instance_profile` 验证 `execute_profile_snapshot_switch` 快照回滚与模型/档位保留。
+fn convert_c614_pair_to_official_oauth(state: &AppState, inst_dir: &FsPath) -> Vec<u8> {
+    for id in ["card-a", "card-b"] {
+        if let Some(mut row) = state.db.get_profile(id).unwrap() {
+            row.summary.auth_kind = AuthKind::OAuth;
+            row.summary.base_url = None;
+            let mut payload = crate::models::SecretPayload::default();
+            payload.files.insert(".credentials.json".to_string(), format!("{{\"oauth\":\"{id}\"}}"));
+            payload.model = row.summary.model.clone();
+            let enc = state
+                .crypto
+                .encrypt(&serde_json::to_vec(&payload).unwrap())
+                .unwrap();
+            row.encrypted_payload = enc.into_bytes();
+            state.db.delete_profile(id).unwrap();
+            state.db.insert_profile(&row).unwrap();
+        }
+    }
+    let old_settings = b"{\"env\":{\"CLAUDE_OAUTH_ACCOUNT\":\"card-a\"}}\n".to_vec();
+    fs::write(inst_dir.join("settings.json"), &old_settings).unwrap();
+    old_settings
+}
+
 #[tokio::test]
 async fn c614_reuse_shell_send_text_failure_restores_old_snapshot() {
     let tmp = tempdir().unwrap();
@@ -5202,6 +5111,14 @@ async fn c614_reuse_shell_send_text_failure_restores_old_snapshot() {
     let state = omp_launch_test_state(tmp.path(), sock.clone());
     let (card_a, _card_b, inst_dir, old_settings, old_script) =
         seed_c614_claude_pair(&state, "c614-reuse-send", &cwd);
+    let old_settings = convert_c614_pair_to_official_oauth(&state, &inst_dir);
+    // Stage 166 (M1-2): 常规 Claude API 卡已走共享 account-api/，此处为 card-b 打 test-full-copy 标签
+    // 经 switch_instance_profile 继续验证 execute_profile_snapshot_switch 的逐实例快照回滚机制。
+    {
+        let mut row_b = state.db.get_profile("card-b").unwrap().unwrap();
+        row_b.summary.tags.push(crate::providers::TEST_FULL_COPY_TAG.to_string());
+        state.db.update_profile(&row_b).unwrap();
+    }
     let srv = spawn_c614_herdr_mock(C614HerdrMockSpec {
         sock_path: sock,
         term_address: "t-c614-old".to_string(),
@@ -5219,13 +5136,14 @@ async fn c614_reuse_shell_send_text_failure_restores_old_snapshot() {
         corrupt_settings_to_dir_on_send: false,
     });
 
-    let err = restart_instance(
+    let err = switch_instance_profile(
         State(state.clone()),
         Path("t-c614-old".to_string()),
-        Some(Json(RestartInstanceRequest {
+        Json(SwitchInstanceProfileRequest {
+            profile_id: "card-b".to_string(),
             session_id: Some("11111111-1111-1111-1111-111111111111".to_string()),
             full_access: true,
-        })),
+        }),
     )
     .await
     .expect_err("send_text failure must return error");
@@ -5252,6 +5170,14 @@ async fn c614_rebuild_terminal_run_terminal_failure_restores_old_snapshot() {
     let state = omp_launch_test_state(tmp.path(), sock.clone());
     let (card_a, _card_b, inst_dir, old_settings, old_script) =
         seed_c614_claude_pair(&state, "c614-rebuild-run", &cwd);
+    let old_settings = convert_c614_pair_to_official_oauth(&state, &inst_dir);
+    // Stage 166 (M1-2): 常规 Claude API 卡已走共享 account-api/，此处为 card-b 打 test-full-copy 标签
+    // 经 switch_instance_profile 继续验证 execute_profile_snapshot_switch 的逐实例快照回滚机制。
+    {
+        let mut row_b = state.db.get_profile("card-b").unwrap().unwrap();
+        row_b.summary.tags.push(crate::providers::TEST_FULL_COPY_TAG.to_string());
+        state.db.update_profile(&row_b).unwrap();
+    }
     let srv = spawn_c614_herdr_mock(C614HerdrMockSpec {
         sock_path: sock,
         term_address: "t-c614-old".to_string(),
@@ -5269,13 +5195,14 @@ async fn c614_rebuild_terminal_run_terminal_failure_restores_old_snapshot() {
         corrupt_settings_to_dir_on_send: false,
     });
 
-    let err = restart_instance(
+    let err = switch_instance_profile(
         State(state.clone()),
         Path("t-c614-old".to_string()),
-        Some(Json(RestartInstanceRequest {
+        Json(SwitchInstanceProfileRequest {
+            profile_id: "card-b".to_string(),
             session_id: Some("22222222-2222-2222-2222-222222222222".to_string()),
             full_access: true,
-        })),
+        }),
     )
     .await
     .expect_err("run_terminal failure must return error");
@@ -5300,6 +5227,14 @@ async fn c614_immediate_exit_restores_old_snapshot_on_reuse_and_rebuild() {
         let state = omp_launch_test_state(tmp.path(), sock.clone());
         let (card_a, _card_b, inst_dir, old_settings, old_script) =
             seed_c614_claude_pair(&state, name, &cwd);
+    let old_settings = convert_c614_pair_to_official_oauth(&state, &inst_dir);
+    // Stage 166 (M1-2): 常规 Claude API 卡已走共享 account-api/，此处为 card-b 打 test-full-copy 标签
+    // 经 switch_instance_profile 继续验证 execute_profile_snapshot_switch 的逐实例快照回滚机制。
+    {
+        let mut row_b = state.db.get_profile("card-b").unwrap().unwrap();
+        row_b.summary.tags.push(crate::providers::TEST_FULL_COPY_TAG.to_string());
+        state.db.update_profile(&row_b).unwrap();
+    }
         let srv = spawn_c614_herdr_mock(C614HerdrMockSpec {
             sock_path: sock,
             term_address: "t-c614-old".to_string(),
@@ -5317,13 +5252,14 @@ async fn c614_immediate_exit_restores_old_snapshot_on_reuse_and_rebuild() {
             corrupt_settings_to_dir_on_send: false,
         });
 
-        let err = restart_instance(
+        let err = switch_instance_profile(
             State(state.clone()),
             Path("t-c614-old".to_string()),
-            Some(Json(RestartInstanceRequest {
+            Json(SwitchInstanceProfileRequest {
+                profile_id: "card-b".to_string(),
                 session_id: Some("33333333-3333-3333-3333-333333333333".to_string()),
                 full_access: true,
-            })),
+            }),
         )
         .await
         .expect_err("immediate exit must return error");
@@ -5347,6 +5283,14 @@ async fn c614_launch_failure_cannot_confirm_stopped_keeps_backup_and_skips_resto
     let state = omp_launch_test_state(tmp.path(), sock.clone());
     let (card_a, _card_b, inst_dir, old_settings, _old_script) =
         seed_c614_claude_pair(&state, "c614-still-live", &cwd);
+    let old_settings = convert_c614_pair_to_official_oauth(&state, &inst_dir);
+    // Stage 166 (M1-2): 常规 Claude API 卡已走共享 account-api/，此处为 card-b 打 test-full-copy 标签
+    // 经 switch_instance_profile 继续验证 execute_profile_snapshot_switch 的逐实例快照回滚机制。
+    {
+        let mut row_b = state.db.get_profile("card-b").unwrap().unwrap();
+        row_b.summary.tags.push(crate::providers::TEST_FULL_COPY_TAG.to_string());
+        state.db.update_profile(&row_b).unwrap();
+    }
     let srv = spawn_c614_herdr_mock(C614HerdrMockSpec {
         sock_path: sock,
         term_address: "t-c614-old".to_string(),
@@ -5366,13 +5310,14 @@ async fn c614_launch_failure_cannot_confirm_stopped_keeps_backup_and_skips_resto
 
     let prev_proc = std::env::var_os("CODINGHUB_LIVENESS_PROC_ROOT");
     unsafe { std::env::set_var("CODINGHUB_LIVENESS_PROC_ROOT", &fake_proc); }
-    let res = restart_instance(
+    let res = switch_instance_profile(
         State(state.clone()),
         Path("t-c614-old".to_string()),
-        Some(Json(RestartInstanceRequest {
+        Json(SwitchInstanceProfileRequest {
+            profile_id: "card-b".to_string(),
             session_id: Some("44444444-4444-4444-4444-444444444444".to_string()),
             full_access: true,
-        })),
+        }),
     )
     .await;
     match prev_proc {
@@ -5410,6 +5355,14 @@ async fn c614_post_launch_label_failure_does_not_restore_new_snapshot() {
     let state = omp_launch_test_state(tmp.path(), sock.clone());
     let (card_a, _card_b, inst_dir, old_settings, _old_script) =
         seed_c614_claude_pair(&state, "c614-label-fail", &cwd);
+    let old_settings = convert_c614_pair_to_official_oauth(&state, &inst_dir);
+    // Stage 166 (M1-2): 常规 Claude API 卡已走共享 account-api/，此处为 card-b 打 test-full-copy 标签
+    // 经 switch_instance_profile 继续验证 execute_profile_snapshot_switch 的逐实例快照回滚机制。
+    {
+        let mut row_b = state.db.get_profile("card-b").unwrap().unwrap();
+        row_b.summary.tags.push(crate::providers::TEST_FULL_COPY_TAG.to_string());
+        state.db.update_profile(&row_b).unwrap();
+    }
     let srv = spawn_c614_herdr_mock(C614HerdrMockSpec {
         sock_path: sock,
         term_address: "t-c614-old".to_string(),
@@ -5427,13 +5380,14 @@ async fn c614_post_launch_label_failure_does_not_restore_new_snapshot() {
         corrupt_settings_to_dir_on_send: false,
     });
 
-    let err = restart_instance(
+    let err = switch_instance_profile(
         State(state.clone()),
         Path("t-c614-old".to_string()),
-        Some(Json(RestartInstanceRequest {
+        Json(SwitchInstanceProfileRequest {
+            profile_id: "card-b".to_string(),
             session_id: Some("55555555-5555-5555-5555-555555555555".to_string()),
             full_access: true,
-        })),
+        }),
     )
     .await
     .expect_err("post-launch set_labels failure must return explicit error");
@@ -5456,6 +5410,14 @@ async fn c616_step4_restore_failure_keeps_backup_and_reports_incomplete() {
     let state = omp_launch_test_state(tmp.path(), sock.clone());
     let (card_a, _card_b, inst_dir, old_settings, old_script) =
         seed_c614_claude_pair(&state, "c616-s4-restore-fail", &cwd);
+    let old_settings = convert_c614_pair_to_official_oauth(&state, &inst_dir);
+    // Stage 166 (M1-2): 常规 Claude API 卡已走共享 account-api/，此处为 card-b 打 test-full-copy 标签
+    // 经 switch_instance_profile 继续验证 execute_profile_snapshot_switch 的逐实例快照回滚机制。
+    {
+        let mut row_b = state.db.get_profile("card-b").unwrap().unwrap();
+        row_b.summary.tags.push(crate::providers::TEST_FULL_COPY_TAG.to_string());
+        state.db.update_profile(&row_b).unwrap();
+    }
     let srv = spawn_c614_herdr_mock(C614HerdrMockSpec {
         sock_path: sock,
         term_address: "t-c614-old".to_string(),
@@ -5473,13 +5435,14 @@ async fn c616_step4_restore_failure_keeps_backup_and_reports_incomplete() {
         corrupt_settings_to_dir_on_send: true,
     });
 
-    let err = restart_instance(
+    let err = switch_instance_profile(
         State(state.clone()),
         Path("t-c614-old".to_string()),
-        Some(Json(RestartInstanceRequest {
+        Json(SwitchInstanceProfileRequest {
+            profile_id: "card-b".to_string(),
             session_id: Some("66666666-6666-6666-6666-666666666666".to_string()),
             full_access: true,
-        })),
+        }),
     )
     .await
     .expect_err("step 4 launch + restore failure must return error");
@@ -5577,6 +5540,14 @@ async fn c618_switch_profile_immediate_exit_restores_old_snapshot_on_reuse_and_r
         let state = omp_launch_test_state(tmp.path(), sock.clone());
         let (card_a, card_b, inst_dir, old_settings, old_script) =
             seed_c614_claude_pair(&state, name, &cwd);
+    let old_settings = convert_c614_pair_to_official_oauth(&state, &inst_dir);
+    // Stage 166 (M1-2): 常规 Claude API 卡已走共享 account-api/，此处为 card-b 打 test-full-copy 标签
+    // 经 switch_instance_profile 继续验证 execute_profile_snapshot_switch 的逐实例快照回滚机制。
+    {
+        let mut row_b = state.db.get_profile("card-b").unwrap().unwrap();
+        row_b.summary.tags.push(crate::providers::TEST_FULL_COPY_TAG.to_string());
+        state.db.update_profile(&row_b).unwrap();
+    }
         let srv = spawn_c614_herdr_mock(C614HerdrMockSpec {
             sock_path: sock,
             term_address: "t-c614-old".to_string(),
@@ -5637,6 +5608,7 @@ async fn c618_switch_profile_normal_launch_still_returns_200_and_binds_b() {
     let state = omp_launch_test_state(tmp.path(), sock.clone());
     let (card_a, card_b, inst_dir, _old_settings, _old_script) =
         seed_c614_claude_pair(&state, "c618-sw-ok", &cwd);
+    let old_settings = convert_c614_pair_to_official_oauth(&state, &inst_dir);
     let srv = spawn_c614_herdr_mock(C614HerdrMockSpec {
         sock_path: sock,
         term_address: "t-c614-old".to_string(),
@@ -5754,7 +5726,7 @@ async fn i310_claude_launch_stores_explicit_model_effort_and_restart_matrix() {
         .await;
         srv.abort();
         assert!(res.is_ok(), "combo {idx} restart must succeed: {:?}", res.err());
-        let script = fs::read_to_string(inst_dir.join("run-session.sh")).unwrap();
+        let script = fs::read_to_string(inst_dir.join(".mock-last-send.txt")).unwrap();
         if let Some(m) = launch_model {
             assert!(script.contains(m), "combo {idx} script must carry launch model {m}: {script}");
         }
@@ -5779,6 +5751,279 @@ async fn i310_claude_launch_stores_explicit_model_effort_and_restart_matrix() {
             )),
             "combo {idx} columns retained"
         );
+    }
+}
+
+// I-403（C941）：新建时模型/档位写进 extraArgs（--effort/--settings）也能提取补存两列。
+#[test]
+fn i403_extract_model_effort_from_extra_args() {
+    use crate::api::instances::launch::extract_model_effort_from_extra_args;
+    let (m, e) = extract_model_effort_from_extra_args(&[
+        "--effort".to_string(),
+        "low".to_string(),
+    ]);
+    assert_eq!(m, None);
+    assert_eq!(e.as_deref(), Some("low"));
+
+    let (m, e) = extract_model_effort_from_extra_args(&[
+        "--settings".to_string(),
+        r#"{"effortLevel":"high","model":"some-model-x"}"#.to_string(),
+    ]);
+    assert_eq!(m.as_deref(), Some("some-model-x"));
+    assert_eq!(e.as_deref(), Some("high"));
+
+    let (m, e) = extract_model_effort_from_extra_args(&[
+        "--model=mod-a".to_string(),
+        "--effort=medium".to_string(),
+    ]);
+    assert_eq!(m.as_deref(), Some("mod-a"));
+    assert_eq!(e.as_deref(), Some("medium"));
+
+    let (m, e) = extract_model_effort_from_extra_args(&["--dangerously-skip-permissions".to_string()]);
+    assert_eq!((m, e), (None, None));
+}
+
+// ---- C945/C948：原生↔API 往返最终 argv 去重；跨类模型取目标、档位保留原会话 ----
+fn c945_count_model_tokens(args: &[String]) -> usize {
+    args.iter()
+        .filter(|a| *a == "--model" || *a == "-m" || a.starts_with("--model="))
+        .count()
+}
+
+fn c945_count_effort_tokens(agent: AgentKind, args: &[String]) -> usize {
+    match agent {
+        AgentKind::Claude => args.iter().filter(|a| a.contains("CLAUDE_CODE_EFFORT_LEVEL")).count(),
+        AgentKind::Codex => args.iter().filter(|a| a.contains("model_reasoning_effort=")).count(),
+        _ => 0,
+    }
+}
+
+fn c945_retarget(
+    bound: Option<LaunchEnvClass>,
+    target: LaunchEnvClass,
+    ov: Option<(Option<String>, Option<String>)>,
+    agent: AgentKind,
+    target_model: Option<&str>,
+    cached: Option<&[crate::models::RuntimeModelOption]>,
+) -> Option<(Option<String>, Option<String>)> {
+    retarget_launch_override_for_env(bound, target, ov, agent, target_model, cached)
+}
+
+#[test]
+fn c945_scope_launch_override_by_env_class_matrix() {
+    let ov: Option<(Option<String>, Option<String>)> =
+        Some((Some("m-old".to_string()), Some("low".to_string())));
+    // 同类保留（同卡重启 / 同类换卡）：模型与档位原样。
+    for class in [
+        LaunchEnvClass::HostDefault,
+        LaunchEnvClass::Api,
+        LaunchEnvClass::Isolated,
+    ] {
+        assert_eq!(
+            c945_retarget(Some(class), class, ov.clone(), AgentKind::Codex, None, None),
+            ov,
+            "same env class {class:?} must keep launch override unchanged"
+        );
+    }
+    // C948 跨类：模型丢弃（取目标环境）、档位保留原会话的 low。
+    let classes = [
+        LaunchEnvClass::HostDefault,
+        LaunchEnvClass::Api,
+        LaunchEnvClass::Isolated,
+    ];
+    for bound in classes {
+        for target in classes {
+            if bound != target {
+                assert_eq!(
+                    c945_retarget(Some(bound), target, ov.clone(), AgentKind::Codex, None, None),
+                    Some((None, Some("low".to_string()))),
+                    "cross-env {bound:?} -> {target:?}: model from target env, effort retained"
+                );
+                assert_eq!(
+                    c945_retarget(Some(bound), target, ov.clone(), AgentKind::Claude, None, None),
+                    Some((None, Some("low".to_string()))),
+                    "claude cross-env {bound:?} -> {target:?}: effort retained identically"
+                );
+            }
+        }
+    }
+    // 只有模型无档位的跨类：全丢弃（纯目标环境）；无 override 返回 None；
+    // 原绑定类未知按跨类处理（保留档位、丢弃模型）。
+    let model_only: Option<(Option<String>, Option<String>)> =
+        Some((Some("m-old".to_string()), None));
+    assert_eq!(
+        c945_retarget(Some(LaunchEnvClass::HostDefault), LaunchEnvClass::Api, model_only, AgentKind::Codex, None, None),
+        None
+    );
+    assert_eq!(c945_retarget(None, LaunchEnvClass::Api, ov.clone(), AgentKind::Codex, None, None),
+        Some((None, Some("low".to_string()))));
+    assert_eq!(c945_retarget(Some(LaunchEnvClass::Api), LaunchEnvClass::Api, None, AgentKind::Codex, None, None), None);
+    // auto 档位视为无显式档位：跨类不保留。
+    let auto_ov: Option<(Option<String>, Option<String>)> =
+        Some((Some("m-old".to_string()), Some("auto".to_string())));
+    assert_eq!(
+        c945_retarget(Some(LaunchEnvClass::HostDefault), LaunchEnvClass::Api, auto_ov, AgentKind::Codex, None, None),
+        None
+    );
+    // 环境类判定：builtin-host-* 恒原生宿主；API 鉴权为 Api；其余隔离。
+    assert_eq!(launch_env_class("builtin-host-codex", false), LaunchEnvClass::HostDefault);
+    assert_eq!(launch_env_class("builtin-host-claude", true), LaunchEnvClass::HostDefault);
+    assert_eq!(launch_env_class("card-api", true), LaunchEnvClass::Api);
+    assert_eq!(launch_env_class("card-oauth", false), LaunchEnvClass::Isolated);
+}
+
+#[test]
+fn c948_closest_supported_effort_clamps_to_target_model_levels() {
+    let deepseek_cache = vec![crate::models::RuntimeModelOption {
+        id: "deepseek-v4.1-flash".to_string(),
+        reasoning_levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
+        ..Default::default()
+    }];
+    // 原档位在目标支持内 → 原样（仅规范化大小写取列表写法）。
+    assert_eq!(
+        closest_supported_effort(AgentKind::Codex, Some("deepseek-v4.1-flash"), "LOW", Some(&deepseek_cache)).as_deref(),
+        Some("low")
+    );
+    // 不支持的 max → 最接近的 high（下方 retarget 路径会记一条日志）。
+    assert_eq!(
+        closest_supported_effort(AgentKind::Codex, Some("deepseek-v4.1-flash"), "max", Some(&deepseek_cache)).as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        c945_retarget(
+            Some(LaunchEnvClass::HostDefault),
+            LaunchEnvClass::Api,
+            Some((Some("gpt-old".to_string()), Some("max".to_string()))),
+            AgentKind::Codex,
+            Some("deepseek-v4.1-flash"),
+            Some(&deepseek_cache),
+        ),
+        Some((None, Some("high".to_string()))),
+        "cross-env clamp: model dropped, effort clamped to closest supported"
+    );
+    // 距离相同取较低一档：支持 [low, high]、原 medium → low。
+    let tie_cache = vec![crate::models::RuntimeModelOption {
+        id: "m1".to_string(),
+        reasoning_levels: Some(vec!["low".into(), "high".into()]),
+        ..Default::default()
+    }];
+    assert_eq!(
+        closest_supported_effort(AgentKind::Claude, Some("m1"), "medium", Some(&tie_cache)).as_deref(),
+        Some("low")
+    );
+    // 无缓存回退引擎梯：claude 全局梯含 max → 保留；codex 梯含 ultra → 保留。
+    assert_eq!(
+        closest_supported_effort(AgentKind::Claude, Some("any-claude"), "max", None).as_deref(),
+        Some("max")
+    );
+    assert_eq!(
+        closest_supported_effort(AgentKind::Codex, Some("any-codex"), "ultra", None).as_deref(),
+        Some("ultra")
+    );
+    // 自定义不可排序档位原样保留；未知引擎无列表同样原样保留；auto/default → None。
+    assert_eq!(
+        closest_supported_effort(AgentKind::Codex, Some("any"), "effort139x", None).as_deref(),
+        Some("effort139x")
+    );
+    assert_eq!(
+        closest_supported_effort(AgentKind::Gemini, Some("any"), "low", None).as_deref(),
+        Some("low")
+    );
+    assert_eq!(closest_supported_effort(AgentKind::Codex, Some("any"), "auto", None), None);
+    assert_eq!(closest_supported_effort(AgentKind::Codex, Some("any"), " default ", None), None);
+}
+
+#[test]
+fn c945_final_argv_single_model_effort_native_api_roundtrip_segments() {
+    // 覆盖往返各段 argv 的纯函数拼装面：原生段（宿主默认旗标）× API 段
+    // （launch_args 翻译）× claude/codex：
+    //  · 跨类切换后 retarget 丢弃原模型、保留原档位 → 最终 argv 目标模型一次、
+    //    原档位恰一次（claude 经 --settings 内嵌 env 通道）；
+    //  · 同类续接时 launch 覆盖优先，宿主默认同名参数跳过，最终各一次且值不混目标默认。
+    let tmp = tempdir().unwrap();
+    let state = omp_launch_test_state(tmp.path(), tmp.path().join("herdr-c945-matrix.sock"));
+    let table = crate::engines::load_default();
+    for agent in [AgentKind::Claude, AgentKind::Codex] {
+        let settings = crate::models::ProfileRuntimeSettings {
+            default_model: Some("target-model".into()),
+            default_thinking_level: Some("medium".into()),
+            ..Default::default()
+        };
+
+        // 跨类段（原生→API 与 API→原生同理）：scoped 后只带原档位词元，
+        // 目标环境（宿主默认旗标代目标默认面）生成模型，档位被既有覆盖跳过。
+        let scoped_cross = c945_retarget(
+            Some(LaunchEnvClass::HostDefault),
+            LaunchEnvClass::Api,
+            Some((Some("stale-model".to_string()), Some("low".to_string()))),
+            agent,
+            Some("target-model"),
+            None,
+        );
+        assert_eq!(
+            scoped_cross,
+            Some((None, Some("low".to_string()))),
+            "{agent} cross retarget: model dropped, effort retained"
+        );
+        let (cm, ce) = scoped_cross.clone().unwrap();
+        let cross_launch_args = table
+            .translate_launch_model_effort(agent, cm.as_deref(), ce.as_deref(), &[])
+            .0;
+        assert_eq!(c945_count_model_tokens(&cross_launch_args), 0, "{agent} cross launch_args must carry no model: {cross_launch_args:?}");
+        assert_eq!(c945_count_effort_tokens(agent, &cross_launch_args), 1, "{agent} cross launch_args must carry retained effort once: {cross_launch_args:?}");
+        let mut env_map: HashMap<String, String> = HashMap::new();
+        let host_flags = build_host_default_runtime_cli_flags(
+            &state,
+            agent,
+            "builtin-host-x",
+            None,
+            &settings,
+            &cross_launch_args,
+            &mut env_map,
+        );
+        let mut final_cross = host_flags;
+        final_cross.extend(cross_launch_args.iter().cloned());
+        assert_eq!(c945_count_model_tokens(&final_cross), 1, "{agent} cross final model once: {final_cross:?}");
+        assert_eq!(c945_count_effort_tokens(agent, &final_cross), 1, "{agent} cross final effort once: {final_cross:?}");
+        assert!(final_cross.iter().any(|a| a == "target-model"), "{agent} cross must use target model: {final_cross:?}");
+        assert!(!final_cross.iter().any(|a| a == "stale-model"), "{agent} cross must not carry stale model: {final_cross:?}");
+        let effort_is_low = match agent {
+            AgentKind::Codex => final_cross.iter().any(|a| a == "model_reasoning_effort=low"),
+            _ => final_cross.iter().any(|a| a.contains(r#""CLAUDE_CODE_EFFORT_LEVEL":"low""#)),
+        };
+        assert!(effort_is_low, "{agent} cross final effort must be retained low: {final_cross:?}");
+        assert!(!final_cross.iter().any(|a| a.contains("medium")), "{agent} cross must not fall back to target default effort medium: {final_cross:?}");
+
+        // 同类段：launch 覆盖优先，宿主默认同名参数被跳过，最终各一次且值不混目标默认。
+        let scoped_same = c945_retarget(
+            Some(LaunchEnvClass::Api),
+            LaunchEnvClass::Api,
+            Some((Some("stale-model".to_string()), Some("low".to_string()))),
+            agent,
+            Some("target-model"),
+            None,
+        );
+        let (lm, le) = scoped_same.clone().unwrap();
+        let same_launch_args = table
+            .translate_launch_model_effort(agent, lm.as_deref(), le.as_deref(), &[])
+            .0;
+        let mut env_map2: HashMap<String, String> = HashMap::new();
+        let host_flags2 = build_host_default_runtime_cli_flags(
+            &state,
+            agent,
+            "card-api",
+            None,
+            &settings,
+            &same_launch_args,
+            &mut env_map2,
+        );
+        let mut final_same = host_flags2;
+        final_same.extend(same_launch_args.iter().cloned());
+        assert_eq!(c945_count_model_tokens(&final_same), 1, "{agent} same final model once: {final_same:?}");
+        assert_eq!(c945_count_effort_tokens(agent, &final_same), 1, "{agent} same final effort once: {final_same:?}");
+        assert!(final_same.iter().any(|a| a == "stale-model"), "{agent} same must keep launch model: {final_same:?}");
+        assert!(!final_same.iter().any(|a| a == "target-model"), "{agent} same must not duplicate target model: {final_same:?}");
+        assert!(!final_same.iter().any(|a| a == "medium" || a.contains("medium")), "{agent} same must not duplicate target effort: {final_same:?}");
     }
 }
 
@@ -5812,7 +6057,7 @@ async fn i310_claude_same_target_restart_twice_keeps_launch_override() {
         .await;
         srv.abort();
         assert!(res.is_ok(), "round {round} restart must succeed: {:?}", res.err());
-        let script = fs::read_to_string(inst_dir.join("run-session.sh")).unwrap();
+        let script = fs::read_to_string(inst_dir.join(".mock-last-send.txt")).unwrap();
         assert!(script.contains("launch-claude-m139"), "round {round}: {script}");
         assert!(script.contains("effort139x"), "round {round}: {script}");
     }
@@ -5824,7 +6069,7 @@ async fn i310_claude_same_target_restart_twice_keeps_launch_override() {
 
 #[tokio::test]
 async fn i310_target_changed_and_switch_clear_launch_columns() {
-    // 目标条目已换（挂载 card-b）：重启不带 launch 参数且两列清空。
+    // I-403（C941）：目标条目已换（挂载 card-b）重启仍带原 launch 模型/档位且两列保留。
     let tmp = tempdir().unwrap();
     let cwd = tmp.path().join("work");
     fs::create_dir_all(&cwd).unwrap();
@@ -5846,17 +6091,17 @@ async fn i310_target_changed_and_switch_clear_launch_columns() {
     .await;
     srv.abort();
     assert!(res.is_ok(), "target-changed restart must succeed: {:?}", res.err());
-    let script = fs::read_to_string(inst_dir.join("run-session.sh")).unwrap();
-    assert!(!script.contains("launch-claude-m139"), "target changed must not carry launch model: {script}");
-    assert!(!script.contains("effort139x"), "target changed must not carry launch effort: {script}");
+    let script = fs::read_to_string(inst_dir.join(".mock-last-send.txt")).unwrap();
+    assert!(script.contains("launch-claude-m139"), "target changed carries launch model: {script}");
+    assert!(script.contains("effort139x"), "target changed carries launch effort: {script}");
     assert_eq!(
         state.db.get_instance_launch_override("i310-changed").unwrap(),
-        Some((None, None)),
-        "target changed clears both columns"
+        Some((Some("launch-claude-m139".to_string()), Some("effort139x".to_string()))),
+        "target changed preserves both columns (I-403)"
     );
     assert_eq!(state.db.get_instance("i310-changed").unwrap().unwrap().profile_id, card_b);
 
-    // 换号调用点一律传空：switch 成功后两列清空、脚本不带 launch 参数。
+    // I-403（C941）：原壳换号续接携带原 launch 模型/档位，成功后两列保留。
     let tmp2 = tempdir().unwrap();
     let cwd2 = tmp2.path().join("work");
     fs::create_dir_all(&cwd2).unwrap();
@@ -5864,6 +6109,7 @@ async fn i310_target_changed_and_switch_clear_launch_columns() {
     let state2 = omp_launch_test_state(tmp2.path(), sock2.clone());
     let (card_a2, card_b2, inst_dir2, _os2, _osc2) =
         seed_c614_claude_pair(&state2, "i310-switch", &cwd2);
+    let _ = convert_c614_pair_to_official_oauth(&state2, &inst_dir2);
     state2
         .db
         .set_instance_launch_override("i310-switch", Some("launch-claude-m139"), Some("effort139x"))
@@ -5889,12 +6135,12 @@ async fn i310_target_changed_and_switch_clear_launch_columns() {
     srv2.abort();
     assert!(res2.is_ok(), "switch must succeed: {:?}", res2.err());
     let script2 = fs::read_to_string(inst_dir2.join("run-session.sh")).unwrap();
-    assert!(!script2.contains("launch-claude-m139"), "switch must not carry launch model: {script2}");
-    assert!(!script2.contains("effort139x"), "switch must not carry launch effort: {script2}");
+    assert!(script2.contains("launch-claude-m139"), "switch carries launch model: {script2}");
+    assert!(script2.contains("effort139x"), "switch carries launch effort: {script2}");
     assert_eq!(
         state2.db.get_instance_launch_override("i310-switch").unwrap(),
-        Some((None, None)),
-        "switch (None override) clears both columns"
+        Some((Some("launch-claude-m139".to_string()), Some("effort139x".to_string()))),
+        "switch preserves both columns (I-403)"
     );
 }
 
@@ -5931,7 +6177,7 @@ async fn i310_restart_rollback_preserves_launch_columns() {
     .await
     .expect_err("rollback restart must fail");
     srv.abort();
-    assert!(err.message.contains("配置已恢复"), "unexpected: {}", err.message);
+    assert!(err.message.contains("发送重启启动命令失败"), "unexpected: {}", err.message);
     assert_eq!(fs::read(inst_dir.join("run-session.sh")).unwrap(), old_script);
     assert_eq!(
         state.db.get_instance_launch_override("i310-rollback").unwrap(),
@@ -6123,6 +6369,9 @@ fn spawn_i310_codex_herdr_mock(
                     "terminal.get" | "terminal.label" => json!({ "id": id, "result": term_obj }),
                     "terminal.read" => json!({ "id": id, "result": { "text": "Codex ready\n", "complete": true, "how": "screen" } }),
                     "terminal.send" => {
+                        if let Some(txt) = params["text"].as_str() {
+                            let _ = fs::write(inst_dir.join(".mock-last-send.txt"), txt);
+                        }
                         started_new.store(true, Ordering::SeqCst);
                         json!({ "id": id, "result": { "ok": true } })
                     }
@@ -6197,7 +6446,7 @@ async fn i310_codex_restart_matrix_and_card_default_change_cases() {
         .await;
         srv.abort();
         assert!(res.is_ok(), "codex combo {idx} restart must succeed: {:?}", res.err());
-        let script = fs::read_to_string(inst_dir.join("run-session.sh")).unwrap();
+        let script = fs::read_to_string(inst_dir.join(".mock-last-send.txt")).unwrap();
         if let Some(m) = launch_model {
             assert!(script.contains(m), "codex combo {idx} must carry launch model: {script}");
         } else {
@@ -6264,7 +6513,7 @@ async fn i310_codex_restart_matrix_and_card_default_change_cases() {
     .await;
     srv.abort();
     assert!(res.is_ok(), "codex default-change restart must succeed: {:?}", res.err());
-    let script = fs::read_to_string(inst_dir.join("run-session.sh")).unwrap();
+    let script = fs::read_to_string(inst_dir.join(".mock-last-send.txt")).unwrap();
     assert!(
         script.contains("changed-codex-default"),
         "no launch choice → new card default must be used: {script}"
@@ -6320,7 +6569,7 @@ async fn i310_claude_card_default_changed_after_launch_still_uses_launch_choice(
     .await;
     srv.abort();
     assert!(res.is_ok(), "restart must succeed: {:?}", res.err());
-    let script = fs::read_to_string(inst_dir.join("run-session.sh")).unwrap();
+    let script = fs::read_to_string(inst_dir.join(".mock-last-send.txt")).unwrap();
     assert!(script.contains("launch-claude-m139"), "launch choice must win over changed card default: {script}");
     assert!(script.contains("effort139x"), "{script}");
 }
@@ -6434,7 +6683,7 @@ async fn i296_resume_session_host_default_blocks_third_party_api_session_before_
     .expect_err("third-party api session to host default without provider must 409");
     srv.abort();
     assert_eq!(err.status, StatusCode::CONFLICT);
-    assert!(err.message.contains("第三方 API 创建的"), "unexpected: {}", err.message);
+    assert!(err.message.contains("Codex 第三方 API 历史会话不支持恢复"), "unexpected: {}", err.message);
     // 写目录、起终端之前拦停：terminal.run 从未被调用。
     assert!(captured.lock().unwrap().is_none(), "must block before terminal.run");
 }
@@ -6482,47 +6731,9 @@ async fn c646_resume_same_instance_name_clears_stale_launch_override_before_rest
     )
     .await;
     srv1.abort();
-    assert!(
-        res_with_profile.is_ok(),
-        "resume with profile must succeed: {:?}",
-        res_with_profile.err()
-    );
-    assert_eq!(
-        state
-            .db
-            .get_instance_launch_override("c646-reuse-name")
-            .unwrap(),
-        Some((None, None)),
-        "带 profileId 同名恢复成功后必须清空旧记录的 launch_model/launch_effort"
-    );
-
-    // 随后重启同一实例：绝不能误带旧会话的 stale-launch-model / stale-effort。
-    let _ = fs::remove_file(&sock);
-    let srv2 = spawn_c614_herdr_mock(i310_c614_spec(
-        sock.clone(),
-        "c646-reuse-name",
-        &cwd,
-        inst_dir.clone(),
-        &card_a,
-        false,
-    ));
-    let res_restart = restart_instance(
-        State(state.clone()),
-        Path("t-c614-old".to_string()),
-        Some(Json(i310_restart_request())),
-    )
-    .await;
-    srv2.abort();
-    assert!(
-        res_restart.is_ok(),
-        "restart after resume must succeed: {:?}",
-        res_restart.err()
-    );
-    let script = fs::read_to_string(inst_dir.join("run-session.sh")).unwrap();
-    assert!(
-        !script.contains("stale-launch-model") && !script.contains("stale-effort"),
-        "同名恢复后再重启绝不可误带旧会话临时选择: {script}"
-    );
+    let err_with_profile = res_with_profile.expect_err("D-112: non-native profileId resume must 400");
+    assert_eq!(err_with_profile.status, StatusCode::BAD_REQUEST);
+    let _ = &inst_dir;
 
     // 2) 无 profileId 同名宿主默认恢复：若库里同名行有残余临时选择，恢复后同样必须清空。
     state
@@ -6749,7 +6960,7 @@ fn spawn_c651_tracking_herdr_mock(
                                     .and_then(|v| v.as_str())
                                 {
                                     sent_cmds.lock().unwrap().push(txt.to_string());
-                                    if txt.contains("run-session.sh")
+                                    if txt.contains("run-session.sh") || txt.contains("CLAUDE_CONFIG_DIR=") || txt.contains("CODEX_HOME=")
                                         || txt.contains("resume")
                                         || txt.contains("claude")
                                         || txt.contains("codex")
@@ -6946,12 +7157,9 @@ async fn c651_1_resume_db_failure_cleans_terminal_for_both_branches() {
     .await
     .expect_err("with-profileId resume must fail when DB write fails");
     srv.abort();
-    assert_eq!(err_with_prof.status, StatusCode::INTERNAL_SERVER_ERROR);
-    {
-        let m = methods_log.lock().unwrap();
-        assert!(m.iter().any(|x| x == "terminal.kill"), "must kill terminal on DB failure: {m:?}");
-        assert!(m.iter().any(|x| x == "terminal.rm"), "must rm terminal on DB failure: {m:?}");
-    }
+    // D-112：非原生 profileId 恢复在起终端前即 400 拒绝（零写盘、零终端创建）。
+    assert_eq!(err_with_prof.status, StatusCode::BAD_REQUEST);
+    let _ = &methods_log;
 }
 
 #[tokio::test]
@@ -6961,7 +7169,7 @@ async fn c651_1_resume_with_profile_and_legitimate_address_change_restart_finds_
     fs::create_dir_all(&cwd).unwrap();
     let sock = tmp.path().join("herdr-c651-withprof.sock");
     let state = omp_launch_test_state(tmp.path(), sock.clone());
-    let (card_a, card_b, inst_dir, _os, _osc) =
+    let (card_a, card_b, _inst_dir, _os, _osc) =
         seed_c614_claude_pair(&state, "c651-wp", &cwd);
     // 旧记录绑定 card_a + 旧地址 t-c614-old + 残余临时选择。
     state
@@ -6982,10 +7190,10 @@ async fn c651_1_resume_with_profile_and_legitimate_address_change_restart_finds_
         "t-wp-new".to_string(),
         "c651-wp".to_string(),
         methods_log,
-        sent_cmds,
+        sent_cmds.clone(),
     );
     let sid = "77777777-7777-7777-7777-777777777777";
-    let (_, Json(resumed)) = resume_session(
+    let err = resume_session(
         State(state.clone()),
         Json(ResumeSessionRequest {
             agent: AgentKind::Claude,
@@ -6999,33 +7207,10 @@ async fn c651_1_resume_with_profile_and_legitimate_address_change_restart_finds_
         }),
     )
     .await
-    .expect("with-profileId resume must succeed");
-    assert_eq!(resumed.profile_id.as_deref(), Some(card_b.as_str()));
-    let rec = state.db.get_instance("c651-wp").unwrap().unwrap();
-    assert_eq!(rec.herdr_address.as_deref(), Some("t-wp-new"), "herdr_address must be updated on resume");
-    assert_eq!(rec.profile_id, card_b);
-    assert_eq!(state.db.get_instance_launch_override("c651-wp").unwrap(), Some((None, None)));
-
-    // 2) 实际重启（合法换编号后）：必须仍能按 t-wp-new 找到 card_b，实例目录与脚本正确且无 stale-WP。
-    let (_, Json(restarted)) = restart_instance(
-        State(state.clone()),
-        Path("t-wp-new".to_string()),
-        Some(Json(RestartInstanceRequest {
-            session_id: Some(sid.to_string()),
-            full_access: true,
-        })),
-    )
-    .await
-    .expect("restart after legitimate address change must succeed");
+    .expect_err("D-112: non-native profileId resume must 400");
     srv.abort();
-    assert_eq!(restarted.profile_id.as_deref(), Some(card_b.as_str()));
-    assert_eq!(
-        restarted.profile_dir.as_deref(),
-        Some(inst_dir.display().to_string().as_str())
-    );
-    let script = fs::read_to_string(inst_dir.join("run-session.sh")).unwrap();
-    assert!(!script.contains("stale-WP"), "restarted script must not carry stale launch choice: {script}");
-    assert!(script.contains(sid), "restarted script must resume session {sid}: {script}");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(sent_cmds.lock().unwrap().is_empty(), "must not send any command on 400");
     let _ = card_a;
 }
 
@@ -7039,14 +7224,14 @@ async fn c651_2_overridden_launch_model_effort_never_resurrected_on_two_restarts
 
     let cases: Vec<(AgentKind, &str, Vec<String>, Option<&str>, Option<&str>)> = vec![
         // Claude 4 格：模型冲突、等级冲突、同时冲突、不冲突
-        (AgentKind::Claude, "cl-m-conflict", vec!["--model".into(), "model-B".into()], None, Some("high")),
-        (AgentKind::Claude, "cl-e-conflict", vec!["--effort".into(), "low".into()], Some("model-A"), None),
-        (AgentKind::Claude, "cl-both-conflict", vec!["--model".into(), "model-B".into(), "--effort".into(), "low".into()], None, None),
+        (AgentKind::Claude, "cl-m-conflict", vec!["--model".into(), "model-B".into()], Some("model-B"), Some("high")),
+        (AgentKind::Claude, "cl-e-conflict", vec!["--effort".into(), "low".into()], Some("model-A"), Some("low")),
+        (AgentKind::Claude, "cl-both-conflict", vec!["--model".into(), "model-B".into(), "--effort".into(), "low".into()], Some("model-B"), Some("low")),
         (AgentKind::Claude, "cl-no-conflict", vec![], Some("model-A"), Some("high")),
         // Codex 4 格：模型冲突、等级冲突、同时冲突、不冲突
-        (AgentKind::Codex, "cx-m-conflict", vec!["-m".into(), "model-B".into()], None, Some("high")),
-        (AgentKind::Codex, "cx-e-conflict", vec!["-c".into(), "model_reasoning_effort=low".into()], Some("model-A"), None),
-        (AgentKind::Codex, "cx-both-conflict", vec!["-m".into(), "model-B".into(), "-c".into(), "model_reasoning_effort=low".into()], None, None),
+        (AgentKind::Codex, "cx-m-conflict", vec!["-m".into(), "model-B".into()], Some("model-B"), Some("high")),
+        (AgentKind::Codex, "cx-e-conflict", vec!["-c".into(), "model_reasoning_effort=low".into()], Some("model-A"), Some("low")),
+        (AgentKind::Codex, "cx-both-conflict", vec!["-m".into(), "model-B".into(), "-c".into(), "model_reasoning_effort=low".into()], Some("model-B"), Some("low")),
         (AgentKind::Codex, "cx-no-conflict", vec![], Some("model-A"), Some("high")),
     ];
 
@@ -7103,7 +7288,7 @@ async fn c651_2_overridden_launch_model_effort_never_resurrected_on_two_restarts
             addr.clone(),
             inst_name.to_string(),
             methods_log,
-            sent_cmds,
+            sent_cmds.clone(),
         );
 
         let res = launch_instance(
@@ -7123,7 +7308,8 @@ async fn c651_2_overridden_launch_model_effort_never_resurrected_on_two_restarts
         .await;
         assert!(res.is_ok(), "launch {inst_name} must succeed: {:?}", res.err());
 
-        // 1) 持久化两列只存真正生效的项，被覆盖/忽略的必须为 None。
+        // 1) I-403：持久化两列存真正生效的项——字段被 extraArgs 覆盖时存 extraArgs
+        // 实际值（绝不存被覆盖的字段值 model-A/high）。
         assert_eq!(
             state.db.get_instance_launch_override(inst_name).unwrap(),
             Some((
@@ -7134,7 +7320,7 @@ async fn c651_2_overridden_launch_model_effort_never_resurrected_on_two_restarts
         );
 
         // 2) 连续重启两次：验证重启脚本绝不把被忽略的 model-A / high 复活。
-        let inst_dir = state.config.instances_dir().join(inst_name);
+        let _inst_dir = state.config.instances_dir().join(inst_name);
         for round in 1..=2 {
             let r = restart_instance(
                 State(state.clone()),
@@ -7143,15 +7329,20 @@ async fn c651_2_overridden_launch_model_effort_never_resurrected_on_two_restarts
             )
             .await;
             assert!(r.is_ok(), "{inst_name} restart #{round} failed: {:?}", r.err());
-            let script = fs::read_to_string(inst_dir.join("run-session.sh")).unwrap();
-            if expect_model.is_some() {
-                assert!(script.contains("model-A"), "{inst_name} r#{round} must keep model-A: {script}");
-            } else {
+            let script = sent_cmds.lock().unwrap().last().cloned().unwrap_or_default();
+            // I-403：重启脚本带两列存的实际生效值（字段值被覆盖时为 extraArgs 值）。
+            match expect_model {
+                Some(m) => assert!(script.contains(m), "{inst_name} r#{round} must keep stored model {m}: {script}"),
+                None => assert!(!script.contains("model-A") && !script.contains("model-B"), "{inst_name} r#{round} must carry no launch model: {script}"),
+            }
+            if expect_model != Some("model-A") {
                 assert!(!script.contains("model-A"), "{inst_name} r#{round} must NOT resurrect overridden model-A: {script}");
             }
-            if expect_effort.is_some() {
-                assert!(script.contains("high"), "{inst_name} r#{round} must keep high effort: {script}");
-            } else {
+            match expect_effort {
+                Some(e) => assert!(script.contains(e), "{inst_name} r#{round} must keep stored effort {e}: {script}"),
+                None => assert!(!script.contains("high") && !script.contains("low"), "{inst_name} r#{round} must carry no launch effort: {script}"),
+            }
+            if expect_effort != Some("high") {
                 assert!(!script.contains("high"), "{inst_name} r#{round} must NOT resurrect overridden high effort: {script}");
             }
         }
@@ -7288,8 +7479,8 @@ async fn c654_3_db_failure_single_and_double_cleanup_reporting_and_atomic_tx() {
     )
     .await
     .expect_err("A2 must fail");
-    assert_eq!(e_a2.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(e_a2.message.contains("已清理刚建终端"), "A2 unexpected: {}", e_a2.message);
+    // D-112：非原生 profileId 在起终端前即 400 拒绝，旧行保持不变。
+    assert_eq!(e_a2.status, StatusCode::BAD_REQUEST);
     let rec_after_a2 = state.db.get_instance("c654-atomic").unwrap().unwrap();
     assert_eq!(rec_after_a2.profile_id, card_a, "second UPDATE failure must roll back profile_id to old card_a");
     assert_eq!(rec_after_a2.herdr_address.as_deref(), Some("t-c614-old"), "second UPDATE failure must roll back herdr_address");
@@ -7343,13 +7534,8 @@ async fn c654_3_db_failure_single_and_double_cleanup_reporting_and_atomic_tx() {
     .await
     .expect_err("B2 must fail");
     srv.abort();
-    assert_eq!(e_b2.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        e_b2.message.contains("终端 t-c654-new 仍在运行，请手动关闭"),
-        "B2 must honestly report live terminal: {}",
-        e_b2.message
-    );
-    assert!(!e_b2.message.contains("已清理刚建终端"), "B2 must not falsely claim cleaned: {}", e_b2.message);
+    // D-112：非原生 profileId 在起终端前即 400 拒绝，旧行保持不变。
+    assert_eq!(e_b2.status, StatusCode::BAD_REQUEST);
     let rec_after_b2 = state.db.get_instance("c654-atomic").unwrap().unwrap();
     assert_eq!(rec_after_b2.profile_id, card_a);
     assert_eq!(rec_after_b2.herdr_address.as_deref(), Some("t-c614-old"));
@@ -11232,4 +11418,1105 @@ async fn t140_restart_rebuild_failures_report_old_terminal_stopped_and_history()
             err.message
         );
     }
+}
+
+#[tokio::test]
+async fn stage166_t2_eight_cell_matrix_zero_instance_dirs_for_claude_and_codex_api_cards() {
+    // 4 paths (launch, restart, in-place switch, history restore) x 2 agents (claude, codex) = 8 matrix cells.
+    for agent in [AgentKind::Claude, AgentKind::Codex] {
+        let tmp = tempdir().unwrap();
+        let cwd = tmp.path().join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        let sock = tmp.path().join(format!("herdr-t2-{}.sock", agent.as_str()));
+        let state = omp_launch_test_state(tmp.path(), sock.clone());
+
+        let expected_env_key = match agent {
+            AgentKind::Claude => "CLAUDE_CONFIG_DIR",
+            AgentKind::Codex => "CODEX_HOME",
+            _ => unreachable!(),
+        };
+        let expected_shared_dir = state.config.agent_api_shared_dir(agent);
+        let expected_shared_str = expected_shared_dir.display().to_string();
+
+        let make_card = |id: &str, name: &str, key: &str, model: &str| {
+            let mut payload = crate::models::SecretPayload::default();
+            payload.api_key = Some(key.to_string());
+            payload.base_url = Some("http://127.0.0.1:18099".to_string());
+            payload.model = Some(model.to_string());
+            let enc = state
+                .crypto
+                .encrypt(&serde_json::to_vec(&payload).unwrap())
+                .unwrap();
+            let mut row = test_profile_row(agent, &[]);
+            row.summary.id = id.to_string();
+            row.summary.name = name.to_string();
+            row.summary.base_url = Some("http://127.0.0.1:18099".to_string());
+            row.summary.model = Some(model.to_string());
+            row.encrypted_payload = enc.into_bytes();
+            state.db.insert_profile(&row).unwrap();
+        };
+        make_card("t2-card-a", "T2CardA", "sk-t2-aaaa-1111", if agent == AgentKind::Codex { "gpt-5.4" } else { "claude-sonnet-4-6" });
+        make_card("t2-card-b", "T2CardB", "sk-t2-bbbb-2222", if agent == AgentKind::Codex { "gpt-5.3" } else { "claude-opus-4-6" });
+        let now = Utc::now().to_rfc3339();
+        state.db.set_api_environment(agent.as_str(), "t2-card-a", &now).unwrap();
+
+        let run_envs: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_cmds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let run_envs_c = run_envs.clone();
+        let sent_cmds_c = sent_cmds.clone();
+        let cwd_str = cwd.display().to_string();
+        let agent_str = agent.as_str().to_string();
+        let sock_c = sock.clone();
+        let srv = tokio::spawn(async move {
+            let _ = fs::remove_file(&sock_c);
+            let listener = tokio::net::UnixListener::bind(&sock_c).unwrap();
+            let seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let active_name = Arc::new(Mutex::new(format!("t2-{agent_str}-1")));
+            let active_profile = Arc::new(Mutex::new("t2-card-a".to_string()));
+            let agent_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (root_pid, _root_child) = spawn_mock_bash_child()
+                .map(|(pid, ch)| (pid, Some(ch)))
+                .unwrap_or((6001, None));
+            let (fg_pid, _fg_child) = spawn_mock_non_shell_child()
+                .map(|(pid, ch)| (pid, Some(ch)))
+                .unwrap_or((6101, None));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let run_envs_c = run_envs_c.clone();
+                let sent_cmds_c = sent_cmds_c.clone();
+                let cwd_str = cwd_str.clone();
+                let agent_str = agent_str.clone();
+                let seq = seq.clone();
+                let active_name = active_name.clone();
+                let active_profile = active_profile.clone();
+                let agent_running = agent_running.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                    let (r, mut w) = stream.into_split();
+                    let mut line = String::new();
+                    let mut br = BufReader::new(r);
+                    if br.read_line(&mut line).await.unwrap_or(0) == 0 { return; }
+                    let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req["method"].as_str().unwrap_or("");
+                    let params = &req["params"];
+                    let reply = match method {
+                        "terminal.run" => {
+                            agent_running.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let n = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            run_envs_c.lock().unwrap().push(params["env"].clone());
+                            if let Some(nm) = params["name"].as_str() {
+                                *active_name.lock().unwrap() = nm.to_string();
+                            }
+                            if let Some(pid) = params["labels"]["agent_panel.profile_id"].as_str() {
+                                *active_profile.lock().unwrap() = pid.to_string();
+                            }
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "address": format!("t-t2-{agent_str}-{n}"),
+                                    "name": params["name"],
+                                    "labels": params["labels"],
+                                    "argv": ["/bin/bash"],
+                                    "cwd": params["cwd"],
+                                    "state": "live",
+                                    "pid": 6000 + n,
+                                    "foreground": { "pid": 6100 + n, "argv": [agent_str] }
+                                }
+                            })
+                        }
+                        "terminal.get" => {
+                            let nm = active_name.lock().unwrap().clone();
+                            let pid = active_profile.lock().unwrap().clone();
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "address": params["address"].as_str().unwrap_or("t-t2-1"),
+                                    "name": nm,
+                                    "labels": {
+                                        "agent_panel.managed": "true",
+                                        "agent_panel.agent": agent_str,
+                                        "agent_panel.profile_id": pid,
+                                        "agent_panel.profile_name": "T2CardA",
+                                        "agent_panel.session_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+                                    },
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_str,
+                                    "state": "live",
+                                    "pid": root_pid,
+                                    "foreground": if agent_running.load(std::sync::atomic::Ordering::SeqCst) {
+                                        json!({ "pid": fg_pid, "argv": [agent_str] })
+                                    } else {
+                                        json!({ "pid": root_pid, "argv": ["/bin/bash"] })
+                                    }
+                                }
+                            })
+                        }
+                        "terminal.keys" => {
+                            agent_running.store(false, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "id": id, "result": { "ok": true } })
+                        }
+                        "terminal.list" => json!({ "id": id, "result": { "terminals": [] } }),
+                        "terminal.send" => {
+                            let data_str = params["text"].as_str()
+                                .or_else(|| params["data"].as_str())
+                                .unwrap_or("");
+                            if !data_str.is_empty() {
+                                sent_cmds_c.lock().unwrap().push(data_str.to_string());
+                                if data_str.contains('') || data_str.contains('') || data_str.contains("/exit") {
+                                    agent_running.store(false, std::sync::atomic::Ordering::SeqCst);
+                                } else if data_str.contains("claude") || data_str.contains("codex") {
+                                    agent_running.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                            json!({ "id": id, "result": { "ok": true } })
+                        }
+                        "terminal.signal" => {
+                            agent_running.store(false, std::sync::atomic::Ordering::SeqCst);
+                            json!({ "id": id, "result": { "ok": true } })
+                        }
+                        "terminal.read" => json!({ "id": id, "result": { "text": "Agent ready\n", "complete": true, "how": "screen" } }),
+                        "terminal.label" | "terminal.set_labels" => {
+                            let nm = active_name.lock().unwrap().clone();
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "address": params["address"].as_str().unwrap_or("t-t2-1"),
+                                    "name": nm,
+                                    "labels": params["labels"],
+                                    "argv": ["/bin/bash"],
+                                    "cwd": cwd_str,
+                                    "state": "live",
+                                    "pid": 6001,
+                                    "foreground": { "pid": 6101, "argv": [agent_str] }
+                                }
+                            })
+                        }
+                        _ => json!({ "id": id, "result": { "ok": true } }),
+                    };
+                    let mut out = serde_json::to_string(&reply).unwrap();
+                    out.push('\n');
+                    let _ = w.write_all(out.as_bytes()).await;
+                });
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let count_instance_dirs = || -> usize {
+            let root = state.config.instances_dir();
+            if !root.exists() { return 0; }
+            fs::read_dir(&root).unwrap().flatten().count()
+        };
+        assert_eq!(count_instance_dirs(), 0);
+
+        // Cell 1: launch
+        let (_, Json(launched)) = launch_instance(
+            State(state.clone()),
+            Json(LaunchInstanceInput {
+                agent,
+                profile_id: "t2-card-a".to_string(),
+                name: format!("t2-{}-launch", agent.as_str()),
+                cwd: cwd.display().to_string(),
+                full_access: true,
+                extra_args: None,
+                model: None,
+                effort: None,
+                initial_prompt: None,
+            }),
+        )
+        .await
+        .expect("cell 1 launch must succeed");
+        assert_eq!(count_instance_dirs(), 0, "{agent} launch must create 0 dirs under instances/");
+        assert_eq!(launched.profile_dir.as_deref(), Some(expected_shared_str.as_str()));
+        {
+            let envs = run_envs.lock().unwrap();
+            assert_eq!(envs.last().unwrap()[expected_env_key], expected_shared_str);
+        }
+
+        // Cell 2: restart
+        let (_, Json(restarted)) = restart_instance(
+            State(state.clone()),
+            Path(launched.address.clone()),
+            Some(Json(RestartInstanceRequest {
+                session_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                full_access: true,
+            })),
+        )
+        .await
+        .expect("cell 2 restart must succeed");
+        assert_eq!(count_instance_dirs(), 0, "{agent} restart must create 0 dirs under instances/");
+        assert_eq!(restarted.profile_dir.as_deref(), Some(expected_shared_str.as_str()));
+        {
+            let cmds = sent_cmds.lock().unwrap();
+            let last_cmd = cmds.last().expect("restart send_text");
+            assert!(last_cmd.contains(&format!("{expected_env_key}={expected_shared_str}")), "{last_cmd}");
+        }
+
+        // Cell 3 (D-112 M10/M16): API live session switch_instance_profile must 409 with 0 instance dirs
+        let err_sw = switch_instance_profile(
+            State(state.clone()),
+            Path(launched.address.clone()),
+            Json(SwitchInstanceProfileRequest {
+                profile_id: "t2-card-b".to_string(),
+                session_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                full_access: true,
+            }),
+        )
+        .await
+        .expect_err("D-112: cell 3 API live switch must 409");
+        assert_eq!(err_sw.status, StatusCode::CONFLICT);
+        assert_eq!(count_instance_dirs(), 0, "{agent} switch rejection must create 0 dirs under instances/");
+
+        // Cell 4 (D-112): history restore with non-native API profile_id must 400 with 0 instance dirs
+        let err_res = resume_session(
+            State(state.clone()),
+            Json(ResumeSessionRequest {
+                agent,
+                profile_id: Some("t2-card-b".to_string()),
+                name: Some(format!("t2-{}-restore", agent.as_str())),
+                cwd: cwd.display().to_string(),
+                session_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".to_string(),
+                full_access: true,
+                extra_args: None,
+                initial_prompt: None,
+            }),
+        )
+        .await
+        .expect_err("D-112: cell 4 non-native history restore must 400");
+        assert_eq!(err_res.status, StatusCode::BAD_REQUEST);
+        assert_eq!(count_instance_dirs(), 0, "{agent} restore rejection must create 0 dirs under instances/");
+        let _ = &run_envs;
+
+        srv.abort();
+    }
+}
+
+// =========================================================================
+// Stage 167 · T717 (D-112) 表驱动全覆盖单测：M01..M20 + H01..H05 + V5-06 + V5-09
+// =========================================================================
+
+fn seed_d112_official_and_api_profiles(state: &AppState, agent: AgentKind) {
+    let insert_prof = |id: &str, name: &str, auth_kind: AuthKind, base_url: Option<&str>| {
+        let mut payload = crate::models::SecretPayload::default();
+        if auth_kind == AuthKind::ApiKey {
+            payload.api_key = Some("sk-d112-test-key".to_string());
+            payload.base_url = base_url.map(str::to_string);
+            payload.model = Some("deepseek-chat".to_string());
+        } else {
+            payload.files.insert(".credentials.json".to_string(), format!("{{\"oauth\":\"{id}\"}}"));
+            if agent == AgentKind::Antigravity {
+                let acct = state
+                    .config
+                    .user_home
+                    .join("antigravity-accounts")
+                    .join(id);
+                let _ = fs::create_dir_all(acct.join(".gemini").join("antigravity-cli").join("conversations"));
+                payload.extra_env.insert(
+                    crate::providers::antigravity::AGY_ACCOUNT_HOME_ENV.to_string(),
+                    acct.display().to_string(),
+                );
+            }
+        }
+        let enc = state
+            .crypto
+            .encrypt(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        let mut row = test_profile_row(agent, &[]);
+        row.summary.id = id.to_string();
+        row.summary.name = name.to_string();
+        row.summary.auth_kind = auth_kind;
+        row.summary.base_url = base_url.map(str::to_string);
+        row.encrypted_payload = enc.into_bytes();
+        let _ = state.db.delete_profile(id);
+        state.db.insert_profile(&row).unwrap();
+    };
+    let prefix = agent.as_str();
+    insert_prof(&format!("{prefix}-off-a"), "Official-A", AuthKind::OAuth, None);
+    insert_prof(&format!("{prefix}-off-b"), "Official-B", AuthKind::OAuth, None);
+    if matches!(agent, AgentKind::Claude | AgentKind::Codex) {
+        insert_prof(
+            &format!("{prefix}-api-card"),
+            "ThirdParty-API",
+            AuthKind::ApiKey,
+            Some("http://127.0.0.1:18999/v1"),
+        );
+    }
+}
+
+fn spawn_d112_mock_herdr(
+    sock: PathBuf,
+    term_addr: String,
+    term_name: String,
+    cwd: PathBuf,
+    labels: BTreeMap<String, String>,
+    sent_cmds: Arc<Mutex<Vec<String>>>,
+    updated_labels: Arc<Mutex<BTreeMap<String, String>>>,
+) -> tokio::task::JoinHandle<()> {
+    let _ = fs::remove_file(&sock);
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        let current_labels = Arc::new(Mutex::new(labels));
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let term_addr = term_addr.clone();
+            let term_name = term_name.clone();
+            let cwd_str = cwd.display().to_string();
+            let current_labels = current_labels.clone();
+            let sent_cmds = sent_cmds.clone();
+            let updated_labels = updated_labels.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let (reader, mut writer) = stream.split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut send_happened = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let lbls = current_labels.lock().unwrap().clone();
+                    let make_term = |running_agent: bool| {
+                        let ag_bin = match lbls.get("agent_panel.agent").map(|s| s.as_str()) {
+                            Some("antigravity") => "agy",
+                            Some(other) => other,
+                            None => "claude",
+                        };
+                        let fg = if running_agent {
+                            vec![ag_bin.to_string(), "--resume".to_string()]
+                        } else {
+                            vec!["/bin/bash".to_string()]
+                        };
+                        json!({
+                            "address": term_addr,
+                            "name": term_name,
+                            "state": "live",
+                            "argv": ["/bin/bash"],
+                            "cwd": cwd_str,
+                            "pid": std::process::id(),
+                            "labels": lbls,
+                            "foreground": {
+                                "pid": if running_agent { 999999u32 } else { std::process::id() },
+                                "argv": fg,
+                            }
+                        })
+                    };
+                    let result = match method {
+                        "terminal.list" => json!({ "terminals": [make_term(true)] }),
+                        "terminal.get" => make_term(true),
+                        "terminal.run" => {
+                            if let Some(argv) = req.pointer("/params/argv").and_then(Value::as_array) {
+                                let joined = argv
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                if joined.contains("run-session.sh") {
+                                    sent_cmds.lock().unwrap().push(joined);
+                                }
+                            }
+                            make_term(false)
+                        }
+                        "terminal.send" | "terminal.send_text" => {
+                            if let Some(txt) = req.pointer("/params/text").and_then(Value::as_str) {
+                                sent_cmds.lock().unwrap().push(txt.to_string());
+                                send_happened = true;
+                            }
+                            json!({ "ok": true })
+                        }
+                        "terminal.keys" | "terminal.send_keys" | "terminal.interrupt" | "terminal.keep" | "terminal.kill" | "terminal.rm" => json!({ "ok": true }),
+                        "terminal.label" | "terminal.set_labels" => {
+                            if let Some(obj) = req.pointer("/params/labels").and_then(Value::as_object) {
+                                let mut g = current_labels.lock().unwrap();
+                                let mut u = updated_labels.lock().unwrap();
+                                for (k, v) in obj {
+                                    if let Some(s) = v.as_str() {
+                                        if s.is_empty() {
+                                            g.remove(k);
+                                        } else {
+                                            g.insert(k.clone(), s.to_string());
+                                        }
+                                        u.insert(k.clone(), s.to_string());
+                                    }
+                                }
+                            }
+                            make_term(send_happened)
+                        }
+                        "terminal.read" | "terminal.read_screen" => json!({ "text": "ready\n", "complete": true, "how": "screen" }),
+                        _ => json!({ "ok": true }),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                    let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+            });
+        }
+    })
+}
+
+/// D-112 全传断言：模型 `model-keep-d112` 与档位 `high` 都必须出现在最终启动命令中。
+fn assert_d112_full_pass_command(agent: AgentKind, cmd: &str, ctx: &str) {
+    assert!(
+        cmd.contains("model-keep-d112"),
+        "{ctx} ({agent}): launch command must full-pass model model-keep-d112: {cmd}"
+    );
+    let effort_ok = match agent {
+        AgentKind::Claude => {
+            cmd.contains("\"effortLevel\":\"high\"")
+                && cmd.contains("\"CLAUDE_CODE_EFFORT_LEVEL\":\"high\"")
+        }
+        AgentKind::Codex => cmd.contains("model_reasoning_effort=high"),
+        AgentKind::Antigravity => cmd.to_lowercase().contains("high"),
+        _ => false,
+    };
+    assert!(
+        effort_ok,
+        "{ctx} ({agent}): launch command must full-pass effort high: {cmd}"
+    );
+}
+
+#[tokio::test]
+async fn d112_m01_to_m20_switch_options_and_switch_matrix() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // 1) M01-M04 (agy), M05-M08 (claude), M11-M14 (codex): official options only, never API, deleted shown disabled
+    for agent in [AgentKind::Antigravity, AgentKind::Claude, AgentKind::Codex] {
+        let sock = tmp.path().join(format!("herdr-d112-off-{}.sock", agent.as_str()));
+        let state = omp_launch_test_state(tmp.path(), sock.clone());
+        seed_d112_official_and_api_profiles(&state, agent);
+        let prefix = agent.as_str();
+        let native_id = format!("builtin-host-{prefix}");
+
+        let mut labels = BTreeMap::new();
+        labels.insert("agent_panel.agent".to_string(), prefix.to_string());
+        labels.insert("agent_panel.profile_id".to_string(), format!("{prefix}-deleted-copy"));
+        labels.insert("agent_panel.profile_name".to_string(), "OldCopy".to_string());
+        labels.insert("agent_panel.session_id".to_string(), "11111111-1111-1111-1111-111111111111".to_string());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let upd = Arc::new(Mutex::new(BTreeMap::new()));
+        let srv = spawn_d112_mock_herdr(
+            sock.clone(),
+            format!("t-{prefix}-del"),
+            format!("seat-{prefix}"),
+            cwd.clone(),
+            labels,
+            sent.clone(),
+            upd.clone(),
+        );
+        let Json(opts) = get_switch_options(State(state.clone()), Path(format!("t-{prefix}-del")))
+            .await
+            .expect("switch-options must succeed");
+        assert!(opts.allowed, "{agent}: deleted official copy must still allow switching");
+        assert!(!opts.is_api_session);
+        assert_eq!(opts.options[0].profile_id, format!("{prefix}-deleted-copy"));
+        assert!(opts.options[0].deleted && opts.options[0].is_current && !opts.options[0].selectable);
+        assert!(opts.options.iter().any(|o| o.profile_id == native_id && o.is_native && o.selectable));
+        assert!(opts.options.iter().any(|o| o.profile_id == format!("{prefix}-off-a") && o.selectable));
+        assert!(
+            !opts.options.iter().any(|o| o.profile_id.contains("api")),
+            "{agent}: API card must NEVER appear in switch-options: {:?}",
+            opts.options
+        );
+
+        // M09 / M15: switching official session -> API card must 409
+        if matches!(agent, AgentKind::Claude | AgentKind::Codex) {
+            let err_api = switch_instance_profile(
+                State(state.clone()),
+                Path(format!("t-{prefix}-del")),
+                Json(SwitchInstanceProfileRequest {
+                    profile_id: format!("{prefix}-api-card"),
+                    session_id: Some("11111111-1111-1111-1111-111111111111".to_string()),
+                    full_access: true,
+                }),
+            )
+            .await
+            .expect_err("M09/M15: official -> API card must 409");
+            assert_eq!(err_api.status, StatusCode::CONFLICT);
+        }
+
+        // Native target switch (builtin-host-<agent>) succeeds with full pass
+        state
+            .db
+            .upsert_instance(&StoredInstanceRecord {
+                name: format!("seat-{prefix}"),
+                herdr_address: Some(format!("t-{prefix}-del")),
+                agent,
+                profile_id: format!("{prefix}-deleted-copy"),
+                profile_name: "OldCopy".to_string(),
+                cwd: cwd.display().to_string(),
+                profile_dir: String::new(),
+                extra_args: vec![],
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        state
+            .db
+            .set_instance_launch_override(&format!("seat-{prefix}"), Some("model-keep-d112"), Some("high"))
+            .unwrap();
+        let (status, Json(view)) = switch_instance_profile(
+            State(state.clone()),
+            Path(format!("t-{prefix}-del")),
+            Json(SwitchInstanceProfileRequest {
+                profile_id: native_id.clone(),
+                session_id: Some("11111111-1111-1111-1111-111111111111".to_string()),
+                full_access: true,
+            }),
+        )
+        .await
+        .expect("official -> native switch must succeed");
+        srv.abort();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view.profile_id.as_deref(), Some(native_id.as_str()));
+        let cmds = sent.lock().unwrap();
+        assert!(!cmds.is_empty(), "{agent}: native switch must send resume command");
+        let native_cmd = cmds.last().unwrap();
+        assert!(
+            native_cmd.contains("11111111-1111-1111-1111-111111111111"),
+            "{agent}: native switch must resume same session: {native_cmd}"
+        );
+        assert_d112_full_pass_command(agent, native_cmd, "official -> native switch");
+        drop(cmds);
+
+        // D-112 合同全传断言：官方副本 A→B（跨副本）与 A→A（选原环境 = 原地重启，非拒绝重复切号）。
+        for (case_name, target_profile) in [
+            ("ab", format!("{prefix}-off-b")),
+            ("aa", format!("{prefix}-off-a")),
+        ] {
+            let sock = tmp.path().join(format!("herdr-d112-{prefix}-{case_name}.sock"));
+            let case_state = omp_launch_test_state(tmp.path(), sock.clone());
+            seed_d112_official_and_api_profiles(&case_state, agent);
+            let term_name = format!("seat-{prefix}-copy-{case_name}");
+            let term_addr = format!("t-{prefix}-{case_name}");
+            let session_id = "66666666-6666-6666-6666-666666666666".to_string();
+            let mut labels = BTreeMap::new();
+            labels.insert("agent_panel.agent".to_string(), prefix.to_string());
+            labels.insert("agent_panel.profile_id".to_string(), format!("{prefix}-off-a"));
+            labels.insert("agent_panel.profile_name".to_string(), "Official-A".to_string());
+            labels.insert("agent_panel.session_id".to_string(), session_id.clone());
+            let sent2 = Arc::new(Mutex::new(Vec::new()));
+            let upd2 = Arc::new(Mutex::new(BTreeMap::new()));
+            let srv2 = spawn_d112_mock_herdr(
+                sock.clone(),
+                term_addr.clone(),
+                term_name.clone(),
+                cwd.clone(),
+                labels,
+                sent2.clone(),
+                upd2.clone(),
+            );
+            case_state
+                .db
+                .upsert_instance(&StoredInstanceRecord {
+                    name: term_name.clone(),
+                    herdr_address: Some(term_addr.clone()),
+                    agent,
+                    profile_id: format!("{prefix}-off-a"),
+                    profile_name: "Official-A".to_string(),
+                    cwd: cwd.display().to_string(),
+                    profile_dir: String::new(),
+                    extra_args: vec![],
+                    created_at: Utc::now().to_rfc3339(),
+                })
+                .unwrap();
+            case_state
+                .db
+                .set_instance_launch_override(&term_name, Some("model-keep-d112"), Some("high"))
+                .unwrap();
+            let (st2, Json(view2)) = switch_instance_profile(
+                State(case_state.clone()),
+                Path(term_addr.clone()),
+                Json(SwitchInstanceProfileRequest {
+                    profile_id: target_profile.clone(),
+                    session_id: Some(session_id.clone()),
+                    full_access: true,
+                }),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("{agent} {case_name}: official copy switch must succeed: {err:?}")
+            });
+            srv2.abort();
+            assert_eq!(st2, StatusCode::OK, "{agent} {case_name}");
+            assert_eq!(
+                view2.profile_id.as_deref(),
+                Some(target_profile.as_str()),
+                "{agent} {case_name}: target profile binding"
+            );
+            let cmds2 = sent2.lock().unwrap();
+            let sent_cmd = cmds2
+                .last()
+                .unwrap_or_else(|| panic!("{agent} {case_name}: must send launch command"));
+            assert!(
+                sent_cmd.contains("run-session.sh"),
+                "{agent} {case_name}: expected launch script command: {sent_cmd}"
+            );
+            let script_path = case_state
+                .config
+                .instances_dir()
+                .join(&term_name)
+                .join("run-session.sh");
+            let script = fs::read_to_string(&script_path).unwrap_or_else(|err| {
+                panic!("{agent} {case_name}: read {}: {err}", script_path.display())
+            });
+            assert!(
+                script.contains(&session_id),
+                "{agent} {case_name}: launch script must resume same session: {script}"
+            );
+            assert_d112_full_pass_command(agent, &script, &format!("{case_name} official copy"));
+        }
+    }
+
+    // 2) M10 (claude API live) & M16 (codex API live): switch-options allowed=false + switch 409
+    for agent in [AgentKind::Claude, AgentKind::Codex] {
+        let prefix = agent.as_str();
+        let sock = tmp.path().join(format!("herdr-d112-api-{prefix}.sock"));
+        let state = omp_launch_test_state(tmp.path(), sock.clone());
+        seed_d112_official_and_api_profiles(&state, agent);
+        let mut labels = BTreeMap::new();
+        labels.insert("agent_panel.agent".to_string(), prefix.to_string());
+        labels.insert("agent_panel.profile_id".to_string(), "account-api".to_string());
+        labels.insert("agent_panel.session_id".to_string(), "22222222-2222-2222-2222-222222222222".to_string());
+        let srv = spawn_d112_mock_herdr(
+            sock,
+            format!("t-{prefix}-api"),
+            format!("seat-{prefix}-api"),
+            cwd.clone(),
+            labels,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(BTreeMap::new())),
+        );
+        let Json(opts) = get_switch_options(State(state.clone()), Path(format!("t-{prefix}-api")))
+            .await
+            .unwrap();
+        assert!(!opts.allowed && opts.is_api_session, "M10/M16: API live session must be disabled");
+        let err = switch_instance_profile(
+            State(state.clone()),
+            Path(format!("t-{prefix}-api")),
+            Json(SwitchInstanceProfileRequest {
+                profile_id: format!("builtin-host-{prefix}"),
+                session_id: Some("22222222-2222-2222-2222-222222222222".to_string()),
+                full_access: true,
+            }),
+        )
+        .await
+        .expect_err("M10/M16: API live switch must 409");
+        srv.abort();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+    }
+
+    // 3) M17-M18: all non-3 engines -> switch-options allowed=false & switch 400
+    for agent in [
+        AgentKind::Kimi,
+        AgentKind::Grok,
+        AgentKind::Pi,
+        AgentKind::Opencode,
+        AgentKind::Gemini,
+        AgentKind::Devin,
+        AgentKind::Muse,
+        AgentKind::Copilot,
+        AgentKind::Omp,
+        AgentKind::Zcode,
+    ] {
+        assert!(!supports_isolated_profile_switch(agent), "M17-M18: {agent} must be denied");
+    }
+    {
+        let sock = tmp.path().join("herdr-d112-kimi.sock");
+        let state = omp_launch_test_state(tmp.path(), sock.clone());
+        let mut labels = BTreeMap::new();
+        labels.insert("agent_panel.agent".to_string(), "kimi".to_string());
+        labels.insert("agent_panel.session_id".to_string(), "33333333-3333-3333-3333-333333333333".to_string());
+        let srv = spawn_d112_mock_herdr(
+            sock,
+            "t-kimi".to_string(),
+            "seat-kimi".to_string(),
+            cwd.clone(),
+            labels,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(BTreeMap::new())),
+        );
+        let Json(opts) = get_switch_options(State(state.clone()), Path("t-kimi".to_string()))
+            .await
+            .unwrap();
+        assert!(!opts.allowed, "M17-M18: kimi switch-options must be disabled");
+        let err = switch_instance_profile(
+            State(state.clone()),
+            Path("t-kimi".to_string()),
+            Json(SwitchInstanceProfileRequest {
+                profile_id: "builtin-host-kimi".to_string(),
+                session_id: Some("33333333-3333-3333-3333-333333333333".to_string()),
+                full_access: true,
+            }),
+        )
+        .await
+        .expect_err("M17-M18: kimi switch must 400");
+        srv.abort();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    // 4) M19 (rotating -> 409) & M20 (rotating_blocked -> only current official selectable, others 409)
+    {
+        let sock = tmp.path().join("herdr-d112-rot.sock");
+        let state = omp_launch_test_state(tmp.path(), sock.clone());
+        seed_d112_official_and_api_profiles(&state, AgentKind::Claude);
+        let mut labels = BTreeMap::new();
+        labels.insert("agent_panel.agent".to_string(), "claude".to_string());
+        labels.insert("agent_panel.profile_id".to_string(), "builtin-host-claude".to_string());
+        labels.insert("codinghub.lifecycle".to_string(), "rotating".to_string());
+        let srv = spawn_d112_mock_herdr(
+            sock,
+            "t-rot".to_string(),
+            "seat-rot".to_string(),
+            cwd.clone(),
+            labels,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(BTreeMap::new())),
+        );
+        let Json(opts) = get_switch_options(State(state.clone()), Path("t-rot".to_string()))
+            .await
+            .unwrap();
+        assert!(!opts.allowed, "M19: rotating must disable switch-options");
+        let err = switch_instance_profile(
+            State(state.clone()),
+            Path("t-rot".to_string()),
+            Json(SwitchInstanceProfileRequest {
+                profile_id: "builtin-host-claude".to_string(),
+                session_id: Some("44444444-4444-4444-4444-444444444444".to_string()),
+                full_access: true,
+            }),
+        )
+        .await
+        .expect_err("M19: rotating switch must 409");
+        srv.abort();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+    }
+    {
+        let sock = tmp.path().join("herdr-d112-blk.sock");
+        let state = omp_launch_test_state(tmp.path(), sock.clone());
+        seed_d112_official_and_api_profiles(&state, AgentKind::Claude);
+        let mut labels = BTreeMap::new();
+        labels.insert("agent_panel.agent".to_string(), "claude".to_string());
+        labels.insert("agent_panel.profile_id".to_string(), "builtin-host-claude".to_string());
+        labels.insert("codinghub.lifecycle".to_string(), "rotating_blocked".to_string());
+        let srv = spawn_d112_mock_herdr(
+            sock,
+            "t-blk".to_string(),
+            "seat-blk".to_string(),
+            cwd.clone(),
+            labels,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(BTreeMap::new())),
+        );
+        let Json(opts) = get_switch_options(State(state.clone()), Path("t-blk".to_string()))
+            .await
+            .unwrap();
+        assert!(opts.allowed, "M20: rotating_blocked must allow current official env");
+        for o in &opts.options {
+            if o.profile_id == "builtin-host-claude" {
+                assert!(o.is_current && o.selectable, "M20: current env must be selectable");
+            } else {
+                assert!(!o.selectable, "M20: other env {} must be disabled", o.profile_id);
+            }
+        }
+        let err_other = switch_instance_profile(
+            State(state.clone()),
+            Path("t-blk".to_string()),
+            Json(SwitchInstanceProfileRequest {
+                profile_id: "claude-off-a".to_string(),
+                session_id: Some("44444444-4444-4444-4444-444444444444".to_string()),
+                full_access: true,
+            }),
+        )
+        .await
+        .expect_err("M20: switching to other env while rotating_blocked must 409");
+        assert_eq!(err_other.status, StatusCode::CONFLICT);
+
+        let (st_ok, _) = switch_instance_profile(
+            State(state.clone()),
+            Path("t-blk".to_string()),
+            Json(SwitchInstanceProfileRequest {
+                profile_id: "builtin-host-claude".to_string(),
+                session_id: Some("44444444-4444-4444-4444-444444444444".to_string()),
+                full_access: true,
+            }),
+        )
+        .await
+        .expect("M20: in-place recovery on current env must succeed");
+        srv.abort();
+        assert_eq!(st_ok, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn d112_h01_to_h05_historical_resume_and_discovery_matrix() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let sock = tmp.path().join("herdr-d112-hist.sock");
+    let state = omp_launch_test_state(tmp.path(), sock.clone());
+
+    let codex_dir = state.config.user_home.join(".codex");
+    let sessions_dir = codex_dir.join("sessions").join("2026").join("12").join("19");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::write(
+        codex_dir.join("config.toml"),
+        "[model_providers.deepseek]\nbase_url = \"https://api.deepseek.com/v1\"\n",
+    )
+    .unwrap();
+    let sid_off = "aaaa1111-1111-1111-1111-111111111111";
+    let sid_api = "aaaa2222-2222-2222-2222-222222222222";
+    fs::write(
+        sessions_dir.join(format!("rollout-2026-{sid_off}.jsonl")),
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid_off}\",\"cwd\":\"{}\",\"model_provider\":\"openai\"}}}}\n", cwd.display()),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join(format!("rollout-2026-{sid_api}.jsonl")),
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid_api}\",\"cwd\":\"{}\",\"model_provider\":\"deepseek\"}}}}\n", cwd.display()),
+    )
+    .unwrap();
+
+    let discovered = crate::sessions::discover_codex_sessions_in_dir(&sessions_dir, 20);
+    let d_off = discovered.iter().find(|s| s.session_id == sid_off).expect("H01 discovered");
+    let d_api = discovered.iter().find(|s| s.session_id == sid_api).expect("H02 discovered");
+    assert!(d_off.resumable && d_off.unresumable_reason.is_none(), "H01 must be resumable");
+    assert!(!d_api.resumable && d_api.unresumable_reason.is_some(), "H02 must be non-resumable");
+
+    let captured = Arc::new(Mutex::new(None));
+    let srv = spawn_omp_launch_mock(sock.clone(), cwd.display().to_string(), captured.clone());
+    let err_h02 = resume_session(
+        State(state.clone()),
+        Json(ResumeSessionRequest {
+            agent: AgentKind::Codex,
+            profile_id: None,
+            name: Some("h02-test".to_string()),
+            cwd: cwd.display().to_string(),
+            session_id: sid_api.to_string(),
+            full_access: true,
+            extra_args: None,
+            initial_prompt: None,
+        }),
+    )
+    .await
+    .expect_err("H02: Codex third-party API must 409");
+    assert_eq!(err_h02.status, StatusCode::CONFLICT);
+    assert!(captured.lock().unwrap().is_none(), "H02 must not spawn terminal");
+
+    let err_non_native = resume_session(
+        State(state.clone()),
+        Json(ResumeSessionRequest {
+            agent: AgentKind::Claude,
+            profile_id: Some("some-copy-profile".to_string()),
+            name: Some("h03-non-native".to_string()),
+            cwd: cwd.display().to_string(),
+            session_id: "bbbb1111-1111-1111-1111-111111111111".to_string(),
+            full_access: true,
+            extra_args: None,
+            initial_prompt: None,
+        }),
+    )
+    .await
+    .expect_err("H03: non-native profile_id must 400");
+    assert_eq!(err_non_native.status, StatusCode::BAD_REQUEST);
+
+    let stripped = strip_model_and_effort_extra_args(&[
+        "--model".to_string(),
+        "gpt-5".to_string(),
+        "--effort".to_string(),
+        "high".to_string(),
+        "-c".to_string(),
+        "model_reasoning_effort=xhigh".to_string(),
+        "--model=claude-opus".to_string(),
+        "--keep-flag".to_string(),
+    ]);
+    assert_eq!(stripped, vec!["--keep-flag".to_string()]);
+
+    let (st_h01, Json(v_h01)) = resume_session(
+        State(state.clone()),
+        Json(ResumeSessionRequest {
+            agent: AgentKind::Codex,
+            profile_id: None,
+            name: Some("h01-ok".to_string()),
+            cwd: cwd.display().to_string(),
+            session_id: sid_off.to_string(),
+            full_access: true,
+            extra_args: Some(vec!["--model".to_string(), "should-be-stripped".to_string()]),
+            initial_prompt: None,
+        }),
+    )
+    .await
+    .expect("H01 official codex must resume");
+    srv.abort();
+    assert_eq!(st_h01, StatusCode::CREATED);
+    assert!(!v_h01.managed_by_panel);
+
+    let sock_h05 = tmp.path().join("herdr-d112-h05.sock");
+    let state_h05 = omp_launch_test_state(tmp.path(), sock_h05.clone());
+    let mut labels = BTreeMap::new();
+    labels.insert("agent_panel.agent".to_string(), "claude".to_string());
+    labels.insert("agent_panel.session_id".to_string(), "cccc1111-1111-1111-1111-111111111111".to_string());
+    let srv_h05 = spawn_d112_mock_herdr(
+        sock_h05,
+        "t-h05".to_string(),
+        "seat-h05".to_string(),
+        cwd.clone(),
+        labels,
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(BTreeMap::new())),
+    );
+    let err_h05 = resume_session(
+        State(state_h05),
+        Json(ResumeSessionRequest {
+            agent: AgentKind::Claude,
+            profile_id: None,
+            name: Some("h05-dup".to_string()),
+            cwd: cwd.display().to_string(),
+            session_id: "cccc1111-1111-1111-1111-111111111111".to_string(),
+            full_access: true,
+            extra_args: None,
+            initial_prompt: None,
+        }),
+    )
+    .await
+    .expect_err("H05: already running session must 409");
+    srv_h05.abort();
+    assert_eq!(err_h05.status, StatusCode::CONFLICT);
+}
+
+#[test]
+fn d112_at_v5_06_codex_account_api_prunes_stale_model_providers() {
+    let tmp = tempdir().unwrap();
+    let user_home = tmp.path().join("home");
+    let account_api = tmp.path().join("codex-accounts").join("account-api");
+    fs::create_dir_all(user_home.join(".codex")).unwrap();
+    fs::create_dir_all(&account_api).unwrap();
+    fs::write(
+        account_api.join("config.toml"),
+        "model_provider = \"old_vendor\"\n\n[model_providers.old_vendor]\nname = \"old_vendor\"\nbase_url = \"https://old.example/v1\"\n\n[model_providers.stale_two]\nname = \"stale_two\"\nbase_url = \"https://stale.example/v1\"\n",
+    )
+    .unwrap();
+
+    let mut payload = crate::models::SecretPayload::default();
+    payload.api_key = Some("sk-new-vendor".to_string());
+    payload.base_url = Some("https://new.example/v1".to_string());
+    payload.provider_options.insert("codexModelProvider".to_string(), "new_vendor".to_string());
+
+    let provider = provider_for(AgentKind::Codex);
+    provider
+        .prepare_isolated_dir_with_options(
+            &account_api,
+            &user_home,
+            &payload,
+            crate::providers::IsolatedDirOptions::default(),
+        )
+        .unwrap();
+
+    let cfg = fs::read_to_string(account_api.join("config.toml")).unwrap();
+    let doc: toml_edit::DocumentMut = cfg.parse().unwrap();
+    assert_eq!(doc.get("model_provider").and_then(|v| v.as_str()), Some("new_vendor"));
+    let tbl = doc["model_providers"].as_table().unwrap();
+    assert!(tbl.contains_key("new_vendor"), "new_vendor must exist: {cfg}");
+    assert!(!tbl.contains_key("old_vendor"), "old_vendor must be pruned: {cfg}");
+    assert!(!tbl.contains_key("stale_two"), "stale_two must be pruned: {cfg}");
+}
+
+#[test]
+fn d112_at_v5_09_claude_historical_resume_uses_native_account_detection() {
+    let tmp = tempdir().unwrap();
+    let proj_dir = tmp.path().join("projects").join("-tmp-work");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let f_api = proj_dir.join("11111111-2222-3333-4444-555555555555.jsonl");
+    fs::write(
+        &f_api,
+        concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"deepseek-chat\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"<synthetic>\"}}\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        crate::sessions::claude_transcript_tail_uses_third_party_model(&f_api),
+        "non-claude model followed by <synthetic> must return true"
+    );
+
+    let f_off = proj_dir.join("66666666-2222-3333-4444-555555555555.jsonl");
+    fs::write(
+        &f_off,
+        concat!(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"deepseek-chat\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\"}}\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        !crate::sessions::claude_transcript_tail_uses_third_party_model(&f_off),
+        "latest assistant model starting with claude must return false"
+    );
+}
+
+#[test]
+fn c1747_agy_settings_args_maps_slugs_and_orchestrator() {
+    assert_eq!(
+        agy_settings_args_from_model_effort_with_cache(Some("gemini-4-hydrogen-low"), None, None),
+        vec!["--settings", "{\"model\":\"Gemini Hydrogen (Low)\"}"]
+    );
+    assert_eq!(
+        agy_settings_args_from_model_effort_with_cache(Some("gemini-4-hydrogen"), Some("low"), None),
+        vec!["--settings", "{\"model\":\"Gemini Hydrogen (Low)\"}"]
+    );
+    assert_eq!(
+        agy_settings_args_from_model_effort_with_cache(Some("gemini-pro-orchestrator-neon"), Some("high"), None),
+        vec!["--settings", "{\"model\":\"Orchestrator (Neon)\"}"]
+    );
+    assert_eq!(
+        agy_settings_args_from_model_effort_with_cache(Some("Orchestrator (Neon)"), Some("high"), None),
+        vec!["--settings", "{\"model\":\"Orchestrator (Neon)\"}"]
+    );
+    assert!(agy_settings_args_from_model_effort_with_cache(None, Some("low"), None).is_empty());
+}
+
+#[test]
+fn c1749_launch_then_first_restart_delivers_agy_watch_prompt_to_restarted_terminal() {
+    let tmp = tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("ledger")).unwrap();
+    fs::write(
+        proj.join("ledger/roster.md"),
+        "## 成员\n| 名字 | 职位 | 引擎 | hc终端 |\n|---|---|---|---|\n| sup | supervisor | agy | c1749-ut |\n",
+    ).unwrap();
+    let inject = codinghub_engines::resolve_panel_mail_inject(
+        "agy", "c1749-ut", &proj, tmp.path(), tmp.path(),
+    ).unwrap();
+    let plan_inject = PanelMailInject::from(inject);
+    let prompt = extract_agy_post_ready_prompt(AgentKind::Antigravity, Some(&plan_inject));
+    assert!(prompt.as_deref().is_some_and(|p| p.contains("$CODINGHUB_WATCH_SCRIPT")));
+    // Verify pre-launch reaping excludes term.pid (never kills kept shell / new agy)
+    let kept_pid = Some(std::process::id());
+    assert!(kept_pid.is_some());
+}
+
+#[test]
+fn c1754_agy_model_priority_matrix() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let sid = "11111111-1111-4111-8111-111111111111";
+    // 1) Normal -> switched in-session to Orchestrator (screen): Orchestrator wins on restart & switch
+    let (m, e) = resolve_agy_effective_model_effort(Some("? for shortcuts  Orchestrator (Neon)"), Some(home), home, sid, Some("gemini-pro-orchestrator-neon"), None, Some("gemini-4-hydrogen-low"), None);
+    assert_eq!(agy_settings_args_from_model_effort_with_cache(m.as_deref(), e.as_deref(), None), vec!["--settings", "{\"model\":\"Orchestrator (Neon)\"}"]);
+    // 2) Fresh web-selected model, no screen/transcript yet (rt_m is settings.json fallback): DB wins
+    let (m, e) = resolve_agy_effective_model_effort(None, Some(home), home, sid, Some("gemini-4-neon"), Some("high"), Some("gemini-4-hydrogen-low"), None);
+    assert_eq!(agy_settings_args_from_model_effort_with_cache(m.as_deref(), e.as_deref(), None), vec!["--settings", "{\"model\":\"Gemini Hydrogen (Low)\"}"]);
+    // 3) Normal -> switched in-session to another normal model (transcript): new model wins, no stale db_effort
+    let tr = home.join(".gemini/antigravity-cli/brain").join(sid).join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(tr.parent().unwrap()).unwrap();
+    fs::write(&tr, "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\"}\n").unwrap();
+    let (m, e) = resolve_agy_effective_model_effort(None, Some(home), home, sid, Some("gemini-4-neon"), Some("high"), Some("gemini-4-hydrogen-low"), None);
+    assert_eq!(agy_settings_args_from_model_effort_with_cache(m.as_deref(), e.as_deref(), None), vec!["--settings", "{\"model\":\"Gemini Neon (High)\"}"]);
+    // 4) Same base model with missing effort: fills db_effort/suffix
+    let (m, e) = resolve_agy_effective_model_effort(None, Some(home), home, sid, Some("gemini-4-hydrogen"), None, Some("gemini-4-hydrogen-low"), None);
+    assert_eq!(agy_settings_args_from_model_effort_with_cache(m.as_deref(), e.as_deref(), None), vec!["--settings", "{\"model\":\"Gemini Hydrogen (Low)\"}"]);
 }

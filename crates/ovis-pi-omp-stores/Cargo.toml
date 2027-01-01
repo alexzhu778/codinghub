@@ -1,0 +1,29 @@
+[package]
+name = "ovis-pi-omp-stores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+sha2.workspace = true
+base64.workspace = true
+js-blank.workspace = true
+ovis-pi-codex-readers.workspace = true
+ovis-grok-omp-acp-readers.workspace = true
+ovis-skills-scanner.workspace = true
+ovis-herdr-client.workspace = true
+ovis-file-reader.workspace = true
+ovis-conversation-and-ledgers.workspace = true
+ovis-pane-io-helpers.workspace = true
+ovis-dialogs-core.workspace = true
+ovis-dialogs-pi.workspace = true
+ovis-dialogs-omp.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

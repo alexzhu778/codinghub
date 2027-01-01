@@ -1,0 +1,16 @@
+[package]
+name = "ovis-conversation-and-ledgers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+js-blank.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+ovis-dialogs-core.workspace = true
+base64.workspace = true

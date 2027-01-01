@@ -4,8 +4,8 @@
 export const MEMORY_ZH: Record<string, string> = {
   "Back to memory": "返回记忆",
   "Changed": "修改时间",
-  "Changed outside Ovis": "在 Ovis 之外被改动",
-  "Command line · ovis memory add": "命令行 · ovis memory add",
+  "Changed outside CodingHub": "在 CodingHub 之外被改动",
+  "Command line": "命令行",
   "Confirmed": "已确认",
   "Agents will get only notes you confirm. Unconfirmed ones go away by themselves after 14 days.": "代理以后只会得到你确认过的笔记。未确认的笔记 14 天后自动消失。",
   "The list could not be refreshed, so it may be out of date.": "列表未能刷新，可能不是最新。",
@@ -64,4 +64,5 @@ export const MEMORY_ZH: Record<string, string> = {
   "who typed it is not known": "不知道是谁输入的",
   "{date} (default)": "{date}（默认）",
   "{when} · version {rev}": "{when} · 第 {rev} 版",
+  "Memory|notes": "记忆",
 };

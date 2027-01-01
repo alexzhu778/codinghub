@@ -759,12 +759,8 @@
 
     #[test]
     fn uses_shared_api_replica_matches_d021_contract() {
-        for agent in [
-            AgentKind::Claude,
-            AgentKind::Codex,
-            AgentKind::Kimi,
-            AgentKind::Grok,
-        ] {
+        // Stage 165 (A1): 专用共享 API 副本收口至 Claude / Codex，移除 Kimi / Grok。
+        for agent in [AgentKind::Claude, AgentKind::Codex] {
             assert!(
                 uses_shared_api_replica(agent, AuthKind::ApiKey),
                 "{} ApiKey card must use the shared api replica",
@@ -772,6 +768,13 @@
             );
             assert!(!uses_shared_api_replica(agent, AuthKind::OAuth));
             assert!(!uses_shared_api_replica(agent, AuthKind::LiveSnapshot));
+        }
+        for agent in [AgentKind::Kimi, AgentKind::Grok] {
+            assert!(
+                !uses_shared_api_replica(agent, AuthKind::ApiKey),
+                "{} must not use shared api replica after Stage 165",
+                agent.as_str()
+            );
         }
         // Antigravity 保持纯 OAuth，禁 API 注入。
         assert!(!uses_shared_api_replica(AgentKind::Antigravity, AuthKind::ApiKey));

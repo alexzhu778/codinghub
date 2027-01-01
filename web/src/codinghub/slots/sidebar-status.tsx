@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import { useT } from "../../lib/i18n.ts";
 import { alertKeyOf, useCodingHubStatus } from "../status/context.tsx";
+import { useSeatAutoFollow } from "../status/seatFollow.ts";
 import type { ActiveRotateEntry } from "../status/types.ts";
 
 /** 窗格的最小结构（真实 HerdrPane 字段 + 兼容简化夹具字段）。 */
@@ -17,6 +18,12 @@ export interface SidebarStatusPaneLike {
   terminal_title?: string | null;
   terminal_title_stripped?: string | null;
   cwd?: string | null;
+  state?: string | null;
+  status?: string | null;
+  exited?: boolean;
+  offline?: boolean;
+  alive?: boolean;
+  agent_status?: string | null;
 }
 
 export interface SidebarStatusMachineLike {
@@ -30,6 +37,9 @@ export interface CodingHubSidebarStatusProps {
   machines?: readonly SidebarStatusMachineLike[];
   /** 找到窗格后回调（App 侧 selectTarget("local", paneId) 并收起抽屉）。 */
   onFocusRotateTarget?: (paneId: string) => void;
+  selectedMachineId?: string;
+  selectedPaneId?: string | null;
+  autoSelected?: boolean;
 }
 
 /** 多会话同时新生时的优先级：rotating_blocked 优先，其次第一个。 */
@@ -95,11 +105,12 @@ export function findPaneIdForRotate(
 }
 
 export function CodingHubSidebarStatus(props: CodingHubSidebarStatusProps) {
-  const { machines, onFocusRotateTarget } = props ?? {};
+  const { machines, onFocusRotateTarget, selectedMachineId, selectedPaneId, autoSelected } = props ?? {};
   const t = useT();
   const { activeRotates, alerts, dismissAlert, dismissedAlertKeys } =
     useCodingHubStatus();
   const [showNotFound, setShowNotFound] = useState(false);
+  useSeatAutoFollow({ machines, activeRotates, selectedMachineId, selectedPaneId, autoSelected, onFocusRotateTarget });
 
   // C645-3：「未找到」提示随当前目标变化自动清除：目标标识
   // （address/hcTerm/role/lifecycle）变化、或 activeRotates 清空（目标变 null）时立即清零。

@@ -21,6 +21,13 @@ argvIdRegex = '--resume\s+(sess_[A-Za-z0-9._-]+)'
 binary = "zcode"
 fullAccessFlags = ["--mode", "yolo"]
 
+[engine.activityProbe]
+tier = "degraded"
+
+[engine.launchPrompt]
+mode = "no"
+flag = ""
+
 [engine.sessionStore]
 type = "sqlite"
 dbPath = "~/.zcode/cli/db/db.sqlite"

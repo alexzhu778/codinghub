@@ -1,0 +1,23 @@
+[package]
+name = "ovis-store-primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+sha2.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+js-blank.workspace = true
+ovis-config-readers.workspace = true
+ovis-file-view-edit.workspace = true
+ovis-file-reader.workspace = true
+ovis-agent-rules.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

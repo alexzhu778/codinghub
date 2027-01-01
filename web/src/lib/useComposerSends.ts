@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useRef, type MutableRefObject } from "react";
 import { ApiError } from "./api.ts";
 import { answerFromText, answerRefusal, needsConfirmation, type TypedAnswer } from "./promptAnswer.ts";
-import { composerDelivery, pendingActionUncertain, submitNote, submitNotTyped, submitRefusal, type DraftRefusal } from "./compose.ts";
+import { composerDelivery, escapeLeadingChatTrigger, pendingActionUncertain, submitNote, submitNotTyped, submitRefusal, type DraftRefusal } from "./compose.ts";
 import type { PaneSubmitRetention } from "./paneSubmitRetention.ts";
 import { pendingMessages, UNCONFIRMED_SEND } from "./pendingMessages.ts";
 import { paneStorageId } from "../../shared/machines.ts";
@@ -114,6 +114,7 @@ export function useComposerSends(deps: ComposerSendsDeps) {
         return sendAnswer(pane, answering, choice);
       }
       if (!socketRef.current?.connected || heldRef.current || secretRef.current !== null) return false;
+      if (pane !== null && agentStatusRef.current === "blocked") return submitNote("agent_blocked", "");
       // A screen a peek left open in the terminal would take the message: Send says so and keeps it,
       // and the note's Send anyway sends it once (the recognizer may be wrong), as a plain send: it
       // answers this guard, never a box the server showed
@@ -142,7 +143,8 @@ export function useComposerSends(deps: ComposerSendsDeps) {
         // a PC that cannot hold refuses a hold rather than queuing it to go on its own (HerdrSocket `holdOnly`)
         const draftKey = pane === null ? null : composerDraftKey(paneStorageId(machineId, pane));
         const command = draftKey === null ? undefined : composerDrafts.commandKey(draftKey, text);
-        const result = submitComposerMessage(text, delivery, delivery === "immediate" ? clearDraft : undefined, effectiveSendAnyway, undefined, undefined, agentOnly, hold, command);
+        const outgoing = escapeLeadingChatTrigger(text);
+        const result = submitComposerMessage(outgoing, delivery, delivery === "immediate" ? clearDraft : undefined, effectiveSendAnyway, undefined, undefined, agentOnly, hold, command);
         return result === null ? false : result.then((answer) => {
           // Neither a dropped connection nor a cleared old draft proves this message was typed.
           // Without a receipt, leave the retryable composer text and report the uncertainty.
@@ -152,7 +154,7 @@ export function useComposerSends(deps: ComposerSendsDeps) {
             }
             return submitRefusal(answer.code, answer.message, answer.draft, answer.box, agent);
           }
-          if (answer.unconfirmed && pane !== null) pendingMessages.keepUnconfirmed(paneStorageId(machineId, pane), text);
+          if (answer.unconfirmed && pane !== null) pendingMessages.keepUnconfirmed(paneStorageId(machineId, pane), outgoing);
           // A queued follow-up was typed now only when its receipt says so: an ok with no `pending` also
           // answers a replayed id, or a row sent or discarded since
           const typedNow = answer.pending === undefined && !answer.unconfirmed && !answer.replayed && (delivery === "immediate" || answer.typedNow === true);
@@ -160,9 +162,9 @@ export function useComposerSends(deps: ComposerSendsDeps) {
             if (paneRef.current === pane && socketRef.current === socket && sessionRef.current === session) {
               setChatLocalSend((current) => ({ key: current.key + 1, navigationGeneration: navigation }));
             }
-            if (pane !== null) rememberWaitingSend(waitingKey(machineId, pane), text, sentAt, stampedBaseline(sentAfter, answer.sendingAt, sentAt), timingPaint("send", started));
+            if (pane !== null) rememberWaitingSend(waitingKey(machineId, pane), outgoing, sentAt, stampedBaseline(sentAfter, answer.sendingAt, sentAt), timingPaint("send", started), effectiveSendAnyway);
           }
-          if (pane !== null && typedNow) showSentCommand(pane, text, known, seen);
+          if (pane !== null && typedNow) showSentCommand(pane, outgoing, known, seen);
           if (now && !answer.replayed && answer.pending !== undefined) void sendNowRef.current(answer.pending.id);
           return true;
         });

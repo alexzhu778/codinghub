@@ -890,6 +890,36 @@ pub(crate) fn lookup_session_id_for_terminal_in_proc_excluding(
                 }
             }
         }
+        if agent == AgentKind::Opencode {
+            let mut db_candidates: Vec<PathBuf> = Vec::new();
+            if term.foreground_pid().is_some() || term.pid.is_some() {
+                let tree_pids = collect_terminal_process_tree_pids_in_proc(
+                    proc_root,
+                    term.pid,
+                    term.foreground_pid(),
+                );
+                for &spid in &tree_pids {
+                    if let Some(xdg) = read_proc_env_var(proc_root, spid, "XDG_DATA_HOME") {
+                        let candidate = crate::providers::opencode::resolve_opencode_db_path_with_env(
+                            user_home,
+                            Some(&xdg),
+                        );
+                        push_unique_path(&mut db_candidates, candidate);
+                    }
+                }
+            }
+            push_unique_path(
+                &mut db_candidates,
+                crate::providers::opencode::resolve_opencode_db_path(user_home),
+            );
+            for db_path in db_candidates {
+                if let Some(sid) =
+                    lookup_opencode_v2_session_for_cwd(&db_path, term_cwd, term_cwd_norm, occupied)
+                {
+                    return Some(sid);
+                }
+            }
+        }
         if !isolated_binding {
             let discovered = discover_sessions(user_home, Some(agent), 20);
             if let Some(found) = discovered.into_iter().find(&cwd_hit) {
@@ -1377,4 +1407,56 @@ pub(crate) fn pi_tree_lookup(
 pub(crate) fn cwd_matches_term(session_cwd: &str, term_cwd: &str, term_cwd_norm: &str) -> bool {
     let sc = session_cwd.trim();
     !sc.is_empty() && (sc == term_cwd || sc.trim_end_matches('/') == term_cwd_norm)
+}
+
+/// Stage 166 (M2-3 / I-391): 严格只读查询 OpenCode 2.x `opencode.db` 的 `session_v2` 表，
+/// 按规范化 `directory == term_cwd` 过滤并排除已被其他活终端占用的 `occupied` 会话，
+/// 返回 `time_updated` 最新的合法 `session_id`。
+fn lookup_opencode_v2_session_for_cwd(
+    db_path: &Path,
+    term_cwd: &str,
+    term_cwd_norm: &str,
+    occupied: &HashSet<String>,
+) -> Option<String> {
+    let conn = open_sqlite_readonly(db_path).ok()?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_v2' LIMIT 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .is_ok();
+    if !has_table {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, COALESCE(directory, ''), COALESCE(time_updated, 0)
+             FROM session_v2
+             WHERE parent_id IS NULL AND time_archived IS NULL
+             ORDER BY time_updated DESC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        let (raw_id, directory, _) = row;
+        let Ok(sid) = validate_session_id(&raw_id) else {
+            continue;
+        };
+        if occupied.contains(&sid) {
+            continue;
+        }
+        if cwd_matches_term(&directory, term_cwd, term_cwd_norm) {
+            return Some(sid);
+        }
+    }
+    None
 }

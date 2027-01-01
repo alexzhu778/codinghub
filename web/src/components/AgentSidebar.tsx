@@ -334,7 +334,7 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
     name: (row) => agentRowTitle(row, settings.sidebarRows === "one").drawn,
     seqs: activity.seqs,
   }), [settings.agentGroupSort, settings.sidebarRows, rowStatus, activity]);
-  const groupNames = settings.agentNamedGroups ? settings.agentGroupNames : [];
+  const groupNames: readonly string[] = [];
   const named = useMemo(() => {
     if (groupNames.length === 0) return null;
     const split = splitNamedGroups(parts.people, settings.agentGroupOf, groupNames, allRows)
@@ -878,7 +878,7 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
   // where the row's tab can move, as its tab row offers it: a one-pane tab, on a PC whose layout moves tabs
   const moveTargets = ({ machine, entry }: AgentRow): HerdrWorkspace[] => {
     const snapshot = machine.snapshot;
-    if (snapshot === null || appLayout?.(machine.id).move === false || snapshot.panes.filter((pane) => pane.tab_id === entry.pane.tab_id).length !== 1) return [];
+    if (!snapshot || !Array.isArray(snapshot.panes) || appLayout?.(machine.id).move === false || snapshot.panes.filter((pane) => pane.tab_id === entry.pane.tab_id).length !== 1) return [];
     return moveDestinations(snapshot.workspaces, entry.pane, entry.workspace.workspace_id);
   };
   // a right-click on a picked row closes the whole pick (#5545), first in the row's own menu and after the same
